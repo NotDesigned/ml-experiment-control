@@ -27,6 +27,14 @@ fn is_false(value: &bool) -> bool {
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountedRun {
+    pub name: String,
+    pub run_id: String,
+    pub attempt_id: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -52,6 +60,9 @@ pub struct Request {
     /// Inherit raw `state/` files from a prior Run/Attempt in the same Project on CPFS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_state_from: Option<super::retry::StartFrom>,
+    /// Read-only reference mounts of prior Runs' `state/` directories (`MOUNTED_RUNS_JSON`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_runs: Vec<MountedRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::artifacts::publication::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,6 +79,15 @@ pub struct Request {
     /// Maximum automatic same-Run retries when the scheduler preempts/evicts an Attempt (`0..=20`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retry_on_preempt: u32,
+    /// Wrap the training command with `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub torchrun: bool,
+    /// Minimum acceptable GPU count for automatic queue/fragmentation fallback (`1..gpus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpus: Option<u32>,
+    /// Seconds to wait in `QUEUED` before falling back toward `min_gpus` (`15..=86400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_timeout_seconds: Option<u64>,
     /// Code delivered to each Attempt instead of baked into the image. Absent, the
     /// Run works from the image and its identity is what it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +155,31 @@ impl Request {
         }
         if self.retry_on_preempt > 20 {
             return Err(Error("retry_on_preempt exceeds maximum 20"));
+        }
+        if self.mount_runs.len() > 16 {
+            return Err(Error("mount_runs exceeds maximum 16"));
+        }
+        let mut mount_names = std::collections::BTreeSet::new();
+        for m in &self.mount_runs {
+            identity::validate_id(&m.name).map_err(|_| Error("mount_runs name"))?;
+            identity::validate_id(&m.run_id).map_err(|_| Error("mount_runs run_id"))?;
+            identity::validate_attempt(&m.attempt_id)
+                .map_err(|_| Error("mount_runs attempt_id"))?;
+            if m.run_id == self.run_id || !mount_names.insert(m.name.as_str()) {
+                return Err(Error("mount_runs duplicate or self-reference"));
+            }
+        }
+        if let Some(min_g) = self.min_gpus {
+            if min_g == 0 || min_g >= self.resources.gpus {
+                return Err(Error("min_gpus must be in 1..gpus"));
+            }
+        }
+        if let Some(ft) = self.fallback_timeout_seconds {
+            if !(15..=86400).contains(&ft) || self.min_gpus.is_none() {
+                return Err(Error(
+                    "fallback_timeout_seconds requires min_gpus and 15..=86400",
+                ));
+            }
         }
         identity::validate_id(project).map_err(|_| Error("project"))?;
         identity::validate_id(&self.run_id).map_err(|_| Error("run_id"))?;

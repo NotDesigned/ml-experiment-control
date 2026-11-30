@@ -721,23 +721,30 @@ pub fn tracking(value: &Value) -> String {
 /// `ml-exp results`: the Run, where its verified results are and what the server kept.
 pub fn results(project: &str, run: &str, value: &Value) -> String {
     let mut lines = vec![heading(&json!({"project":project,"run_id":run}), false)];
-    if get(value, "local_archive").is_null() {
+    if !get(value, "extracted_dir").is_null() {
+        let count = get(value, "files_extracted").as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Results: unpacked {count} verified file(s) into {}",
+            show(get(value, "extracted_dir"))
+        ));
+    } else if get(value, "local_archive").is_null() {
         // `--collect` starts publication; the download comes after.
         lines.push(format!(
             "Results: {}; `ml-exp results` downloads them once published",
             text(get(value, "status"), "collection requested")
         ));
         return lines.join("\n");
+    } else {
+        lines.push(format!(
+            "Results: {}; every file verified{}",
+            show(get(value, "local_archive")),
+            if get(value, "reused_existing_archive") == true {
+                " (the archive already here)"
+            } else {
+                ""
+            }
+        ));
     }
-    lines.push(format!(
-        "Results: {}; every file verified{}",
-        show(get(value, "local_archive")),
-        if get(value, "reused_existing_archive") == true {
-            " (the archive already here)"
-        } else {
-            ""
-        }
-    ));
     if let Some(skipped) = get(value, "skipped").as_array().filter(|s| !s.is_empty()) {
         lines.push(format!(
             "Not published: {} file(s), see --json",
@@ -859,73 +866,28 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Compact tabular overview for `ml-exp list`.
-pub fn run_list(value: &Value) -> String {
-    let project = text(get(value, "project"), "unknown");
-    let total = get(value, "total_matched").as_u64().unwrap_or(0);
-    let Some(rows) = get(value, "runs").as_array() else {
-        return format!("Project: {project} (0 runs)");
-    };
-    if rows.is_empty() {
-        return format!("Project: {project} (0 matching runs)");
+fn fmt_metric_number(v: &Value) -> String {
+    match v.as_f64() {
+        Some(f) if f.abs() >= 1000.0 => format!("{f:.1}"),
+        Some(f) if f.abs() >= 100.0 => format!("{f:.2}"),
+        Some(f) if f.abs() >= 0.001 || f == 0.0 => format!("{f:.4}"),
+        Some(f) => format!("{f:.3e}"),
+        None => text(v, "-"),
     }
-    let mut header = format!("Project: {project} (showing {} of {total})", rows.len());
-    let mut table: Vec<[String; 6]> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 38);
-        let state = text(get(row, "state"), "UNKNOWN");
-        let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
-            (Some(g), Some(alloc)) => format!("{g}({alloc})"),
-            (Some(g), None) => g.to_string(),
-            _ => text(get(row, "executor"), "-"),
-        };
-        let metric_col = {
-            let step = get(row, "step")
-                .as_i64()
-                .map(|s| format!("s={s}"))
-                .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
-            let m = get(row, "latest_metric");
-            let m_str = if m.is_object() && m["name"].is_string() {
-                let name = text(&m["name"], "");
-                let val = match m["value"].as_f64() {
-                    Some(f) if f.abs() >= 100.0 => format!("{f:.2}"),
-                    Some(f) if f.abs() >= 0.001 || f == 0.0 => format!("{f:.4}"),
-                    Some(f) => format!("{f:.3e}"),
-                    None => text(&m["value"], ""),
-                };
-                Some(format!("{name}={val}"))
-            } else {
-                None
-            };
-            match (step, m_str) {
-                (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 28),
-                (Some(s), None) => s,
-                (None, Some(ms)) => truncate_cell(&ms, 28),
-                (None, None) => "-".into(),
-            }
-        };
-        let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
-        let note = truncate_cell(&text(get(row, "queue_reason"), "-"), 32);
-        table.push([run_id, state, gpus, metric_col, elapsed, note]);
-    }
-    let titles = [
-        "RUN",
-        "STATE",
-        "GPUS(ALLOC)",
-        "STEP / LATEST_METRIC",
-        "ELAPSED",
-        "QUEUE / NOTE",
-    ];
-    let mut widths = titles.map(str::len);
-    for r in &table {
-        for (i, cell) in r.iter().enumerate() {
+}
+
+fn fmt_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    let ncols = headers.len();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, cell) in r.iter().take(ncols).enumerate() {
             widths[i] = widths[i].max(cell.chars().count());
         }
     }
-    let fmt_row = |cols: &[&str; 6]| -> String {
+    let fmt_row = |cols: &[String]| -> String {
         let mut line = String::new();
-        for (i, col) in cols.iter().enumerate() {
-            if i + 1 == cols.len() {
+        for (i, col) in cols.iter().take(ncols).enumerate() {
+            if i + 1 == ncols {
                 line.push_str(col);
             } else {
                 let pad = widths[i].saturating_sub(col.chars().count()) + 2;
@@ -937,13 +899,452 @@ pub fn run_list(value: &Value) -> String {
         }
         line
     };
-    header.push('\n');
-    header.push_str(&fmt_row(&titles));
-    for r in &table {
-        header.push('\n');
-        header.push_str(&fmt_row(&[&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]]));
+    let mut out = fmt_row(headers);
+    for r in rows {
+        out.push('\n');
+        out.push_str(&fmt_row(r));
     }
+    out
+}
+
+/// Compact tabular overview for `ml-exp list`.
+pub fn run_list(value: &Value) -> String {
+    let project = text(get(value, "project"), "unknown");
+    let total = get(value, "total_matched").as_u64().unwrap_or(0);
+    let Some(rows) = get(value, "runs").as_array() else {
+        return format!("Project: {project} (0 runs)");
+    };
+    if rows.is_empty() {
+        return format!("Project: {project} (0 matching runs)");
+    }
+    let custom_cols: Vec<String> = get(value, "metric_columns")
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut header = format!("Project: {project} (showing {} of {total})", rows.len());
+    let mut headers = vec![
+        "RUN".to_owned(),
+        "STATE".to_owned(),
+        "GPUS(ALLOC)".to_owned(),
+    ];
+    if custom_cols.is_empty() {
+        headers.push("STEP / LATEST_METRIC".into());
+    } else {
+        headers.push("STEP".into());
+        for col in &custom_cols {
+            headers.push(truncate_cell(col, 24));
+        }
+    }
+    headers.push("ELAPSED".into());
+    headers.push("QUEUE / NOTE".into());
+
+    let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 38);
+        let state = text(get(row, "state"), "UNKNOWN");
+        let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
+            (Some(g), Some(alloc)) => format!("{g}({alloc})"),
+            (Some(g), None) => g.to_string(),
+            _ => text(get(row, "executor"), "-"),
+        };
+        let mut cells = vec![run_id, state, gpus];
+        if custom_cols.is_empty() {
+            let step = get(row, "step")
+                .as_i64()
+                .map(|s| format!("s={s}"))
+                .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
+            let m = get(row, "latest_metric");
+            let m_str = if m.is_object() && m["name"].is_string() {
+                let name = text(&m["name"], "");
+                let val = fmt_metric_number(&m["value"]);
+                Some(format!("{name}={val}"))
+            } else {
+                None
+            };
+            let metric_col = match (step, m_str) {
+                (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 28),
+                (Some(s), None) => s,
+                (None, Some(ms)) => truncate_cell(&ms, 28),
+                (None, None) => "-".into(),
+            };
+            cells.push(metric_col);
+        } else {
+            let step = get(row, "step")
+                .as_i64()
+                .map(|s| s.to_string())
+                .or_else(|| get(row, "step").as_u64().map(|s| s.to_string()))
+                .unwrap_or_else(|| "-".into());
+            cells.push(step);
+            let metrics_obj = get(row, "metrics");
+            for col in &custom_cols {
+                let v = metrics_obj.get(col.as_str()).unwrap_or(&Value::Null);
+                cells.push(if v.is_null() {
+                    "-".into()
+                } else {
+                    fmt_metric_number(v)
+                });
+            }
+        }
+        cells.push(format_duration_short(get(row, "elapsed_seconds").as_u64()));
+        cells.push(truncate_cell(&text(get(row, "queue_reason"), "-"), 32));
+        table.push(cells);
+    }
+    header.push('\n');
+    header.push_str(&fmt_table(&headers, &table));
     header
+}
+
+/// Align structured metric records across one or more Runs by `step`.
+pub fn metrics_compare(
+    runs: &[(String, Value)],
+    requested_keys: &[String],
+    max_rows: usize,
+) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if runs.is_empty() {
+        return "No Runs selected.".into();
+    }
+    let mut keys: Vec<String> = requested_keys.to_vec();
+    if keys.is_empty() {
+        let mut discovered = BTreeSet::new();
+        for (_, payload) in runs {
+            if let Some(records) = get(payload, "records").as_array() {
+                for rec in records {
+                    if let Some(name) = rec.get("name").and_then(Value::as_str) {
+                        discovered.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        keys = discovered.into_iter().take(6).collect();
+    }
+    if keys.is_empty() {
+        let names: Vec<&str> = runs.iter().map(|(r, _)| r.as_str()).collect();
+        return format!("Runs: {} (no metric points recorded yet)", names.join(", "));
+    }
+
+    // step -> (run_idx, key_idx) -> formatted value
+    let mut by_step: BTreeMap<i64, BTreeMap<(usize, usize), String>> = BTreeMap::new();
+    for (r_idx, (_, payload)) in runs.iter().enumerate() {
+        let Some(records) = get(payload, "records").as_array() else {
+            continue;
+        };
+        for (seq, rec) in records.iter().enumerate() {
+            let Some(name) = rec.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(k_idx) = keys.iter().position(|k| k == name) else {
+                continue;
+            };
+            let step = rec
+                .get("step")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(seq as i64);
+            let val_str = fmt_metric_number(rec.get("value").unwrap_or(&Value::Null));
+            by_step
+                .entry(step)
+                .or_default()
+                .insert((r_idx, k_idx), val_str);
+        }
+    }
+
+    if by_step.is_empty() {
+        return format!("No matching metric points for keys: {}", keys.join(", "));
+    }
+
+    let mut headers = vec!["STEP".to_owned()];
+    let mut header_note = String::new();
+    if runs.len() == 1 {
+        header_note = format!("Run: {}", truncate_cell(&runs[0].0, 48));
+        for k in &keys {
+            headers.push(truncate_cell(k, 28));
+        }
+    } else if keys.len() == 1 {
+        header_note = format!("Metric: {}", truncate_cell(&keys[0], 48));
+        for (run_name, _) in runs {
+            headers.push(truncate_cell(run_name, 28));
+        }
+    } else {
+        for (run_name, _) in runs {
+            for k in &keys {
+                headers.push(truncate_cell(&format!("{run_name}:{k}"), 32));
+            }
+        }
+    }
+
+    let all_steps: Vec<_> = by_step.into_iter().collect();
+    let start = all_steps.len().saturating_sub(max_rows.max(1));
+    let mut rows = Vec::new();
+    for (step, cells_map) in &all_steps[start..] {
+        let mut row = vec![step.to_string()];
+        for r_idx in 0..runs.len() {
+            for k_idx in 0..keys.len() {
+                row.push(
+                    cells_map
+                        .get(&(r_idx, k_idx))
+                        .cloned()
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
+        rows.push(row);
+    }
+
+    if header_note.is_empty() {
+        fmt_table(&headers, &rows)
+    } else {
+        format!("{header_note}\n{}", fmt_table(&headers, &rows))
+    }
+}
+
+/// Clean single-state stage-folded status summary (`ml-exp status <run>`).
+/// Suppresses `NOT_OBSERVED` / protocol noise unless `--verbose` is requested.
+pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
+    root(value)?;
+    let preparation = object(get(value, "preparation"));
+    let scheduler = object(get(value, "scheduler"));
+    let publication = object(get(value, "publication"));
+    let verification = object(get(value, "verification"));
+    let progress = object(get(value, "progress"));
+    let model = object(get(value, "model"));
+
+    let raw_sched = get(scheduler, "state").as_str().unwrap_or("");
+    let prep_status = get(preparation, "status").as_str().unwrap_or("");
+    let state = if !raw_sched.is_empty() && raw_sched != "NOT_OBSERVED" && raw_sched != "UNKNOWN" {
+        raw_sched.to_owned()
+    } else if matches!(
+        prep_status,
+        "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
+    ) || get(value, "preparation_id").is_string()
+    {
+        "BUILDING".into()
+    } else if !raw_sched.is_empty() {
+        raw_sched.to_owned()
+    } else {
+        show(first(&[get(progress, "phase"), get(value, "status")]))
+    };
+
+    let backend = text(get(scheduler, "backend"), "");
+    let job_id = text(get(scheduler, "job_id"), "");
+    let mut state_line = format!("State: {state}");
+    match (
+        !backend.is_empty() && backend != "not observed",
+        !job_id.is_empty() && job_id != "not observed",
+    ) {
+        (true, true) => state_line.push_str(&format!(" ({backend}, job {job_id})")),
+        (true, false) => state_line.push_str(&format!(" ({backend})")),
+        _ => {}
+    }
+
+    let mut lines = vec![heading(value, named), state_line];
+
+    let is_queued = matches!(
+        state.as_str(),
+        "BUILDING" | "QUEUED" | "PENDING" | "STARTING"
+    );
+    let is_running = state == "RUNNING";
+    let is_terminal = matches!(
+        state.as_str(),
+        "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
+    );
+
+    if is_queued {
+        let q_lines = queue_lines(
+            first(&[
+                object(get(value, "queue")),
+                object(get(scheduler, "queue")),
+                object(get(progress, "queue")),
+            ]),
+            get(scheduler, "reason"),
+            true,
+        )?;
+        for ql in q_lines {
+            if !ql.contains("NOT_OBSERVED") && !ql.contains("no blocker reported") {
+                lines.push(ql);
+            }
+        }
+    }
+
+    if let Some(sf) = startup_failure_line(get(value, "startup_failure")) {
+        lines.push(sf);
+    }
+
+    if is_running || is_terminal {
+        let step = model
+            .get("step")
+            .unwrap_or_else(|| get(object(get(model, "detail")), "step"));
+        let metric = object(get(model, "last_metric"));
+        let mut prog_parts = Vec::new();
+        if number(step)?.is_some() {
+            prog_parts.push(format!("step {}", show(step)));
+        }
+        if truth(metric) && get(metric, "name").is_string() {
+            prog_parts.push(format!(
+                "{}={}",
+                show(get(metric, "name")),
+                fmt_metric_number(get(metric, "value"))
+            ));
+        }
+        if !prog_parts.is_empty() {
+            lines.push(format!("Progress: {}", prog_parts.join(" · ")));
+        }
+    }
+
+    if (is_queued || is_running)
+        && get(value, "input_delivery")
+            .get("phase")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p != "READY" && p != "COMPLETE")
+    {
+        if let Some(il) = input_line(first(&[
+            object(get(value, "input_delivery")),
+            object(get(progress, "input_delivery")),
+        ]))? {
+            lines.push(il);
+        }
+    }
+
+    if is_terminal {
+        let verified_raw = get(verification, "state");
+        let verified = if verified_raw.is_null() {
+            get(publication, "verification")
+        } else {
+            verified_raw
+        };
+        let available = get(publication, "status") == "AVAILABLE"
+            && verified == "SHA256_VERIFIED"
+            && get(publication, "download_available") == true;
+        if available {
+            lines.push(format!(
+                "Results: ready (`ml-exp results {}`)",
+                show(get(value, "run_id"))
+            ));
+        } else if state == "FAILED" || state == "PREEMPTED" {
+            for item in [
+                get(scheduler, "reason"),
+                get(progress, "diagnostic"),
+                get(publication, "error"),
+            ] {
+                let diag = diagnostic(item);
+                if !diag.is_empty() && !diag.contains("NOT_OBSERVED") {
+                    lines.push(format!("Reason: {diag}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
+/// Human-readable summary for `ml-exp backend [executor]`.
+pub fn backend_summary(value: &Value) -> String {
+    if let Some(executors) = get(value, "executors")
+        .as_array()
+        .or_else(|| value.as_array())
+    {
+        let headers = vec![
+            "EXECUTOR".to_owned(),
+            "KIND".to_owned(),
+            "MAX_GPUS".to_owned(),
+            "MAX_CPUS".to_owned(),
+            "MAX_MEM_GB".to_owned(),
+            "ALLOCATIONS".to_owned(),
+        ];
+        let mut rows = Vec::new();
+        for ex in executors {
+            let id = text(get(ex, "executor_id"), "-");
+            let kind = text(get(ex, "kind"), "-");
+            let limits = object(get(ex, "limits"));
+            let gpus = text(get(limits, "gpus"), "-");
+            let cpus = text(get(limits, "cpus"), "-");
+            let mem = text(get(limits, "memory_gb"), "-");
+            let allocs = get(ex, "allocation_policies")
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "-".into());
+            rows.push(vec![id, kind, gpus, cpus, mem, allocs]);
+        }
+        return fmt_table(&headers, &rows);
+    }
+
+    let executor = text(get(value, "executor_id"), "unknown");
+    let status = text(get(value, "status"), "UNKNOWN");
+    let data = object(get(value, "data"));
+    let mut lines = vec![format!("Backend: {executor} ({status})")];
+    if truth(data) {
+        let res = object(get(data, "resources"));
+        let gpus = object(get(res, "gpus"));
+        if truth(gpus) {
+            let mut gpu_line = format!(
+                "Quota GPUs: {} free / {} total ({} allocated",
+                text(get(gpus, "unallocated"), "?"),
+                text(get(gpus, "total"), "?"),
+                text(get(gpus, "allocated"), "?")
+            );
+            if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
+                gpu_line.push_str(&format!(", {used_total} active incl. allow_idle"));
+            }
+            gpu_line.push(')');
+            lines.push(gpu_line);
+        }
+        let cpus = object(get(res, "cpus"));
+        if truth(cpus) {
+            lines.push(format!(
+                "Quota CPUs: {} free / {} total",
+                text(get(cpus, "unallocated"), "?"),
+                text(get(cpus, "total"), "?")
+            ));
+        }
+        if let Some(mem_free) = get(object(get(res, "memory_bytes")), "unallocated").as_u64() {
+            lines.push(format!(
+                "Quota Memory Free: {} GiB",
+                mem_free / (1024 * 1024 * 1024)
+            ));
+        }
+        if let Some(queue_summary) = get(data, "queue_summary").as_object() {
+            let queued_count = queue_summary
+                .get("queued_workloads")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let min_blocked = queue_summary
+                .get("min_fragment_blocked_gpus")
+                .and_then(Value::as_u64);
+            let hint = queue_summary
+                .get("dispatch_hint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !hint.is_empty() {
+                lines.push(format!("Queue Insight: {hint}"));
+            } else if queued_count == 0 {
+                lines.push("Queue Insight: 0 workloads queued in quota".into());
+            } else if let Some(b) = min_blocked {
+                lines.push(format!(
+                    "Queue Insight: {queued_count} queued; >={b}-GPU blocked by fragmentation (try --gpus {} or --min-gpus {})",
+                    b / 2,
+                    (b / 2).max(1)
+                ));
+            } else {
+                lines.push(format!("Queue Insight: {queued_count} workload(s) queued"));
+            }
+        }
+    }
+    if let Some(obs) = get(value, "observed_at").as_str() {
+        lines.push(format!("Observed: {obs} (pass `--refresh` for live query)"));
+    }
+    lines.join("\n")
 }
 
 pub fn dataset_aliases(value: &Value) -> String {

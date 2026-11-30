@@ -127,6 +127,12 @@ pub fn documents(
     if let Some(code) = &request.code_source_id {
         protocol["code_source_id"] = json!(code);
     }
+    if !request.mount_runs.is_empty() {
+        protocol["mount_runs"] = json!(request.mount_runs);
+    }
+    if request.torchrun {
+        protocol["torchrun"] = json!(true);
+    }
     let protocol_id = digest(&protocol)?;
     // Validate arbitrary project schemas without inventing scientific metrics.
     crate::metrics::MetricSchema::from_value(&request.metrics_schema.to_value())
@@ -174,6 +180,18 @@ pub fn documents(
     }
     if let Some(src) = &request.resume_state_from {
         run["native_cloud"]["resume_state_from"] = json!(src);
+    }
+    if !request.mount_runs.is_empty() {
+        run["native_cloud"]["mount_runs"] = json!(request.mount_runs);
+    }
+    if request.torchrun {
+        run["native_cloud"]["torchrun"] = json!(true);
+    }
+    if let Some(min_g) = request.min_gpus {
+        run["native_cloud"]["min_gpus"] = json!(min_g);
+    }
+    if let Some(ft) = request.fallback_timeout_seconds {
+        run["native_cloud"]["fallback_timeout_seconds"] = json!(ft);
     }
     // An Attempt is a copy of this document, so a retry or a resume keeps this code.
     if let Some(code) = &request.code_source_id {
@@ -231,7 +249,25 @@ pub fn execution(
     if attempt_id != "attempt-001" {
         super::retry::validate_attempt(run, attempt, &binding)?;
     }
-    let request:Request=serde_json::from_value(json!({"run_id":run_id,"runtime_id":runtime.runtime_id,"executor":run["backend"]["executor"],"command":run["command"],"resources":run["resources"],"walltime_seconds":run["native_cloud"]["walltime_seconds"],"seed":run["seed"]})).map_err(|_|Error("cloud Run resources"))?;
+    let attempt_resources = attempt
+        .get("resources")
+        .unwrap_or(&run["resources"])
+        .clone();
+    let request: Request = serde_json::from_value(json!({
+        "run_id": run_id,
+        "runtime_id": runtime.runtime_id,
+        "executor": run["backend"]["executor"],
+        "command": run["command"],
+        "resources": attempt_resources,
+        "walltime_seconds": run["native_cloud"]["walltime_seconds"],
+        "seed": run["seed"]
+    }))
+    .map_err(|_| Error("cloud Run resources"))?;
+    let effective_argv = if run["native_cloud"].get("torchrun") == Some(&json!(true)) {
+        wrap_torchrun(&request.command, request.resources.gpus)
+    } else {
+        request.command.clone()
+    };
     let code = run
         .get("code_source_id")
         .map(|value| value.as_str().ok_or(Error("frozen code source")))
@@ -257,16 +293,55 @@ pub fn execution(
         run: run_id,
         attempt: attempt_id,
         workdir: &workdir,
-        argv: &request.command,
+        argv: &effective_argv,
         timeout_seconds: request.walltime_seconds,
         worker_sha256: worker,
         storage: serde_json::from_value(run["native_cloud"]["storage"].clone())
             .map_err(|_| Error("frozen cloud storage"))?,
         channel,
     })?;
-    package.manifest.environment.extend(
-        crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?,
-    );
+    let user_env =
+        crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?;
+    package.manifest.environment.extend(user_env);
+    if run["native_cloud"].get("torchrun") == Some(&json!(true)) {
+        package
+            .manifest
+            .environment
+            .entry("PYTHONUNBUFFERED".into())
+            .or_insert_with(|| "1".into());
+    }
+    if run["native_cloud"].get("project_cache") == Some(&json!(true)) {
+        let root_path = std::path::Path::new(root);
+        let cache_parent = root_path
+            .parent()
+            .filter(|p| p.starts_with(&package.storage.mount))
+            .unwrap_or(&package.storage.mount);
+        package.manifest.environment.insert(
+            "PROJECT_CACHE_DIR".into(),
+            format!("{}/project-cache/{project}", cache_parent.display()),
+        );
+    }
+    if let Some(mounts_val) = run["native_cloud"].get("mount_runs") {
+        let mounts: Vec<crate::first_submission::native::creation::MountedRun> =
+            serde_json::from_value(mounts_val.clone()).map_err(|_| Error("frozen mount_runs"))?;
+        if !mounts.is_empty() {
+            let mut map = BTreeMap::new();
+            for m in mounts {
+                identity::validate_id(&m.name).map_err(|_| Error("frozen mount_runs"))?;
+                identity::validate_id(&m.run_id).map_err(|_| Error("frozen mount_runs"))?;
+                identity::validate_attempt(&m.attempt_id)
+                    .map_err(|_| Error("frozen mount_runs"))?;
+                map.insert(
+                    m.name,
+                    format!("{root}/{project}/{}/{}/state", m.run_id, m.attempt_id),
+                );
+            }
+            package.manifest.environment.insert(
+                "MOUNTED_RUNS_JSON".into(),
+                serde_json::to_string(&map).map_err(|_| Error("frozen mount_runs"))?,
+            );
+        }
+    }
     if let Some(code) = code {
         package.code_source_id = Some(code.into());
         package.manifest.environment.extend([
@@ -417,4 +492,35 @@ pub fn execution(
     };
     result.validate()?;
     Ok(result)
+}
+
+fn wrap_torchrun(command: &[String], gpus: u32) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let first = command[0].as_str();
+    let base = first.rsplit('/').next().unwrap_or(first);
+    if base == "torchrun" {
+        return command.to_vec();
+    }
+    let (py_bin, mut rest) = if matches!(base, "python" | "python3") {
+        (first.to_owned(), &command[1..])
+    } else {
+        ("python3".to_owned(), command)
+    };
+    while rest.first().is_some_and(|arg| arg == "-u") {
+        rest = &rest[1..];
+    }
+    let mut out = vec![py_bin, "-u".into()];
+    if gpus > 0 {
+        out.extend([
+            "-m".into(),
+            "torch.distributed.run".into(),
+            "--standalone".into(),
+            "--nnodes=1".into(),
+            format!("--nproc_per_node={gpus}"),
+        ]);
+    }
+    out.extend(rest.iter().cloned());
+    out
 }

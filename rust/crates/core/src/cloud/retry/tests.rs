@@ -38,6 +38,7 @@ fn fixture() -> (Value, Receipt) {
         request,
         reserved_gpu_seconds: 7200,
         created_at: "2026-10-31T00:00:03Z".into(),
+        fallback_resources: None,
     };
     (
         json!({"project":"demo","run_id":"train","resources":{"gpus":1},"native_cloud":{"walltime_seconds":3600},

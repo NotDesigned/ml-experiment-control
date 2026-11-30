@@ -14,6 +14,7 @@ pub mod presentation;
 pub mod projects;
 pub mod purge_state;
 pub mod read;
+pub mod repo_config;
 pub mod runtime;
 pub mod session;
 pub mod sources;

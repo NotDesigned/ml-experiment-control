@@ -22,7 +22,7 @@ const ADVANCE_EVERY: u32 = 6;
 /// Failed reads in a row before watching stops. The job is not affected.
 const READ_FAILURES: u32 = 10;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Spec {
     pub project: String,
     pub executor: String,
@@ -75,6 +75,10 @@ pub struct Options {
     pub keep_state: bool,
     pub retry_on_preempt: Option<u32>,
     pub resume_from: Option<String>,
+    pub mount_runs: Vec<String>,
+    pub torchrun: bool,
+    pub min_gpus: Option<u32>,
+    pub fallback_timeout_seconds: Option<u64>,
 }
 
 /// The experiment file `run start` reads, with everything `submit` derives optional.
@@ -286,6 +290,56 @@ pub fn spec(
             extra.insert("_unresolved_resume_run".into(), json!(trimmed));
         }
     }
+    if !options.mount_runs.is_empty() {
+        if options.mount_runs.len() > 16 {
+            return Err(Error::Submit("--mount-run supports at most 16 Runs".into()));
+        }
+        let mut parsed_mounts = Vec::new();
+        let mut seen_names = std::collections::BTreeSet::new();
+        for item in &options.mount_runs {
+            let (alias, src_run) = match item.split_once('=') {
+                Some((a, r)) => (a.trim(), r.trim()),
+                None => (item.trim(), item.trim()),
+            };
+            identity::validate_id(alias)
+                .map_err(|_| Error::Submit(format!("invalid --mount-run name `{alias}`")))?;
+            identity::validate_id(src_run)
+                .map_err(|_| Error::Submit(format!("invalid --mount-run Run `{src_run}`")))?;
+            if !seen_names.insert(alias.to_owned()) {
+                return Err(Error::Submit(format!(
+                    "duplicate --mount-run alias `{alias}`"
+                )));
+            }
+            parsed_mounts.push(json!({"name": alias, "run_id": src_run}));
+        }
+        extra.insert("_unresolved_mount_runs".into(), json!(parsed_mounts));
+    }
+    if options.torchrun {
+        extra.insert("torchrun".into(), json!(true));
+    }
+    let resolved_gpus = options
+        .gpus
+        .or(file.run.resources.gpus)
+        .ok_or_else(|| needed("how many GPUs: pass --gpus"))?;
+    if let Some(min_g) = options.min_gpus {
+        if min_g == 0 || min_g >= resolved_gpus {
+            return Err(Error::Submit(format!(
+                "--min-gpus ({min_g}) must be between 1 and --gpus minus 1 ({})",
+                resolved_gpus.saturating_sub(1)
+            )));
+        }
+        extra.insert("min_gpus".into(), json!(min_g));
+        if let Some(ft) = options.fallback_timeout_seconds {
+            if !(15..=86400).contains(&ft) {
+                return Err(Error::Submit(
+                    "--queue-timeout must be between 15s and 24h".into(),
+                ));
+            }
+            extra.insert("fallback_timeout_seconds".into(), json!(ft));
+        }
+    } else if options.fallback_timeout_seconds.is_some() {
+        return Err(Error::Submit("--queue-timeout requires --min-gpus".into()));
+    }
     Ok(Spec {
         project: options
             .project
@@ -310,10 +364,7 @@ pub fn spec(
             .map(|path| path.trim_start_matches("./").to_owned())
             .unwrap_or_else(|| "Dockerfile".into()),
         command,
-        gpus: options
-            .gpus
-            .or(file.run.resources.gpus)
-            .ok_or_else(|| needed("how many GPUs: pass --gpus"))?,
+        gpus: resolved_gpus,
         cpus: options.cpus.or(file.run.resources.cpus),
         memory_gb: options.memory_gb.or(file.run.resources.memory_gb),
         walltime_seconds: options
@@ -1457,7 +1508,113 @@ pub fn failure(value: &Value) -> Option<String> {
         .then(|| "stopped watching before the job ended; `ml-exp status` shows it".into())
 }
 
-/// The default output. `--json` gives the same fields.
+/// Parse `[project/]run` and validate against any explicit `--project` flag.
+pub fn split_project_run<'a>(
+    explicit_project: Option<&'a str>,
+    raw_run: &'a str,
+) -> Result<(Option<&'a str>, &'a str), Error> {
+    if let Some((proj, run)) = raw_run.split_once('/') {
+        if proj.is_empty() || run.is_empty() || run.contains('/') {
+            return Err(Error::Submit(format!(
+                "invalid Run reference `{raw_run}`; use RUN or PROJECT/RUN"
+            )));
+        }
+        if let Some(exp) = explicit_project {
+            if exp != proj {
+                return Err(Error::Submit(format!(
+                    "--project `{exp}` conflicts with `{proj}/{run}`"
+                )));
+            }
+        }
+        Ok((Some(proj), run))
+    } else {
+        Ok((explicit_project, raw_run))
+    }
+}
+
+/// Resolve a named Run (`RUN` or `PROJECT/RUN`) to its local record directory,
+/// refreshing or populating from the server (`/api/experiments/{project}/{run}/submissions`)
+/// so Runs created in another session or via auto-retry/continuation always work.
+pub fn sync_run_directory(
+    client: &Client,
+    directory: &Path,
+    explicit_project: Option<&str>,
+    default_project: Option<&str>,
+    raw_run: &str,
+) -> Result<PathBuf, Error> {
+    let (inline_proj, run) = split_project_run(explicit_project, raw_run)?;
+    identity::validate_id(run)
+        .map_err(|_| Error::Submit(format!("{run} is not a valid Run name")))?;
+    let local_dir = run_directory(directory, inline_proj.or(default_project), run).ok();
+    let project = inline_proj
+        .map(str::to_owned)
+        .or_else(|| {
+            local_dir
+                .as_deref()
+                .and_then(|d| latest(d).ok().map(|l| l.project))
+        })
+        .or_else(|| default_project.map(str::to_owned))
+        .or_else(|| latest(directory).ok().map(|l| l.project))
+        .ok_or_else(|| {
+            Error::Submit(format!(
+                "which Project holds `{run}`? Pass `{raw_run}` as PROJECT/RUN, set `project` in ml-exp.toml, or run `ml-exp config set --project P`"
+            ))
+        })?;
+    identity::validate_id(&project)
+        .map_err(|_| Error::Submit(format!("{project} is not a valid Project name")))?;
+
+    if let Ok(resp) = client.get(&format!(
+        "/api/experiments/{}/{}/submissions",
+        observation::segment(&project)?,
+        observation::segment(run)?
+    )) {
+        if let Some(sub_id) = resp["submissions"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|row| row["submission_id"].as_str())
+        {
+            let rec = Latest {
+                project: project.clone(),
+                run_id: run.to_owned(),
+                submission_id: Some(sub_id.to_owned()),
+                unsettled: false,
+            };
+            let _ = ml_exp_io::create_private_dir(directory);
+            remember(directory, &rec);
+            return Ok(run_records(records_root(directory), &project, run));
+        }
+    }
+
+    local_dir.ok_or_else(|| {
+        Error::Submit(format!(
+            "Run `{project}/{run}` was not found on the server or on this machine"
+        ))
+    })
+}
+
+/// The default output for multi-seed batch submissions too.
+pub fn report_any(value: &Value) -> String {
+    if let Some(runs) = value.get("runs").and_then(Value::as_array) {
+        let mut lines = vec![format!(
+            "Submitted {} Runs in project {}:",
+            runs.len(),
+            value["project"].as_str().unwrap_or("unknown")
+        )];
+        for r in runs {
+            lines.push(format!(
+                "  {} -> {} ({})",
+                r["run_id"].as_str().unwrap_or("?"),
+                r["job_state"]
+                    .as_str()
+                    .or_else(|| r["status"].as_str())
+                    .unwrap_or("VERIFIED"),
+                r["submission_id"].as_str().unwrap_or("-")
+            ));
+        }
+        return lines.join("\n");
+    }
+    report(value)
+}
 pub fn report(value: &Value) -> String {
     let text = |key: &str| value[key].as_str().unwrap_or_default();
     let confirmed = value["status"] == "VERIFIED";
@@ -1484,98 +1641,188 @@ pub fn report(value: &Value) -> String {
     lines.join("\n")
 }
 
-pub fn run(
-    client: &Client,
-    spec: &Spec,
-    state_directory: &Path,
-    mut hooks: Hooks<'_>,
-) -> Result<Value, Error> {
-    let health = client.health()?;
-    let mut resolved_spec: Option<Spec> = None;
-    if spec.data.iter().any(|(_, v)| v.starts_with('@'))
-        || spec.extra.contains_key("_unresolved_resume_run")
+fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
+    if !spec.data.iter().any(|(_, v)| v.starts_with('@'))
+        && !spec.extra.contains_key("_unresolved_resume_run")
+        && !spec.extra.contains_key("_unresolved_mount_runs")
     {
-        let mut next = Spec {
-            project: spec.project.clone(),
-            executor: spec.executor.clone(),
-            directory: spec.directory.clone(),
-            dockerfile: spec.dockerfile.clone(),
-            command: spec.command.clone(),
-            gpus: spec.gpus,
-            cpus: spec.cpus,
-            memory_gb: spec.memory_gb,
-            walltime_seconds: spec.walltime_seconds,
-            seed: spec.seed,
-            run_id: spec.run_id.clone(),
-            data: Vec::with_capacity(spec.data.len()),
-            env: spec.env.clone(),
-            extra: spec.extra.clone(),
-            max_gpu_hours: spec.max_gpu_hours,
-            reason: spec.reason.clone(),
-        };
-        if spec.data.iter().any(|(_, v)| v.starts_with('@')) {
-            let doc = client.get(&format!(
-                "/api/projects/{}/dataset-aliases",
-                observation::segment(&spec.project)?
-            ))?;
-            let aliases = doc["aliases"].as_object().ok_or(Error::Response)?;
-            for (input_name, value) in &spec.data {
-                if let Some(alias) = value.strip_prefix('@') {
-                    let asset = aliases.get(alias).and_then(Value::as_str).ok_or_else(|| {
-                        Error::Submit(format!(
-                            "dataset alias @{alias} does not exist in project {}; \
-                             set one with `ml-exp data alias {alias} asset.HASH`",
-                            spec.project
-                        ))
-                    })?;
-                    next.data.push((input_name.clone(), asset.to_owned()));
-                } else {
-                    next.data.push((input_name.clone(), value.clone()));
-                }
+        return Ok(spec.clone());
+    }
+    let mut next = spec.clone();
+    next.data.clear();
+    if spec.data.iter().any(|(_, v)| v.starts_with('@')) {
+        let doc = client.get(&format!(
+            "/api/projects/{}/dataset-aliases",
+            observation::segment(&spec.project)?
+        ))?;
+        let aliases = doc["aliases"].as_object().ok_or(Error::Response)?;
+        for (input_name, value) in &spec.data {
+            if let Some(alias) = value.strip_prefix('@') {
+                let asset = aliases.get(alias).and_then(Value::as_str).ok_or_else(|| {
+                    Error::Submit(format!(
+                        "dataset alias @{alias} does not exist in project {}; \
+                         set one with `ml-exp data alias {alias} asset.HASH`",
+                        spec.project
+                    ))
+                })?;
+                next.data.push((input_name.clone(), asset.to_owned()));
+            } else {
+                next.data.push((input_name.clone(), value.clone()));
             }
-        } else {
-            next.data = spec.data.clone();
         }
-        if let Some(src_val) = next.extra.remove("_unresolved_resume_run") {
-            let src_run = src_val.as_str().ok_or(Error::Response)?;
+    } else {
+        next.data = spec.data.clone();
+    }
+    if let Some(src_val) = next.extra.remove("_unresolved_resume_run") {
+        let src_run = src_val.as_str().ok_or(Error::Response)?;
+        let run_doc = client.get(&format!(
+            "/api/runs/{}/{}",
+            observation::segment(&spec.project)?,
+            observation::segment(src_run)?
+        ))?;
+        let src_att = run_doc["current_attempt_id"]
+            .as_str()
+            .ok_or_else(|| Error::Submit(format!("Run {src_run} has no Attempt to resume from")))?;
+        let ckpts_doc = client
+            .get(&format!(
+                "/api/runs/{}/{}/checkpoints",
+                observation::segment(&spec.project)?,
+                observation::segment(src_run)?
+            ))
+            .ok();
+        if let Some(ckpt) = ckpts_doc
+            .as_ref()
+            .and_then(|d| d["checkpoints"].as_array())
+            .and_then(|arr| arr.last())
+        {
+            if let Some(cid) = ckpt["checkpoint_id"].as_str() {
+                let att = ckpt["attempt_id"].as_str().unwrap_or(src_att);
+                next.extra.insert(
+                    "resume_from".into(),
+                    json!({"run_id": src_run, "attempt_id": att, "checkpoint_id": cid}),
+                );
+            }
+        }
+        next.extra.insert(
+            "resume_state_from".into(),
+            json!({"run_id": src_run, "attempt_id": src_att}),
+        );
+    }
+    if let Some(mounts_val) = next.extra.remove("_unresolved_mount_runs") {
+        let items = mounts_val.as_array().ok_or(Error::Response)?;
+        let mut resolved = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item["name"].as_str().ok_or(Error::Response)?;
+            let src_run = item["run_id"].as_str().ok_or(Error::Response)?;
             let run_doc = client.get(&format!(
                 "/api/runs/{}/{}",
                 observation::segment(&spec.project)?,
                 observation::segment(src_run)?
             ))?;
-            let src_att = run_doc["current_attempt_id"].as_str().ok_or_else(|| {
-                Error::Submit(format!("Run {src_run} has no Attempt to resume from"))
-            })?;
-            let ckpts_doc = client
-                .get(&format!(
-                    "/api/runs/{}/{}/checkpoints",
-                    observation::segment(&spec.project)?,
-                    observation::segment(src_run)?
-                ))
-                .ok();
-            if let Some(ckpt) = ckpts_doc
-                .as_ref()
-                .and_then(|d| d["checkpoints"].as_array())
-                .and_then(|arr| arr.last())
-            {
-                if let Some(cid) = ckpt["checkpoint_id"].as_str() {
-                    let att = ckpt["attempt_id"].as_str().unwrap_or(src_att);
-                    next.extra.insert(
-                        "resume_from".into(),
-                        json!({"run_id": src_run, "attempt_id": att, "checkpoint_id": cid}),
-                    );
-                }
-            }
-            next.extra.insert(
-                "resume_state_from".into(),
-                json!({"run_id": src_run, "attempt_id": src_att}),
-            );
+            let src_att = run_doc["current_attempt_id"]
+                .as_str()
+                .ok_or_else(|| Error::Submit(format!("mounted Run {src_run} has no Attempt")))?;
+            resolved.push(json!({
+                "name": name,
+                "run_id": src_run,
+                "attempt_id": src_att,
+            }));
         }
-        resolved_spec = Some(next);
+        next.extra.insert("mount_runs".into(), json!(resolved));
     }
-    let spec = resolved_spec.as_ref().unwrap_or(spec);
-    let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
-    let archive = sources::pack_directory(&spec.directory)?;
+    Ok(next)
+}
+
+pub fn run(
+    client: &Client,
+    spec: &Spec,
+    state_directory: &Path,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let health = client.health()?;
+    let resolved = resolve_dynamic_spec(client, spec)?;
+    let dockerfile = read_dockerfile(&resolved.directory, &resolved.dockerfile)?;
+    let archive = sources::pack_directory(&resolved.directory)?;
+    run_with_archive(
+        client,
+        &resolved,
+        dockerfile,
+        archive,
+        &health,
+        state_directory,
+        hooks,
+    )
+}
+
+/// Submit multiple seeds from a single local directory scan/pack (`--seeds 0,1,2`).
+pub fn run_seeds(
+    client: &Client,
+    base_spec: &Spec,
+    seeds: &[i64],
+    state_directory: &Path,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    if seeds.is_empty() || seeds.len() > 64 {
+        return Err(Error::Submit("--seeds requires 1..=64 seeds".into()));
+    }
+    let health = client.health()?;
+    let resolved_base = resolve_dynamic_spec(client, base_spec)?;
+    let dockerfile = read_dockerfile(&resolved_base.directory, &resolved_base.dockerfile)?;
+    let first_archive = sources::pack_directory(&resolved_base.directory)?;
+    let mut results = Vec::with_capacity(seeds.len());
+
+    for &seed in seeds {
+        let mut s = resolved_base.clone();
+        s.seed = seed;
+        if let Some(base_run) = &resolved_base.run_id {
+            s.run_id = Some(if seeds.len() == 1 {
+                base_run.clone()
+            } else {
+                format!("{base_run}-s{seed}")
+            });
+        }
+        let archive = first_archive.try_clone()?;
+        let sub_hooks = Hooks {
+            confirm: hooks.confirm,
+            progress: hooks.progress,
+            poll: hooks.poll,
+            deadline: hooks.deadline,
+            silence: hooks.silence,
+            follow: hooks.follow && seeds.len() == 1,
+            follow_poll: hooks.follow_poll,
+        };
+        let out = run_with_archive(
+            client,
+            &s,
+            dockerfile.clone(),
+            archive,
+            &health,
+            state_directory,
+            sub_hooks,
+        )?;
+        results.push(out);
+    }
+    if results.len() == 1 {
+        Ok(results.remove(0))
+    } else {
+        Ok(json!({
+            "project": resolved_base.project,
+            "submitted_count": results.len(),
+            "status": "VERIFIED",
+            "runs": results,
+        }))
+    }
+}
+
+fn run_with_archive(
+    client: &Client,
+    spec: &Spec,
+    dockerfile: String,
+    archive: sources::PreparedArchive,
+    health: &Value,
+    state_directory: &Path,
+    mut hooks: Hooks<'_>,
+) -> Result<Value, Error> {
     if !archive.paths.iter().any(|path| *path == spec.dockerfile) {
         return Err(Error::Submit(format!(
             "{} is not among the files to upload; it must be inside the directory, \
@@ -1625,7 +1872,7 @@ pub fn run(
         .as_ref()
         .and_then(|view| view["submission"]["submission_id"].as_str())
     {
-        let current = show(client, id, &health)?;
+        let current = show(client, id, health)?;
         if may_exist(&current["status"]) {
             // A later `retry` of this Run stays its record; this must not move it back.
             let known = latest(&run_records(
@@ -1644,7 +1891,7 @@ pub fn run(
                 state_directory,
                 &known.unwrap_or_else(|| latest_for(spec, &identity.run_id, Some(id), false)),
             );
-            let current = observe(client, id, current, &health)?;
+            let current = observe(client, id, current, health)?;
             let current = watch(
                 client,
                 &spec.project,
@@ -1654,7 +1901,7 @@ pub fn run(
                     .as_ref()
                     .and_then(|view| view["frozen"]["allocation"].as_str()),
                 current,
-                &health,
+                health,
                 &mut hooks,
             );
             return Ok(outcome(
@@ -1723,7 +1970,7 @@ pub fn run(
             project: &spec.project,
             title: None,
         })?;
-        crate::projects::execute(client, &create, &health)?;
+        crate::projects::execute(client, &create, health)?;
     }
     remember(
         state_directory,
@@ -1736,26 +1983,26 @@ pub fn run(
         let (source_id, code_source_id) = match delivery.environment {
             Some(environment) => {
                 let what = "uploading code";
-                let code = publish(client, spec, archive, what, &health, hooks.progress)?;
+                let code = publish(client, spec, archive, what, health, hooks.progress)?;
                 let what = "uploading what the Dockerfile uses";
-                let source = publish(client, spec, environment, what, &health, hooks.progress)?;
+                let source = publish(client, spec, environment, what, health, hooks.progress)?;
                 (source, Some(code))
             }
             None => {
                 let what = "uploading source";
-                let source = publish(client, spec, archive, what, &health, hooks.progress)?;
+                let source = publish(client, spec, archive, what, health, hooks.progress)?;
                 (source, None)
             }
         };
         let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
-        preparations::prepare(client, &spec.project, &request, &state, &health)?;
+        preparations::prepare(client, &spec.project, &request, &state, health)?;
     }
-    let id = prepared(client, spec, &plan, &health, &mut hooks)?;
+    let id = prepared(client, spec, &plan, health, &mut hooks)?;
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    let current = send(client, &id, &health)?;
+    let current = send(client, &id, health)?;
     remember(
         state_directory,
         &latest_for(
@@ -1772,7 +2019,7 @@ pub fn run(
         &id,
         plan.allocation.as_deref(),
         current,
-        &health,
+        health,
         &mut hooks,
     );
     Ok(outcome(

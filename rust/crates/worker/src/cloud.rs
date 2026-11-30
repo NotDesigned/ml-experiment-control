@@ -239,6 +239,13 @@ pub fn prepare(package: &Package, runtime: &BTreeMap<String, String>) -> managed
         .child(OsStr::new(&binding.identity.attempt_id), false)
         .map_err(crate::managed::storage_failure!())?;
     child(&attempt, "state")?;
+    if let Some(cache_dir) = package.manifest.environment.get("PROJECT_CACHE_DIR") {
+        let cache_path = std::path::Path::new(cache_dir);
+        if !cache_path.starts_with(&package.storage.mount) {
+            return Err(managed::Error::Configuration);
+        }
+        std::fs::create_dir_all(cache_path).map_err(crate::managed::storage_failure!())?;
+    }
     Ok(())
 }
 pub fn run(
@@ -297,6 +304,7 @@ pub fn run(
                 if prepared {
                     crate::cloud_checkpoints::restore(package, cancelled)
                         .and_then(|_| seed_resume_state(package, cancelled))
+                        .map(|_| link_workspace_inputs(package))
                 } else {
                     Ok(())
                 }
@@ -328,6 +336,7 @@ pub fn run(
         eprintln!("ML_EXPD_EXCHANGE=DEFERRED; retained on backend storage");
     }
     if result.is_ok() && package.result_upload {
+        collect_lightweight_results(package);
         report_deferred(crate::cloud_artifacts::publish(package));
     }
     // At the latest when the Attempt ends: whatever the training's outcome, every
@@ -393,6 +402,131 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
         Ok(())
     }
     copy_tree(src_path, &dst_path, cancelled, 0)
+}
+
+/// Best-effort workspace symlinks (`./data/<name>` and `./mounted_runs/<name>`) so
+/// standard training scripts can read datasets and mounted Runs via relative paths.
+fn link_workspace_inputs(package: &Package) {
+    let workdir = &package.config.workdir;
+    if !workdir.is_dir() {
+        return;
+    }
+    let link_map = |subdir: &str, json_str: &str| {
+        let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(json_str) else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        let parent = workdir.join(subdir);
+        if parent.exists() && !parent.is_dir() {
+            return;
+        }
+        if std::fs::create_dir_all(&parent).is_err() {
+            return;
+        }
+        for (name, target) in map {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                continue;
+            }
+            let dst = parent.join(&name);
+            if dst.symlink_metadata().is_err() {
+                let _ = std::os::unix::fs::symlink(target, dst);
+            }
+        }
+    };
+    if let Some(ds) = package.manifest.environment.get("DATASETS_JSON") {
+        link_map("data", ds);
+    }
+    if let Some(mr) = package.manifest.environment.get("MOUNTED_RUNS_JSON") {
+        link_map("mounted_runs", mr);
+    }
+}
+
+/// Best-effort collection of small structured/text summaries written to `STATE_DIR`
+/// (`*.json`, `*.yaml`, `*.yml`, `*.jsonl`, `*.csv`, `*.tsv`, `*.txt`, `*.md`) into
+/// `OUTPUT_DIR` before artifact archiving, skipping multi-GB checkpoints (`.pt`, `.bin`, etc.).
+fn collect_lightweight_results(package: &Package) {
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    let state_dir = package.config.attempt_root.join("state");
+    let out_dir = package.config.output_path();
+    if !state_dir.is_dir() || !out_dir.is_dir() {
+        return;
+    }
+    fn allowed_ext(path: &std::path::Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "json" | "jsonl" | "yaml" | "yml" | "csv" | "tsv" | "txt" | "md"
+        )
+    }
+    fn walk(
+        base: &std::path::Path,
+        cur: &std::path::Path,
+        out_dir: &std::path::Path,
+        total: &mut u64,
+        depth: usize,
+    ) {
+        if depth > 3 || *total >= MAX_TOTAL_BYTES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == "checkpoints"
+                || name.starts_with("checkpoint.")
+                || name == "stdout.log"
+                || name == "stderr.log"
+                || name == "metrics.jsonl"
+            {
+                continue;
+            }
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if ty.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ty.is_dir() {
+                walk(base, &p, out_dir, total, depth + 1);
+            } else if ty.is_file() && allowed_ext(&p) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > MAX_FILE_BYTES || total.saturating_add(meta.len()) > MAX_TOTAL_BYTES
+                {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(base) else {
+                    continue;
+                };
+                let dst = out_dir.join(rel);
+                if dst.exists() {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+                if std::fs::copy(&p, &dst).is_ok() {
+                    *total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(&state_dir, &state_dir, &out_dir, &mut total, 0);
 }
 
 /// Copies that could not be made stay on backend storage, and the purge waits for them.

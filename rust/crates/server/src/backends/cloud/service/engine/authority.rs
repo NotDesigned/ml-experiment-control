@@ -271,6 +271,14 @@ impl Service {
                 return Err(missing());
             }
         }
+        for m in &request.mount_runs {
+            if self
+                .saved_attempt(project, &m.run_id, &m.attempt_id)?
+                .is_none()
+            {
+                return Err(missing());
+            }
+        }
         let mut documents = run::documents(
             project,
             request,
@@ -352,12 +360,23 @@ impl Service {
             }
         }
         if let Some(worker) = worker {
+            let project_cache = match &existing {
+                Some(run) => run["native_cloud"].get("project_cache").cloned(),
+                None => Some(json!(true)),
+            };
             documents.run["native_cloud"]["worker_sha256"] = worker.clone();
             documents.attempt["native_cloud"]["worker_sha256"] = worker;
+            if let Some(pc) = project_cache {
+                documents.run["native_cloud"]["project_cache"] = pc.clone();
+                documents.attempt["native_cloud"]["project_cache"] = pc;
+            }
         }
         if let Some(archive) = archive {
             documents.run["native_cloud"]["checkpoint_archive"] = archive.clone();
             documents.attempt["native_cloud"]["checkpoint_archive"] = archive;
+        }
+        for m in &request.mount_runs {
+            self.pin_mounted_source(project, &m.run_id, &m.attempt_id, &request.run_id)?;
         }
         Ok(documents)
     }

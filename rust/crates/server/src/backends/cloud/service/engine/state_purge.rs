@@ -236,12 +236,56 @@ impl Service {
             return Ok(read(&self.slots, &slot)?["keep_state"] == true);
         }
         let job = &prepared.execution.job;
+        let mount_pin = format!(
+            "{}.mounted-by.json",
+            Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
+        );
+        if self
+            .slots
+            .entry_exists(OsStr::new(&mount_pin))
+            .map_err(io)?
+        {
+            return Ok(true);
+        }
         let root = self.authority(&job.project, &job.run_id)?;
         if !root.entry_exists(OsStr::new(&job.run_id)).map_err(io)? {
             return Ok(false);
         }
         let dir = root.child(OsStr::new(&job.run_id), false).map_err(io)?;
         Ok(read(&dir, "manifest.json")?["native_cloud"]["keep_state"] == true)
+    }
+
+    pub(super) fn pin_mounted_source(
+        &self,
+        project: &str,
+        src_run: &str,
+        src_attempt: &str,
+        consumer_run: &str,
+    ) -> cloud::Result<()> {
+        let name = format!(
+            "{}.mounted-by.json",
+            Self::attempt_slot(project, src_run, src_attempt)?
+        );
+        let mut consumers: Vec<String> =
+            if self.slots.entry_exists(OsStr::new(&name)).map_err(io)? {
+                serde_json::from_value(read(&self.slots, &name)?["consumers"].clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        if !consumers.iter().any(|c| c == consumer_run) {
+            consumers.push(consumer_run.to_owned());
+            let doc = json!({
+                "project": project,
+                "run_id": src_run,
+                "attempt_id": src_attempt,
+                "consumers": consumers,
+            });
+            self.slots
+                .replace_regular(OsStr::new(&name), &encode(&doc)?)
+                .map_err(io)?;
+        }
+        Ok(())
     }
     pub fn set_keep_state(
         &self,
