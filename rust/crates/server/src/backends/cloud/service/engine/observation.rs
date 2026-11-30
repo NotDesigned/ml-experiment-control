@@ -231,7 +231,7 @@ impl Service {
         let worker_observed_at = exchange.as_ref().map(|s| s.observed_at.clone());
         let worker_phase = exchange
             .as_ref()
-            .and_then(|s| serde_json::to_value(&s.evidence.worker.phase).ok());
+            .and_then(|s| serde_json::to_value(s.evidence.worker.phase).ok());
         let startup_failure = if exchange.is_none() {
             self.startup_failure(&prepared)?
                 .and_then(|v| v["message"].as_str().map(str::to_owned))

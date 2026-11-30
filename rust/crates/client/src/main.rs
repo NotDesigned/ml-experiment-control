@@ -1982,7 +1982,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 .into());
                             }
                             let fetch_lines = if grep.is_some() {
-                                lines.max(2000).min(10000)
+                                lines.clamp(2000, 10000)
                             } else {
                                 lines
                             };
