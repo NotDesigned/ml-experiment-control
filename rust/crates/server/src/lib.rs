@@ -215,7 +215,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             api.submissions().as_deref(),
         );
         document["deployment"] = readiness::observe(Some(api));
-        let mut enabled = vec!["backend-catalogue.v1"];
+        let mut enabled = vec![
+            "backend-catalogue.v1",
+            "dataset-aliases.v1",
+            "project-runs.v1",
+        ];
         if api
             .lifecycle()
             .is_some_and(|lifecycle| lifecycle.supports_creation())
@@ -363,6 +367,7 @@ fn schema_document() -> serde_json::Value {
         "/api/runs/{project}/{run}/tracking":operation("Frozen W&B and MLflow destinations and local publication cursors; never queries external services or creates a binding",run()),
         "/api/v2/openapi.json":operation("This static contract",vec![]),
         "/api/projects":operation("List only configured projects, without filesystem paths or private configuration",vec![]),
+        "/api/runs/{project}":operation("Compact project-wide Run overview using retained local scheduler and metric evidence; never queries external providers",vec![parameter("project"),json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":500,"default":30}}),json!({"in":"query","name":"state","schema":{"type":"string"}})]),
         "/api/submissions/{identity}":operation("Read one committed Submission from existing Action storage; never repairs or submits",vec![parameter("submission")]),
         "/api/runs/{project}/{run}":operation("Current explicitly bound Attempt and independent evidence layers; missing scheduler evidence is unknown",run()),
         "/api/runs/{project}/{run}/attempts":operation("Verified Attempt manifests; no latest-attempt guessing",run()),
@@ -558,7 +563,7 @@ fn schema_document() -> serde_json::Value {
         json!({"type":"object","additionalProperties":false,"required":["run_id","runtime_id","executor","command","resources","walltime_seconds","seed"],"properties":{
             "run_id":{"type":"string"},"runtime_id":{"type":"string"},"executor":{"type":"string"},"command":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string"}},
             "resources":{"type":"object","additionalProperties":false,"required":["gpus","memory_gb"],"properties":{"gpus":{"type":"integer","minimum":1},"cpus":{"type":"integer","minimum":1,"default":8},"nodes":{"type":"integer","const":1,"default":1},"memory_gb":{"type":"integer","minimum":1}}},
-            "walltime_seconds":{"type":"integer","minimum":1,"maximum":3600000},"seed":{"type":"integer"},"wandb":{"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean","default":true},"preparation_enabled":{"type":"boolean","default":false},"entity":{"type":["string","null"]},"project":{"type":["string","null"]}}},"mlflow":mlflow_schema,"data":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["name","asset_id"],"properties":{"name":{"type":"string"},"asset_id":{"type":"string"}}}},"parameters":{"type":"object"},"evaluation":{"type":"object"},"metrics_schema":{"type":"object"},"artifacts":{"type":"object","additionalProperties":false,"properties":{"required_files":{"type":"array","items":{"type":"string"},"maxItems":20000}}}}}),vec![parameter("project")]));
+            "walltime_seconds":{"type":"integer","minimum":1,"maximum":3600000},"seed":{"type":"integer"},"keep_state":{"type":"boolean","default":false},"wandb":{"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean","default":true},"preparation_enabled":{"type":"boolean","default":false},"entity":{"type":["string","null"]},"project":{"type":["string","null"]}}},"mlflow":mlflow_schema,"data":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["name","asset_id"],"properties":{"name":{"type":"string"},"asset_id":{"type":"string"}}}},"parameters":{"type":"object"},"evaluation":{"type":"object"},"metrics_schema":{"type":"object"},"artifacts":{"type":"object","additionalProperties":false,"properties":{"required_files":{"type":"array","items":{"type":"string"},"maxItems":20000}}}}}),vec![parameter("project")]));
     paths.insert("/api/runs/{project}/{run}/submissions".into(),post("Prepare the first authored Run/Attempt with trusted source and materialized-image receipts; never submits a scheduler job",json!({"type":"object","additionalProperties":false,"properties":{"max_gpu_hours":{"type":"number","default":0},"reason":{"type":"string","default":""}}}),run()));
     for (name, description, body) in [
         (
@@ -1019,6 +1024,7 @@ mod schema_tests {
                     | "/api/debug"
                     | "/api/projects/{project}/runtimes"
                     | "/api/projects/{project}/datasets/{executor}"
+                    | "/api/projects/{project}/dataset-aliases"
             ) || path.ends_with("/diagnostic")
             {
                 assert_eq!(operations.as_object().unwrap().len(), 2);
@@ -1058,6 +1064,7 @@ mod schema_tests {
                 || path.ends_with("/derived-metrics")
                 || path.ends_with("/wandb-rebuilds")
                 || path.ends_with("/purge-state")
+                || path.ends_with("/keep-state")
                 || path.starts_with("/api/submissions/")
                     && path != "/api/submissions/{identity}"
                     && path != "/api/submissions/{identity}/progress"

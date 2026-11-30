@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/api/projects",
             get(projects).post(crate::projects::http::create_project),
         )
+        .route("/api/runs/{project}", get(project_runs))
         .route("/api/runs/{project}/{run}", get(run))
         .route("/api/runs/{project}/{run}/attempts", get(attempts))
         .route("/api/submissions/{identity}", get(submission))
@@ -48,6 +49,23 @@ async fn projects(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -
         return failure(e);
     }
     execute(state, OnTimeout::NoEffect, |api, now| api.projects(now)).await
+}
+async fn project_runs(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let Ok(Path(project)) = path else {
+        return bad_path();
+    };
+    let (limit, states) = match api::project_runs_query(raw.as_deref()) {
+        Ok(value) => value,
+        Err(e) => return failure(e),
+    };
+    execute(state, OnTimeout::NoEffect, move |api, now| {
+        api.project_runs(&project, limit, states.as_ref(), now)
+    })
+    .await
 }
 async fn submission(
     State(state): State<Arc<AppState>>,

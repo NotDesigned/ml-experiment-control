@@ -132,6 +132,40 @@ pub fn exact_identity(identity: &str) -> Result<(String, String), Error> {
     Ok((run.into(), attempt.into()))
 }
 
+pub fn project_runs_query(raw: Option<&str>) -> Result<(usize, Option<BTreeSet<String>>), Error> {
+    let mut limit: usize = 30;
+    let mut states: Option<BTreeSet<String>> = None;
+    let mut seen = BTreeSet::new();
+    for (key, value) in parameters(raw)? {
+        if !seen.insert(key.clone()) {
+            return Err(invalid_query());
+        }
+        match key.as_str() {
+            "limit" => {
+                limit = value.parse().map_err(|_| invalid_query())?;
+                if !(1..=500).contains(&limit) {
+                    return Err(invalid_query());
+                }
+            }
+            "state" => {
+                let mut parsed = BTreeSet::new();
+                for part in value.split(',').map(str::trim) {
+                    if part.is_empty()
+                        || part.len() > 32
+                        || !part.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        return Err(invalid_query());
+                    }
+                    parsed.insert(part.to_ascii_lowercase());
+                }
+                states = Some(parsed);
+            }
+            _ => return Err(invalid_query()),
+        }
+    }
+    Ok((limit, states))
+}
+
 pub struct Api {
     store: Store,
     settings: read_config::Settings,
@@ -872,6 +906,345 @@ impl Api {
                 )
             }))?;
         Ok(value)
+    }
+
+    pub fn dataset_aliases(&self, project: &str) -> Result<Value, Error> {
+        validate_id(project).map_err(|_| invalid_query())?;
+        self.ensure_active(project)?;
+        let dir = match self.registry.child(OsStr::new("dataset-aliases"), false) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(serde_json::json!({"project": project, "aliases": {}}));
+            }
+            Err(_) => {
+                return Err(error(
+                    409,
+                    "DATASET_ALIAS_UNAVAILABLE",
+                    "dataset alias directory is unavailable",
+                ));
+            }
+        };
+        let file = format!("{project}.json");
+        let aliases: BTreeMap<String, String> = match dir.read_whole(OsStr::new(&file)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                error(
+                    409,
+                    "DATASET_ALIAS_UNAVAILABLE",
+                    "dataset alias ledger is invalid",
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => {
+                return Err(error(
+                    409,
+                    "DATASET_ALIAS_UNAVAILABLE",
+                    "dataset alias ledger is unavailable",
+                ));
+            }
+        };
+        Ok(serde_json::json!({"project": project, "aliases": aliases}))
+    }
+
+    pub fn set_dataset_alias(
+        &self,
+        project: &str,
+        alias: &str,
+        asset_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_id(project).map_err(|_| invalid_query())?;
+        validate_id(alias).map_err(|_| invalid_query())?;
+        if let Some(asset) = asset_id {
+            if !ml_exp_core::datasets::asset_id(asset) {
+                return Err(invalid_query());
+            }
+        }
+        self.ensure_active(project)?;
+        let unavailable = || {
+            error(
+                409,
+                "DATASET_ALIAS_UNAVAILABLE",
+                "dataset alias ledger cannot be updated",
+            )
+        };
+        let dir = match self
+            .registry
+            .create_new_child(OsStr::new("dataset-aliases"))
+        {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self
+                .registry
+                .child(OsStr::new("dataset-aliases"), false)
+                .map_err(|_| unavailable())?,
+            Err(_) => return Err(unavailable()),
+        };
+        let _lock = dir
+            .lock(
+                OsStr::new(".lock"),
+                ml_exp_io::directory::LockOptions {
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| unavailable())?;
+        let file = format!("{project}.json");
+        let mut aliases: BTreeMap<String, String> = match dir.read_whole(OsStr::new(&file)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => return Err(unavailable()),
+        };
+        match asset_id {
+            Some(asset) => {
+                aliases.insert(alias.to_owned(), asset.to_owned());
+            }
+            None => {
+                aliases.remove(alias);
+            }
+        }
+        let encoded = serde_json::to_vec(&aliases).map_err(|_| unavailable())?;
+        dir.replace_regular(OsStr::new(&file), &encoded)
+            .map_err(|_| unavailable())?;
+        Ok(serde_json::json!({
+            "project": project,
+            "alias": alias,
+            "asset_id": asset_id,
+            "aliases": aliases,
+        }))
+    }
+
+    pub fn project_runs(
+        &self,
+        project: &str,
+        limit: usize,
+        states: Option<&BTreeSet<String>>,
+        now_unix: f64,
+    ) -> Result<Value, Error> {
+        validate_id(project).map_err(|_| invalid_query())?;
+        if !now_unix.is_finite() {
+            return Err(error(
+                503,
+                "CLOCK_UNAVAILABLE",
+                "observation clock is unavailable",
+            ));
+        }
+        self.ensure_active(project)?;
+        let discovery = if self.discovers_project(project) {
+            Some(self.store.discover(project)?)
+        } else {
+            None
+        };
+        let references: Vec<_> = match &discovery {
+            Some(found) => found.runs.iter().map(|r| &r.reference).collect(),
+            None => self
+                .runs
+                .values()
+                .filter(|r| r.project == project)
+                .collect(),
+        };
+        let parse_ts = |s: Option<&str>| -> Option<i64> {
+            let s = s?;
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(|t| t.unix_timestamp())
+        };
+        let now_rfc3339 = time::OffsetDateTime::from_unix_timestamp_nanos((now_unix * 1e9) as i128)
+            .map_err(|_| invalid_query())?
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| invalid_query())?;
+
+        let mut matched = Vec::new();
+        for reference in references {
+            let Ok(_guard) = self
+                .fence
+                .existing_observation_guard(project, &reference.run_id)
+            else {
+                continue;
+            };
+            let mut snapshot = match self.store.snapshot_metadata(reference) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if let Some(service) = &self.submissions {
+                let _ = service.apply_observation(&mut snapshot);
+            }
+            if let Some(cloud) = &self.cloud {
+                let _ = cloud.apply_observation(&mut snapshot);
+            }
+            let kind = RunKind::of(&snapshot.run.metadata);
+            let mut attempt_id = snapshot.current_attempt_id.clone();
+            let mut state = read_model::run_summary(&snapshot, now_unix)
+                .ok()
+                .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "UNKNOWN".into());
+            let mut executor = snapshot
+                .run
+                .metadata
+                .get("backend")
+                .and_then(|b| b["executor"].as_str())
+                .map(str::to_owned);
+            let mut gpus = snapshot
+                .run
+                .metadata
+                .get("resources")
+                .and_then(|r| r["gpus"].as_u64());
+            let mut allocation = snapshot
+                .run
+                .metadata
+                .get("native_cloud")
+                .and_then(|nc| nc["scheduling"]["allocation"].as_str())
+                .map(str::to_owned);
+            let mut created_at = snapshot
+                .run
+                .metadata
+                .get("created_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut started_at: Option<String> = None;
+            let mut end_at: Option<String> = None;
+            let mut note: Option<String> = None;
+
+            if let Ok(Some(local)) = self.local_tracking_status(project, &reference.run_id) {
+                executor = Some("local".into());
+                if let Some(st) = local["status"].as_str() {
+                    state = st.to_uppercase();
+                }
+            } else if kind == RunKind::Cloud {
+                if let Some(cloud) = &self.cloud {
+                    if let Ok(Some(meta)) =
+                        cloud.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
+                    {
+                        if let Some(a) = meta["attempt_id"].as_str() {
+                            attempt_id = Some(a.to_owned());
+                        }
+                        if let Some(st) = meta["state"].as_str() {
+                            state = st.to_uppercase();
+                        }
+                        if let Some(alloc) = meta["allocation"].as_str() {
+                            allocation = Some(alloc.to_owned());
+                        }
+                        if let Some(g) = meta["gpus"].as_u64() {
+                            gpus = Some(g);
+                        }
+                        if let Some(b) = meta["backend_id"].as_str() {
+                            executor = Some(b.to_owned());
+                        }
+                        if created_at.is_none() {
+                            created_at = meta["created_at"].as_str().map(str::to_owned);
+                        }
+                        started_at = meta["started_at"].as_str().map(str::to_owned);
+                        end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                        note = meta["queue_reason"]
+                            .as_str()
+                            .or_else(|| meta["startup_failure"].as_str())
+                            .or_else(|| meta["provider_state"].as_str())
+                            .map(str::to_owned);
+                    }
+                }
+            } else if let Some(slurm) = &self.submissions {
+                if let Ok(sub) = slurm.for_run(project, &reference.run_id, &now_rfc3339) {
+                    if let Some(st) = sub["observation"]["state"].as_str() {
+                        state = st.to_uppercase();
+                    }
+                    if created_at.is_none() {
+                        created_at = sub["execution"]["started_at"].as_str().map(str::to_owned);
+                    }
+                    started_at = sub["execution"]["started_at"].as_str().map(str::to_owned);
+                    note = sub["observation"]["raw_state"].as_str().map(str::to_owned);
+                }
+            }
+
+            if states.is_some_and(|wanted| !wanted.contains(&state.to_ascii_lowercase())) {
+                continue;
+            }
+            let created_unix = parse_ts(created_at.as_deref())
+                .or_else(|| parse_ts(started_at.as_deref()))
+                .unwrap_or(0);
+            let is_terminal = matches!(
+                state.as_str(),
+                "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
+            );
+            let elapsed_seconds = parse_ts(started_at.as_deref().or(created_at.as_deref()))
+                .and_then(|start| {
+                    let end = if is_terminal {
+                        parse_ts(end_at.as_deref())?
+                    } else {
+                        now_unix as i64
+                    };
+                    (end >= start).then_some((end - start) as u64)
+                });
+
+            matched.push((
+                created_unix,
+                snapshot,
+                attempt_id,
+                state,
+                executor,
+                gpus,
+                allocation,
+                created_at,
+                elapsed_seconds,
+                note,
+            ));
+        }
+
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.run_id.cmp(&a.1.run_id)));
+        let total_matched = matched.len();
+        let mut rows = Vec::new();
+        let mut row_bytes = 2;
+        for (
+            _,
+            snapshot,
+            attempt_id,
+            state,
+            executor,
+            gpus,
+            allocation,
+            created_at,
+            elapsed_seconds,
+            note,
+        ) in matched.into_iter().take(limit)
+        {
+            let latest_obs = self
+                .latest_live_metric(&snapshot, attempt_id.as_deref())
+                .ok()
+                .and_then(|mut v| v.pop())
+                .unwrap_or(Value::Null);
+            let step = latest_obs.get("step").cloned().unwrap_or(Value::Null);
+            let latest_metric = if latest_obs.is_object() && latest_obs["name"].is_string() {
+                serde_json::json!({
+                    "name": latest_obs["name"],
+                    "value": latest_obs["value"],
+                })
+            } else {
+                Value::Null
+            };
+            let row = experiment_redact::redact_json(serde_json::json!({
+                "project": project,
+                "run_id": snapshot.run_id,
+                "attempt_id": attempt_id,
+                "state": state,
+                "executor": executor,
+                "gpus": gpus,
+                "allocation": allocation,
+                "step": step,
+                "latest_metric": latest_metric,
+                "created_at": created_at,
+                "elapsed_seconds": elapsed_seconds,
+                "queue_reason": note,
+            }));
+            row_bytes = read_model::array_size(row_bytes, &row)?;
+            rows.push(row);
+        }
+
+        read_model::encoded_size(&serde_json::json!({
+            "project": project,
+            "total_matched": total_matched,
+            "runs": &rows,
+        }))?;
+        Ok(serde_json::json!({
+            "project": project,
+            "total_matched": total_matched,
+            "runs": rows,
+        }))
     }
 }
 

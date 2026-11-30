@@ -203,6 +203,26 @@ pub fn validate(project: &str, executor: &str, asset: Option<&str>) -> Result<()
     }
     Ok(())
 }
+pub fn aliases(client: &Client, project: &str) -> Result<Value, Error> {
+    ml_exp_core::identity::validate_id(project).map_err(|_| Error::Path)?;
+    client.get(&format!("/api/projects/{project}/dataset-aliases"))
+}
+pub fn set_alias(
+    client: &Client,
+    project: &str,
+    alias: &str,
+    asset_id: Option<&str>,
+) -> Result<Value, Error> {
+    ml_exp_core::identity::validate_id(project).map_err(|_| Error::Path)?;
+    ml_exp_core::identity::validate_id(alias).map_err(|_| Error::Path)?;
+    if asset_id.is_some_and(|a| !datasets::asset_id(a)) {
+        return Err(Error::Path);
+    }
+    client.post(
+        &format!("/api/projects/{project}/dataset-aliases"),
+        &serde_json::json!({"alias": alias, "asset_id": asset_id}),
+    )
+}
 fn capability(health: &Value) -> Result<(), Error> {
     if !health["capabilities"]
         .as_array()

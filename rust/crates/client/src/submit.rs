@@ -72,6 +72,7 @@ pub struct Options {
     pub tracking: Option<Tracking>,
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
+    pub keep_state: bool,
 }
 
 /// The experiment file `run start` reads, with everything `submit` derives optional.
@@ -244,6 +245,9 @@ pub fn spec(
             .as_object_mut()
             .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
             .insert("project".into(), json!(project));
+    }
+    if options.keep_state {
+        extra.insert("keep_state".into(), json!(true));
     }
     Ok(Spec {
         project: options
@@ -447,13 +451,23 @@ pub fn parse_env(value: &str) -> Result<(String, String), String> {
         .ok_or_else(|| "use KEY=VALUE".into())
 }
 
-/// `NAME=asset.HASH`.
+/// `NAME=asset.HASH` or `NAME=@ALIAS`.
 pub fn parse_data(value: &str) -> Result<(String, String), String> {
-    value
-        .split_once('=')
-        .filter(|(name, asset)| !name.is_empty() && asset.starts_with("asset."))
-        .map(|(name, asset)| (name.to_owned(), asset.to_owned()))
-        .ok_or_else(|| "use NAME=asset.HASH; ml-exp data upload returns the asset".into())
+    let Some((name, target)) = value.split_once('=') else {
+        return Err("use NAME=asset.HASH or NAME=@ALIAS".into());
+    };
+    if name.is_empty() {
+        return Err("use NAME=asset.HASH or NAME=@ALIAS".into());
+    }
+    if target.starts_with("asset.") {
+        return Ok((name.to_owned(), target.to_owned()));
+    }
+    if let Some(alias) = target.strip_prefix('@') {
+        if ml_exp_core::identity::validate_id(alias).is_ok() {
+            return Ok((name.to_owned(), target.to_owned()));
+        }
+    }
+    Err("use NAME=asset.HASH or NAME=@ALIAS; ml-exp data upload --alias sets an alias".into())
 }
 
 /// `mlflow,wandb`, `mlflow`, `wandb` or `none`.
@@ -1440,6 +1454,48 @@ pub fn run(
     mut hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
     let health = client.health()?;
+    let mut resolved_spec: Option<Spec> = None;
+    if spec.data.iter().any(|(_, v)| v.starts_with('@')) {
+        let doc = client.get(&format!(
+            "/api/projects/{}/dataset-aliases",
+            observation::segment(&spec.project)?
+        ))?;
+        let aliases = doc["aliases"].as_object().ok_or(Error::Response)?;
+        let mut next = Spec {
+            project: spec.project.clone(),
+            executor: spec.executor.clone(),
+            directory: spec.directory.clone(),
+            dockerfile: spec.dockerfile.clone(),
+            command: spec.command.clone(),
+            gpus: spec.gpus,
+            cpus: spec.cpus,
+            memory_gb: spec.memory_gb,
+            walltime_seconds: spec.walltime_seconds,
+            seed: spec.seed,
+            run_id: spec.run_id.clone(),
+            data: Vec::with_capacity(spec.data.len()),
+            env: spec.env.clone(),
+            extra: spec.extra.clone(),
+            max_gpu_hours: spec.max_gpu_hours,
+            reason: spec.reason.clone(),
+        };
+        for (input_name, value) in &spec.data {
+            if let Some(alias) = value.strip_prefix('@') {
+                let asset = aliases.get(alias).and_then(Value::as_str).ok_or_else(|| {
+                    Error::Submit(format!(
+                        "dataset alias @{alias} does not exist in project {}; \
+                         set one with `ml-exp data alias {alias} asset.HASH`",
+                        spec.project
+                    ))
+                })?;
+                next.data.push((input_name.clone(), asset.to_owned()));
+            } else {
+                next.data.push((input_name.clone(), value.clone()));
+            }
+        }
+        resolved_spec = Some(next);
+    }
+    let spec = resolved_spec.as_ref().unwrap_or(spec);
     let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
     let archive = sources::pack_directory(&spec.directory)?;
     if !archive.paths.iter().any(|path| *path == spec.dockerfile) {

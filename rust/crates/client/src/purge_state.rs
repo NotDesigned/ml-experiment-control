@@ -40,3 +40,32 @@ pub fn purge(
         &json!({"confirmation": confirmation}),
     )
 }
+
+pub fn set_keep_state_for_submission(
+    client: &Client,
+    submission: &str,
+    keep_state: bool,
+) -> Result<Value, Error> {
+    let sub = client.get(&format!(
+        "/api/submissions/{}",
+        observation::segment(submission)?
+    ))?;
+    let project = sub["project"]
+        .as_str()
+        .ok_or(Error::Observation("submission has no project"))?;
+    let run = sub["run_id"]
+        .as_str()
+        .ok_or(Error::Observation("submission has no run_id"))?;
+    let attempt = sub["attempt_id"]
+        .as_str()
+        .ok_or(Error::Observation("submission has no attempt_id"))?;
+    client.post(
+        &format!(
+            "/api/runs/{}/{}/attempts/{}/keep-state",
+            observation::segment(project)?,
+            observation::segment(run)?,
+            observation::segment(attempt)?
+        ),
+        &json!({"keep_state": keep_state}),
+    )
+}

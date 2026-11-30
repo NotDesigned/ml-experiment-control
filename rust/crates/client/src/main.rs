@@ -74,6 +74,9 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// W&B project name, overriding the server default or Project name.
         #[arg(long)]
         wandb_project: Option<String>,
+        /// Keep backend state/ from automatic purge until `ml-exp run purge-state`.
+        #[arg(long)]
+        keep_state: bool,
         /// 0 unless given.
         #[arg(long)]
         seed: Option<i64>,
@@ -97,12 +100,31 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// List recent Runs in the Project with state, GPUs, latest metric and queue note.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Uses the saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum Runs to show (1..500).
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: usize,
+        /// Comma-separated state filter, e.g. `running,queued,failed`.
+        #[arg(long)]
+        state: Option<String>,
+        /// Show up to 100 Runs unless `--limit` was given.
+        #[arg(long)]
+        all: bool,
+    },
     /// Show the latest submission, or the one named with --project and --run.
     Status {
         #[command(flatten)]
         target: Target,
         #[arg(long)]
         details: bool,
+        /// Show a compact overview of recent Runs in the Project (`ml-exp list`).
+        #[arg(long, conflicts_with_all = ["details", "watch"])]
+        all: bool,
         /// Observe the same Attempt without submitting or restarting it.
         #[arg(long)]
         watch: bool,
@@ -116,8 +138,11 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         target: Target,
         #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
         stream: String,
-        #[arg(long, default_value_t = 80)]
+        #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
         lines: i64,
+        /// Keep only lines containing this substring.
+        #[arg(long)]
+        grep: Option<String>,
     },
     /// Download and verify the results of the latest submission, or of a named Run.
     Results {
@@ -133,6 +158,9 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// Keep the server's copy after downloading.
         #[arg(long)]
         keep: bool,
+        /// Pause automatic backend state/ purge so weights remain on CPFS until explicit purge-state.
+        #[arg(long, conflicts_with = "collect")]
+        keep_state: bool,
         /// Publish results an ended job could not upload, with a zero-GPU job.
         #[arg(long, conflicts_with_all = ["output", "keep"])]
         collect: bool,
@@ -267,13 +295,37 @@ enum Data {
         sha256: String,
         #[arg(long)]
         archive_bytes: u64,
+        /// Optional short alias (`@ALIAS`) to bind to the imported asset.
+        #[arg(long)]
+        alias: Option<String>,
     },
     /// List retained dataset identities and delivery readiness; no backend query.
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        executor: String,
+        executor: Option<String>,
+    },
+    /// Bind or delete a project-scoped dataset short alias (`--data name=@ALIAS`).
+    Alias {
+        /// Short alias name (without `@`).
+        alias: String,
+        /// Target `asset.<sha256>` (required unless `--delete`).
+        #[arg(required_unless_present = "delete", conflicts_with = "delete")]
+        asset: Option<String>,
+        /// Remove this alias instead of binding it.
+        #[arg(long)]
+        delete: bool,
+        /// Uses the saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List project-scoped dataset aliases (`@ALIAS -> asset.<sha256>`).
+    Aliases {
+        /// Uses the saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
     },
     Download {
         #[arg(long)]
@@ -313,6 +365,9 @@ enum Data {
         /// Send the parts through the server, when object storage cannot be reached.
         #[arg(long)]
         via_server: bool,
+        /// Optional short alias (`@ALIAS`) to bind once the upload completes.
+        #[arg(long)]
+        alias: Option<String>,
     },
     Show {
         #[arg(long)]
@@ -686,6 +741,8 @@ enum Run {
         output: PathBuf,
         #[arg(long)]
         keep: bool,
+        #[arg(long)]
+        keep_state: bool,
     },
     /// Verify a complete backend checkpoint and register its metadata.
     Checkpoint { submission: String },
@@ -735,8 +792,11 @@ enum Run {
         target: Target,
         #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
         stream: String,
-        #[arg(long, default_value_t = 80)]
+        #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
         lines: i64,
+        /// Keep only lines containing this substring.
+        #[arg(long)]
+        grep: Option<String>,
     },
     /// Ask the provider why this Attempt is in its state: reason, pods, events and log tail.
     Diagnose {
@@ -940,9 +1000,21 @@ fn expand(
             Command::Status {
                 mut target,
                 details,
+                all,
                 watch,
                 seconds,
             } => {
+                if all {
+                    return Ok((
+                        Command::List {
+                            project: target.project,
+                            limit: 50,
+                            state: None,
+                            all: true,
+                        },
+                        None,
+                    ));
+                }
                 // A submit that has not sent a job yet has only its preparation to show.
                 if unnamed(&target) {
                     let latest = ml_exp_client::submit::latest(&directory)?;
@@ -972,6 +1044,7 @@ fn expand(
                 mut target,
                 stream,
                 lines,
+                grep,
             } => {
                 if unnamed(&target)
                     && ml_exp_client::submit::latest(&directory)?
@@ -989,12 +1062,14 @@ fn expand(
                         target,
                         stream,
                         lines,
+                        grep,
                     },
                 }
             }
             Command::Results {
                 output,
                 keep,
+                keep_state,
                 collect,
                 run,
                 project,
@@ -1019,6 +1094,7 @@ fn expand(
                                 output: output.unwrap_or_else(|| name.into()),
                                 submission,
                                 keep,
+                                keep_state,
                             }
                         },
                     },
@@ -1099,8 +1175,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 object_key,
                 sha256,
                 archive_bytes,
+                alias,
             } => {
                 datasets::validate(project, executor, None)?;
+                if let Some(a) = alias {
+                    ml_exp_core::identity::validate_id(a)?;
+                }
                 ml_exp_core::datasets::oss::Import {
                     object_key: object_key.clone(),
                     sha256: sha256.clone(),
@@ -1135,10 +1215,46 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     return Err("invalid data materialization Runtime identity".into());
                 }
             }
-            Data::List { project, executor }
-            | Data::Upload {
-                project, executor, ..
-            } => datasets::validate(project, executor, None)?,
+            Data::List { project, executor } => {
+                for id in [project.as_deref(), executor.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    ml_exp_core::identity::validate_id(id)?;
+                }
+            }
+            Data::Alias {
+                alias,
+                asset,
+                project,
+                ..
+            } => {
+                ml_exp_core::identity::validate_id(alias)?;
+                if let Some(p) = project {
+                    ml_exp_core::identity::validate_id(p)?;
+                }
+                if let Some(a) = asset {
+                    if !ml_exp_core::datasets::asset_id(a) {
+                        return Err("dataset asset must be asset.<64-hex>".into());
+                    }
+                }
+            }
+            Data::Aliases { project } => {
+                if let Some(p) = project {
+                    ml_exp_core::identity::validate_id(p)?;
+                }
+            }
+            Data::Upload {
+                project,
+                executor,
+                alias,
+                ..
+            } => {
+                datasets::validate(project, executor, None)?;
+                if let Some(a) = alias {
+                    ml_exp_core::identity::validate_id(a)?;
+                }
+            }
             Data::Show {
                 project,
                 executor,
@@ -1319,6 +1435,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     tracking,
                     mlflow_experiment,
                     wandb_project,
+                    keep_state,
                     seed,
                     run,
                     dockerfile,
@@ -1353,6 +1470,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             tracking,
                             mlflow_experiment,
                             wandb_project,
+                            keep_state,
                         },
                         file.as_deref(),
                         settings.project.as_deref(),
@@ -1407,6 +1525,54 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     )?,
                     args.json,
                 )?,
+                Command::List {
+                    project,
+                    limit,
+                    state,
+                    all,
+                } => {
+                    let project = project
+                        .or_else(|| settings.project.clone())
+                        .or_else(|| {
+                            ml_exp_client::submit::latest(&submissions_directory(&config))
+                                .ok()
+                                .map(|l| l.project)
+                        })
+                        .ok_or(
+                            "pass --project, or save one with `ml-exp config set --project P`",
+                        )?;
+                    ml_exp_core::identity::validate_id(&project)?;
+                    let limit = if all && limit == 20 { 100 } else { limit };
+                    if !(1..=500).contains(&limit) {
+                        return Err("list --limit must be 1..500".into());
+                    }
+                    client.health()?;
+                    let mut path = format!(
+                        "/api/runs/{}?limit={limit}",
+                        observation::segment(&project)?
+                    );
+                    if let Some(st) = state.as_deref() {
+                        let cleaned: Vec<&str> = st
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if cleaned.is_empty()
+                            || cleaned
+                                .iter()
+                                .any(|s| !s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))
+                        {
+                            return Err("invalid --state filter".into());
+                        }
+                        path.push_str(&format!("&state={}", cleaned.join(",")));
+                    }
+                    let value = client.get(&path)?;
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        Output::Text(presentation::run_list(&value))
+                    }
+                }
                 Command::Backend { executor, refresh } => {
                     client.health()?;
                     Output::Json(if let Some(executor) = executor {
@@ -1446,42 +1612,109 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Command::Data { command } => {
                     let health = client.health()?;
-                    Output::Json(match command {
+                    match command {
                         Data::Diagnose { project,executor,asset,request_id,provider:true,lines,.. } => {
                             if !(1..=2000).contains(&lines) {
                                 return Err(ml_exp_client::Error::Observation("diagnose requires 1..2000 lines").into());
                             }
-                            client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publications/{request_id}/provider-diagnostics/refresh?lines={lines}"),&serde_json::json!({}))?
+                            Output::Json(client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publications/{request_id}/provider-diagnostics/refresh?lines={lines}"),&serde_json::json!({}))?)
                         },
                         Data::Diagnose { project,executor,asset,request_id,status,.. } => {
                             let path=format!("/api/projects/{project}/datasets/{executor}/{asset}/publications/{request_id}/diagnostic");
                             let value=if status { client.get(&path)? } else { client.post(&path,&serde_json::json!({}))? };
-                            ml_exp_client::submissions::diagnostic_response(value,&serde_json::json!({"project":project,"executor":executor,"asset_id":asset,"request_id":request_id}))?
+                            Output::Json(ml_exp_client::submissions::diagnostic_response(value,&serde_json::json!({"project":project,"executor":executor,"asset_id":asset,"request_id":request_id}))?)
                         },
-                        Data::ImportOss { project, executor, object_key, sha256, archive_bytes } => datasets::import_oss(&client, &project, &executor,
-                            ml_exp_core::datasets::oss::Import { object_key, sha256, archive_bytes }, &health)?,
-                        Data::List{project,executor}=>datasets::list(&client,&project,&executor,&health)?,
-                        Data::Download{project,executor,asset,output}=>datasets::download(&client,&project,&executor,&asset,&output,&health)?,
-                        Data::Publish{project,executor,asset,request_id,confirmation,runtime}=>client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publish"),&serde_json::json!({"request_id":request_id,"confirmation":confirmation,"runtime_id":runtime}))?,
+                        Data::ImportOss { project, executor, object_key, sha256, archive_bytes, alias } => {
+                            let mut value = datasets::import_oss(
+                                &client,
+                                &project,
+                                &executor,
+                                ml_exp_core::datasets::oss::Import { object_key, sha256, archive_bytes },
+                                &health,
+                            )?;
+                            if let Some(alias_name) = alias.as_deref() {
+                                if let Some(asset_id) = value["asset_id"].as_str().map(str::to_owned) {
+                                    datasets::set_alias(&client, &project, alias_name, Some(&asset_id))?;
+                                    if let Some(obj) = value.as_object_mut() {
+                                        obj.insert("alias".into(), serde_json::json!(alias_name));
+                                    }
+                                }
+                            }
+                            Output::Json(value)
+                        }
+                        Data::List { project, executor } => {
+                            let project = project
+                                .or_else(|| settings.project.clone())
+                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
+                            let executor = executor
+                                .or_else(|| settings.executor.clone())
+                                .ok_or("pass --executor, or save one with `ml-exp config set --executor E`")?;
+                            datasets::validate(&project, &executor, None)?;
+                            let mut list_val = datasets::list(&client, &project, &executor, &health)?;
+                            if let Ok(aliases_doc) = datasets::aliases(&client, &project) {
+                                if let Some(obj) = list_val.as_object_mut() {
+                                    obj.insert("aliases".into(), aliases_doc["aliases"].clone());
+                                }
+                            }
+                            Output::Json(list_val)
+                        }
+                        Data::Alias {
+                            alias,
+                            asset,
+                            delete,
+                            project,
+                        } => {
+                            let project = project
+                                .or_else(|| settings.project.clone())
+                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
+                            let target = if delete { None } else { asset.as_deref() };
+                            let value = datasets::set_alias(&client, &project, &alias, target)?;
+                            Output::Json(value)
+                        }
+                        Data::Aliases { project } => {
+                            let project = project
+                                .or_else(|| settings.project.clone())
+                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
+                            let value = datasets::aliases(&client, &project)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(presentation::dataset_aliases(&value))
+                            }
+                        }
+                        Data::Download{project,executor,asset,output}=>Output::Json(datasets::download(&client,&project,&executor,&asset,&output,&health)?),
+                        Data::Publish{project,executor,asset,request_id,confirmation,runtime}=>Output::Json(client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publish"),&serde_json::json!({"request_id":request_id,"confirmation":confirmation,"runtime_id":runtime}))?),
                         Data::Upload {
                             project,
                             executor,
                             directory,
                             via_server,
-                        } => datasets::upload(
-                            &client,
-                            &project,
-                            &executor,
-                            &directory,
-                            &health,
-                            via_server,
-                        )?,
+                            alias,
+                        } => {
+                            let mut value = datasets::upload(
+                                &client,
+                                &project,
+                                &executor,
+                                &directory,
+                                &health,
+                                via_server,
+                            )?;
+                            if let Some(alias_name) = alias.as_deref() {
+                                if let Some(asset_id) = value["asset_id"].as_str().map(str::to_owned) {
+                                    datasets::set_alias(&client, &project, alias_name, Some(&asset_id))?;
+                                    if let Some(obj) = value.as_object_mut() {
+                                        obj.insert("alias".into(), serde_json::json!(alias_name));
+                                    }
+                                }
+                            }
+                            Output::Json(value)
+                        }
                         Data::Show {
                             project,
                             executor,
                             asset,
-                        } => datasets::show(&client, &project, &executor, &asset, &health)?,
-                    })
+                        } => Output::Json(datasets::show(&client, &project, &executor, &asset, &health)?),
+                    }
                 }
                 Command::Check => Output::Json(client.health()?),
                 Command::Get { path } => Output::Json(client.get(&path)?),
@@ -1637,13 +1870,24 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             submission,
                             output,
                             keep,
-                        } => results(artifacts::download(
-                            &client,
-                            &submission,
-                            &output,
-                            !keep,
-                            &health,
-                        )?),
+                            keep_state,
+                        } => {
+                            if keep_state {
+                                ml_exp_client::purge_state::set_keep_state_for_submission(
+                                    &client,
+                                    &submission,
+                                    true,
+                                )?;
+                            }
+                            let mut val =
+                                artifacts::download(&client, &submission, &output, !keep, &health)?;
+                            if keep_state {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert("keep_state".into(), serde_json::json!(true));
+                                }
+                            }
+                            results(val)
+                        }
                         Run::Attach { .. } | Run::LocalStatus { .. } => {
                             unreachable!("local commands handled above")
                         }
@@ -1729,12 +1973,37 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             target,
                             stream,
                             lines,
-                        } => Output::Json(read::observe(
-                            &client,
-                            saved.as_ref(),
-                            target.selection(),
-                            read::View::Logs { stream, lines },
-                        )?),
+                            grep,
+                        } => {
+                            if !(1..=10000).contains(&lines) {
+                                return Err(ml_exp_client::Error::Observation(
+                                    "logs require stdout/stderr/both and 1..10000 lines",
+                                )
+                                .into());
+                            }
+                            let fetch_lines = if grep.is_some() {
+                                lines.max(2000).min(10000)
+                            } else {
+                                lines
+                            };
+                            let mut value = read::observe(
+                                &client,
+                                saved.as_ref(),
+                                target.selection(),
+                                read::View::Logs {
+                                    stream: stream.clone(),
+                                    lines: fetch_lines,
+                                },
+                            )?;
+                            if let Some(pat) = grep.as_deref() {
+                                presentation::filter_logs(&mut value, pat, lines as usize);
+                            }
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(presentation::logs(&value, &stream))
+                            }
+                        }
                         Run::AppendDerived {
                             target,
                             metrics,

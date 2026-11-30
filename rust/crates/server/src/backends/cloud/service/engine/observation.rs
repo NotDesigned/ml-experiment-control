@@ -174,6 +174,85 @@ impl Service {
         }
         Ok(value)
     }
+
+    /// Fast local-only metadata for project-wide Run listing (`ml-exp list`).
+    /// Makes zero external provider requests.
+    pub fn run_list_meta(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+    ) -> cloud::Result<Option<Value>> {
+        let selected = match attempt {
+            Some(a) => a.to_owned(),
+            None => match self.current_attempt(project, run) {
+                Ok(a) => a,
+                Err(_) => return Ok(None),
+            },
+        };
+        let Some(prepared) = self.saved_attempt(project, run, &selected)? else {
+            return Ok(None);
+        };
+        let action_id = prepared.plan["action_id"]
+            .as_str()
+            .ok_or_else(cloud::Error::evidence)?;
+        let action_doc = self.actions.observe(action_id).ok();
+        let created_at = prepared
+            .plan
+            .get("created_at")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                action_doc
+                    .as_ref()
+                    .and_then(|d| d["execution"]["started_at"].as_str())
+            })
+            .map(str::to_owned);
+        let exec_started = action_doc
+            .as_ref()
+            .and_then(|d| d["execution"]["started_at"].as_str())
+            .map(str::to_owned);
+        let outbox = self.outbox.optional_status(&prepared.execution.job)?;
+        let obs = outbox.as_ref().map(|o| &o["observation"]);
+        let state = obs.and_then(|o| o["state"].as_str()).map(str::to_owned);
+        let provider_state = obs
+            .and_then(|o| o["provider_state"].as_str())
+            .map(str::to_owned);
+        let queue_reason = obs
+            .and_then(|o| {
+                let q = &o["queue"];
+                q["reason_code"]
+                    .as_str()
+                    .or_else(|| q["reason"].as_str())
+                    .or_else(|| q["sub_status"].as_str())
+                    .or_else(|| q["status"].as_str())
+            })
+            .map(str::to_owned);
+        let exchange = self.exchange_saved(&prepared)?;
+        let worker_observed_at = exchange.as_ref().map(|s| s.observed_at.clone());
+        let worker_phase = exchange
+            .as_ref()
+            .and_then(|s| serde_json::to_value(&s.evidence.worker.phase).ok());
+        let startup_failure = if exchange.is_none() {
+            self.startup_failure(&prepared)?
+                .and_then(|v| v["message"].as_str().map(str::to_owned))
+        } else {
+            None
+        };
+        Ok(Some(json!({
+            "attempt_id": selected,
+            "allocation": prepared.execution.allocation.name(),
+            "gpus": prepared.execution.job.gpus,
+            "backend_id": prepared.execution.backend_id,
+            "state": state,
+            "provider_state": provider_state,
+            "queue_reason": queue_reason,
+            "startup_failure": startup_failure,
+            "created_at": created_at,
+            "started_at": exec_started,
+            "worker_observed_at": worker_observed_at,
+            "worker_phase": worker_phase,
+        })))
+    }
 }
 
 #[cfg(test)]

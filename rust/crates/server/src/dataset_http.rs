@@ -23,6 +23,10 @@ use std::{
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
+            "/api/projects/{project}/dataset-aliases",
+            get(aliases).post(set_alias),
+        )
+        .route(
             "/api/projects/{project}/datasets/{executor}/import-oss",
             post(import_oss),
         )
@@ -282,5 +286,67 @@ async fn complete(
         Vec::new(),
         permit,
     )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AliasRequest {
+    alias: String,
+    asset_id: Option<String>,
+}
+
+async fn aliases(
+    State(state): State<Arc<AppState>>,
+    Path(project): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if ml_exp_core::identity::validate_id(&project).is_err()
+        || api::no_parameters(raw.as_deref()).is_err()
+    {
+        return http_effect::failure(invalid());
+    }
+    http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        api.dataset_aliases(&project)
+    })
+    .await
+}
+
+async fn set_alias(
+    State(state): State<Arc<AppState>>,
+    Path(project): Path<String>,
+    RawQuery(raw): RawQuery,
+    request: Request,
+) -> Response {
+    if ml_exp_core::identity::validate_id(&project).is_err()
+        || api::no_parameters(raw.as_deref()).is_err()
+    {
+        return http_effect::failure(invalid());
+    }
+    let Ok(bytes) =
+        tokio::time::timeout(Duration::from_secs(15), to_bytes(request.into_body(), 4096)).await
+    else {
+        return http_effect::failure(invalid());
+    };
+    let Ok(bytes) = bytes else {
+        return http_effect::failure(invalid());
+    };
+    let Some(req) = ml_exp_core::json::mapping(&bytes)
+        .ok()
+        .and_then(|m| serde_json::from_value::<AliasRequest>(Value::Object(m)).ok())
+    else {
+        return http_effect::failure(invalid());
+    };
+    if ml_exp_core::identity::validate_id(&req.alias).is_err()
+        || req
+            .asset_id
+            .as_deref()
+            .is_some_and(|a| !datasets::asset_id(a))
+    {
+        return http_effect::failure(invalid());
+    }
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        api.set_dataset_alias(&project, &req.alias, req.asset_id.as_deref())
+    })
     .await
 }

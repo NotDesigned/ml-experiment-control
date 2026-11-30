@@ -752,7 +752,209 @@ pub fn results(project: &str, run: &str, value: &Value) -> String {
         }
         .into(),
     );
+    if get(value, "keep_state") == true {
+        lines.push("Backend state/: kept (auto-purge paused)".into());
+    }
     lines.join("\n")
+}
+
+fn clean_log_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c == '\t' || terminal_safe(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+}
+
+/// Filter log streams in-place by substring and retain at most `max_lines` per stream.
+pub fn filter_logs(value: &mut Value, grep: &str, max_lines: usize) {
+    let Some(streams) = value.get_mut("streams").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for stream in streams.values_mut() {
+        let Some(rows) = stream.get_mut("lines").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut matched: Vec<Value> = rows
+            .drain(..)
+            .filter(|v| v.as_str().is_some_and(|line| line.contains(grep)))
+            .collect();
+        if matched.len() > max_lines {
+            matched.drain(..matched.len() - max_lines);
+        }
+        let count = matched.len();
+        *rows = matched;
+        if let Some(obj) = stream.as_object_mut() {
+            obj.insert("matched_lines".into(), json!(count));
+        }
+    }
+}
+
+/// Render bounded Attempt log streams as plain text for terminal inspection.
+pub fn logs(value: &Value, stream: &str) -> String {
+    let extract = |name: &str| -> Vec<String> {
+        value["streams"][name]["lines"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .map(clean_log_line)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match stream {
+        "stdout" => extract("stdout").join("\n"),
+        "stderr" => extract("stderr").join("\n"),
+        _ => {
+            let out = extract("stdout");
+            let err = extract("stderr");
+            match (out.is_empty(), err.is_empty()) {
+                (false, true) => out.join("\n"),
+                (true, false) => format!("--- stderr ---\n{}", err.join("\n")),
+                (false, false) => format!("{}\n--- stderr ---\n{}", out.join("\n"), err.join("\n")),
+                (true, true) => String::new(),
+            }
+        }
+    }
+}
+
+fn format_duration_short(seconds: Option<u64>) -> String {
+    let Some(sec) = seconds else {
+        return "-".into();
+    };
+    if sec < 60 {
+        format!("{sec}s")
+    } else if sec < 3600 {
+        format!("{}m{:02}s", sec / 60, sec % 60)
+    } else {
+        format!("{}h{:02}m", sec / 3600, (sec % 3600) / 60)
+    }
+}
+
+fn truncate_cell(s: &str, max_chars: usize) -> String {
+    let clean = s
+        .chars()
+        .map(|c| if terminal_safe(c) { c } else { ' ' })
+        .collect::<String>();
+    let count = clean.chars().count();
+    if count <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Compact tabular overview for `ml-exp list`.
+pub fn run_list(value: &Value) -> String {
+    let project = text(get(value, "project"), "unknown");
+    let total = get(value, "total_matched").as_u64().unwrap_or(0);
+    let Some(rows) = get(value, "runs").as_array() else {
+        return format!("Project: {project} (0 runs)");
+    };
+    if rows.is_empty() {
+        return format!("Project: {project} (0 matching runs)");
+    }
+    let mut header = format!("Project: {project} (showing {} of {total})", rows.len());
+    let mut table: Vec<[String; 6]> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 38);
+        let state = text(get(row, "state"), "UNKNOWN");
+        let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
+            (Some(g), Some(alloc)) => format!("{g}({alloc})"),
+            (Some(g), None) => g.to_string(),
+            _ => text(get(row, "executor"), "-"),
+        };
+        let metric_col = {
+            let step = get(row, "step")
+                .as_i64()
+                .map(|s| format!("s={s}"))
+                .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
+            let m = get(row, "latest_metric");
+            let m_str = if m.is_object() && m["name"].is_string() {
+                let name = text(&m["name"], "");
+                let val = match m["value"].as_f64() {
+                    Some(f) if f.abs() >= 100.0 => format!("{f:.2}"),
+                    Some(f) if f.abs() >= 0.001 || f == 0.0 => format!("{f:.4}"),
+                    Some(f) => format!("{f:.3e}"),
+                    None => text(&m["value"], ""),
+                };
+                Some(format!("{name}={val}"))
+            } else {
+                None
+            };
+            match (step, m_str) {
+                (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 28),
+                (Some(s), None) => s,
+                (None, Some(ms)) => truncate_cell(&ms, 28),
+                (None, None) => "-".into(),
+            }
+        };
+        let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
+        let note = truncate_cell(&text(get(row, "queue_reason"), "-"), 32);
+        table.push([run_id, state, gpus, metric_col, elapsed, note]);
+    }
+    let titles = [
+        "RUN",
+        "STATE",
+        "GPUS(ALLOC)",
+        "STEP / LATEST_METRIC",
+        "ELAPSED",
+        "QUEUE / NOTE",
+    ];
+    let mut widths = titles.map(str::len);
+    for r in &table {
+        for (i, cell) in r.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let fmt_row = |cols: &[&str; 6]| -> String {
+        let mut line = String::new();
+        for (i, col) in cols.iter().enumerate() {
+            if i + 1 == cols.len() {
+                line.push_str(col);
+            } else {
+                let pad = widths[i].saturating_sub(col.chars().count()) + 2;
+                line.push_str(col);
+                for _ in 0..pad {
+                    line.push(' ');
+                }
+            }
+        }
+        line
+    };
+    header.push('\n');
+    header.push_str(&fmt_row(&titles));
+    for r in &table {
+        header.push('\n');
+        header.push_str(&fmt_row(&[&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]]));
+    }
+    header
+}
+
+pub fn dataset_aliases(value: &Value) -> String {
+    let project = text(get(value, "project"), "unknown");
+    let Some(aliases) = get(value, "aliases").as_object() else {
+        return format!("Project: {project} (0 aliases)");
+    };
+    if aliases.is_empty() {
+        return format!("Project: {project} (0 aliases)");
+    }
+    let mut out = format!("Project: {project} ({} alias(es))", aliases.len());
+    for (alias, asset) in aliases {
+        out.push_str(&format!(
+            "\n  @{} -> {}",
+            truncate_cell(alias, 64),
+            text(asset, "unknown")
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -835,5 +1037,39 @@ mod tests {
         let numeric = json!({"phase":1});
         assert!(stage_line(&json!(1), &numeric).contains("not a heartbeat"));
         assert!(!stage_line(&json!(1.0), &numeric).contains("not a heartbeat"));
+    }
+
+    #[test]
+    fn logs_and_run_list_render_plain_text_and_filter_substrings() {
+        let mut payload = json!({
+            "streams": {
+                "stdout": { "lines": ["step 1 loss=4.2", "step 2 val/loss=3.1", "step 3 val/loss=2.8"] },
+                "stderr": { "lines": ["warn 1"] }
+            }
+        });
+        filter_logs(&mut payload, "val/loss", 1);
+        assert_eq!(logs(&payload, "both"), "step 3 val/loss=2.8");
+
+        let list = json!({
+            "project": "r-gdn",
+            "total_matched": 2,
+            "runs": [
+                {
+                    "run_id": "rgdn-s0",
+                    "state": "RUNNING",
+                    "gpus": 4,
+                    "allocation": "allow_idle",
+                    "step": 1200,
+                    "latest_metric": { "name": "val/loss", "value": 2.75 },
+                    "elapsed_seconds": 3720,
+                    "queue_reason": "Running"
+                }
+            ]
+        });
+        let rendered = run_list(&list);
+        assert!(rendered.contains("Project: r-gdn (showing 1 of 2)"));
+        assert!(rendered.contains("4(allow_idle)"));
+        assert!(rendered.contains("s=1200 val/loss=2.7500"));
+        assert!(rendered.contains("1h02m"));
     }
 }

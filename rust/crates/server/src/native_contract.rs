@@ -170,6 +170,21 @@ pub(crate) fn extend(document: &mut Value) {
         )),
     );
     insert(
+        "/api/projects/{project}/dataset-aliases",
+        "get",
+        "List project-scoped dataset aliases mapping short names to immutable asset.<sha256> identities; no provider query",
+        None,
+    );
+    insert(
+        "/api/projects/{project}/dataset-aliases",
+        "post",
+        "Bind or remove a project-scoped dataset alias pointing to an immutable asset.<sha256> identity",
+        Some(object(
+            &["alias", "asset_id"],
+            json!({"alias":{"type":"string"},"asset_id":{"type":["string","null"]}}),
+        )),
+    );
+    insert(
         "/api/projects/{project}/datasets/{executor}",
         "get",
         "List retained immutable dataset identities and upload/cache readiness; no payload read or provider request. ARCHIVED means uploaded bytes are verified, not that the backend cache is READY.",
@@ -450,6 +465,15 @@ pub(crate) fn extend(document: &mut Value) {
         Some(object(
             &["confirmation"],
             json!({"confirmation":{"type":"string","description":"PURGE {project}/{run}/{attempt}, or PURGE UNFINISHED {project}/{run}/{attempt} to accept a worker that never reported its end"}}),
+        )),
+    );
+    insert(
+        "/api/runs/{project}/{run}/attempts/{attempt}/keep-state",
+        "post",
+        "Hold or release automatic state/ purge for one Attempt while preserving explicit purge-state",
+        Some(object(
+            &["keep_state"],
+            json!({"keep_state":{"type":"boolean"}}),
         )),
     );
     insert(

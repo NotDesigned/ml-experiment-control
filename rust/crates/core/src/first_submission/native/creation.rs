@@ -21,6 +21,9 @@ pub struct Scheduling {
 fn default_priority() -> u8 {
     5
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -53,6 +56,9 @@ pub struct Request {
     pub mlflow: Option<crate::tracking::MlflowOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduling: Option<Scheduling>,
+    /// Keep backend `state/` from automatic purge until an explicit `purge-state` request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_state: bool,
     /// Code delivered to each Attempt instead of baked into the image. Absent, the
     /// Run works from the image and its identity is what it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
