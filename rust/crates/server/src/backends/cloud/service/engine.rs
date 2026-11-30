@@ -465,7 +465,7 @@ pub(super) fn check_configuration(config: Settings) -> cloud::Result<()> {
 mod actions;
 mod artifacts;
 mod authority;
-mod authorship;
+pub(super) mod authorship;
 pub(super) mod builds;
 mod checkpoint_archive;
 mod derived;

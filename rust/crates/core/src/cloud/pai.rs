@@ -421,7 +421,11 @@ impl Profile {
         Ok(JobObservation {
             job_id: id.into(),
             provider_state: raw.into(),
-            state: normalize(raw),
+            state: if is_preempted(row) {
+                RunState::Preempted
+            } else {
+                normalize(raw)
+            },
             queue: None,
         })
     }
@@ -458,10 +462,33 @@ pub fn normalize(value: &str) -> RunState {
         "Dequeued" | "WaitingConfig" | "EnvPreparing" | "SanityChecking" => RunState::Starting,
         "Running" | "Restarting" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
+        "Preempted" | "Evicted" => RunState::Preempted,
         "FailedReserving" | "Failed" => RunState::Failed,
         "Stopped" => RunState::Cancelled,
         _ => RunState::Unknown,
     }
+}
+
+pub fn is_preempted(row: &Value) -> bool {
+    let status = row["Status"].as_str().unwrap_or("");
+    if matches!(status, "Preempted" | "Evicted") {
+        return true;
+    }
+    if !matches!(status, "Failed" | "FailedReserving") {
+        return false;
+    }
+    let has_signal = |field: &Value| {
+        let Some(text) = field.as_str() else {
+            return false;
+        };
+        let lower = text.to_ascii_lowercase();
+        ["preempt", "evict", "oversold", "reclaim", "spotinstance"]
+            .iter()
+            .any(|kw| lower.contains(kw))
+    };
+    has_signal(&row["SubStatus"])
+        || has_signal(&row["ReasonCode"])
+        || has_signal(&row["ReasonMessage"])
 }
 
 const DIAGNOSTIC_LINE_CHARS: usize = 4096;

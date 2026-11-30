@@ -1,5 +1,152 @@
 use super::*;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueRequest {
+    #[serde(default)]
+    pub new_run_id: Option<String>,
+    #[serde(default)]
+    pub gpus: Option<u32>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory_gb: Option<u32>,
+    #[serde(default)]
+    pub walltime_seconds: Option<u64>,
+    #[serde(default)]
+    pub allocation: Option<ml_exp_core::cloud::pai::Allocation>,
+    #[serde(default)]
+    pub retry_on_preempt: Option<u32>,
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+}
+
 impl Service {
+    /// Author a cross-shape continuation Run from an ended Run's exact `request.json`,
+    /// reusing its already-built Runtime and delivered code while inheriting `state/`
+    /// and any registered checkpoint.
+    pub fn continue_run(
+        &self,
+        project: &str,
+        parent_run: &str,
+        overrides: ContinueRequest,
+        now: &str,
+    ) -> cloud::Result<Value> {
+        self.require_live(project, parent_run)?;
+        let parent_attempt = self.current_attempt(project, parent_run)?;
+        let parent_prep = self
+            .saved_attempt(project, parent_run, &parent_attempt)?
+            .ok_or_else(missing)?;
+        let outbox = self.outbox.optional_status(&parent_prep.execution.job)?;
+        let terminal = outbox
+            .as_ref()
+            .and_then(|s| super::sync_jobs::proven_terminal(s).ok().flatten())
+            .is_some();
+        if !terminal {
+            return Err(cloud::Error {
+                code: "ATTEMPT_NOT_TERMINAL".into(),
+                http_status: Some(409),
+                uncertain: false,
+            });
+        }
+        let root = self.authority(project, parent_run)?;
+        let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
+        let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
+            .map_err(why!(cloud::Error::evidence()))?;
+        let backend = self
+            .backends
+            .get(&req.executor)
+            .ok_or_else(cloud::Error::configuration)?;
+        let max_gpus = backend.definition.profile.pai().max_gpus;
+        let max_cpus = backend.definition.profile.pai().max_cpus;
+        let max_mem = backend.definition.profile.pai().max_memory_gb;
+
+        if let Some(gpus) = overrides.gpus {
+            if gpus == 0 || gpus > max_gpus {
+                return Err(cloud::Error::configuration());
+            }
+            req.resources.gpus = gpus;
+            if overrides.cpus.is_none() {
+                req.resources.cpus = gpus.saturating_mul(8).clamp(1, max_cpus);
+            }
+            if overrides.memory_gb.is_none() {
+                req.resources.memory_gb = Some(gpus.saturating_mul(32).clamp(4, max_mem));
+            }
+        }
+        if let Some(cpus) = overrides.cpus {
+            req.resources.cpus = cpus;
+        }
+        if let Some(mem) = overrides.memory_gb {
+            req.resources.memory_gb = Some(mem);
+        }
+        if let Some(t) = overrides.walltime_seconds {
+            req.walltime_seconds = t;
+        }
+        if let Some(alloc) = overrides.allocation {
+            match req.scheduling.as_mut() {
+                Some(sched) => sched.allocation = alloc,
+                None => {
+                    req.scheduling = Some(creation::Scheduling {
+                        allocation: alloc,
+                        priority: 5,
+                    });
+                }
+            }
+        }
+        if let Some(rop) = overrides.retry_on_preempt {
+            req.retry_on_preempt = rop;
+        }
+
+        let ckpt_id = match overrides.checkpoint_id.clone() {
+            Some(cid) => Some((String::new(), cid)),
+            None => self
+                .checkpoints(project, parent_run, &parent_attempt, None)
+                .ok()
+                .and_then(|v| {
+                    let last = v["checkpoints"].as_array()?.last()?;
+                    Some((
+                        last["attempt_id"]
+                            .as_str()
+                            .unwrap_or(&parent_attempt)
+                            .to_owned(),
+                        last["checkpoint_id"].as_str()?.to_owned(),
+                    ))
+                }),
+        };
+        req.resume_from = ckpt_id.map(|(att, cid)| ml_exp_core::checkpoints::Reference {
+            run_id: parent_run.into(),
+            attempt_id: att,
+            checkpoint_id: cid,
+        });
+        req.resume_state_from = Some(ml_exp_core::first_submission::native::retry::StartFrom {
+            run_id: parent_run.into(),
+            attempt_id: parent_attempt.clone(),
+        });
+
+        let new_run_id = match overrides.new_run_id {
+            Some(id) => id,
+            None => {
+                let digest = canonical::digest(&json!([
+                    "continue-run.v1",
+                    parent_run,
+                    parent_attempt,
+                    req.resources,
+                    req.walltime_seconds,
+                    req.scheduling,
+                    req.retry_on_preempt,
+                    req.resume_from,
+                ]))
+                .map_err(why!(cloud::Error::evidence()))?;
+                let prefix_limit = 64usize.saturating_sub(8);
+                let base: String = parent_run.chars().take(prefix_limit).collect();
+                let base = base.trim_end_matches(['-', '_', '.']);
+                format!("{base}-c{}", &digest[..6])
+            }
+        };
+        req.run_id = new_run_id;
+        self.create_run(project, req, now)
+    }
+
     /// A new Run with delivered code needs a worker that knows how to fetch it, and only
     /// the current one is known to. A Run already created stays valid across upgrades.
     pub fn create_run(

@@ -15,11 +15,14 @@ use std::{
 struct Polling(Arc<Service>);
 impl Polled for Polling {
     fn discover(&self) -> Option<BTreeSet<String>> {
-        let found = self.0.observer_candidates().ok();
+        let mut found = self.0.observer_candidates().ok()?;
+        if let Ok(extra) = self.0.pending_preempt_retries() {
+            found.extend(extra);
+        }
         if let Ok((now, _)) = crate::projects::transition_context() {
             let _ = self.0.debug_expire(&now);
         }
-        found
+        Some(found)
     }
     fn sample(&self, action: &str, phase: Phase, stop: &AtomicBool) -> Sample {
         // Worker evidence and history arrive through the exchange. Only the
@@ -29,7 +32,11 @@ impl Polled for Polling {
         }
         let refreshed = crate::projects::transition_context()
             .map_err(why!(()))
-            .and_then(|(now, _)| self.0.refresh(action, &now, stop).map_err(why!(())));
+            .and_then(|(now, _)| {
+                let value = self.0.refresh(action, &now, stop).map_err(why!(()))?;
+                let _ = self.0.maybe_auto_retry_preempted(action, &now, stop);
+                Ok(value)
+            });
         if refreshed.is_ok() {
             Sample::Done
         } else {

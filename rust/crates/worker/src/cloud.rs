@@ -296,6 +296,7 @@ pub fn run(
             .and_then(|_| {
                 if prepared {
                     crate::cloud_checkpoints::restore(package, cancelled)
+                        .and_then(|_| seed_resume_state(package, cancelled))
                 } else {
                     Ok(())
                 }
@@ -336,6 +337,64 @@ pub fn run(
     }
     result
 }
+fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Result<()> {
+    let Some(src_raw) = package.manifest.environment.get("RESUME_STATE_DIR") else {
+        return Ok(());
+    };
+    let binding = package.config.binding()?;
+    let project_root = package.root.join(&binding.identity.project);
+    let src_path = std::path::Path::new(src_raw);
+    let dst_path = package.config.attempt_root.join("state");
+    if src_path == dst_path
+        || !src_path.starts_with(&project_root)
+        || src_path.file_name().and_then(|s| s.to_str()) != Some("state")
+    {
+        return Err(managed::Error::Configuration);
+    }
+    if !src_path.is_dir() {
+        return Ok(());
+    }
+    fn copy_tree(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        cancelled: &AtomicBool,
+        depth: usize,
+    ) -> managed::Result<()> {
+        if depth > 32 {
+            return Ok(());
+        }
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(managed::Error::Cancelled);
+        }
+        std::fs::create_dir_all(dst).map_err(crate::managed::storage_failure!())?;
+        let entries = std::fs::read_dir(src).map_err(crate::managed::storage_failure!())?;
+        for entry in entries {
+            let entry = entry.map_err(crate::managed::storage_failure!())?;
+            let name = entry.file_name();
+            if name == ".storage-maintenance" || name == ".restore" {
+                continue;
+            }
+            let ty = entry
+                .file_type()
+                .map_err(crate::managed::storage_failure!())?;
+            if ty.is_symlink() {
+                continue;
+            }
+            let s_child = entry.path();
+            let d_child = dst.join(&name);
+            if ty.is_dir() {
+                copy_tree(&s_child, &d_child, cancelled, depth + 1)?;
+            } else if ty.is_file() && !d_child.exists() {
+                let tmp = dst.join(format!(".seed-{}.tmp", name.to_string_lossy()));
+                std::fs::copy(&s_child, &tmp).map_err(crate::managed::storage_failure!())?;
+                std::fs::rename(&tmp, &d_child).map_err(crate::managed::storage_failure!())?;
+            }
+        }
+        Ok(())
+    }
+    copy_tree(src_path, &dst_path, cancelled, 0)
+}
+
 /// Copies that could not be made stay on backend storage, and the purge waits for them.
 fn report_archive(archived: managed::Result<bool>) {
     match archived {

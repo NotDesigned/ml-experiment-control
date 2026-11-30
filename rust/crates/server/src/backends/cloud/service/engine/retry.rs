@@ -2,6 +2,7 @@
 //! Original Run, Action and Attempt bytes remain immutable.
 use super::*;
 use ml_exp_core::{cloud::retry, first_submission::native::retry as common};
+use std::collections::BTreeSet;
 impl Service {
     pub fn retry(
         &self,
@@ -164,5 +165,185 @@ impl Service {
             "resume_from":request.resume_from,"restart_from":request.restart_from,"reserved_gpu_seconds":attempt["native_cloud_retry"]["reserved_gpu_seconds"],"max_gpu_hours":request.max_gpu_hours,
             "scheduler_mutation_performed":false,"next_action":"PREPARE_NEW_ACTION"}),
         )
+    }
+
+    /// Actions of PREEMPTED Attempts whose Run opted into `retry_on_preempt > 0` and
+    /// whose next Attempt has not been verified-dispatched yet.
+    pub fn pending_preempt_retries(&self) -> cloud::Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        if !self.enabled || !self.creation {
+            return Ok(out);
+        }
+        for name in self.slots.entry_names().map_err(io)? {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !super::super::observer::preparation_slot(name) {
+                continue;
+            }
+            let Ok(prepared) = read(&self.slots, name).and_then(|v| {
+                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
+            }) else {
+                continue;
+            };
+            let b = &prepared.execution.binding;
+            let Ok(attempt_num) = common::number(&b.attempt_id) else {
+                continue;
+            };
+            let Ok(root) = self.authority(&b.project, &b.run_id) else {
+                continue;
+            };
+            if !root.entry_exists(OsStr::new(&b.run_id)).unwrap_or(false) {
+                continue;
+            }
+            let Ok(run_dir) = root.child(OsStr::new(&b.run_id), false) else {
+                continue;
+            };
+            let Ok(manifest) = read(&run_dir, "manifest.json") else {
+                continue;
+            };
+            let max_retries = manifest["native_cloud"]["retry_on_preempt"]
+                .as_u64()
+                .unwrap_or(0) as u32;
+            if max_retries == 0 || attempt_num > max_retries {
+                continue;
+            }
+            let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) else {
+                continue;
+            };
+            if state["observation"]["state"] != "PREEMPTED" || state["cancellation_started"] == true
+            {
+                continue;
+            }
+            let Ok(next) = common::next(&b.attempt_id) else {
+                continue;
+            };
+            let already_dispatched = self
+                .saved_attempt(&b.project, &b.run_id, &next)
+                .ok()
+                .flatten()
+                .and_then(|next_prep| {
+                    let act = next_prep.plan["action_id"].as_str()?;
+                    let obs = self.actions.observe(act).ok()?;
+                    Some(obs["execution"]["status"] == "VERIFIED")
+                })
+                .unwrap_or(false);
+            if !already_dispatched {
+                if let Some(action) = prepared.plan["action_id"].as_str() {
+                    out.insert(action.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Automatically create, prepare and dispatch the next Attempt when an Attempt of a Run
+    /// with `retry_on_preempt > 0` is proven `PREEMPTED` by the scheduler.
+    pub fn maybe_auto_retry_preempted(
+        &self,
+        action: &str,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<bool> {
+        if !self.enabled || !self.creation {
+            return Ok(false);
+        }
+        let prepared = self.load(action)?;
+        let b = &prepared.execution.binding;
+        let attempt_num = common::number(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
+        let root = self.authority(&b.project, &b.run_id)?;
+        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+            return Ok(false);
+        }
+        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
+        let manifest = read(&run_dir, "manifest.json")?;
+        let max_retries = manifest["native_cloud"]["retry_on_preempt"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        if max_retries == 0 || attempt_num > max_retries {
+            return Ok(false);
+        }
+        self.require_live(&b.project, &b.run_id)?;
+        let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
+            return Ok(false);
+        };
+        if state["observation"]["state"] != "PREEMPTED" || state["cancellation_started"] == true {
+            return Ok(false);
+        }
+        if let Some(exchange) = self.exchange_saved(&prepared)? {
+            if exchange.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished {
+                return Ok(false);
+            }
+        }
+        let next = common::next(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
+        if self.current_attempt(&b.project, &b.run_id)? == b.attempt_id {
+            let ckpts = self
+                .checkpoints(&b.project, &b.run_id, &b.attempt_id, None)
+                .ok();
+            let latest_ckpt = ckpts
+                .as_ref()
+                .and_then(|v| v["checkpoints"].as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|c| c["checkpoint_id"].as_str())
+                .map(str::to_owned);
+            let req = common::Request {
+                confirmation: String::new(),
+                resume_from: latest_ckpt
+                    .as_ref()
+                    .map(|cid| ml_exp_core::checkpoints::Reference {
+                        run_id: b.run_id.clone(),
+                        attempt_id: b.attempt_id.clone(),
+                        checkpoint_id: cid.clone(),
+                    }),
+                restart_from: if latest_ckpt.is_none() {
+                    Some(common::StartFrom {
+                        run_id: b.run_id.clone(),
+                        attempt_id: b.attempt_id.clone(),
+                    })
+                } else {
+                    None
+                },
+                max_gpu_hours: prepared.approval.max_gpu_hours,
+                reason: format!("automatic preemption retry {attempt_num}/{max_retries}"),
+            };
+            self.retry(action, req, now, cancelled)?;
+        }
+        if self.current_attempt(&b.project, &b.run_id)? != next {
+            return Ok(false);
+        }
+        let parsed_now =
+            time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+                .map_err(why!(cloud::Error::configuration()))?;
+        let expires = (parsed_now + std::time::Duration::from_secs(1800))
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(why!(cloud::Error::configuration()))?;
+        let (_, transition) =
+            projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
+        let prep_view = self.prepare(
+            &b.project,
+            &b.run_id,
+            prepared.approval.clone(),
+            now,
+            &expires,
+            &transition,
+        )?;
+        let next_action = prep_view["submission_id"]
+            .as_str()
+            .ok_or_else(cloud::Error::evidence)?
+            .to_owned();
+        if prep_view["status"] == "PREPARED" {
+            let (_, exec_tx) =
+                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
+            self.execute(
+                &next_action,
+                &format!("EXECUTE {next_action}"),
+                "auto-retry on preemption",
+                now,
+                &exec_tx,
+                cancelled,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

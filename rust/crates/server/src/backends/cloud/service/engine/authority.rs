@@ -263,6 +263,14 @@ impl Service {
         } else {
             None
         };
+        if let Some(src) = &request.resume_state_from {
+            if self
+                .saved_attempt(project, &src.run_id, &src.attempt_id)?
+                .is_none()
+            {
+                return Err(missing());
+            }
+        }
         let mut documents = run::documents(
             project,
             request,

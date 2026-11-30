@@ -62,9 +62,12 @@ async fn project_runs(
         Ok(value) => value,
         Err(e) => return failure(e),
     };
-    execute(state, OnTimeout::NoEffect, move |api, now| {
-        api.project_runs(&project, limit, states.as_ref(), now)
-    })
+    crate::http_effect::execute_timeout(
+        state,
+        OnTimeout::NoEffect,
+        std::time::Duration::from_secs(30),
+        move |api, now| api.project_runs(&project, limit, states.as_ref(), now),
+    )
     .await
 }
 async fn submission(
