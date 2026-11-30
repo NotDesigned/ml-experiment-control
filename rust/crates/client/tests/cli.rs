@@ -373,13 +373,38 @@ fn real_logs_and_metrics_commands_follow_the_original_saved_attempt() {
         let result = json_output(
             command(temp.path())
                 .env("ML_EXPD_API_TOKEN", "cli-read-test-secret")
-                .args(["--url", &base, "run", view, "--state"])
+                .args(["--url", &base, "--json", "run", view, "--state"])
                 .arg(&state)
                 .output()
                 .unwrap(),
         );
         assert_eq!(result, fixture["expected"]);
         server.join().unwrap();
+
+        if view == "logs" {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+            let plain_state = temp.path().join("saved-plain.json");
+            let mut saved = fixture["saved"].clone();
+            saved["server"] = json!(&base);
+            write_atomic(&plain_state, &serde_json::to_vec(&saved).unwrap(), true).unwrap();
+            let mut responses = vec![("/api/health".to_string(), fixture["health"].clone())];
+            responses.extend(fixture["requests"].as_array().unwrap().iter().map(|p| {
+                let path = p.as_str().unwrap();
+                (path.to_owned(), fixture["responses"][path].clone())
+            }));
+            let server = serve_responses(listener, responses, "cli-read-test-secret");
+            let plain = command(temp.path())
+                .env("ML_EXPD_API_TOKEN", "cli-read-test-secret")
+                .args(["--url", &base, "run", "logs", "--state"])
+                .arg(&plain_state)
+                .output()
+                .unwrap();
+            assert!(plain.status.success());
+            assert_eq!(String::from_utf8(plain.stdout).unwrap().trim(), "loss 3.1");
+            server.join().unwrap();
+        }
     }
 }
 

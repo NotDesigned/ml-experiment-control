@@ -772,13 +772,7 @@ fn clean_log_line(raw: &str) -> String {
 
 /// Filter log streams in-place by substring and retain at most `max_lines` per stream.
 pub fn filter_logs(value: &mut Value, grep: &str, max_lines: usize) {
-    let Some(streams) = value.get_mut("streams").and_then(Value::as_object_mut) else {
-        return;
-    };
-    for stream in streams.values_mut() {
-        let Some(rows) = stream.get_mut("lines").and_then(Value::as_array_mut) else {
-            continue;
-        };
+    let trim_rows = |rows: &mut Vec<Value>| -> usize {
         let mut matched: Vec<Value> = rows
             .drain(..)
             .filter(|v| v.as_str().is_some_and(|line| line.contains(grep)))
@@ -788,8 +782,21 @@ pub fn filter_logs(value: &mut Value, grep: &str, max_lines: usize) {
         }
         let count = matched.len();
         *rows = matched;
-        if let Some(obj) = stream.as_object_mut() {
-            obj.insert("matched_lines".into(), json!(count));
+        count
+    };
+    if let Some(streams) = value.get_mut("streams").and_then(Value::as_object_mut) {
+        for stream in streams.values_mut() {
+            if let Some(rows) = stream.get_mut("lines").and_then(Value::as_array_mut) {
+                let count = trim_rows(rows);
+                if let Some(obj) = stream.as_object_mut() {
+                    obj.insert("matched_lines".into(), json!(count));
+                }
+            }
+        }
+    }
+    for flat in ["stdout", "stderr"] {
+        if let Some(rows) = value.get_mut(flat).and_then(Value::as_array_mut) {
+            trim_rows(rows);
         }
     }
 }
@@ -799,6 +806,7 @@ pub fn logs(value: &Value, stream: &str) -> String {
     let extract = |name: &str| -> Vec<String> {
         value["streams"][name]["lines"]
             .as_array()
+            .or_else(|| value[name].as_array())
             .map(|rows| {
                 rows.iter()
                     .filter_map(Value::as_str)
