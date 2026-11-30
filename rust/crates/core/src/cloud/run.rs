@@ -166,6 +166,9 @@ pub fn documents(
     if let Some(policy) = &request.scheduling {
         run["native_cloud"]["scheduling"] = json!(policy);
     }
+    if request.keep_state {
+        run["native_cloud"]["keep_state"] = json!(true);
+    }
     // An Attempt is a copy of this document, so a retry or a resume keeps this code.
     if let Some(code) = &request.code_source_id {
         run["code_source_id"] = json!(code);

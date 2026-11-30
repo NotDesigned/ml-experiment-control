@@ -106,10 +106,12 @@ struct Evidence {
     results_pending: bool,
     /// A registered checkpoint has no verified copy.
     checkpoint_unarchived: bool,
+    /// The Run or Attempt explicitly asked to keep `state/` until manual purge.
+    keep_state: bool,
 }
 impl Evidence {
     /// Facts not read yet, taken as holding, so only the ones read can block.
-    fn first(archive_enabled: bool, training_ended: bool) -> Self {
+    fn first(archive_enabled: bool, training_ended: bool, keep_state: bool) -> Self {
         Self {
             archive_enabled,
             training_ended,
@@ -119,15 +121,20 @@ impl Evidence {
             last_checkpoint_unverified: false,
             results_pending: false,
             checkpoint_unarchived: false,
+            keep_state,
         }
     }
 }
 /// Everything that stands in the way of a purge, in a fixed order. The same rules for
-/// both paths, except that only an explicit request may accept an unfinished worker.
+/// both paths, except that only an explicit request may accept an unfinished worker or
+/// override `keep_state`.
 fn blocked_by(e: &Evidence, explicit: bool, accept_unfinished: bool) -> Vec<&'static str> {
     let mut blocked = Vec::new();
     if !e.archive_enabled {
         blocked.push("CHECKPOINT_ARCHIVE_NOT_ENABLED");
+    }
+    if !explicit && e.keep_state {
+        blocked.push("KEEP_STATE_ENABLED");
     }
     if !e.training_ended {
         blocked.push("ATTEMPT_NOT_TERMINAL");
@@ -215,6 +222,55 @@ impl Service {
             "{}.syncs.json",
             Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
         ))
+    }
+    fn keep_state_name(prepared: &Prepared) -> cloud::Result<String> {
+        let job = &prepared.execution.job;
+        Ok(format!(
+            "{}.keep-state.json",
+            Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
+        ))
+    }
+    fn keep_state_enabled(&self, prepared: &Prepared) -> cloud::Result<bool> {
+        let slot = Self::keep_state_name(prepared)?;
+        if self.slots.entry_exists(OsStr::new(&slot)).map_err(io)? {
+            return Ok(read(&self.slots, &slot)?["keep_state"] == true);
+        }
+        let job = &prepared.execution.job;
+        let root = self.authority(&job.project, &job.run_id)?;
+        if !root.entry_exists(OsStr::new(&job.run_id)).map_err(io)? {
+            return Ok(false);
+        }
+        let dir = root.child(OsStr::new(&job.run_id), false).map_err(io)?;
+        Ok(read(&dir, "manifest.json")?["native_cloud"]["keep_state"] == true)
+    }
+    pub fn set_keep_state(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        keep_state: bool,
+        now: &str,
+    ) -> cloud::Result<Value> {
+        if !self.enabled {
+            return Err(cloud::Error::configuration());
+        }
+        self.require_live(project, run)?;
+        let prepared = self
+            .saved_attempt(project, run, attempt)?
+            .ok_or_else(missing)?;
+        let _lock = self.lock("state_purge.set_keep_state")?;
+        let name = Self::keep_state_name(&prepared)?;
+        let payload = json!({
+            "project": project,
+            "run_id": run,
+            "attempt_id": attempt,
+            "keep_state": keep_state,
+            "updated_at": now,
+        });
+        self.slots
+            .replace_regular(OsStr::new(&name), &encode(&payload)?)
+            .map_err(io)?;
+        Ok(payload)
     }
     fn syncs_saved(&self, prepared: &Prepared) -> cloud::Result<Syncs> {
         let name = Self::syncs_name(prepared)?;
@@ -341,10 +397,15 @@ impl Service {
             .map_err(why!(cloud::Error::evidence()))?;
         // Only a Run that copies checkpoints is purged, by either path.
         let archive_enabled = package.checkpoint_archive && package.checkpoint_context.is_some();
+        let keep_state = if explicit {
+            false
+        } else {
+            self.keep_state_enabled(prepared)?
+        };
         let training_ended =
             ended(self.outbox.optional_status(&prepared.execution.job)?)?.is_some();
         let first = blocked_by(
-            &Evidence::first(archive_enabled, training_ended),
+            &Evidence::first(archive_enabled, training_ended, keep_state),
             explicit,
             accept_unfinished,
         );
@@ -386,6 +447,7 @@ impl Service {
                 .is_some_and(|s| s.checkpoint_error.is_some()),
             results_pending,
             checkpoint_unarchived: false,
+            keep_state,
         };
         let blocked = blocked_by(&evidence, explicit, accept_unfinished);
         if !explicit && !blocked.is_empty() {
@@ -641,7 +703,7 @@ impl Service {
             s.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
                 && s.evidence.worker.receipt.is_some()
         });
-        if worker_finished {
+        if worker_finished || self.keep_state_enabled(prepared)? {
             return Ok(false);
         }
         let (blocked, checkpoints) = self.purge_blocked(prepared, true, true)?;
@@ -895,10 +957,19 @@ mod tests {
 
     /// Evidence under which every condition holds.
     fn clear() -> Evidence {
-        Evidence::first(true, true)
+        Evidence::first(true, true, false)
     }
     fn both(e: Evidence) -> (Vec<&'static str>, Vec<&'static str>) {
         (blocked_by(&e, false, false), blocked_by(&e, true, false))
+    }
+
+    #[test]
+    fn keep_state_blocks_automatic_purge_but_not_explicit_purge() {
+        let kept = Evidence {
+            keep_state: true,
+            ..clear()
+        };
+        assert_eq!(both(kept), (vec!["KEEP_STATE_ENABLED"], vec![]));
     }
 
     #[test]

@@ -25,11 +25,21 @@ struct Request {
     confirmation: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepStateRequest {
+    keep_state: bool,
+}
+
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
             "/api/runs/{project}/{run}/attempts/{attempt}/purge-state",
             post(purge),
+        )
+        .route(
+            "/api/runs/{project}/{run}/attempts/{attempt}/keep-state",
+            post(keep_state),
         )
         .layer(DefaultBodyLimit::max(4096))
 }
@@ -109,6 +119,40 @@ async fn purge(
                 .map_err(Into::into)
         },
     )
+    .await
+}
+
+async fn keep_state(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Ok(Path((project, run, attempt))) = path else {
+        return http_effect::failure(invalid());
+    };
+    if api::no_parameters(raw.as_deref()).is_err() {
+        return http_effect::failure(invalid());
+    }
+    if ml_exp_core::identity::validate_id(&project).is_err()
+        || ml_exp_core::identity::validate_id(&run).is_err()
+        || ml_exp_core::identity::validate_attempt(&attempt).is_err()
+    {
+        return http_effect::failure(invalid());
+    }
+    let Ok(body) = body else {
+        return http_effect::failure(invalid());
+    };
+    let Some(req) = ml_exp_core::json::mapping(&body).ok().and_then(|m| {
+        serde_json::from_value::<KeepStateRequest>(serde_json::Value::Object(m)).ok()
+    }) else {
+        return http_effect::failure(invalid());
+    };
+    http_effect::execute(state, OnTimeout::Effect, move |api, now| {
+        api.cloud_only()?
+            .set_keep_state(&project, &run, &attempt, req.keep_state, &clock(now)?)
+            .map_err(Into::into)
+    })
     .await
 }
 
