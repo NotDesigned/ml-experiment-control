@@ -658,16 +658,20 @@ fn the_default_help_is_short_and_help_all_hides_nothing() {
     let short = help("--help");
     for word in [
         "submit",
+        "list",
         "status",
         "logs",
+        "metrics",
         "results",
         "cancel",
         "retry",
+        "purge",
+        "update",
         "--help-all",
     ] {
         assert!(short.contains(word), "{word}");
     }
-    for word in ["admin", "contract", "project"] {
+    for word in ["admin", "contract", "project", "run "] {
         assert!(
             !short
                 .lines()
@@ -676,11 +680,94 @@ fn the_default_help_is_short_and_help_all_hides_nothing() {
         );
     }
     let all = help("--help-all");
-    for word in ["submit", "admin", "project", "source", "debug"] {
+    for word in ["submit", "run", "admin", "project", "source", "debug"] {
         assert!(
             all.lines().any(|line| line.trim_start().starts_with(word)),
             "{word}"
         );
+    }
+}
+
+#[test]
+fn single_run_commands_require_explicit_run_even_when_latest_json_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let sub_dir = temp.path().join(".config/ml-exp/submissions");
+    create_private_dir(&sub_dir).unwrap();
+    write_atomic(
+        &sub_dir.join("latest.json"),
+        br#"{"project":"demo","run_id":"implicit-trap","submission_id":"action-0123456789abcdef","unsettled":false}"#,
+        true,
+    )
+    .unwrap();
+    for args in [
+        vec!["logs"],
+        vec!["results"],
+        vec!["retry"],
+        vec!["cancel"],
+        vec!["purge"],
+        vec!["metrics"],
+        vec!["status", "-w"],
+    ] {
+        let output = command(temp.path()).args(&args).output().unwrap();
+        assert!(!output.status.success(), "unexpected success for {args:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("<RUN>") || stderr.contains("<RUNS>"),
+            "expected explicit <RUN> guidance for {args:?}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn server_version_auto_update_notice_appears_in_human_mode_and_stays_silent_in_json() {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    for (json_flag, no_check) in [(false, false), (true, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+        let responses = vec![
+            (
+                "/api/health".to_string(),
+                json!({"ok": true, "server_version": "99.1.0", "capabilities": []}),
+            ),
+            (
+                "/api/runs/demo?limit=10".to_string(),
+                json!({"project": "demo", "runs": []}),
+            ),
+        ];
+        let server = serve_responses(listener, responses, "cli-update-test-secret");
+        let mut cmd = command(temp.path());
+        cmd.env("ML_EXPD_API_TOKEN", "cli-update-test-secret")
+            .args(["--url", &base, "list", "--project", "demo"]);
+        if json_flag {
+            cmd.arg("--json");
+        }
+        if no_check {
+            cmd.env("ML_EXPD_NO_UPDATE_CHECK", "1");
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !json_flag && !no_check {
+            assert!(stderr.contains("Update available: v99.1.0"), "{stderr}");
+            assert!(stderr.contains("ml-exp update"), "{stderr}");
+            assert!(
+                temp.path()
+                    .join(".config/ml-exp/update-check.json")
+                    .is_file()
+            );
+        } else {
+            assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+        }
+        server.join().unwrap();
     }
 }
 

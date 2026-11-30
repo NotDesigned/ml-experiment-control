@@ -5,8 +5,180 @@ use ml_exp_core::distribution::{self, Manifest};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+static UPDATE_BANNER_SHOWN: AtomicBool = AtomicBool::new(false);
+static UPDATE_BANNER_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+static DEFAULT_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+const CHECK_TTL_SECS: u64 = 12 * 3600;
+
+pub fn set_banner_suppressed(suppressed: bool) {
+    UPDATE_BANNER_SUPPRESSED.store(suppressed, Ordering::Relaxed);
+}
+
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = DEFAULT_CACHE_DIR.set(dir);
+}
+
+pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    if !distribution::version(v) {
+        return None;
+    }
+    let mut parts = v.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn checks_disabled() -> bool {
+    std::env::var_os("ML_EXPD_NO_UPDATE_CHECK")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+fn emit_banner_once(latest: &str, source_label: &str) {
+    if checks_disabled() || UPDATE_BANNER_SUPPRESSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer(latest, current) {
+        return;
+    }
+    if !UPDATE_BANNER_SHOWN.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[ml-exp] Update available: v{latest} ({source_label}; local: v{current}) — run `ml-exp update` to upgrade."
+        );
+    }
+}
+
+/// Zero-latency check from `/api/health`'s `server_version`. Never fails a command.
+pub fn observe_server_version(health: &serde_json::Value, cache_dir: Option<&Path>) {
+    let Some(server_ver) = health.get("server_version").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if !is_newer(server_ver, env!("CARGO_PKG_VERSION")) {
+        return;
+    }
+    if let Some(dir) = cache_dir.or_else(|| DEFAULT_CACHE_DIR.get().map(PathBuf::as_path)) {
+        write_update_cache(dir, server_ver);
+    }
+    emit_banner_once(server_ver, &format!("server is running v{server_ver}"));
+}
+
+fn write_update_cache(dir: &Path, latest_version: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let doc = serde_json::json!({
+        "checked_at": now,
+        "latest_version": latest_version,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&doc) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = ml_exp_io::write_atomic(&dir.join("update-check.json"), &bytes, false);
+    }
+}
+
+fn read_update_cache(dir: &Path) -> Option<(u64, String)> {
+    let bytes = std::fs::read(dir.join("update-check.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let checked_at = doc.get("checked_at")?.as_u64()?;
+    let latest = doc.get("latest_version")?.as_str()?.to_owned();
+    Some((checked_at, latest))
+}
+
+/// Throttled (12h) public release check + optional hands-free self-update when
+/// `auto_update = true` in `ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1`.
+/// Skipped for non-HTTPS loopback test servers or when `ML_EXPD_NO_UPDATE_CHECK=1`.
+pub fn check_cached_or_auto_update(cache_dir: &Path, base_url: Option<&str>, auto_update: bool) {
+    if checks_disabled() {
+        return;
+    }
+    if base_url.is_some_and(|u| !u.starts_with("https://")) {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cached = read_update_cache(cache_dir);
+    let fresh_latest = match cached {
+        Some((checked_at, ref ver)) if now.saturating_sub(checked_at) < CHECK_TTL_SECS => {
+            Some(ver.clone())
+        }
+        _ => {
+            let discovered = quick_discover();
+            if let Some(ref ver) = discovered {
+                write_update_cache(cache_dir, ver);
+            } else {
+                write_update_cache(cache_dir, env!("CARGO_PKG_VERSION"));
+            }
+            discovered.or_else(|| cached.map(|(_, v)| v))
+        }
+    };
+    let Some(latest) = fresh_latest else {
+        return;
+    };
+    if !is_newer(&latest, env!("CARGO_PKG_VERSION")) {
+        return;
+    }
+    let env_auto = std::env::var_os("ML_EXPD_AUTO_UPDATE").is_some_and(|v| v == "1" || v == "true");
+    if (auto_update || env_auto) && std::env::var_os("ML_EXPD_REEXECED").is_none() {
+        eprintln!("[ml-exp] Auto-updating client to v{latest}...");
+        if run(Some(&latest), false).is_ok() {
+            if let Ok(exe) = std::env::current_exe() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    let err = std::process::Command::new(exe)
+                        .args(std::env::args_os().skip(1))
+                        .env("ML_EXPD_REEXECED", "1")
+                        .exec();
+                    eprintln!("[ml-exp] Re-exec after auto-update failed: {err}");
+                }
+            }
+        }
+    }
+    emit_banner_once(&latest, "latest release");
+}
+
+fn quick_discover() -> Option<String> {
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() < 3
+                && url.scheme() == "https"
+                && url.host_str().is_some_and(|h| h == "github.com")
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .connect_timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_millis(2500))
+        .build()
+        .ok()?;
+    discover_web(&http).ok()
+}
 fn fail() -> Error {
     Error::Observation(
         "native release verification or replacement failed; installed executable was not intentionally changed",
@@ -269,5 +441,15 @@ mod discovery_tests {
         ] {
             assert!(web_version(url).is_err());
         }
+    }
+
+    #[test]
+    fn semver_comparison_detects_strictly_newer_versions() {
+        assert!(is_newer("0.16.1", "0.16.0"));
+        assert!(is_newer("0.17.0", "0.16.9"));
+        assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(!is_newer("0.16.0", "0.16.0"));
+        assert!(!is_newer("0.15.9", "0.16.0"));
+        assert!(!is_newer("invalid", "0.16.0"));
     }
 }

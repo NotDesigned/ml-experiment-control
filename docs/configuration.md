@@ -38,9 +38,47 @@ not retry requests automatically.
 `ml-exp update --check` looks for a newer stable native release. `ml-exp update`
 installs the highest one after checking hash, platform and version, and refuses an
 automatic downgrade. `ml-exp update --version X.Y.Z` selects an exact version. An
-update never changes connection defaults or a server installation. A client from an
-earlier release cannot update itself to this one, so use the installer once; see the
-[native usage guide](../rust/README.md#client-configuration).
+update never changes connection defaults or a server installation.
+
+During normal human Layer-1 commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`,
+`backend`, `data`, `env`), `ml-exp` also detects updates automatically through two paths:
+1. **Zero-latency server version check**: whenever `/api/health` advertises a newer `server_version` than the local binary, `ml-exp` caches it in `update-check.json` and prints a one-line notice on `stderr`.
+2. **Throttled 12-hour release check**: for HTTPS servers, if `update-check.json` is older than 12 hours, the client checks the latest `native-vX.Y.Z` release with a bounded timeout.
+- Set `ML_EXPD_NO_UPDATE_CHECK=1` to disable automatic update checks and notices; `--json` and Layer-2 protocol commands automatically suppress update notices on `stderr`.
+- Set `auto_update = true` in `ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1` to automatically verify, atomically self-replace `ml-exp`, and re-exec your original command whenever a newer release is found.
+
+## Repository configuration (`ml-exp.toml` / `pyproject.toml`)
+
+Place an `ml-exp.toml` file (or `[tool.ml-exp]` section in `pyproject.toml`) at the repository root to share project, executor, image, tracking, scheduling, and dataset defaults across all commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`, `data`, `env`, `backend`). `ml-exp` searches upward from the working directory (or `--dir` target) and resolves values in order: **CLI flags > `--file` > `ml-exp.toml` / `pyproject.toml` > `~/.config/ml-exp/client.json`**.
+
+```toml
+project = "compute-namespace"      # ML-Expd Project (controls source.*, runtime.*, asset.* cache scope)
+wandb_project = "r-gdn"            # Independent W&B project name (defaults to `project` only if unset)
+mlflow_experiment = "r-gdn/main"   # Optional MLflow experiment override
+executor = "pai-h200"
+dockerfile = "Docker/Dockerfile.pai"
+allocation = "allow_idle"          # guaranteed | allow_idle | idle_only
+retry_on_preempt = 5               # 0..20 automatic server-side retries on idle preemption
+keep_state = false                 # true exempts Runs from automatic CPFS state/ TTL purge
+torchrun = false                   # true wraps command in `torch.distributed.run --nproc_per_node=$GPUS`
+auto_update = false                # true auto-updates local `ml-exp` binary when newer release exists
+gpus = 4
+cpus = 32
+memory = 128                       # GiB
+time = "4h"
+min_gpus = 2                       # optional elastic GPU step-down floor
+queue_timeout = "5m"               # queue wait before stepping down to `min_gpus`
+tracking = "mlflow,wandb"
+path_prepend = ["/opt/venv/bin"]   # prepended to container PATH so `python` resolves cleanly
+metrics = ["val/loss", "eval/acc"] # default metric keys for `ml-exp list` and `ml-exp metrics`
+
+[env]
+OMP_NUM_THREADS = "4"
+PYTHONUNBUFFERED = "1"
+
+[data]
+fineweb = "@fineweb-edu"
+```
 
 `ml-exp check` validates the authenticated connection and returns the
 server's version, capabilities and source limits. `ml-exp backend` lists executors.

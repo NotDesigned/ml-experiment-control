@@ -1185,7 +1185,7 @@ fn show_build(
     progress: &mut dyn FnMut(&str),
 ) -> Option<bool> {
     let command = runtime::Command::Progress {
-        project: spec.project.clone(),
+        project: Some(spec.project.clone()),
         runtime: runtime.to_owned(),
     };
     let value = command
@@ -1580,8 +1580,13 @@ pub fn sync_run_directory(
                 unsettled: false,
             };
             let _ = ml_exp_io::create_private_dir(directory);
-            remember(directory, &rec);
-            return Ok(run_records(records_root(directory), &project, run));
+            let own = run_records(records_root(directory), &project, run);
+            if let Ok(bytes) = serde_json::to_vec(&rec) {
+                if std::fs::create_dir_all(&own).is_ok() {
+                    let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
+                }
+            }
+            return Ok(own);
         }
     }
 

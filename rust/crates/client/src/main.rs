@@ -297,10 +297,11 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, hide = true)]
         detach: bool,
     },
-    /// Read scheduler allocation evidence, or explicitly refresh the cache.
+    /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query).
     Backend {
+        /// Executor name (`ml-exp.toml` or saved executor when `--refresh` is passed without one).
         executor: Option<String>,
-        #[arg(long, requires = "executor")]
+        #[arg(long)]
         refresh: bool,
     },
     /// Plan and execute administrative payload removal or Run retirement.
@@ -321,16 +322,16 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: ml_exp_client::runtime::Command,
     },
-    /// Install a checksum-verified standalone native release.
-    #[command(hide = true)]
+    /// Check or install a checksum-verified standalone native release.
     Update {
         /// Exact native version; omitted selects the latest stable native release.
         #[arg(long)]
         version: Option<String>,
+        /// Check whether a newer release exists without replacing the binary.
         #[arg(long)]
         check: bool,
     },
-    /// Upload or inspect immutable datasets on a configured backend.
+    /// Upload or inspect immutable datasets and `@ALIAS` bindings.
     Data {
         #[command(subcommand)]
         command: Data,
@@ -341,7 +342,8 @@ Repeating the same command finds the same job and sends nothing new."
     /// Read a JSON endpoint under /api/.
     #[command(hide = true)]
     Get { path: String },
-    /// Create, submit or observe an experiment through explicit native operations.
+    /// Create, submit or observe an experiment through explicit low-level protocol operations.
+    #[command(hide = true)]
     Run {
         #[command(subcommand)]
         command: Run,
@@ -388,9 +390,9 @@ enum Data {
     /// Import a complete plain tar already in an approved OSS dataset prefix.
     ImportOss {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        executor: String,
+        executor: Option<String>,
         #[arg(long)]
         object_key: String,
         #[arg(long)]
@@ -419,25 +421,27 @@ enum Data {
         /// Remove this alias instead of binding it.
         #[arg(long)]
         delete: bool,
-        /// Uses the saved project unless given.
+        /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
     },
     /// List project-scoped dataset aliases (`@ALIAS -> asset.<sha256>`).
     Aliases {
-        /// Uses the saved project unless given.
+        /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
     },
     Download {
+        /// Asset ID (`asset.<sha256>`).
+        asset_pos: Option<String>,
         #[arg(long)]
-        project: String,
-        #[arg(long)]
-        executor: String,
-        #[arg(long)]
-        asset: String,
-        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long, short = 'o')]
         output: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
     },
     /// Prepare data on persistent storage with a zero-GPU copy (PAI: existing Runtime).
     Publish {
@@ -455,15 +459,19 @@ enum Data {
         #[arg(long)]
         runtime: Option<String>,
     },
-    /// Upload a directory. On PAI the parts go straight to object storage;
-    /// Slurm has none and an older server may not offer it, so those go through the server.
+    /// Upload a directory as an immutable dataset (`ml-exp data upload ./dir --alias name`).
     Upload {
+        /// Directory to upload.
+        dir_pos: Option<PathBuf>,
+        /// Optional `--directory` flag alias.
         #[arg(long)]
-        project: String,
+        directory: Option<PathBuf>,
+        /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
-        executor: String,
+        project: Option<String>,
+        /// Uses `ml-exp.toml` or saved executor unless given.
         #[arg(long)]
-        directory: PathBuf,
+        executor: Option<String>,
         /// Send the parts through the server, when object storage cannot be reached.
         #[arg(long)]
         via_server: bool,
@@ -472,12 +480,14 @@ enum Data {
         alias: Option<String>,
     },
     Show {
+        /// Asset ID (`asset.<sha256>`).
+        asset_pos: Option<String>,
         #[arg(long)]
-        project: String,
+        asset: Option<String>,
         #[arg(long)]
-        executor: String,
+        project: Option<String>,
         #[arg(long)]
-        asset: String,
+        executor: Option<String>,
     },
 }
 
@@ -1132,17 +1142,7 @@ fn merge_positional_run(
 /// The short commands are the `run` commands, with defaults filled in.
 fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_client::Error> {
     let directory = submissions_directory(config);
-    let unnamed = |target: &Target| {
-        target.state.is_none() && target.project.is_none() && target.run.is_none()
-    };
-    let fill = |target: &mut Target| -> Result<(), ml_exp_client::Error> {
-        if unnamed(target) {
-            let latest = ml_exp_client::submit::latest(&directory)?;
-            target.project = Some(latest.project);
-            target.run = Some(latest.run_id);
-        }
-        Ok(())
-    };
+    let unnamed = |target: &Target| target.state.is_none() && target.run.is_none();
     Ok(match command {
         Command::Status {
             run_pos,
@@ -1153,7 +1153,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             seconds,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
-            if all || (target.state.is_none() && target.run.is_none() && !watch && !details) {
+            if all || (unnamed(&target) && !watch && !details) {
                 return Ok(Command::List {
                     project: target.project,
                     limit: if all { 50 } else { 10 },
@@ -1163,17 +1163,10 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 });
             }
             if unnamed(&target) {
-                let latest = ml_exp_client::submit::latest(&directory)?;
-                if latest.submission_id.is_none() {
-                    return Ok(Command::Run {
-                        command: Run::Preparation {
-                            project: latest.project,
-                            run: latest.run_id,
-                        },
-                    });
-                }
+                return Err(ml_exp_client::Error::Submit(
+                    "specify which Run to inspect: `ml-exp status <RUN>`".into(),
+                ));
             }
-            fill(&mut target)?;
             Command::Run {
                 command: Run::Status {
                     target,
@@ -1192,17 +1185,11 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             grep,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
-            if unnamed(&target)
-                && ml_exp_client::submit::latest(&directory)?
-                    .submission_id
-                    .is_none()
-            {
-                return Err(ml_exp_client::Error::Observation(
-                    "the latest submission has not sent a job, so it has no logs; \
-                 `ml-exp status` shows its preparation",
+            if unnamed(&target) {
+                return Err(ml_exp_client::Error::Submit(
+                    "specify which Run to inspect: `ml-exp logs <RUN>`".into(),
                 ));
             }
-            fill(&mut target)?;
             Command::Run {
                 command: Run::Logs {
                     target,
@@ -1216,6 +1203,23 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
     })
 }
 fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let is_human_layer1 = !args.json
+        && matches!(
+            args.command,
+            Command::Submit { .. }
+                | Command::List { .. }
+                | Command::Status { .. }
+                | Command::Logs { .. }
+                | Command::Metrics { .. }
+                | Command::Results { .. }
+                | Command::Retry { .. }
+                | Command::Cancel { .. }
+                | Command::Purge { .. }
+                | Command::Backend { .. }
+                | Command::Data { .. }
+                | Command::Environment { .. }
+        );
+    ml_exp_client::update::set_banner_suppressed(!is_human_layer1);
     args.command = expand(args.command, &config_path(args.config.clone()))?;
     let results = |value: serde_json::Value| Output::Json(value);
     if let Command::Backend {
@@ -1238,12 +1242,52 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     if let Command::Update { version, check } = &args.command {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&ml_exp_client::update::run(version.as_deref(), *check)?)?
-        );
+        let value = ml_exp_client::update::run(version.as_deref(), *check)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!("{}", presentation::update_summary(&value));
+        }
         return Ok(());
     }
+    let (ambient_repo_cfg, ambient_settings) = if matches!(
+        args.command,
+        Command::Environment { .. } | Command::Data { .. } | Command::Backend { .. }
+    ) || is_human_layer1
+    {
+        let config_file = config_path(args.config.clone());
+        let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+            .unwrap_or_default();
+        let settings = credentials::load_settings(&config_file).ok();
+        (repo_cfg, settings)
+    } else {
+        (Default::default(), None)
+    };
+    let default_proj_pre = ambient_repo_cfg
+        .project
+        .as_deref()
+        .or_else(|| ambient_settings.as_ref().and_then(|s| s.project.as_deref()));
+    let default_exec_pre = ambient_repo_cfg.executor.as_deref().or_else(|| {
+        ambient_settings
+            .as_ref()
+            .and_then(|s| s.executor.as_deref())
+    });
+    let resolve_data_pe = |p: &Option<String>,
+                           e: &Option<String>|
+     -> Result<(String, String), Box<dyn std::error::Error>> {
+        let proj = p
+            .as_deref()
+            .or(default_proj_pre)
+            .ok_or("pass --project, set `project` in ml-exp.toml, or run `ml-exp config set --project P`")?
+            .to_owned();
+        let exec = e
+            .as_deref()
+            .or(default_exec_pre)
+            .ok_or("pass --executor, set `executor` in ml-exp.toml, or run `ml-exp config set --executor E`")?
+            .to_owned();
+        Ok((proj, exec))
+    };
+
     let admin_plan = if let Command::Admin { command } = &args.command {
         Some(command.plan()?)
     } else {
@@ -1255,7 +1299,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let runtime_plan = if let Command::Environment { command } = &args.command {
-        Some(command.plan()?)
+        Some(command.plan_with_default(default_proj_pre)?)
     } else {
         None
     };
@@ -1279,7 +1323,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 archive_bytes,
                 alias,
             } => {
-                datasets::validate(project, executor, None)?;
+                let (p, e) = resolve_data_pe(project, executor)?;
+                datasets::validate(&p, &e, None)?;
                 if let Some(a) = alias {
                     ml_exp_core::identity::validate_id(a)?;
                 }
@@ -1291,11 +1336,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .validate()?;
             }
             Data::Download {
+                asset_pos,
+                asset,
                 project,
                 executor,
-                asset,
                 ..
-            } => datasets::validate(project, executor, Some(asset))?,
+            } => {
+                if asset_pos.is_some() && asset.is_some() {
+                    return Err("pass `<ASSET>` positionally or `--asset`, not both".into());
+                }
+                let chosen_asset = asset_pos
+                    .as_deref()
+                    .or(asset.as_deref())
+                    .ok_or("specify `<ASSET>` (`asset.<sha256>`)")?;
+                let (p, e) = resolve_data_pe(project, executor)?;
+                datasets::validate(&p, &e, Some(chosen_asset))?;
+            }
             Data::Publish {
                 project,
                 executor,
@@ -1347,21 +1403,41 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Data::Upload {
+                dir_pos,
+                directory,
                 project,
                 executor,
                 alias,
                 ..
             } => {
-                datasets::validate(project, executor, None)?;
+                if dir_pos.is_some() && directory.is_some() {
+                    return Err("pass `<DIRECTORY>` positionally or `--directory`, not both".into());
+                }
+                if dir_pos.is_none() && directory.is_none() {
+                    return Err("specify directory to upload: `ml-exp data upload <DIR>`".into());
+                }
+                let (p, e) = resolve_data_pe(project, executor)?;
+                datasets::validate(&p, &e, None)?;
                 if let Some(a) = alias {
                     ml_exp_core::identity::validate_id(a)?;
                 }
             }
             Data::Show {
+                asset_pos,
+                asset,
                 project,
                 executor,
-                asset,
-            } => datasets::validate(project, executor, Some(asset))?,
+            } => {
+                if asset_pos.is_some() && asset.is_some() {
+                    return Err("pass `<ASSET>` positionally or `--asset`, not both".into());
+                }
+                let chosen_asset = asset_pos
+                    .as_deref()
+                    .or(asset.as_deref())
+                    .ok_or("specify `<ASSET>` (`asset.<sha256>`)")?;
+                let (p, e) = resolve_data_pe(project, executor)?;
+                datasets::validate(&p, &e, Some(chosen_asset))?;
+            }
         }
     }
     // Business parameter validation precedes config or credential file loading.
@@ -1522,6 +1598,15 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             let token = credentials::load_token(plan.token_source)?;
             let client = Client::new(&plan.base_url, token)?;
+            if is_human_layer1 {
+                let cache_dir = config.parent().unwrap_or(std::path::Path::new("."));
+                ml_exp_client::update::set_cache_dir(cache_dir.to_path_buf());
+                ml_exp_client::update::check_cached_or_auto_update(
+                    cache_dir,
+                    Some(&plan.base_url),
+                    ambient_repo_cfg.auto_update == Some(true),
+                );
+            }
             match command {
                 Command::Submit {
                     target,
@@ -1681,8 +1766,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     raw_runs.extend(runs_flag);
                     raw_runs.retain(|s| !s.trim().is_empty());
                     if raw_runs.is_empty() {
-                        let latest = ml_exp_client::submit::latest(&state_dir)?;
-                        raw_runs.push(format!("{}/{}", latest.project, latest.run_id));
+                        return Err(
+                            "specify which Run(s) to compare: `ml-exp metrics <RUN>[,<RUN2>...]`"
+                                .into(),
+                        );
                     }
                     let wanted_keys = if keys.is_empty() {
                         repo_cfg.metrics
@@ -1753,16 +1840,16 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let health = client.health()?;
-                    let chosen_dir = match run_pos.or(run) {
-                        Some(raw) => ml_exp_client::submit::sync_run_directory(
-                            &client,
-                            &state_dir,
-                            project.as_deref(),
-                            default_proj,
-                            &raw,
-                        )?,
-                        None => state_dir.clone(),
-                    };
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run's results to fetch: `ml-exp results <RUN>`")?;
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
                     let latest = ml_exp_client::submit::latest(&chosen_dir)?;
                     let submission =
                         latest
@@ -1964,16 +2051,16 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         checkpoint: checkpoint.clone(),
                     };
                     let state_dir = submissions_directory(&config);
-                    let chosen_dir = match run_pos.or(run) {
-                        Some(raw) => ml_exp_client::submit::sync_run_directory(
-                            &client,
-                            &state_dir,
-                            project.as_deref(),
-                            default_proj,
-                            &raw,
-                        )?,
-                        None => state_dir.clone(),
-                    };
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run to retry: `ml-exp retry <RUN>`")?;
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
                     let auto_yes = !ask_confirm;
                     let value = if overrides.has_shape_changes() {
                         ml_exp_client::submit::continue_with_overrides(
@@ -2069,7 +2156,26 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Command::Backend { executor, refresh } => {
                     client.health()?;
-                    let value = if let Some(executor) = executor {
+                    let resolved_executor = executor.or_else(|| {
+                        if refresh {
+                            ambient_repo_cfg
+                                .executor
+                                .clone()
+                                .or_else(|| settings.executor.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if refresh && resolved_executor.is_none() {
+                        return Err(
+                            "specify `<EXECUTOR>` to refresh, or set `executor` in ml-exp.toml"
+                                .into(),
+                        );
+                    }
+                    if let Some(ref ex) = resolved_executor {
+                        ml_exp_core::identity::validate_id(ex)?;
+                    }
+                    let value = if let Some(executor) = resolved_executor {
                         let path = format!("/api/backends/{executor}/capacity");
                         if refresh {
                             client.post(&format!("{path}/refresh"), &serde_json::json!({}))?
@@ -2103,14 +2209,37 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Command::Environment { .. } => {
                     let health = client.health()?;
-                    Output::Json(ml_exp_client::runtime::execute(
+                    let value = ml_exp_client::runtime::execute(
                         &client,
                         runtime_plan.ok_or("runtime plan unavailable")?,
                         &health,
-                    )?)
+                    )?;
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        Output::Text(presentation::runtime_view(&value))
+                    }
                 }
                 Command::Data { command } => {
                     let health = client.health()?;
+                    let default_p = || {
+                        ambient_repo_cfg
+                            .project
+                            .clone()
+                            .or_else(|| settings.project.clone())
+                            .ok_or(
+                                "pass --project, set `project` in ml-exp.toml, or run `ml-exp config set --project P`",
+                            )
+                    };
+                    let default_e = || {
+                        ambient_repo_cfg
+                            .executor
+                            .clone()
+                            .or_else(|| settings.executor.clone())
+                            .ok_or(
+                                "pass --executor, set `executor` in ml-exp.toml, or run `ml-exp config set --executor E`",
+                            )
+                    };
                     match command {
                         Data::Diagnose { project,executor,asset,request_id,provider:true,lines,.. } => {
                             if !(1..=2000).contains(&lines) {
@@ -2124,6 +2253,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             Output::Json(ml_exp_client::submissions::diagnostic_response(value,&serde_json::json!({"project":project,"executor":executor,"asset_id":asset,"request_id":request_id}))?)
                         },
                         Data::ImportOss { project, executor, object_key, sha256, archive_bytes, alias } => {
+                            let project = match project { Some(p) => p, None => default_p()? };
+                            let executor = match executor { Some(e) => e, None => default_e()? };
                             let mut value = datasets::import_oss(
                                 &client,
                                 &project,
@@ -2139,15 +2270,15 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             }
-                            Output::Json(value)
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(presentation::dataset_upload(&value))
+                            }
                         }
                         Data::List { project, executor } => {
-                            let project = project
-                                .or_else(|| settings.project.clone())
-                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
-                            let executor = executor
-                                .or_else(|| settings.executor.clone())
-                                .ok_or("pass --executor, or save one with `ml-exp config set --executor E`")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
+                            let executor = match executor { Some(e) => e, None => default_e()? };
                             datasets::validate(&project, &executor, None)?;
                             let mut list_val = datasets::list(&client, &project, &executor, &health)?;
                             if let Ok(aliases_doc) = datasets::aliases(&client, &project) {
@@ -2155,7 +2286,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     obj.insert("aliases".into(), aliases_doc["aliases"].clone());
                                 }
                             }
-                            Output::Json(list_val)
+                            if args.json {
+                                Output::Json(list_val)
+                            } else {
+                                Output::Text(presentation::dataset_list(&list_val))
+                            }
                         }
                         Data::Alias {
                             alias,
@@ -2163,17 +2298,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             delete,
                             project,
                         } => {
-                            let project = project
-                                .or_else(|| settings.project.clone())
-                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
                             let target = if delete { None } else { asset.as_deref() };
                             let value = datasets::set_alias(&client, &project, &alias, target)?;
-                            Output::Json(value)
+                            if args.json {
+                                Output::Json(value)
+                            } else if delete {
+                                Output::Text(format!("Deleted alias @{alias} in project {project}."))
+                            } else {
+                                Output::Text(format!(
+                                    "Bound @{alias} -> {} in project {project}.",
+                                    asset.as_deref().unwrap_or("-")
+                                ))
+                            }
                         }
                         Data::Aliases { project } => {
-                            let project = project
-                                .or_else(|| settings.project.clone())
-                                .ok_or("pass --project, or save one with `ml-exp config set --project P`")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
                             let value = datasets::aliases(&client, &project)?;
                             if args.json {
                                 Output::Json(value)
@@ -2181,15 +2321,29 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 Output::Text(presentation::dataset_aliases(&value))
                             }
                         }
-                        Data::Download{project,executor,asset,output}=>Output::Json(datasets::download(&client,&project,&executor,&asset,&output,&health)?),
+                        Data::Download { asset_pos, asset, output, project, executor } => {
+                            let asset = asset_pos.or(asset).ok_or("specify `<ASSET>`")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
+                            let executor = match executor { Some(e) => e, None => default_e()? };
+                            let value = datasets::download(&client, &project, &executor, &asset, &output, &health)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(format!("Downloaded {asset} to {}.", output.display()))
+                            }
+                        }
                         Data::Publish{project,executor,asset,request_id,confirmation,runtime}=>Output::Json(client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publish"),&serde_json::json!({"request_id":request_id,"confirmation":confirmation,"runtime_id":runtime}))?),
                         Data::Upload {
+                            dir_pos,
+                            directory,
                             project,
                             executor,
-                            directory,
                             via_server,
                             alias,
                         } => {
+                            let directory = dir_pos.or(directory).ok_or("specify directory to upload")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
+                            let executor = match executor { Some(e) => e, None => default_e()? };
                             let mut value = datasets::upload(
                                 &client,
                                 &project,
@@ -2206,13 +2360,23 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             }
-                            Output::Json(value)
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(presentation::dataset_upload(&value))
+                            }
                         }
                         Data::Show {
+                            asset_pos,
+                            asset,
                             project,
                             executor,
-                            asset,
-                        } => Output::Json(datasets::show(&client, &project, &executor, &asset, &health)?),
+                        } => {
+                            let asset = asset_pos.or(asset).ok_or("specify `<ASSET>`")?;
+                            let project = match project { Some(p) => p, None => default_p()? };
+                            let executor = match executor { Some(e) => e, None => default_e()? };
+                            Output::Json(datasets::show(&client, &project, &executor, &asset, &health)?)
+                        }
                     }
                 }
                 Command::Check => Output::Json(client.health()?),
@@ -2619,13 +2783,13 @@ impl std::fmt::Display for Reported {
     }
 }
 impl std::error::Error for Reported {}
-/// Show what will be spent and ask, once. No terminal means no one can answer.
+/// Show what will be spent and ask only when `--confirm` was requested (`!yes`).
 fn confirm(summary: &str, yes: bool) -> Result<bool, ml_exp_client::Error> {
     use std::io::{IsTerminal, Write};
-    eprintln!("{summary}");
     if yes {
         return Ok(true);
     }
+    eprintln!("{summary}");
     if !std::io::stdin().is_terminal() {
         return Err(ml_exp_client::Error::Observation(
             "nothing was done: pass --yes to go ahead without a terminal",
