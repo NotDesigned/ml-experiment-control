@@ -169,6 +169,12 @@ pub fn documents(
     if request.keep_state {
         run["native_cloud"]["keep_state"] = json!(true);
     }
+    if request.retry_on_preempt > 0 {
+        run["native_cloud"]["retry_on_preempt"] = json!(request.retry_on_preempt);
+    }
+    if let Some(src) = &request.resume_state_from {
+        run["native_cloud"]["resume_state_from"] = json!(src);
+    }
     // An Attempt is a copy of this document, so a retry or a resume keeps this code.
     if let Some(code) = &request.code_source_id {
         run["code_source_id"] = json!(code);
@@ -303,6 +309,42 @@ pub fn execution(
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error("frozen cloud datasets"))?,
     };
+    let resume_state_dir =
+        if attempt_id != "attempt-001" && run["native_cloud"].get("retry_on_preempt").is_some() {
+            attempt["native_cloud_retry"]["parent_binding"]["attempt_id"]
+                .as_str()
+                .map(|parent_att| format!("{root}/{project}/{run_id}/{parent_att}/state"))
+        } else if let Some(src) = run["native_cloud"].get("resume_state_from") {
+            let src_run = src["run_id"]
+                .as_str()
+                .ok_or(Error("frozen resume_state_from"))?;
+            let src_att = src["attempt_id"]
+                .as_str()
+                .ok_or(Error("frozen resume_state_from"))?;
+            identity::validate_id(src_run).map_err(|_| Error("frozen resume_state_from"))?;
+            identity::validate_attempt(src_att).map_err(|_| Error("frozen resume_state_from"))?;
+            let target_att = if attempt_id != "attempt-001" {
+                attempt["native_cloud_retry"]["parent_binding"]["attempt_id"]
+                    .as_str()
+                    .unwrap_or(src_att)
+            } else {
+                src_att
+            };
+            let target_run = if attempt_id != "attempt-001" {
+                run_id.as_str()
+            } else {
+                src_run
+            };
+            Some(format!("{root}/{project}/{target_run}/{target_att}/state"))
+        } else {
+            None
+        };
+    if let Some(dir) = resume_state_dir {
+        package
+            .manifest
+            .environment
+            .insert("RESUME_STATE_DIR".into(), dir);
+    }
     package.attach(
         run["native_cloud"]["data_root"]
             .as_str()

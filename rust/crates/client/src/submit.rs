@@ -73,6 +73,8 @@ pub struct Options {
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
     pub keep_state: bool,
+    pub retry_on_preempt: Option<u32>,
+    pub resume_from: Option<String>,
 }
 
 /// The experiment file `run start` reads, with everything `submit` derives optional.
@@ -248,6 +250,41 @@ pub fn spec(
     }
     if options.keep_state {
         extra.insert("keep_state".into(), json!(true));
+    }
+    if let Some(retries) = options.retry_on_preempt {
+        if retries > 20 {
+            return Err(Error::Submit(
+                "--retry-on-preempt must be between 0 and 20".into(),
+            ));
+        }
+        if retries > 0 {
+            extra.insert("retry_on_preempt".into(), json!(retries));
+        }
+    }
+    if let Some(resume_raw) = options.resume_from {
+        let trimmed = resume_raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Submit(
+                "--resume-from requires RUN or RUN:CHECKPOINT".into(),
+            ));
+        }
+        if let Some((r, c)) = trimmed.split_once(':') {
+            identity::validate_id(r)
+                .map_err(|_| Error::Submit("--resume-from RUN is invalid".into()))?;
+            if c.is_empty() {
+                return Err(Error::Submit(
+                    "--resume-from RUN:CHECKPOINT cannot have an empty CHECKPOINT".into(),
+                ));
+            }
+            extra.insert(
+                "resume_from".into(),
+                json!({"run_id": r, "checkpoint_id": c}),
+            );
+        } else {
+            identity::validate_id(trimmed)
+                .map_err(|_| Error::Submit("--resume-from RUN is invalid".into()))?;
+            extra.insert("_unresolved_resume_run".into(), json!(trimmed));
+        }
     }
     Ok(Spec {
         project: options
@@ -1455,12 +1492,9 @@ pub fn run(
 ) -> Result<Value, Error> {
     let health = client.health()?;
     let mut resolved_spec: Option<Spec> = None;
-    if spec.data.iter().any(|(_, v)| v.starts_with('@')) {
-        let doc = client.get(&format!(
-            "/api/projects/{}/dataset-aliases",
-            observation::segment(&spec.project)?
-        ))?;
-        let aliases = doc["aliases"].as_object().ok_or(Error::Response)?;
+    if spec.data.iter().any(|(_, v)| v.starts_with('@'))
+        || spec.extra.contains_key("_unresolved_resume_run")
+    {
         let mut next = Spec {
             project: spec.project.clone(),
             executor: spec.executor.clone(),
@@ -1479,19 +1513,63 @@ pub fn run(
             max_gpu_hours: spec.max_gpu_hours,
             reason: spec.reason.clone(),
         };
-        for (input_name, value) in &spec.data {
-            if let Some(alias) = value.strip_prefix('@') {
-                let asset = aliases.get(alias).and_then(Value::as_str).ok_or_else(|| {
-                    Error::Submit(format!(
-                        "dataset alias @{alias} does not exist in project {}; \
-                         set one with `ml-exp data alias {alias} asset.HASH`",
-                        spec.project
-                    ))
-                })?;
-                next.data.push((input_name.clone(), asset.to_owned()));
-            } else {
-                next.data.push((input_name.clone(), value.clone()));
+        if spec.data.iter().any(|(_, v)| v.starts_with('@')) {
+            let doc = client.get(&format!(
+                "/api/projects/{}/dataset-aliases",
+                observation::segment(&spec.project)?
+            ))?;
+            let aliases = doc["aliases"].as_object().ok_or(Error::Response)?;
+            for (input_name, value) in &spec.data {
+                if let Some(alias) = value.strip_prefix('@') {
+                    let asset = aliases.get(alias).and_then(Value::as_str).ok_or_else(|| {
+                        Error::Submit(format!(
+                            "dataset alias @{alias} does not exist in project {}; \
+                             set one with `ml-exp data alias {alias} asset.HASH`",
+                            spec.project
+                        ))
+                    })?;
+                    next.data.push((input_name.clone(), asset.to_owned()));
+                } else {
+                    next.data.push((input_name.clone(), value.clone()));
+                }
             }
+        } else {
+            next.data = spec.data.clone();
+        }
+        if let Some(src_val) = next.extra.remove("_unresolved_resume_run") {
+            let src_run = src_val.as_str().ok_or(Error::Response)?;
+            let run_doc = client.get(&format!(
+                "/api/runs/{}/{}",
+                observation::segment(&spec.project)?,
+                observation::segment(src_run)?
+            ))?;
+            let src_att = run_doc["current_attempt_id"].as_str().ok_or_else(|| {
+                Error::Submit(format!("Run {src_run} has no Attempt to resume from"))
+            })?;
+            let ckpts_doc = client
+                .get(&format!(
+                    "/api/runs/{}/{}/checkpoints",
+                    observation::segment(&spec.project)?,
+                    observation::segment(src_run)?
+                ))
+                .ok();
+            if let Some(ckpt) = ckpts_doc
+                .as_ref()
+                .and_then(|d| d["checkpoints"].as_array())
+                .and_then(|arr| arr.last())
+            {
+                if let Some(cid) = ckpt["checkpoint_id"].as_str() {
+                    let att = ckpt["attempt_id"].as_str().unwrap_or(src_att);
+                    next.extra.insert(
+                        "resume_from".into(),
+                        json!({"run_id": src_run, "attempt_id": att, "checkpoint_id": cid}),
+                    );
+                }
+            }
+            next.extra.insert(
+                "resume_state_from".into(),
+                json!({"run_id": src_run, "attempt_id": src_att}),
+            );
         }
         resolved_spec = Some(next);
     }
@@ -1897,6 +1975,128 @@ pub fn retry(
     );
     Ok(retried(&latest, &id, &current, false))
 }
+#[derive(Default)]
+pub struct RetryOverrides {
+    pub new_run_id: Option<String>,
+    pub gpus: Option<u32>,
+    pub cpus: Option<u32>,
+    pub memory_gb: Option<u32>,
+    pub walltime_seconds: Option<u64>,
+    pub allocation: Option<String>,
+    pub retry_on_preempt: Option<u32>,
+    pub checkpoint: Option<String>,
+}
+
+impl RetryOverrides {
+    pub fn has_shape_changes(&self) -> bool {
+        self.new_run_id.is_some()
+            || self.gpus.is_some()
+            || self.cpus.is_some()
+            || self.memory_gb.is_some()
+            || self.walltime_seconds.is_some()
+            || self.allocation.is_some()
+            || self.retry_on_preempt.is_some()
+    }
+}
+
+/// Continue an ended Run under a new immutable Run identity with updated resource or
+/// scheduling overrides, reusing its built Runtime and inheriting `state/` on CPFS.
+pub fn continue_with_overrides(
+    client: &Client,
+    state_directory: &Path,
+    chosen_directory: &Path,
+    overrides: RetryOverrides,
+    mut hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let health = client.health()?;
+    let latest = latest(chosen_directory)?;
+    let parent = sent(&latest)?.to_owned();
+    let current = show(client, &parent, &health)?;
+    let current = observe(client, &parent, current, &health)?;
+    let current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
+    if reporting(&current) && current.get("cloud_observation").is_some() && !over(&current) {
+        return Err(Error::Submit(format!(
+            "{} has not ended ({}); `ml-exp cancel` stops it",
+            latest.run_id,
+            job_state(&current).unwrap_or("unknown"),
+        )));
+    }
+    let body = json!({
+        "new_run_id": overrides.new_run_id,
+        "gpus": overrides.gpus,
+        "cpus": overrides.cpus,
+        "memory_gb": overrides.memory_gb,
+        "walltime_seconds": overrides.walltime_seconds,
+        "allocation": overrides.allocation,
+        "retry_on_preempt": overrides.retry_on_preempt,
+        "checkpoint_id": overrides.checkpoint,
+    });
+    let created = client.post(
+        &format!(
+            "/api/runs/{}/{}/continue-run",
+            observation::segment(&latest.project)?,
+            observation::segment(&latest.run_id)?
+        ),
+        &body,
+    )?;
+    let new_run = created["run_id"]
+        .as_str()
+        .ok_or(Error::Response)?
+        .to_owned();
+    let prepared = submissions::execute(
+        client,
+        &submissions::plan(submissions::Command::Prepare {
+            project: &latest.project,
+            run: &new_run,
+            max_gpu_hours: 0.0,
+            reason: "ml-exp retry continuation",
+        })?,
+        &health,
+    )?;
+    let id = prepared["submission_id"]
+        .as_str()
+        .ok_or(Error::Response)?
+        .to_owned();
+    let resources = &prepared["preflight_summary"]["resources"];
+    let spend = prepared["preflight_summary"]["max_gpu_hours"]
+        .as_f64()
+        .unwrap_or(0.0);
+    if prepared["status"] == "PREPARED" {
+        let question = format!(
+            "Continue {} as new Run {}\n  resources {resources}\n  spend     up to {spend} GPU hours",
+            latest.run_id, new_run
+        );
+        if !(hooks.confirm)(&question)? {
+            return Err(Error::Observation("not submitted; nothing was sent"));
+        }
+    }
+    let make_rec = |unsettled: bool| Latest {
+        project: latest.project.clone(),
+        run_id: new_run.clone(),
+        submission_id: Some(id.clone()),
+        unsettled,
+    };
+    remember(state_directory, &make_rec(true));
+    let dispatched = if prepared["status"] == "PREPARED" {
+        send(client, &id, &health)?
+    } else {
+        prepared
+    };
+    let final_rec = make_rec(dispatched["status"] != "VERIFIED");
+    remember(state_directory, &final_rec);
+    let watched = watch(
+        client,
+        &latest.project,
+        &new_run,
+        &id,
+        overrides.allocation.as_deref(),
+        dispatched,
+        &health,
+        &mut hooks,
+    );
+    Ok(retried(&final_rec, &id, &watched, false))
+}
+
 fn retried(latest: &Latest, id: &str, current: &Value, existing: bool) -> Value {
     json!({
         "project": latest.project,

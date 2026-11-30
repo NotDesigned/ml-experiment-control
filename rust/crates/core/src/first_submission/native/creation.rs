@@ -24,6 +24,9 @@ fn default_priority() -> u8 {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -46,6 +49,9 @@ pub struct Request {
     pub metrics_schema: MetricSchema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<crate::checkpoints::Reference>,
+    /// Inherit raw `state/` files from a prior Run/Attempt in the same Project on CPFS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state_from: Option<super::retry::StartFrom>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<crate::artifacts::publication::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -59,6 +65,9 @@ pub struct Request {
     /// Keep backend `state/` from automatic purge until an explicit `purge-state` request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_state: bool,
+    /// Maximum automatic same-Run retries when the scheduler preempts/evicts an Attempt (`0..=20`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_on_preempt: u32,
     /// Code delivered to each Attempt instead of baked into the image. Absent, the
     /// Run works from the image and its identity is what it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +124,17 @@ impl Request {
             if reference.run_id == self.run_id {
                 return Err(Error("checkpoint source is the new Run"));
             }
+        }
+        if let Some(src) = &self.resume_state_from {
+            identity::validate_id(&src.run_id).map_err(|_| Error("resume_state_from run_id"))?;
+            identity::validate_attempt(&src.attempt_id)
+                .map_err(|_| Error("resume_state_from attempt_id"))?;
+            if src.run_id == self.run_id {
+                return Err(Error("resume_state_from source is the new Run"));
+            }
+        }
+        if self.retry_on_preempt > 20 {
+            return Err(Error("retry_on_preempt exceeds maximum 20"));
         }
         identity::validate_id(project).map_err(|_| Error("project"))?;
         identity::validate_id(&self.run_id).map_err(|_| Error("run_id"))?;

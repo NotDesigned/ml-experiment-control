@@ -26,6 +26,7 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
                     | "DATASETS_JSON"
                     | "METRICS_PATH"
                     | "RESUME_DIR"
+                    | "RESUME_STATE_DIR"
                     | "RESUME_CHECKPOINT_ID"
                     | "RESUME_STEP"
             )

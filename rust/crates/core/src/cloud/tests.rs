@@ -560,6 +560,24 @@ fn dlc_resources_idle_permission_personal_mounts_and_frozen_ownership_are_explic
     assert_eq!(list.query["StartTime"], "2020-01-01T00:00:00Z");
     let row = json!({"JobId":"dlc1","WorkspaceId":253,"ResourceId":p.quota_id,"DisplayName":job.name().unwrap(),"Settings":{"Tags":job.tags(&p.scope().unwrap()).unwrap()},"Status":"Queuing"});
     p.validate_job(&row, &job, Some("dlc1")).unwrap();
+    let mut preempted_row = row.clone();
+    preempted_row["Status"] = json!("Failed");
+    preempted_row["ReasonCode"] = json!("OversoldResourcePreempted");
+    assert_eq!(
+        p.validate_job(&preempted_row, &job, Some("dlc1"))
+            .unwrap()
+            .state,
+        crate::state::RunState::Preempted
+    );
+    let mut code_failed = row.clone();
+    code_failed["Status"] = json!("Failed");
+    code_failed["ReasonCode"] = json!("ContainerExitCodeNonZero");
+    assert_eq!(
+        p.validate_job(&code_failed, &job, Some("dlc1"))
+            .unwrap()
+            .state,
+        crate::state::RunState::Failed
+    );
     let mut bad = row.clone();
     bad["Settings"]["Tags"]["ml-expd.attempt"] = json!("attempt-002");
     assert!(p.validate_job(&bad, &job, Some("dlc1")).is_err());

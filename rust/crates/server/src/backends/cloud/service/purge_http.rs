@@ -41,7 +41,8 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/api/runs/{project}/{run}/attempts/{attempt}/keep-state",
             post(keep_state),
         )
-        .layer(DefaultBodyLimit::max(4096))
+        .route("/api/runs/{project}/{run}/continue-run", post(continue_run))
+        .layer(DefaultBodyLimit::max(16384))
 }
 
 fn invalid() -> Error {
@@ -153,6 +154,45 @@ async fn keep_state(
             .set_keep_state(&project, &run, &attempt, req.keep_state, &clock(now)?)
             .map_err(Into::into)
     })
+    .await
+}
+
+async fn continue_run(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Ok(Path((project, run))) = path else {
+        return http_effect::failure(invalid());
+    };
+    if api::no_parameters(raw.as_deref()).is_err()
+        || ml_exp_core::identity::validate_id(&project).is_err()
+        || ml_exp_core::identity::validate_id(&run).is_err()
+    {
+        return http_effect::failure(invalid());
+    }
+    let Ok(body) = body else {
+        return http_effect::failure(invalid());
+    };
+    let Some(req) = ml_exp_core::json::mapping(&body).ok().and_then(|m| {
+        serde_json::from_value::<super::engine::authorship::ContinueRequest>(
+            serde_json::Value::Object(m),
+        )
+        .ok()
+    }) else {
+        return http_effect::failure(invalid());
+    };
+    http_effect::execute_timeout(
+        state,
+        OnTimeout::Effect,
+        std::time::Duration::from_secs(60),
+        move |api, now| {
+            api.cloud_only()?
+                .continue_run(&project, &run, req, &clock(now)?)
+                .map_err(Into::into)
+        },
+    )
     .await
 }
 

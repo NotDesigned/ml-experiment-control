@@ -23,6 +23,7 @@ struct Args {
     #[command(subcommand)]
     command: Command,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Submit a source directory with its Dockerfile: confirm once, then build and send.
@@ -77,6 +78,12 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// Keep backend state/ from automatic purge until `ml-exp run purge-state`.
         #[arg(long)]
         keep_state: bool,
+        /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Resume weights/state from an existing Run (`RUN` or `RUN:CHECKPOINT`).
+        #[arg(long)]
+        resume_from: Option<String>,
         /// 0 unless given.
         #[arg(long)]
         seed: Option<i64>,
@@ -188,6 +195,27 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// A checkpoint from `ml-exp run checkpoints`. From the Run's frozen start unless given.
         #[arg(long)]
         checkpoint: Option<String>,
+        /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
+        #[arg(long)]
+        gpus: Option<u32>,
+        /// Override CPU count when continuing with new resources.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Override memory in GB when continuing with new resources.
+        #[arg(long)]
+        memory: Option<u32>,
+        /// Override walltime, e.g. 2h or 6h (creates an idempotent continuation Run inheriting state/).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        time: Option<u64>,
+        /// Override PAI allocation (`guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["guaranteed", "allow_idle", "idle_only"])]
+        allocation: Option<String>,
+        /// Override automatic preemption retry count (`0..=20`).
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Explicit Run name for the continuation Run when overriding shape/time.
+        #[arg(long)]
+        new_run: Option<String>,
         /// Skip the question. Required without a terminal.
         #[arg(long)]
         yes: bool,
@@ -1436,6 +1464,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     mlflow_experiment,
                     wandb_project,
                     keep_state,
+                    retry_on_preempt,
+                    resume_from,
                     seed,
                     run,
                     dockerfile,
@@ -1471,6 +1501,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             mlflow_experiment,
                             wandb_project,
                             keep_state,
+                            retry_on_preempt,
+                            resume_from,
                         },
                         file.as_deref(),
                         settings.project.as_deref(),
@@ -1508,23 +1540,48 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Command::Retry {
                     checkpoint,
+                    gpus,
+                    cpus,
+                    memory,
+                    time,
+                    allocation,
+                    retry_on_preempt,
+                    new_run,
                     yes,
                     detach,
                     run,
                     project,
-                } => report(
-                    ml_exp_client::submit::retry(
-                        &client,
-                        &chosen(
-                            &submissions_directory(&config),
-                            project.as_deref(),
-                            run.as_deref(),
-                        )?,
-                        checkpoint,
-                        hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
-                    )?,
-                    args.json,
-                )?,
+                } => {
+                    let overrides = ml_exp_client::submit::RetryOverrides {
+                        new_run_id: new_run,
+                        gpus,
+                        cpus,
+                        memory_gb: memory,
+                        walltime_seconds: time,
+                        allocation,
+                        retry_on_preempt,
+                        checkpoint: checkpoint.clone(),
+                    };
+                    let state_dir = submissions_directory(&config);
+                    let chosen_dir = chosen(&state_dir, project.as_deref(), run.as_deref())?;
+                    let value = if overrides.has_shape_changes() {
+                        ml_exp_client::submit::continue_with_overrides(
+                            &client,
+                            &state_dir,
+                            &chosen_dir,
+                            overrides,
+                            hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
+                        )?
+                    } else {
+                        ml_exp_client::submit::retry(
+                            &client,
+                            &chosen_dir,
+                            checkpoint,
+                            hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
+                        )?
+                    };
+                    report(value, args.json)?
+                }
                 Command::List {
                     project,
                     limit,

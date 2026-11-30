@@ -1059,16 +1059,10 @@ impl Api {
             else {
                 continue;
             };
-            let mut snapshot = match self.store.snapshot_metadata(reference) {
+            let snapshot = match self.store.snapshot_metadata(reference) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            if let Some(service) = &self.submissions {
-                let _ = service.apply_observation(&mut snapshot);
-            }
-            if let Some(cloud) = &self.cloud {
-                let _ = cloud.apply_observation(&mut snapshot);
-            }
             let kind = RunKind::of(&snapshot.run.metadata);
             let mut attempt_id = snapshot.current_attempt_id.clone();
             let mut state = read_model::run_summary(&snapshot, now_unix)
@@ -1158,16 +1152,13 @@ impl Api {
             let created_unix = parse_ts(created_at.as_deref())
                 .or_else(|| parse_ts(started_at.as_deref()))
                 .unwrap_or(0);
-            let is_terminal = matches!(
-                state.as_str(),
-                "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
-            );
+            let is_active = matches!(state.as_str(), "RUNNING" | "STARTING" | "QUEUED");
             let elapsed_seconds = parse_ts(started_at.as_deref().or(created_at.as_deref()))
                 .and_then(|start| {
-                    let end = if is_terminal {
-                        parse_ts(end_at.as_deref())?
-                    } else {
+                    let end = if is_active {
                         now_unix as i64
+                    } else {
+                        parse_ts(end_at.as_deref())?
                     };
                     (end >= start).then_some((end - start) as u64)
                 });

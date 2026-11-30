@@ -190,9 +190,12 @@ impl Service {
                 Err(_) => return Ok(None),
             },
         };
-        let Some(prepared) = self.saved_attempt(project, run, &selected)? else {
+        let slot = Self::attempt_slot(project, run, &selected)?;
+        if !self.slots.entry_exists(OsStr::new(&slot)).map_err(io)? {
             return Ok(None);
-        };
+        }
+        let prepared: Prepared = serde_json::from_value(read(&self.slots, &slot)?)
+            .map_err(why!(cloud::Error::evidence()))?;
         let action_id = prepared.plan["action_id"]
             .as_str()
             .ok_or_else(cloud::Error::evidence)?;

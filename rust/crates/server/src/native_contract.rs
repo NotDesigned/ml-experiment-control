@@ -477,6 +477,24 @@ pub(crate) fn extend(document: &mut Value) {
         )),
     );
     insert(
+        "/api/runs/{project}/{run}/continue-run",
+        "post",
+        "Author an idempotent continuation Run from a terminal cloud Run with updated GPU/walltime/allocation overrides, reusing its built Runtime and inheriting state/",
+        Some(object(
+            &[],
+            json!({
+                "new_run_id":{"type":["string","null"]},
+                "gpus":{"type":["integer","null"],"minimum":1},
+                "cpus":{"type":["integer","null"],"minimum":1},
+                "memory_gb":{"type":["integer","null"],"minimum":1},
+                "walltime_seconds":{"type":["integer","null"],"minimum":1},
+                "allocation":{"type":["string","null"],"enum":["guaranteed","allow_idle","idle_only",null]},
+                "retry_on_preempt":{"type":["integer","null"],"minimum":0,"maximum":20},
+                "checkpoint_id":{"type":["string","null"]}
+            }),
+        )),
+    );
+    insert(
         "/api/worker-exchange/{project}/{run}/{attempt}/maintenance",
         "post",
         "Receive the exact reviewed maintenance receipt; it cannot authorize another deletion plan",
