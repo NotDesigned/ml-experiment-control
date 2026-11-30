@@ -396,6 +396,7 @@ fn compiled_with_worker(
                 request,
                 reserved_gpu_seconds: 3600,
                 created_at: "2026-10-31T00:00:03Z".into(),
+                fallback_resources: None,
             },
             &Value::Null,
         )

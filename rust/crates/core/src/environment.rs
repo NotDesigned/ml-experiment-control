@@ -29,6 +29,8 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
                     | "RESUME_STATE_DIR"
                     | "RESUME_CHECKPOINT_ID"
                     | "RESUME_STEP"
+                    | "PROJECT_CACHE_DIR"
+                    | "MOUNTED_RUNS_JSON"
             )
         {
             return Err(Error);

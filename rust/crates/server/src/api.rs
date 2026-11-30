@@ -132,12 +132,15 @@ pub fn exact_identity(identity: &str) -> Result<(String, String), Error> {
     Ok((run.into(), attempt.into()))
 }
 
-pub fn project_runs_query(raw: Option<&str>) -> Result<(usize, Option<BTreeSet<String>>), Error> {
+pub type ProjectRunsQuery = (usize, Option<BTreeSet<String>>, Vec<String>);
+
+pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> {
     let mut limit: usize = 30;
     let mut states: Option<BTreeSet<String>> = None;
+    let mut metrics: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {
-        if !seen.insert(key.clone()) {
+        if key != "metric" && !seen.insert(key.clone()) {
             return Err(invalid_query());
         }
         match key.as_str() {
@@ -160,10 +163,23 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<(usize, Option<BTreeSet<S
                 }
                 states = Some(parsed);
             }
+            "metric" => {
+                for part in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if part.chars().count() > 128 || part.chars().any(|c| u32::from(c) < 32) {
+                        return Err(invalid_query());
+                    }
+                    if !metrics.iter().any(|existing| existing == part) {
+                        metrics.push(part.to_owned());
+                    }
+                }
+                if metrics.len() > 16 {
+                    return Err(invalid_query());
+                }
+            }
             _ => return Err(invalid_query()),
         }
     }
-    Ok((limit, states))
+    Ok((limit, states, metrics))
 }
 
 pub struct Api {
@@ -1016,6 +1032,7 @@ impl Api {
         project: &str,
         limit: usize,
         states: Option<&BTreeSet<String>>,
+        metric_columns: &[String],
         now_unix: f64,
     ) -> Result<Value, Error> {
         validate_id(project).map_err(|_| invalid_query())?;
@@ -1199,7 +1216,7 @@ impl Api {
                 .ok()
                 .and_then(|mut v| v.pop())
                 .unwrap_or(Value::Null);
-            let step = latest_obs.get("step").cloned().unwrap_or(Value::Null);
+            let mut step = latest_obs.get("step").cloned().unwrap_or(Value::Null);
             let latest_metric = if latest_obs.is_object() && latest_obs["name"].is_string() {
                 serde_json::json!({
                     "name": latest_obs["name"],
@@ -1208,6 +1225,31 @@ impl Api {
             } else {
                 Value::Null
             };
+            let mut selected_metrics = serde_json::Map::new();
+            if !metric_columns.is_empty() {
+                if let Ok(records) = self.live_metrics(&snapshot, attempt_id.as_deref()) {
+                    for record in records.iter().rev() {
+                        if step.is_null() {
+                            if let Some(s) = record.get("step").filter(|v| !v.is_null()) {
+                                step = s.clone();
+                            }
+                        }
+                        if let Some(name) = record.get("name").and_then(Value::as_str) {
+                            if metric_columns.iter().any(|wanted| wanted == name)
+                                && !selected_metrics.contains_key(name)
+                            {
+                                selected_metrics.insert(
+                                    name.to_owned(),
+                                    record.get("value").cloned().unwrap_or(Value::Null),
+                                );
+                                if selected_metrics.len() == metric_columns.len() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let row = experiment_redact::redact_json(serde_json::json!({
                 "project": project,
                 "run_id": snapshot.run_id,
@@ -1218,6 +1260,7 @@ impl Api {
                 "allocation": allocation,
                 "step": step,
                 "latest_metric": latest_metric,
+                "metrics": selected_metrics,
                 "created_at": created_at,
                 "elapsed_seconds": elapsed_seconds,
                 "queue_reason": note,
@@ -1229,11 +1272,13 @@ impl Api {
         read_model::encoded_size(&serde_json::json!({
             "project": project,
             "total_matched": total_matched,
+            "metric_columns": metric_columns,
             "runs": &rows,
         }))?;
         Ok(serde_json::json!({
             "project": project,
             "total_matched": total_matched,
+            "metric_columns": metric_columns,
             "runs": rows,
         }))
     }

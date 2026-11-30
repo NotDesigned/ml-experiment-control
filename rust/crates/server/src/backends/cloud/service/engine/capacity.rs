@@ -60,13 +60,24 @@ impl Service {
                 capacity::view(old, now).map_err(why!(cloud::Error::evidence()))?
             ));
         }
-        let data = backend
-            .adapter
-            .pai_quota(&AtomicBool::new(false))
-            .and_then(|row| {
-                ml_exp_core::cloud::pai::quota_view(backend.adapter.profile.pai(), &row)
-                    .map_err(why!(cloud::Error::evidence()))
-            });
+        let cancelled = AtomicBool::new(false);
+        let data = backend.adapter.pai_quota(&cancelled).and_then(|row| {
+            let mut view = ml_exp_core::cloud::pai::quota_view(backend.adapter.profile.pai(), &row)
+                .map_err(why!(cloud::Error::evidence()))?;
+            let free_gpus = view["resources"]["gpus"]["unallocated"]
+                .as_u64()
+                .unwrap_or(0);
+            if let Ok(workloads) = backend.adapter.pai_quota_workloads(&cancelled) {
+                let summary = ml_exp_core::cloud::pai::quota_queue_summary(&workloads, free_gpus);
+                if !summary.is_null() {
+                    if let Some(q_cnt) = summary["queued_workloads"].as_u64() {
+                        view["pending_queue_entries"] = json!(q_cnt);
+                    }
+                    view["queue_summary"] = summary;
+                }
+            }
+            Ok(view)
+        });
         let next = capacity::refresh(old, data.map_err(why!("unavailable")), now)
             .map_err(why!(cloud::Error::evidence()))?;
         self.slots

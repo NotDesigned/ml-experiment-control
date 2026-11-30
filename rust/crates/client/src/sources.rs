@@ -27,6 +27,20 @@ pub struct PreparedArchive {
     /// The sum of the file sizes when this side packed it.
     pub expanded_bytes: u64,
 }
+impl PreparedArchive {
+    pub fn try_clone(&self) -> Result<Self, Error> {
+        let mut file = self.file.try_clone().map_err(|_| packing())?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| packing())?;
+        Ok(Self {
+            file,
+            sha256: self.sha256.clone(),
+            bytes: self.bytes,
+            paths: self.paths.clone(),
+            content_sha256: self.content_sha256.clone(),
+            expanded_bytes: self.expanded_bytes,
+        })
+    }
+}
 /// Callers cannot replace the route, length, or archive identity after planning.
 #[derive(Clone, Debug)]
 pub struct ArchivePlan {

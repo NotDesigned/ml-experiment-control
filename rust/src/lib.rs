@@ -60,9 +60,57 @@ pub fn redact_line_with_marker(input: &str, marker: &str) -> String {
     });
     SECRET_ASSIGNMENT_RE
         .replace_all(&value, |c: &regex::Captures<'_>| {
-            format!("{}{marker}", &c[1])
+            let lhs = &c[1];
+            let rhs = &c[2];
+            if preserve_assignment(lhs, rhs) {
+                c[0].to_owned()
+            } else {
+                format!("{lhs}{marker}")
+            }
         })
         .into_owned()
+}
+
+fn assignment_key(lhs: &str) -> &str {
+    let trimmed =
+        lhs.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\''));
+    trimmed
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+        .next()
+        .unwrap_or(trimmed)
+}
+
+fn is_float_literal(rhs: &str) -> bool {
+    let s = rhs.trim_end_matches(['.', ',', ';', ')', ']']);
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some((int_part, rest)) = s.split_once('.') else {
+        return false;
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let (frac_part, exp_part) = match rest.split_once(['e', 'E']) {
+        Some((f, e)) => (f, Some(e)),
+        None => (rest, None),
+    };
+    if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(exp) = exp_part {
+        let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if exp.is_empty() || !exp.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserve_assignment(lhs: &str, rhs: &str) -> bool {
+    let key = assignment_key(lhs);
+    if !sensitive_json_key(key) {
+        return true;
+    }
+    is_float_literal(rhs)
 }
 
 fn normalized_key(key: &str) -> String {
@@ -87,6 +135,9 @@ fn normalized_key(key: &str) -> String {
 /// Shared key classification for logs and stricter HTTP diagnostic policies.
 pub fn sensitive_json_key(key: &str) -> bool {
     let key = normalized_key(key);
+    if key.ends_with("_per_token") {
+        return false;
+    }
     let sensitive_suffix = [
         "token",
         "secret",
@@ -227,6 +278,20 @@ mod tests {
             assert!(!output.contains(secret), "{output}");
         }
         assert!(output.contains("kept"));
+    }
+
+    #[test]
+    fn preserves_scientific_token_counts_and_float_metrics_in_plain_logs() {
+        let line = "step=900 val/loss=2.418 val/tokens=1998848 tokens=4096 max_tokens=8192 tokens_per_sec=54321.5 proxy_loss=0.412 bits_per_token=1.37 token=secret_abc";
+        let output = redact_line(line);
+        assert!(output.contains("val/tokens=1998848"), "{output}");
+        assert!(output.contains("tokens=4096"), "{output}");
+        assert!(output.contains("max_tokens=8192"), "{output}");
+        assert!(output.contains("tokens_per_sec=54321.5"), "{output}");
+        assert!(output.contains("proxy_loss=0.412"), "{output}");
+        assert!(output.contains("bits_per_token=1.37"), "{output}");
+        assert!(output.contains("token=<redacted>"), "{output}");
+        assert!(!output.contains("secret_abc"), "{output}");
     }
 
     #[test]

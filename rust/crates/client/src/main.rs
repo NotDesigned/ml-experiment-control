@@ -26,91 +26,108 @@ struct Args {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
-    /// Submit a source directory with its Dockerfile: confirm once, then build and send.
+    /// Submit an experiment asynchronously (reads defaults from `ml-exp.toml` / `pyproject.toml`).
     #[command(
-        after_help = "Repeating the same command finds the same job and sends nothing new. \
-Change the code, the settings or --seed to run again.\n\n\
-For every field and each separate step, see `ml-exp run start` and `ml-exp run execute`."
+        after_help = "Examples:\n  ml-exp submit my-run --gpus 4 -- python src/train.py --lr 3e-4\n  ml-exp submit my-run --gpus 4 --seeds 0,1,2 --torchrun -- src/train.py\n\n\
+Repeating the same command finds the same job and sends nothing new."
     )]
     Submit {
-        /// Directory holding the code and its Dockerfile.
-        #[arg(default_value = ".")]
-        directory: PathBuf,
+        /// Run name (`my-run`) or source directory (`.` when omitted).
+        target: Option<String>,
         #[arg(long)]
         gpus: Option<u32>,
+        /// Minimum acceptable GPUs for automatic queue/fragmentation fallback (`1..gpus`).
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Queue wait before stepping down toward `--min-gpus` (default `2m`, e.g. `90s`, `3m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
         /// Longest the job may run, such as 90s, 10m, 2h or 1d.
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
-        /// Uses the saved project unless given.
+        /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
-        /// Uses the saved executor unless given; `ml-exp backend` lists them. A prefix of
-        /// a family of fixed shapes takes the smallest shape that fits.
+        /// Uses `ml-exp.toml` or saved executor unless given; `ml-exp backend` lists them.
         #[arg(long)]
         executor: Option<String>,
+        /// Explicit source directory when positional `<TARGET>` names the Run.
+        #[arg(long, short = 'C')]
+        dir: Option<PathBuf>,
         /// Sized from --gpus unless given. A fixed shape always runs whole.
         #[arg(long)]
         cpus: Option<u32>,
         /// In GB. Sized from --gpus unless given. A fixed shape always runs whole.
         #[arg(long)]
         memory: Option<u32>,
-        /// An uploaded dataset, as NAME=asset.HASH. Training reads it through DATASETS_JSON.
+        /// Dataset as `NAME=asset.HASH` or `NAME=@ALIAS` (also symlinked at `./data/NAME`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_data)]
         data: Vec<(String, String)>,
-        /// An environment variable for the job, as KEY=VALUE.
+        /// Environment variable for the job, as `KEY=VALUE`.
         #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
         env: Vec<(String, String)>,
-        /// PAI only: `allow_idle` (the default for a job with GPUs) may also use idle
-        /// resources and can be preempted; `idle_only` uses only those; `guaranteed` uses
-        /// only the quota. A different choice is a different job.
+        /// PAI allocation: `allow_idle`, `idle_only`, or `guaranteed`.
         #[arg(long, value_parser = ["guaranteed", "allow_idle", "idle_only"])]
         allocation: Option<String>,
         /// Where the server publishes metrics: `mlflow,wandb`, `mlflow`, `wandb` or `none`.
-        /// Both when configured unless given.
         #[arg(long, value_parser = ml_exp_client::submit::parse_tracking)]
         tracking: Option<ml_exp_client::submit::Tracking>,
-        /// MLflow experiment name, overriding the server's `<prefix><project>` default.
+        /// MLflow experiment name, overriding `<prefix><project>`.
         #[arg(long)]
         mlflow_experiment: Option<String>,
-        /// W&B project name, overriding the server default or Project name.
+        /// W&B project name, overriding `ml-exp.toml` or Project name.
         #[arg(long)]
         wandb_project: Option<String>,
-        /// Keep backend state/ from automatic purge until `ml-exp run purge-state`.
+        /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
         #[arg(long)]
         keep_state: bool,
         /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
         #[arg(long)]
         retry_on_preempt: Option<u32>,
-        /// Resume weights/state from an existing Run (`RUN` or `RUN:CHECKPOINT`).
+        /// Resume weights/state (deep copy) from an existing Run (`RUN` or `RUN:CHECKPOINT`).
         #[arg(long)]
         resume_from: Option<String>,
-        /// 0 unless given.
+        /// Mount an existing Run's `state/` zero-copy (`RUN` or `ALIAS=RUN`, sets `MOUNTED_RUNS_JSON` & `./mounted_runs/ALIAS`).
+        #[arg(long = "mount-run", visible_alias = "mount-state")]
+        mount_runs: Vec<String>,
+        /// Wrap command with `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS`.
         #[arg(long)]
+        torchrun: bool,
+        /// Single seed (0 unless given).
+        #[arg(long, conflicts_with = "seeds")]
         seed: Option<i64>,
-        /// Names the Run. Derived from the directory and the inputs unless given.
+        /// Submit multiple seeds from one source pack, e.g. `--seeds 0,1,2`.
+        #[arg(long, value_delimiter = ',')]
+        seeds: Vec<i64>,
+        /// Explicit Run name (compatible with `--run NAME`; positional `ml-exp submit NAME` also works).
         #[arg(long)]
         run: Option<String>,
-        /// Dockerfile inside the directory, `Dockerfile` unless given.
+        /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
         #[arg(long)]
         dockerfile: Option<String>,
-        /// An experiment file for what the options do not cover, such as metrics,
-        /// W&B or scheduling. Options given here win.
+        /// Optional experiment JSON file; CLI options win.
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Skip the question. Required without a terminal.
+        /// Follow build and job status until completion (default submits and returns once dispatched).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before submitting.
         #[arg(long)]
+        confirm: bool,
+        /// Accepted for backwards compatibility (non-interactive is now default).
+        #[arg(long, hide = true)]
         yes: bool,
-        /// Return after submitting rather than showing the job's status until it ends.
-        #[arg(long)]
+        /// Accepted for backwards compatibility (async return is now default).
+        #[arg(long, hide = true)]
         detach: bool,
         /// The command to run in the image, after `--`.
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// List recent Runs in the Project with state, GPUs, latest metric and queue note.
+    /// List recent Runs in the Project with state, GPUs, north-star metrics and queue note.
     #[command(visible_alias = "ls")]
     List {
-        /// Uses the saved project unless given.
+        /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
         /// Maximum Runs to show (1..500).
@@ -119,28 +136,36 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// Comma-separated state filter, e.g. `running,queued,failed`.
         #[arg(long)]
         state: Option<String>,
+        /// Pin specific metric column(s), e.g. `--metric val/loss,eval/recall6_f1_mean`.
+        #[arg(long, value_delimiter = ',')]
+        metric: Vec<String>,
         /// Show up to 100 Runs unless `--limit` was given.
         #[arg(long)]
         all: bool,
     },
-    /// Show the latest submission, or the one named with --project and --run.
+    /// Show recent Project Runs (when bare) or concise stage-aware status of `<RUN>`.
     Status {
+        /// Run name (`RUN` or `PROJECT/RUN`). Omit to list the 10 most recent Runs.
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
-        #[arg(long)]
+        /// Show full multi-layer protocol diagnostics.
+        #[arg(long, short = 'v', visible_alias = "verbose")]
         details: bool,
         /// Show a compact overview of recent Runs in the Project (`ml-exp list`).
         #[arg(long, conflicts_with_all = ["details", "watch"])]
         all: bool,
-        /// Observe the same Attempt without submitting or restarting it.
-        #[arg(long)]
+        /// Observe the same Attempt until terminal.
+        #[arg(long, short = 'w')]
         watch: bool,
         /// Observation budget; an in-flight HTTP read keeps its own timeout.
         #[arg(long, default_value_t = 1800.0)]
         seconds: f64,
     },
-    /// Read the logs of the latest submission, or the one named with --project and --run.
+    /// Stream plain-text logs of `<RUN>` (`-n` to tail, `--grep` to filter).
     Logs {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
@@ -151,48 +176,93 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         #[arg(long)]
         grep: Option<String>,
     },
-    /// Download and verify the results of the latest submission, or of a named Run.
+    /// Query structured metrics and align curves across one or more Runs by step.
+    #[command(visible_alias = "compare")]
+    Metrics {
+        /// Run name(s) (`RUN`, `A,B,C`, or `PROJECT/RUN`).
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        /// Optional `--run A,B,C` flag alias.
+        #[arg(long = "run", value_delimiter = ',')]
+        runs_flag: Vec<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Metric key(s) to display, e.g. `--keys val/loss,eval/passkey_acc_mean`.
+        #[arg(long, short = 'k', visible_alias = "metric", value_delimiter = ',')]
+        keys: Vec<String>,
+        /// Maximum step rows to print.
+        #[arg(long, short = 'n', default_value_t = 40)]
+        rows: usize,
+        /// Maximum raw points fetched per Run.
+        #[arg(long, default_value_t = 2000)]
+        max_points: i64,
+    },
+    /// Verify and unpack results of `<RUN>` into a local directory (read-only on server by default).
     Results {
-        /// Act on this Run rather than the latest submission from this machine.
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
         #[arg(long)]
         run: Option<String>,
-        /// Only needed when two Projects used the same Run name.
-        #[arg(long, requires = "run")]
+        /// Optional Project override.
+        #[arg(long)]
         project: Option<String>,
-        /// Named after the Run unless given.
-        #[arg(long)]
+        /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar`.
+        #[arg(long, short = 'o')]
         output: Option<PathBuf>,
-        /// Keep the server's copy after downloading.
-        #[arg(long)]
+        /// Accepted for backwards compatibility (server copy is now kept by default).
+        #[arg(long, hide = true)]
         keep: bool,
-        /// Pause automatic backend state/ purge so weights remain on CPFS until explicit purge-state.
+        /// Explicitly release the server's archive copy after verification.
+        #[arg(long)]
+        purge_server: bool,
+        /// Also pin backend `state/` indefinitely against TTL auto-purge.
         #[arg(long, conflicts_with = "collect")]
         keep_state: bool,
         /// Publish results an ended job could not upload, with a zero-GPU job.
-        #[arg(long, conflicts_with_all = ["output", "keep"])]
+        #[arg(long, conflicts_with_all = ["output", "purge_server"])]
         collect: bool,
     },
-    /// Cancel the latest submission or a named Run, after saying which one.
+    /// Cancel one or more explicitly named Runs (`ml-exp cancel <RUN>...`).
     Cancel {
-        /// Act on this Run rather than the latest submission from this machine.
+        /// Run(s) to cancel (`RUN`, `A,B`, or `PROJECT/RUN`). Required to prevent accidental kills.
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long, value_delimiter = ',')]
+        run: Vec<String>,
         #[arg(long)]
-        run: Option<String>,
-        /// Only needed when two Projects used the same Run name.
-        #[arg(long, requires = "run")]
         project: Option<String>,
-        /// Skip the question. Required without a terminal.
+        /// Ask interactive confirmation before cancelling.
         #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
         yes: bool,
     },
-    /// Run the latest submission's Run or a named Run again, from the start or a checkpoint.
+    /// Explicitly reclaim backend CPFS `state/` of ended Run(s).
+    Purge {
+        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`).
+        #[arg(required = true, value_delimiter = ',')]
+        runs: Vec<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        attempt: Option<String>,
+        /// Allow purging an unfinished/preempted Attempt whose unarchived state may be lost.
+        #[arg(long)]
+        unfinished: bool,
+    },
+    /// Retry or continue `<RUN>` (supports `--gpus` / `--time` / `--allocation` overrides).
     Retry {
-        /// Act on this Run rather than the latest submission from this machine.
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
         #[arg(long)]
         run: Option<String>,
-        /// Only needed when two Projects used the same Run name.
-        #[arg(long, requires = "run")]
+        #[arg(long)]
         project: Option<String>,
-        /// A checkpoint from `ml-exp run checkpoints`. From the Run's frozen start unless given.
+        /// A checkpoint from `ml-exp run checkpoints`.
         #[arg(long)]
         checkpoint: Option<String>,
         /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
@@ -216,11 +286,15 @@ For every field and each separate step, see `ml-exp run start` and `ml-exp run e
         /// Explicit Run name for the continuation Run when overriding shape/time.
         #[arg(long)]
         new_run: Option<String>,
-        /// Skip the question. Required without a terminal.
+        /// Follow the retried job until it ends (async return by default).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before retrying.
         #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
         yes: bool,
-        /// Return after submitting rather than showing the job's status until it ends.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         detach: bool,
     },
     /// Read scheduler allocation evidence, or explicitly refresh the cache.
@@ -813,6 +887,8 @@ enum Run {
         /// Observation budget; an in-flight HTTP read keeps its own timeout.
         #[arg(long, default_value_t = 1800.0)]
         seconds: f64,
+        #[arg(skip)]
+        concise: bool,
     },
     /// Read bounded logs from the bound Attempt.
     Logs {
@@ -994,23 +1070,67 @@ fn submissions_directory(config: &std::path::Path) -> PathBuf {
         .unwrap_or(std::path::Path::new("."))
         .join("submissions")
 }
-/// The records of the named Run, or the latest submission's when none is named.
-fn chosen(
-    directory: &std::path::Path,
-    project: Option<&str>,
-    run: Option<&str>,
-) -> Result<PathBuf, ml_exp_client::Error> {
-    match run {
-        Some(run) => ml_exp_client::submit::run_directory(directory, project, run),
-        None => Ok(directory.to_owned()),
-    }
+fn default_project_hint(config: &std::path::Path, directory: &std::path::Path) -> Option<String> {
+    ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+        .ok()
+        .and_then(|c| c.project)
+        .or_else(|| {
+            credentials::load_settings(config)
+                .ok()
+                .and_then(|s| s.project)
+        })
+        .or_else(|| {
+            ml_exp_client::submit::latest(directory)
+                .ok()
+                .map(|l| l.project)
+        })
 }
-/// The short commands are the `run` commands, with the latest submission filled in.
-/// `ml-exp results` also returns the Run it acts on, which its summary leads with.
-fn expand(
-    command: Command,
+
+fn merge_positional_run(
+    target: &mut Target,
+    run_pos: Option<String>,
     config: &std::path::Path,
-) -> Result<(Command, Option<(String, String)>), ml_exp_client::Error> {
+    directory: &std::path::Path,
+) -> Result<(), ml_exp_client::Error> {
+    if let Some(pos) = run_pos {
+        if target.run.is_some() {
+            return Err(ml_exp_client::Error::Submit(
+                "pass `<RUN>` positionally or `--run <RUN>`, not both".into(),
+            ));
+        }
+        let (inline_proj, run_name) = {
+            let (p, r) = ml_exp_client::submit::split_project_run(target.project.as_deref(), &pos)?;
+            (p.map(str::to_owned), r.to_owned())
+        };
+        if let Some(p) = inline_proj {
+            target.project = Some(p);
+        }
+        target.run = Some(run_name);
+    } else if let Some(raw_run) = target.run.clone() {
+        if raw_run.contains('/') {
+            let (inline_proj, run_name) = {
+                let (p, r) =
+                    ml_exp_client::submit::split_project_run(target.project.as_deref(), &raw_run)?;
+                (p.map(str::to_owned), r.to_owned())
+            };
+            if let Some(p) = inline_proj {
+                target.project = Some(p);
+            }
+            target.run = Some(run_name);
+        }
+    }
+    if target.run.is_some() && target.project.is_none() && target.state.is_none() {
+        let run_name = target.run.as_deref().unwrap_or_default();
+        let from_local = ml_exp_client::submit::run_directory(directory, None, run_name)
+            .ok()
+            .and_then(|d| ml_exp_client::submit::latest(&d).ok().map(|l| l.project));
+        target.project = from_local.or_else(|| default_project_hint(config, directory));
+    }
+    Ok(())
+}
+
+/// The short commands are the `run` commands, with defaults filled in.
+fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_client::Error> {
     let directory = submissions_directory(config);
     let unnamed = |target: &Target| {
         target.state.is_none() && target.project.is_none() && target.run.is_none()
@@ -1023,127 +1143,81 @@ fn expand(
         }
         Ok(())
     };
-    Ok((
-        match command {
-            Command::Status {
-                mut target,
-                details,
-                all,
-                watch,
-                seconds,
-            } => {
-                if all {
-                    return Ok((
-                        Command::List {
-                            project: target.project,
-                            limit: 50,
-                            state: None,
-                            all: true,
+    Ok(match command {
+        Command::Status {
+            run_pos,
+            mut target,
+            details,
+            all,
+            watch,
+            seconds,
+        } => {
+            merge_positional_run(&mut target, run_pos, config, &directory)?;
+            if all || (target.state.is_none() && target.run.is_none() && !watch && !details) {
+                return Ok(Command::List {
+                    project: target.project,
+                    limit: if all { 50 } else { 10 },
+                    state: None,
+                    metric: Vec::new(),
+                    all,
+                });
+            }
+            if unnamed(&target) {
+                let latest = ml_exp_client::submit::latest(&directory)?;
+                if latest.submission_id.is_none() {
+                    return Ok(Command::Run {
+                        command: Run::Preparation {
+                            project: latest.project,
+                            run: latest.run_id,
                         },
-                        None,
-                    ));
-                }
-                // A submit that has not sent a job yet has only its preparation to show.
-                if unnamed(&target) {
-                    let latest = ml_exp_client::submit::latest(&directory)?;
-                    if latest.submission_id.is_none() {
-                        return Ok((
-                            Command::Run {
-                                command: Run::Preparation {
-                                    project: latest.project,
-                                    run: latest.run_id,
-                                },
-                            },
-                            None,
-                        ));
-                    }
-                }
-                fill(&mut target)?;
-                Command::Run {
-                    command: Run::Status {
-                        target,
-                        details,
-                        watch,
-                        seconds,
-                    },
+                    });
                 }
             }
-            Command::Logs {
-                mut target,
-                stream,
-                lines,
-                grep,
-            } => {
-                if unnamed(&target)
-                    && ml_exp_client::submit::latest(&directory)?
-                        .submission_id
-                        .is_none()
-                {
-                    return Err(ml_exp_client::Error::Observation(
-                        "the latest submission has not sent a job, so it has no logs; \
-                     `ml-exp status` shows its preparation",
-                    ));
-                }
-                fill(&mut target)?;
-                Command::Run {
-                    command: Run::Logs {
-                        target,
-                        stream,
-                        lines,
-                        grep,
-                    },
-                }
+            fill(&mut target)?;
+            Command::Run {
+                command: Run::Status {
+                    target,
+                    details,
+                    watch,
+                    seconds,
+                    concise: !details,
+                },
             }
-            Command::Results {
-                output,
-                keep,
-                keep_state,
-                collect,
-                run,
-                project,
-            } => {
-                let latest = ml_exp_client::submit::latest(&chosen(
-                    &directory,
-                    project.as_deref(),
-                    run.as_deref(),
-                )?)?;
-                let submission = latest
+        }
+        Command::Logs {
+            run_pos,
+            mut target,
+            stream,
+            lines,
+            grep,
+        } => {
+            merge_positional_run(&mut target, run_pos, config, &directory)?;
+            if unnamed(&target)
+                && ml_exp_client::submit::latest(&directory)?
                     .submission_id
-                    .ok_or(ml_exp_client::Error::Observation(
-                        "the latest submission is still being prepared, so it has no results yet",
-                    ))?;
-                let name = format!("{}{}", latest.run_id, sources::RESULTS_SUFFIX);
-                return Ok((
-                    Command::Run {
-                        command: if collect {
-                            Run::Collect { submission }
-                        } else {
-                            Run::Download {
-                                output: output.unwrap_or_else(|| name.into()),
-                                submission,
-                                keep,
-                                keep_state,
-                            }
-                        },
-                    },
-                    Some((latest.project, latest.run_id)),
+                    .is_none()
+            {
+                return Err(ml_exp_client::Error::Observation(
+                    "the latest submission has not sent a job, so it has no logs; \
+                 `ml-exp status` shows its preparation",
                 ));
             }
-            other => other,
-        },
-        None,
-    ))
+            fill(&mut target)?;
+            Command::Run {
+                command: Run::Logs {
+                    target,
+                    stream,
+                    lines,
+                    grep,
+                },
+            }
+        }
+        other => other,
+    })
 }
 fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let (command, results_of) = expand(args.command, &config_path(args.config.clone()))?;
-    args.command = command;
-    // Human summaries lead with the Run; JSON keeps every field as it was.
-    let results = |value: serde_json::Value| match &results_of {
-        Some((project, run)) if !args.json => {
-            Output::Text(presentation::results(project, run, &value))
-        }
-        _ => Output::Json(value),
-    };
+    args.command = expand(args.command, &config_path(args.config.clone()))?;
+    let results = |value: serde_json::Value| Output::Json(value);
     if let Command::Backend {
         executor: Some(executor),
         ..
@@ -1450,11 +1524,14 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let client = Client::new(&plan.base_url, token)?;
             match command {
                 Command::Submit {
-                    directory,
+                    target,
                     gpus,
+                    min_gpus,
+                    queue_timeout,
                     time,
                     project,
                     executor,
+                    dir,
                     cpus,
                     memory,
                     data,
@@ -1466,14 +1543,56 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     keep_state,
                     retry_on_preempt,
                     resume_from,
+                    mount_runs,
+                    torchrun,
                     seed,
+                    seeds,
                     run,
                     dockerfile,
                     file,
-                    yes,
-                    detach,
+                    wait,
+                    confirm: ask_confirm,
+                    yes: _,
+                    detach: _,
                     command,
                 } => {
+                    let (directory, resolved_run) = match (dir, target, run) {
+                        (Some(d), Some(t), None) => (d, Some(t)),
+                        (Some(_), Some(_), Some(_)) => {
+                            return Err("pass Run name positionally or with --run, not both".into());
+                        }
+                        (Some(d), None, r) => (d, r),
+                        (None, Some(t), Some(r)) => (PathBuf::from(t), Some(r)),
+                        (None, Some(t), None) => {
+                            let p = std::path::Path::new(&t);
+                            if t == "." || p.is_dir() {
+                                (PathBuf::from(t), None)
+                            } else {
+                                (PathBuf::from("."), Some(t))
+                            }
+                        }
+                        (None, None, r) => (PathBuf::from("."), r),
+                    };
+                    let (inline_proj, run_id) = match resolved_run.as_deref() {
+                        Some(raw) => {
+                            let (ip, rn) =
+                                ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
+                            (ip.map(str::to_owned), Some(rn.to_owned()))
+                        }
+                        None => (None, None),
+                    };
+                    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
+                    let mut merged_env: Vec<(String, String)> =
+                        repo_cfg.effective_env().into_iter().collect();
+                    for (k, v) in env {
+                        merged_env.retain(|(ek, _)| ek != &k);
+                        merged_env.push((k, v));
+                    }
+                    let mut merged_data = repo_cfg.data.clone();
+                    for (name, val) in data {
+                        merged_data.retain(|(dn, _)| dn != &name);
+                        merged_data.push((name, val));
+                    }
                     let file = file
                         .map(|path| {
                             std::fs::read(&path).map_err(|_| {
@@ -1483,26 +1602,31 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         .transpose()?;
                     let spec = ml_exp_client::submit::spec(
                         ml_exp_client::submit::Options {
-                            project,
-                            executor,
+                            project: inline_proj.or(project).or(repo_cfg.project),
+                            executor: executor.or(repo_cfg.executor),
                             directory,
-                            dockerfile,
+                            dockerfile: dockerfile.or(repo_cfg.dockerfile),
                             command,
-                            gpus,
-                            cpus,
-                            memory_gb: memory,
-                            walltime_seconds: time,
+                            gpus: gpus.or(repo_cfg.gpus),
+                            cpus: cpus.or(repo_cfg.cpus),
+                            memory_gb: memory.or(repo_cfg.memory),
+                            walltime_seconds: time.or(repo_cfg.walltime_seconds),
                             seed,
-                            run_id: run,
-                            data,
-                            env,
-                            allocation,
-                            tracking,
-                            mlflow_experiment,
-                            wandb_project,
-                            keep_state,
-                            retry_on_preempt,
+                            run_id,
+                            data: merged_data,
+                            env: merged_env,
+                            allocation: allocation.or(repo_cfg.allocation),
+                            tracking: tracking.or(repo_cfg.tracking),
+                            mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
+                            wandb_project: wandb_project.or(repo_cfg.wandb_project),
+                            keep_state: keep_state || repo_cfg.keep_state == Some(true),
+                            retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                             resume_from,
+                            mount_runs,
+                            torchrun: torchrun || repo_cfg.torchrun == Some(true),
+                            min_gpus: min_gpus.or(repo_cfg.min_gpus),
+                            fallback_timeout_seconds: queue_timeout
+                                .or(repo_cfg.fallback_timeout_seconds),
                         },
                         file.as_deref(),
                         settings.project.as_deref(),
@@ -1510,35 +1634,305 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     ml_exp_core::identity::validate_id(&spec.project)?;
                     ml_exp_core::identity::validate_id(&spec.executor)?;
-                    report(
+                    let auto_yes = !ask_confirm;
+                    let value = if !seeds.is_empty() {
+                        ml_exp_client::submit::run_seeds(
+                            &client,
+                            &spec,
+                            &seeds,
+                            &submissions_directory(&config),
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
+                        )?
+                    } else {
                         ml_exp_client::submit::run(
                             &client,
                             &spec,
                             &submissions_directory(&config),
-                            hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
-                        )?,
-                        args.json,
-                    )?
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
+                        )?
+                    };
+                    report(value, args.json)?
                 }
-                Command::Cancel { yes, run, project } => {
-                    let value = ml_exp_client::submit::cancel(
-                        &client,
-                        &chosen(
-                            &submissions_directory(&config),
-                            project.as_deref(),
-                            run.as_deref(),
-                        )?,
-                        hooks(&mut |summary| confirm(summary, yes), &mut printed, false),
-                    )?;
-                    if args.json {
-                        Output::Json(value)
+                Command::Metrics {
+                    runs_pos,
+                    runs_flag,
+                    project,
+                    keys,
+                    rows,
+                    max_points,
+                } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = project
+                        .as_deref()
+                        .or(repo_cfg.project.as_deref())
+                        .or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let mut raw_runs = runs_pos;
+                    raw_runs.extend(runs_flag);
+                    raw_runs.retain(|s| !s.trim().is_empty());
+                    if raw_runs.is_empty() {
+                        let latest = ml_exp_client::submit::latest(&state_dir)?;
+                        raw_runs.push(format!("{}/{}", latest.project, latest.run_id));
+                    }
+                    let wanted_keys = if keys.is_empty() {
+                        repo_cfg.metrics
                     } else {
-                        Output::Text(
-                            "Cancel requested. `ml-exp status` shows when it has stopped.".into(),
-                        )
+                        keys
+                    };
+                    client.health()?;
+                    let mut fetched: Vec<(String, serde_json::Value)> =
+                        Vec::with_capacity(raw_runs.len());
+                    for raw in &raw_runs {
+                        let (inline_p, r_name) =
+                            ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
+                        let proj = inline_p
+                            .or(default_proj)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                ml_exp_client::submit::latest(&state_dir)
+                                    .ok()
+                                    .map(|l| l.project)
+                            })
+                            .ok_or(
+                                "pass --project, set `project` in ml-exp.toml, or save one with `ml-exp config set --project P`",
+                            )?;
+                        let sel = observation::Selection {
+                            project: Some(&proj),
+                            run: Some(r_name),
+                            attempt: None,
+                        };
+                        let payload = read::observe(
+                            &client,
+                            None,
+                            sel,
+                            read::View::Metrics {
+                                max_points,
+                                names: (!wanted_keys.is_empty()).then(|| wanted_keys.clone()),
+                            },
+                        )?;
+                        fetched.push((r_name.to_owned(), payload));
+                    }
+                    if args.json {
+                        if fetched.len() == 1 {
+                            Output::Json(fetched.remove(0).1)
+                        } else {
+                            let map: serde_json::Map<String, serde_json::Value> =
+                                fetched.into_iter().collect();
+                            Output::Json(serde_json::Value::Object(map))
+                        }
+                    } else {
+                        Output::Text(presentation::metrics_compare(&fetched, &wanted_keys, rows))
+                    }
+                }
+                Command::Results {
+                    run_pos,
+                    run,
+                    project,
+                    output,
+                    keep: _,
+                    purge_server,
+                    keep_state,
+                    collect,
+                } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let health = client.health()?;
+                    let chosen_dir = match run_pos.or(run) {
+                        Some(raw) => ml_exp_client::submit::sync_run_directory(
+                            &client,
+                            &state_dir,
+                            project.as_deref(),
+                            default_proj,
+                            &raw,
+                        )?,
+                        None => state_dir.clone(),
+                    };
+                    let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                    let submission =
+                        latest
+                            .submission_id
+                            .ok_or(ml_exp_client::Error::Observation(
+                                "this Run is still being prepared, so it has no results yet",
+                            ))?;
+                    let val = if collect {
+                        artifacts::observe(&client, &submission, true, &health)?
+                    } else {
+                        if keep_state {
+                            ml_exp_client::purge_state::set_keep_state_for_submission(
+                                &client,
+                                &submission,
+                                true,
+                            )?;
+                        }
+                        let dest =
+                            output.unwrap_or_else(|| PathBuf::from("results").join(&latest.run_id));
+                        let is_tar = dest
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+                        let mut downloaded = if is_tar {
+                            artifacts::download(&client, &submission, &dest, purge_server, &health)?
+                        } else {
+                            artifacts::download_and_extract(
+                                &client,
+                                &submission,
+                                &dest,
+                                purge_server,
+                                &health,
+                            )?
+                        };
+                        if keep_state {
+                            if let Some(obj) = downloaded.as_object_mut() {
+                                obj.insert("keep_state".into(), serde_json::json!(true));
+                            }
+                        }
+                        downloaded
+                    };
+                    if args.json {
+                        Output::Json(val)
+                    } else {
+                        Output::Text(presentation::results(&latest.project, &latest.run_id, &val))
+                    }
+                }
+                Command::Cancel {
+                    runs_pos,
+                    run,
+                    project,
+                    confirm: ask_confirm,
+                    yes: _,
+                } => {
+                    let mut targets = runs_pos;
+                    targets.extend(run);
+                    targets.retain(|s| !s.trim().is_empty());
+                    if targets.is_empty() {
+                        return Err(
+                            "specify which Run(s) to cancel: `ml-exp cancel <RUN> [<RUN2>...]`"
+                                .into(),
+                        );
+                    }
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let auto_yes = !ask_confirm;
+                    let mut cancelled_vals = Vec::with_capacity(targets.len());
+                    let mut cancelled_names = Vec::with_capacity(targets.len());
+                    for raw in &targets {
+                        let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                            &client,
+                            &state_dir,
+                            project.as_deref(),
+                            default_proj,
+                            raw,
+                        )?;
+                        let rec = ml_exp_client::submit::latest(&chosen_dir)?;
+                        let value = ml_exp_client::submit::cancel(
+                            &client,
+                            &chosen_dir,
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                false,
+                            ),
+                        )?;
+                        cancelled_names.push(rec.run_id);
+                        cancelled_vals.push(value);
+                    }
+                    if args.json {
+                        if cancelled_vals.len() == 1 {
+                            Output::Json(cancelled_vals.remove(0))
+                        } else {
+                            Output::Json(serde_json::json!({ "cancelled": cancelled_vals }))
+                        }
+                    } else {
+                        Output::Text(format!(
+                            "Cancel requested for: {}. `ml-exp status` shows when stopped.",
+                            cancelled_names.join(", ")
+                        ))
+                    }
+                }
+                Command::Purge {
+                    runs,
+                    project,
+                    attempt,
+                    unfinished,
+                } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    client.health()?;
+                    let mut results_list = Vec::with_capacity(runs.len());
+                    for raw in &runs {
+                        let (inline_p, r_name) =
+                            ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
+                        let proj = inline_p
+                            .or(default_proj)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                ml_exp_client::submit::latest(&state_dir)
+                                    .ok()
+                                    .map(|l| l.project)
+                            })
+                            .ok_or("pass --project or set `project` in ml-exp.toml")?;
+                        let val = ml_exp_client::purge_state::purge_auto(
+                            &client,
+                            &proj,
+                            r_name,
+                            attempt.as_deref(),
+                            unfinished,
+                        )?;
+                        results_list.push((proj, r_name.to_owned(), val));
+                    }
+                    if args.json {
+                        if results_list.len() == 1 {
+                            Output::Json(results_list.remove(0).2)
+                        } else {
+                            let arr: Vec<_> = results_list.into_iter().map(|(_, _, v)| v).collect();
+                            Output::Json(serde_json::json!({ "purges": arr }))
+                        }
+                    } else {
+                        let lines: Vec<String> = results_list
+                            .iter()
+                            .map(|(p, r, v)| {
+                                let status = v["status"].as_str().unwrap_or("REQUESTED");
+                                let blocked = v["blocked_by"]
+                                    .as_array()
+                                    .filter(|b| !b.is_empty())
+                                    .map(|b| {
+                                        let codes: Vec<&str> =
+                                            b.iter().filter_map(|x| x.as_str()).collect();
+                                        format!(" (blocked by: {})", codes.join(", "))
+                                    })
+                                    .unwrap_or_default();
+                                format!("{p}/{r}: state/ purge {status}{blocked}")
+                            })
+                            .collect();
+                        Output::Text(lines.join("\n"))
                     }
                 }
                 Command::Retry {
+                    run_pos,
+                    run,
+                    project,
                     checkpoint,
                     gpus,
                     cpus,
@@ -1547,11 +1941,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     allocation,
                     retry_on_preempt,
                     new_run,
-                    yes,
-                    detach,
-                    run,
-                    project,
+                    wait,
+                    confirm: ask_confirm,
+                    yes: _,
+                    detach: _,
                 } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let overrides = ml_exp_client::submit::RetryOverrides {
                         new_run_id: new_run,
                         gpus,
@@ -1563,21 +1964,39 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         checkpoint: checkpoint.clone(),
                     };
                     let state_dir = submissions_directory(&config);
-                    let chosen_dir = chosen(&state_dir, project.as_deref(), run.as_deref())?;
+                    let chosen_dir = match run_pos.or(run) {
+                        Some(raw) => ml_exp_client::submit::sync_run_directory(
+                            &client,
+                            &state_dir,
+                            project.as_deref(),
+                            default_proj,
+                            &raw,
+                        )?,
+                        None => state_dir.clone(),
+                    };
+                    let auto_yes = !ask_confirm;
                     let value = if overrides.has_shape_changes() {
                         ml_exp_client::submit::continue_with_overrides(
                             &client,
                             &state_dir,
                             &chosen_dir,
                             overrides,
-                            hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
                         )?
                     } else {
                         ml_exp_client::submit::retry(
                             &client,
                             &chosen_dir,
                             checkpoint,
-                            hooks(&mut |summary| confirm(summary, yes), &mut printed, !detach),
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
                         )?
                     };
                     report(value, args.json)?
@@ -1586,9 +2005,14 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     project,
                     limit,
                     state,
+                    metric,
                     all,
                 } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
                     let project = project
+                        .or(repo_cfg.project)
                         .or_else(|| settings.project.clone())
                         .or_else(|| {
                             ml_exp_client::submit::latest(&submissions_directory(&config))
@@ -1596,7 +2020,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 .map(|l| l.project)
                         })
                         .ok_or(
-                            "pass --project, or save one with `ml-exp config set --project P`",
+                            "pass --project, set `project` in ml-exp.toml, or save one with `ml-exp config set --project P`",
                         )?;
                     ml_exp_core::identity::validate_id(&project)?;
                     let limit = if all && limit == 20 { 100 } else { limit };
@@ -1623,6 +2047,19 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         path.push_str(&format!("&state={}", cleaned.join(",")));
                     }
+                    let wanted_metrics = if metric.is_empty() {
+                        repo_cfg.metrics
+                    } else {
+                        metric
+                    };
+                    for m in &wanted_metrics {
+                        let trimmed = m.trim();
+                        if !trimmed.is_empty() {
+                            let enc: String =
+                                url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+                            path.push_str(&format!("&metric={enc}"));
+                        }
+                    }
                     let value = client.get(&path)?;
                     if args.json {
                         Output::Json(value)
@@ -1632,7 +2069,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Command::Backend { executor, refresh } => {
                     client.health()?;
-                    Output::Json(if let Some(executor) = executor {
+                    let value = if let Some(executor) = executor {
                         let path = format!("/api/backends/{executor}/capacity");
                         if refresh {
                             client.post(&format!("{path}/refresh"), &serde_json::json!({}))?
@@ -1641,7 +2078,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else {
                         client.get("/api/executors")?
-                    })
+                    };
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        Output::Text(presentation::backend_summary(&value))
+                    }
                 }
                 Command::Admin { .. } => {
                     let health = client.health()?;
@@ -1985,9 +2427,19 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             &health,
                         )?),
                         Run::Status {
-                            target, details, ..
+                            target,
+                            details,
+                            concise,
+                            ..
                         } => {
                             let named = target.attempt.is_some();
+                            let render = |val: &serde_json::Value| {
+                                if concise && !details {
+                                    presentation::concise_status_for(val, named)
+                                } else {
+                                    presentation::status_summary_for(val, named)
+                                }
+                            };
                             let value = if let Some(duration) = watch_duration {
                                 watch::observe(
                                     &client,
@@ -2001,7 +2453,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             serde_json::to_string(value)
                                                 .map_err(|_| ml_exp_client::Error::Response)?
                                         } else {
-                                            presentation::status_summary_for(value, named).map_err(|_| {
+                                            render(value).map_err(|_| {
                                                 ml_exp_client::Error::Observation(
                                                     "cannot render malformed experiment evidence",
                                                 )
@@ -2023,7 +2475,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             if args.json {
                                 Output::Json(value)
                             } else {
-                                Output::Text(presentation::status_summary_for(&value, named)?)
+                                Output::Text(render(&value)?)
                             }
                         }
                         Run::Logs {
@@ -2146,7 +2598,7 @@ fn report(value: serde_json::Value, json: bool) -> Result<Output, Box<dyn std::e
     let output = if json {
         Output::Json(value)
     } else {
-        Output::Text(ml_exp_client::submit::report(&value))
+        Output::Text(ml_exp_client::submit::report_any(&value))
     };
     let Some(reason) = failed else {
         return Ok(output);

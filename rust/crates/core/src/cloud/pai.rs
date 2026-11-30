@@ -88,10 +88,13 @@ pub fn quota_view(profile: &Profile, quota: &Value) -> Result<Value> {
         let free = a
             .checked_sub(b)
             .ok_or(Error("quota allocation exceeds total"))?;
-        resources.insert(
-            name.into(),
-            json!({"total":a,"allocated":b,"unallocated":free}),
-        );
+        let mut entry = json!({"total":a,"allocated":b,"unallocated":free});
+        if name == "gpus" {
+            if let Ok(u) = count(&quota["QuotaDetails"]["UsedQuota"]["GPU"]) {
+                entry["used_including_idle"] = json!(u);
+            }
+        }
+        resources.insert(name.into(), entry);
     }
     let status = quota["Status"]
         .as_str()
@@ -100,6 +103,79 @@ pub fn quota_view(profile: &Profile, quota: &Value) -> Result<Value> {
     Ok(
         json!({"source":"pai-quota","scope":"quota","quota_id":profile.quota_id,"resources":resources,"quota_state":status,"pending_queue_entries":null}),
     )
+}
+
+pub fn quota_queue_summary(workloads: &Value, free_gpus: u64) -> Value {
+    let Some(rows) = workloads["Workloads"].as_array() else {
+        return Value::Null;
+    };
+    let mut queued = 0u64;
+    let mut min_fragment_gpus: Option<u64> = None;
+    let mut min_queued_gpus: Option<u64> = None;
+    let mut max_position: u64 = 0;
+
+    for row in rows {
+        let status = row["Status"].as_str().unwrap_or("");
+        if !matches!(status, "Queuing" | "Enqueuing" | "Creating" | "Bidding") {
+            continue;
+        }
+        queued += 1;
+        let gpus = row["GPU"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| row["GPU"].as_u64())
+            .or_else(|| {
+                row["ResourceConfig"]["GPU"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+            });
+        if let Some(pos) = row["Position"].as_u64() {
+            max_position = max_position.max(pos);
+        }
+        let reason_blob = format!(
+            "{} {} {} {}",
+            row["ReasonCode"].as_str().unwrap_or(""),
+            row["ReasonMessage"].as_str().unwrap_or(""),
+            row["SubStatus"].as_str().unwrap_or(""),
+            row["QueueInfo"].as_str().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        if let Some(g) = gpus.filter(|g| *g > 0) {
+            min_queued_gpus = Some(min_queued_gpus.map_or(g, |cur| cur.min(g)));
+            if reason_blob.contains("fragment")
+                || (free_gpus >= g && (queued > 0 || max_position > 0))
+            {
+                min_fragment_gpus = Some(min_fragment_gpus.map_or(g, |cur| cur.min(g)));
+            }
+        }
+    }
+
+    let hint = if queued == 0 {
+        if free_gpus >= 8 {
+            "0 queued; up to 8-GPU likely dispatchable immediately".to_owned()
+        } else if free_gpus > 0 {
+            format!("0 queued; {free_gpus} guaranteed GPU(s) free (plus allow_idle pool)")
+        } else {
+            "0 queued in quota; guaranteed pool full (allow_idle may still schedule)".to_owned()
+        }
+    } else if let Some(fg) = min_fragment_gpus {
+        let safe = (fg / 2).max(1);
+        format!(
+            "{queued} queued (max pos {max_position}); >={fg}-GPU blocked by fragmentation — <= {safe}-GPU recommended"
+        )
+    } else if let Some(mg) = min_queued_gpus {
+        format!("{queued} workload(s) queued (smallest waiting GPU shape: {mg}-GPU)")
+    } else {
+        format!("{queued} workload(s) queued in quota")
+    };
+
+    json!({
+        "queued_workloads": queued,
+        "min_fragment_blocked_gpus": min_fragment_gpus,
+        "min_queued_gpus": min_queued_gpus,
+        "max_position": max_position,
+        "dispatch_hint": hint,
+    })
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +426,21 @@ impl Profile {
             "GetQuota",
             format!("/api/v1/quotas/{}", self.quota_id),
             BTreeMap::from([("Verbose".into(), "true".into())]),
+            None,
+        )
+    }
+    pub fn quota_workloads(&self) -> Result<Request> {
+        self.request(
+            Product::PaiStudio,
+            Method::Get,
+            "ListQuotaWorkloads",
+            format!("/api/v1/quotas/{}/workloads", self.quota_id),
+            BTreeMap::from([
+                ("WorkspaceIds".into(), self.workspace_id.clone()),
+                ("WorkloadType".into(), "dlc".into()),
+                ("PageNumber".into(), "1".into()),
+                ("PageSize".into(), "50".into()),
+            ]),
             None,
         )
     }

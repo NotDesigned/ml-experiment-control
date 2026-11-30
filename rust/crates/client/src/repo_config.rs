@@ -1,0 +1,547 @@
+//! Repository-level defaults from `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`).
+//! Eliminates repetitive CLI flags while letting explicit CLI flags always win.
+use crate::{Error, submit};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoConfig {
+    pub root: Option<PathBuf>,
+    pub project: Option<String>,
+    pub executor: Option<String>,
+    pub dockerfile: Option<String>,
+    pub wandb_project: Option<String>,
+    pub mlflow_experiment: Option<String>,
+    pub tracking: Option<submit::Tracking>,
+    pub allocation: Option<String>,
+    pub retry_on_preempt: Option<u32>,
+    pub keep_state: Option<bool>,
+    pub torchrun: Option<bool>,
+    pub gpus: Option<u32>,
+    pub cpus: Option<u32>,
+    pub memory: Option<u32>,
+    pub walltime_seconds: Option<u64>,
+    pub min_gpus: Option<u32>,
+    pub fallback_timeout_seconds: Option<u64>,
+    pub path_prepend: Vec<String>,
+    pub metrics: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub data: Vec<(String, String)>,
+}
+
+impl RepoConfig {
+    /// Discover `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`) walking upward from `start`.
+    pub fn discover(start: &Path) -> Result<Self, Error> {
+        let base = if start.is_absolute() {
+            start.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(start))
+                .unwrap_or_else(|_| start.to_path_buf())
+        };
+        let dir = if base.is_file() {
+            base.parent().unwrap_or(start).to_path_buf()
+        } else {
+            base
+        };
+        for ancestor in dir.ancestors() {
+            let ml_toml = ancestor.join("ml-exp.toml");
+            if ml_toml.is_file() {
+                let text = read_bounded(&ml_toml)?;
+                let mut cfg = Self::parse_ml_exp_toml(&text)?;
+                cfg.root = Some(ancestor.to_path_buf());
+                return Ok(cfg);
+            }
+            let pyproject = ancestor.join("pyproject.toml");
+            if pyproject.is_file() {
+                let text = read_bounded(&pyproject)?;
+                if let Some(mut cfg) = Self::parse_pyproject_toml(&text)? {
+                    cfg.root = Some(ancestor.to_path_buf());
+                    return Ok(cfg);
+                }
+            }
+        }
+        Ok(Self::default())
+    }
+
+    pub fn effective_env(&self) -> BTreeMap<String, String> {
+        let mut out = self.env.clone();
+        if !self.path_prepend.is_empty() && !out.contains_key("PATH") {
+            let mut parts: Vec<&str> = self.path_prepend.iter().map(String::as_str).collect();
+            parts.push(DEFAULT_CONTAINER_PATH);
+            out.insert("PATH".into(), parts.join(":"));
+        }
+        out
+    }
+
+    pub fn parse_ml_exp_toml(text: &str) -> Result<Self, Error> {
+        parse_sections(text, false).map(|(_, cfg)| cfg)
+    }
+
+    pub fn parse_pyproject_toml(text: &str) -> Result<Option<Self>, Error> {
+        let (found, cfg) = parse_sections(text, true)?;
+        Ok(found.then_some(cfg))
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<String, Error> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| Error::Submit(format!("cannot read {}: {e}", path.display())))?;
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(Error::Submit(format!("{} exceeds 256 KiB", path.display())));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| Error::Submit(format!("cannot read {}: {e}", path.display())))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Root,
+    Env,
+    Data,
+    Ignored,
+}
+
+fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Error> {
+    let mut cfg = RepoConfig::default();
+    let mut section = if pyproject {
+        Section::Ignored
+    } else {
+        Section::Root
+    };
+    let mut found_tool = !pyproject;
+
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((lineno, raw_line)) = lines.next() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                section = Section::Ignored;
+                continue;
+            }
+            let header = line[1..line.len() - 1].trim();
+            let norm: String = header.chars().filter(|c| !c.is_whitespace()).collect();
+            section = if pyproject {
+                match norm.as_str() {
+                    "tool.ml-exp" | "tool.ml_exp" => {
+                        found_tool = true;
+                        Section::Root
+                    }
+                    "tool.ml-exp.env" | "tool.ml_exp.env" => {
+                        found_tool = true;
+                        Section::Env
+                    }
+                    "tool.ml-exp.data" | "tool.ml_exp.data" => {
+                        found_tool = true;
+                        Section::Data
+                    }
+                    _ => Section::Ignored,
+                }
+            } else {
+                match norm.as_str() {
+                    "ml-exp" | "ml_exp" => Section::Root,
+                    "env" | "ml-exp.env" | "ml_exp.env" => Section::Env,
+                    "data" | "ml-exp.data" | "ml_exp.data" => Section::Data,
+                    _ => Section::Ignored,
+                }
+            };
+            continue;
+        }
+        if section == Section::Ignored {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            return Err(parse_err(lineno + 1, "expected KEY = VALUE"));
+        };
+        let key = unquote_key(k_raw.trim());
+        let mut rhs = v_raw.trim().to_owned();
+        while (rhs.starts_with('[') && !rhs.ends_with(']'))
+            || (rhs.starts_with('{') && !rhs.ends_with('}'))
+        {
+            let Some((_, next_raw)) = lines.next() else {
+                return Err(parse_err(lineno + 1, "unclosed array or inline table"));
+            };
+            let piece = strip_toml_comment(next_raw).trim();
+            if !piece.is_empty() {
+                rhs.push(' ');
+                rhs.push_str(piece);
+            }
+        }
+        match section {
+            Section::Env => {
+                let val = parse_scalar_as_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
+                cfg.env.insert(key, val);
+            }
+            Section::Data => {
+                let val = parse_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
+                let parsed = submit::parse_data(&format!("{key}={val}"))
+                    .map_err(|e| parse_err(lineno + 1, &e))?;
+                cfg.data.retain(|(n, _)| n != &parsed.0);
+                cfg.data.push(parsed);
+            }
+            Section::Root => apply_root_key(&mut cfg, &key, &rhs, lineno + 1)?,
+            Section::Ignored => {}
+        }
+    }
+    Ok((found_tool, cfg))
+}
+
+fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Result<(), Error> {
+    let norm = key.replace('-', "_");
+    match norm.as_str() {
+        "project" => {
+            cfg.project =
+                Some(parse_string(rhs).ok_or_else(|| parse_err(line, "project must be string"))?);
+        }
+        "executor" => {
+            cfg.executor =
+                Some(parse_string(rhs).ok_or_else(|| parse_err(line, "executor must be string"))?);
+        }
+        "dockerfile" => {
+            cfg.dockerfile = Some(
+                parse_string(rhs).ok_or_else(|| parse_err(line, "dockerfile must be string"))?,
+            );
+        }
+        "wandb_project" => {
+            cfg.wandb_project = Some(
+                parse_string(rhs).ok_or_else(|| parse_err(line, "wandb_project must be string"))?,
+            );
+        }
+        "mlflow_experiment" => {
+            cfg.mlflow_experiment = Some(
+                parse_string(rhs)
+                    .ok_or_else(|| parse_err(line, "mlflow_experiment must be string"))?,
+            );
+        }
+        "tracking" => {
+            let s = parse_string(rhs).ok_or_else(|| parse_err(line, "tracking must be string"))?;
+            cfg.tracking = Some(submit::parse_tracking(&s).map_err(|e| parse_err(line, &e))?);
+        }
+        "allocation" => {
+            let s =
+                parse_string(rhs).ok_or_else(|| parse_err(line, "allocation must be string"))?;
+            if !matches!(s.as_str(), "guaranteed" | "allow_idle" | "idle_only") {
+                return Err(parse_err(
+                    line,
+                    "allocation must be guaranteed, allow_idle, or idle_only",
+                ));
+            }
+            cfg.allocation = Some(s);
+        }
+        "retry_on_preempt" => {
+            cfg.retry_on_preempt = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "retry_on_preempt must be integer 0..=20"))?,
+            );
+        }
+        "keep_state" => {
+            cfg.keep_state =
+                Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "keep_state must be boolean"))?);
+        }
+        "torchrun" => {
+            cfg.torchrun =
+                Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "torchrun must be boolean"))?);
+        }
+        "gpus" => {
+            cfg.gpus = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "gpus must be integer"))?,
+            );
+        }
+        "cpus" => {
+            cfg.cpus = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "cpus must be integer"))?,
+            );
+        }
+        "memory" | "memory_gb" => {
+            cfg.memory = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "memory must be integer GB"))?,
+            );
+        }
+        "time" | "walltime" | "walltime_seconds" => {
+            let secs = if let Some(s) = parse_string(rhs) {
+                submit::parse_time(&s).map_err(|e| parse_err(line, &e))?
+            } else {
+                rhs.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
+                    parse_err(line, "time must be e.g. \"2h\" or positive seconds")
+                })?
+            };
+            cfg.walltime_seconds = Some(secs);
+        }
+        "min_gpus" => {
+            cfg.min_gpus = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "min_gpus must be integer"))?,
+            );
+        }
+        "queue_timeout" | "fallback_timeout_seconds" => {
+            let secs = if let Some(s) = parse_string(rhs) {
+                submit::parse_time(&s).map_err(|e| parse_err(line, &e))?
+            } else {
+                rhs.parse::<u64>()
+                    .map_err(|_| parse_err(line, "queue_timeout must be e.g. \"2m\" or seconds"))?
+            };
+            cfg.fallback_timeout_seconds = Some(secs);
+        }
+        "path_prepend" => {
+            let dirs = parse_string_array(rhs).ok_or_else(|| {
+                parse_err(line, "path_prepend must be string or array of strings")
+            })?;
+            for d in &dirs {
+                if !d.starts_with('/') || d.contains(':') {
+                    return Err(parse_err(
+                        line,
+                        "path_prepend entries must be absolute container paths without ':'",
+                    ));
+                }
+            }
+            cfg.path_prepend = dirs;
+        }
+        "metric" | "metrics" => {
+            cfg.metrics = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "metrics must be string or array of strings"))?;
+        }
+        "env" => {
+            for (k, v) in parse_inline_table(rhs)
+                .ok_or_else(|| parse_err(line, "invalid inline env table"))?
+            {
+                cfg.env.insert(k, v);
+            }
+        }
+        "data" => {
+            for (k, v) in parse_inline_table(rhs)
+                .ok_or_else(|| parse_err(line, "invalid inline data table"))?
+            {
+                let parsed =
+                    submit::parse_data(&format!("{k}={v}")).map_err(|e| parse_err(line, &e))?;
+                cfg.data.retain(|(n, _)| n != &parsed.0);
+                cfg.data.push(parsed);
+            }
+        }
+        other => {
+            return Err(parse_err(
+                line,
+                &format!("unknown ml-exp.toml key `{other}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_err(line: usize, msg: &str) -> Error {
+    Error::Submit(format!("ml-exp repo config line {line}: {msg}"))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+        } else if !in_double && ch == '\'' {
+            in_single = !in_single;
+        } else if !in_double && !in_single && ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn unquote_key(raw: &str) -> String {
+    parse_string(raw).unwrap_or_else(|| raw.to_owned())
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_string(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        serde_json::from_str::<String>(s).ok()
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some(s[1..s.len() - 1].to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_scalar_as_string(raw: &str) -> Option<String> {
+    if let Some(s) = parse_string(raw) {
+        return Some(s);
+    }
+    let t = raw.trim();
+    if matches!(t, "true" | "false") || t.parse::<i64>().is_ok() || t.parse::<f64>().is_ok() {
+        Some(t.to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_string_array(raw: &str) -> Option<Vec<String>> {
+    if let Some(single) = parse_string(raw) {
+        return Some(
+            single
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    let s = raw.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return None;
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in split_top_level(inner, ',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(parse_string(trimmed)?);
+    }
+    Some(out)
+}
+
+fn parse_inline_table(raw: &str) -> Option<Vec<(String, String)>> {
+    let s = raw.trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in split_top_level(inner, ',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = trimmed.split_once('=')?;
+        out.push((unquote_key(k.trim()), parse_scalar_as_string(v.trim())?));
+    }
+    Some(out)
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+        } else if !in_double && ch == '\'' {
+            in_single = !in_single;
+        } else if !in_double && !in_single && ch == sep {
+            parts.push(&s[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ml_exp_toml_and_pyproject_tool_section() {
+        let toml_src = r#"
+# R-GDN repo defaults
+project = "slowrun-restart-20261016"
+wandb_project = "r-gdn"
+executor = "pai-h200"
+dockerfile = "Docker/Dockerfile.pai"
+allocation = "allow_idle"
+retry_on_preempt = 5
+keep_state = true
+torchrun = true
+time = "2h"
+path_prepend = ["/opt/venv/bin"]
+metrics = ["val/loss", "eval/recall6_f1_mean"]
+
+[env]
+OMP_NUM_THREADS = 4
+PYTHONUNBUFFERED = "1"
+
+[data]
+eval_benchmarks = "@eval_v2"
+"#;
+        let cfg = RepoConfig::parse_ml_exp_toml(toml_src).unwrap();
+        assert_eq!(cfg.project.as_deref(), Some("slowrun-restart-20261016"));
+        assert_eq!(cfg.wandb_project.as_deref(), Some("r-gdn"));
+        assert_eq!(cfg.executor.as_deref(), Some("pai-h200"));
+        assert_eq!(cfg.dockerfile.as_deref(), Some("Docker/Dockerfile.pai"));
+        assert_eq!(cfg.retry_on_preempt, Some(5));
+        assert_eq!(cfg.keep_state, Some(true));
+        assert_eq!(cfg.torchrun, Some(true));
+        assert_eq!(cfg.walltime_seconds, Some(7200));
+        assert_eq!(cfg.metrics, vec!["val/loss", "eval/recall6_f1_mean"]);
+        let env = cfg.effective_env();
+        assert_eq!(env["OMP_NUM_THREADS"], "4");
+        assert!(env["PATH"].starts_with("/opt/venv/bin:/usr/local/sbin:"));
+        assert_eq!(
+            cfg.data,
+            vec![("eval_benchmarks".to_owned(), "@eval_v2".to_owned())]
+        );
+
+        let pyproj = r#"
+[project]
+name = "r-gdn"
+
+[tool.ml-exp]
+project = "r-gdn"
+executor = "pai-h200"
+gpus = 4
+
+[tool.ml-exp.env]
+TOKENIZERS_PARALLELISM = "false"
+"#;
+        let py_cfg = RepoConfig::parse_pyproject_toml(pyproj).unwrap().unwrap();
+        assert_eq!(py_cfg.project.as_deref(), Some("r-gdn"));
+        assert_eq!(py_cfg.gpus, Some(4));
+        assert_eq!(py_cfg.env["TOKENIZERS_PARALLELISM"], "false");
+    }
+}

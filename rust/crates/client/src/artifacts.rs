@@ -260,3 +260,85 @@ pub fn download(
         json!({"submission_id":action,"local_archive":output,"local_archive_verified":true,"reused_existing_archive":reused,"skipped":after.bundle.skipped,"release_requested":release,"retention":after.retention,"scheduler_mutation_performed":false}),
     )
 }
+
+/// Download, SHA256-verify, acknowledge (read-only unless `release`), and unpack
+/// regular files directly into `output_dir` (stripping the archive's `outputs/` prefix).
+pub fn download_and_extract(
+    client: &Client,
+    action: &str,
+    output_dir: &Path,
+    release: bool,
+    health: &Value,
+) -> Result<Value, Error> {
+    let dir = if output_dir.is_absolute() {
+        output_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| invalid())?
+            .join(output_dir)
+    };
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    std::fs::create_dir_all(&dir).map_err(|_| invalid())?;
+    let temp_tar = tempfile::NamedTempFile::new_in(&dir).map_err(|_| invalid())?;
+    let tar_path = temp_tar.path().to_path_buf();
+    drop(temp_tar);
+
+    let mut result = download(client, action, &tar_path, release, health)?;
+    let extract_res = unpack_tar_into(&tar_path, &dir);
+    let _ = std::fs::remove_file(&tar_path);
+    let extracted_count = extract_res?;
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("local_archive");
+        obj.insert("extracted_dir".into(), json!(dir));
+        obj.insert("files_extracted".into(), json!(extracted_count));
+    }
+    Ok(result)
+}
+
+fn unpack_tar_into(tar_path: &Path, dest_dir: &Path) -> Result<usize, Error> {
+    let file = File::open(tar_path).map_err(|_| invalid())?;
+    let mut archive = tar::Archive::new(file);
+    let mut count = 0usize;
+    for entry in archive.entries().map_err(|_| Error::Response)? {
+        let mut entry = entry.map_err(|_| Error::Response)?;
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            continue;
+        }
+        let raw_path = entry.path().map_err(|_| Error::Response)?.into_owned();
+        if raw_path.is_absolute()
+            || raw_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(invalid());
+        }
+        let rel = raw_path
+            .strip_prefix("outputs")
+            .unwrap_or(raw_path.as_path());
+        if rel.as_os_str().is_empty() || rel == Path::new(".") {
+            continue;
+        }
+        let dst = dest_dir.join(rel);
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&dst).map_err(|_| invalid())?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| invalid())?;
+            }
+            let mut out = File::create(&dst).map_err(|_| invalid())?;
+            std::io::copy(&mut entry, &mut out).map_err(|_| Error::Response)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}

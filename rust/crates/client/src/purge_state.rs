@@ -41,6 +41,32 @@ pub fn purge(
     )
 }
 
+pub fn purge_auto(
+    client: &Client,
+    project: &str,
+    run: &str,
+    attempt: Option<&str>,
+    unfinished: bool,
+) -> Result<Value, Error> {
+    let project_segment = observation::segment(project)?;
+    let run_segment = observation::segment(run)?;
+    let attempt = match attempt {
+        Some(attempt) => attempt.to_owned(),
+        None => {
+            client.get(&format!("/api/runs/{project_segment}/{run_segment}"))?["current_attempt_id"]
+                .as_str()
+                .ok_or(Error::Observation("this Run has no current Attempt"))?
+                .to_owned()
+        }
+    };
+    let confirmation = if unfinished {
+        format!("PURGE UNFINISHED {project}/{run}/{attempt}")
+    } else {
+        format!("PURGE {project}/{run}/{attempt}")
+    };
+    purge(client, project, run, Some(&attempt), &confirmation)
+}
+
 pub fn set_keep_state_for_submission(
     client: &Client,
     submission: &str,

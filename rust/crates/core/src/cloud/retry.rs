@@ -22,6 +22,8 @@ pub struct Receipt {
     pub request_sha256: String,
     pub reserved_gpu_seconds: u64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_resources: Option<crate::slurm::Resources>,
 }
 impl Receipt {
     pub fn validate(&self, run: &Value, attempt: &str) -> Result<()> {
@@ -30,10 +32,26 @@ impl Receipt {
             .map_err(|_| Error("retry request"))?;
         let b = &self.parent_binding;
         let count = retry::number(attempt).map_err(|_| Error("retry count"))?;
-        let per_attempt = run["resources"]["gpus"]
+        let run_gpus = run["resources"]["gpus"]
             .as_u64()
-            .and_then(|g| g.checked_mul(run["native_cloud"]["walltime_seconds"].as_u64()?))
             .ok_or(Error("retry budget"))?;
+        let walltime = run["native_cloud"]["walltime_seconds"]
+            .as_u64()
+            .ok_or(Error("retry budget"))?;
+        let per_attempt = run_gpus
+            .checked_mul(walltime)
+            .ok_or(Error("retry budget"))?;
+        let valid_budget = if let Some(fb) = &self.fallback_resources {
+            fb.validate_compute()
+                .map_err(|_| Error("fallback resources"))?;
+            if fb.memory_gb.is_none() || fb.gpus == 0 || u64::from(fb.gpus) > run_gpus {
+                return Err(Error("fallback resources bounds"));
+            }
+            self.reserved_gpu_seconds <= per_attempt
+        } else {
+            self.reserved_gpu_seconds == per_attempt
+                || per_attempt.checked_mul(u64::from(count)) == Some(self.reserved_gpu_seconds)
+        };
         if self.contract != CONTRACT
             || retry::next(&b.attempt_id).map_err(|_| Error("retry sequence"))? != attempt
             || run["project"] != b.project
@@ -48,8 +66,7 @@ impl Receipt {
                     .request
                     .identity(&self.parent_action)
                     .map_err(|_| Error("retry identity"))?
-            || !(self.reserved_gpu_seconds == per_attempt
-                || per_attempt.checked_mul(u64::from(count)) == Some(self.reserved_gpu_seconds))
+            || !valid_budget
             || OffsetDateTime::parse(&self.created_at, &Rfc3339).is_err()
             || [
                 &b.project_sha256,
@@ -88,6 +105,9 @@ pub fn plan(run: &Value, receipt: Receipt, checkpoint: &Value) -> Result<Value> 
     let mut attempt = run.clone();
     attempt["attempt_id"] = json!(next);
     attempt["attempt_created_at"] = json!(receipt.created_at);
+    if let Some(fb) = &receipt.fallback_resources {
+        attempt["resources"] = json!(fb);
+    }
     if receipt.request.resume_from.is_some() {
         attempt["resume_from"] = json!(receipt.request.resume_from);
         attempt["native_checkpoint"] = checkpoint.clone();
