@@ -735,7 +735,7 @@ fn server_version_auto_update_notice_appears_in_human_mode_and_stays_silent_in_j
                 json!({"ok": true, "server_version": "99.1.0", "capabilities": []}),
             ),
             (
-                "/api/runs/demo?limit=10".to_string(),
+                "/api/runs/demo?limit=20".to_string(),
                 json!({"project": "demo", "runs": []}),
             ),
         ];

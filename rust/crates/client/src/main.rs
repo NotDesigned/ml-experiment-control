@@ -1199,6 +1199,42 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 },
             }
         }
+        Command::Results {
+            ref run_pos,
+            ref run,
+            ..
+        } if run_pos.is_none() && run.is_none() => {
+            return Err(ml_exp_client::Error::Submit(
+                "specify which Run to fetch results from: `ml-exp results <RUN>`".into(),
+            ));
+        }
+        Command::Retry {
+            ref run_pos,
+            ref run,
+            ..
+        } if run_pos.is_none() && run.is_none() => {
+            return Err(ml_exp_client::Error::Submit(
+                "specify which Run to retry: `ml-exp retry <RUN>`".into(),
+            ));
+        }
+        Command::Cancel {
+            ref runs_pos,
+            ref run,
+            ..
+        } if runs_pos.is_empty() && run.is_empty() => {
+            return Err(ml_exp_client::Error::Submit(
+                "refusing implicit cancel: specify `<RUN>` (`ml-exp cancel <RUN>`)".into(),
+            ));
+        }
+        Command::Metrics {
+            ref runs_pos,
+            ref runs_flag,
+            ..
+        } if runs_pos.is_empty() && runs_flag.is_empty() => {
+            return Err(ml_exp_client::Error::Submit(
+                "specify one or more Runs: `ml-exp metrics <RUNS>`".into(),
+            ));
+        }
         other => other,
     })
 }
