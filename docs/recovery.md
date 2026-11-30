@@ -155,9 +155,12 @@ carries `attempt_id`. A confirmation that removes or changes recorded data, such
 string.
 
 ```bash
-ml-exp cancel --run RUN
-# Continue the Run from a checkpoint it registered; without --checkpoint, from its start.
-ml-exp retry --run RUN --checkpoint checkpoint.ACTUAL_HASH
+ml-exp cancel <RUN> -y
+# Continue the Run from a registered checkpoint, or inherit previous STATE_DIR across shapes:
+ml-exp retry <RUN> --checkpoint checkpoint.ACTUAL_HASH
+ml-exp retry <RUN> --gpus 4 --time 6h
+# Explicitly purge remote CPFS state/ when no longer needed:
+ml-exp purge <RUN> -y
 ```
 
 The same steps one at a time, with the original native Submission (`ACTION`):

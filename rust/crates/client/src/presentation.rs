@@ -1366,6 +1366,141 @@ pub fn dataset_aliases(value: &Value) -> String {
     out
 }
 
+pub fn dataset_list(value: &Value) -> String {
+    let project = text(get(value, "project"), "unknown");
+    let executor = text(get(value, "executor"), "-");
+    let reverse_aliases: std::collections::BTreeMap<String, Vec<String>> = {
+        let mut m: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        if let Some(obj) = get(value, "aliases").as_object() {
+            for (alias, asset_val) in obj {
+                if let Some(asset) = asset_val.as_str() {
+                    m.entry(asset.to_owned())
+                        .or_default()
+                        .push(format!("@{alias}"));
+                }
+            }
+        }
+        m
+    };
+    let rows_arr = get(value, "datasets")
+        .as_array()
+        .or_else(|| get(value, "assets").as_array());
+    let Some(items) = rows_arr else {
+        return format!("Project: {project} · Executor: {executor} (0 datasets)");
+    };
+    if items.is_empty() {
+        return format!("Project: {project} · Executor: {executor} (0 datasets)");
+    }
+    let headers = vec![
+        "ALIAS".to_owned(),
+        "ASSET_ID".to_owned(),
+        "STATUS".to_owned(),
+        "SIZE".to_owned(),
+        "FILES".to_owned(),
+    ];
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let asset = text(get(item, "asset_id"), "-");
+        let alias_str = reverse_aliases
+            .get(&asset)
+            .map(|v| v.join(","))
+            .unwrap_or_else(|| "-".into());
+        let status = text(
+            first(&[get(item, "status"), get(item, "delivery_status")]),
+            "READY",
+        );
+        let size_val = first(&[
+            get(item, "archive_bytes"),
+            get(object(get(item, "definition")), "archive_bytes"),
+        ]);
+        let size = bytes(size_val).unwrap_or_else(|_| "-".into());
+        let files = get(item, "file_count")
+            .as_u64()
+            .or_else(|| {
+                get(object(get(item, "definition")), "files")
+                    .as_array()
+                    .map(|a| a.len() as u64)
+            })
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".into());
+        rows.push(vec![
+            truncate_cell(&alias_str, 24),
+            truncate_cell(&asset, 26),
+            status,
+            size,
+            files,
+        ]);
+    }
+    format!(
+        "Project: {project} · Executor: {executor} ({} dataset(s))\n{}",
+        items.len(),
+        fmt_table(&headers, &rows)
+    )
+}
+
+pub fn dataset_upload(value: &Value) -> String {
+    let asset = text(get(value, "asset_id"), "unknown");
+    let status = text(get(value, "status"), "UPLOADED");
+    if let Some(alias) = get(value, "alias").as_str() {
+        format!("Dataset {status}: {asset} (bound as @{alias} — use `--data name=@{alias}`)")
+    } else {
+        format!("Dataset {status}: {asset}")
+    }
+}
+
+pub fn runtime_view(value: &Value) -> String {
+    if let Some(lines) = get(value, "lines").as_array() {
+        let body: Vec<String> = lines
+            .iter()
+            .filter_map(Value::as_str)
+            .map(clean_log_line)
+            .collect();
+        if !body.is_empty() {
+            return body.join("\n");
+        }
+    }
+    if let Some(items) = get(value, "runtimes")
+        .as_array()
+        .or_else(|| value.as_array())
+    {
+        if items.is_empty() {
+            return "0 runtime environments recorded.".into();
+        }
+        let headers = vec![
+            "RUNTIME_ID".to_owned(),
+            "STATUS".to_owned(),
+            "EXECUTOR".to_owned(),
+            "DOCKERFILE".to_owned(),
+        ];
+        let mut rows = Vec::new();
+        for item in items {
+            let id = truncate_cell(&text(get(item, "runtime_id"), "-"), 28);
+            let status = text(get(item, "status"), "-");
+            let def = object(get(item, "definition"));
+            let ex = text(first(&[get(item, "executor"), get(def, "executor")]), "-");
+            let df = text(
+                first(&[get(item, "dockerfile"), get(def, "dockerfile")]),
+                "Dockerfile",
+            );
+            rows.push(vec![id, status, ex, df]);
+        }
+        return fmt_table(&headers, &rows);
+    }
+    let id = text(get(value, "runtime_id"), "unknown");
+    let status = text(get(value, "status"), "UNKNOWN");
+    format!("Runtime: {id} ({status})")
+}
+
+pub fn update_summary(value: &Value) -> String {
+    let ver = text(get(value, "version"), "unknown");
+    let target = text(get(value, "target"), "");
+    if get(value, "installed") == true {
+        format!("Updated ml-exp to v{ver} ({target}).")
+    } else {
+        format!("Latest available release: v{ver} ({target}) — run `ml-exp update` to install.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

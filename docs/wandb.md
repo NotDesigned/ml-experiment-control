@@ -27,9 +27,10 @@ that changes these settings.
 
 ## Choose publication per experiment
 
-With `ml-exp submit`, `--tracking` chooses `mlflow,wandb`, `wandb`, `mlflow` or
-`none` (defaulting to every configured destination), and `--wandb-project`
-overrides the W&B project name.
+With `ml-exp submit` (or in `ml-exp.toml`), `--tracking` (`tracking = ...`) chooses
+`mlflow,wandb`, `wandb`, `mlflow` or `none` (defaulting to every configured destination),
+and `--wandb-project` (`wandb_project = "my-repo"` in `ml-exp.toml`) sets the W&B project
+name independently from the ML-Expd `--project` namespace.
 
 In an experiment JSON or `POST /api/projects/P/runs` request:
 

@@ -5,48 +5,50 @@ use serde_json::{Value, json};
 use std::{io::Read, path::PathBuf};
 #[derive(Subcommand)]
 pub enum Command {
+    /// List reusable Dockerfile runtime environments in the Project.
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
     },
     /// Freeze a source + Dockerfile build; does not submit training.
     Prepare {
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         file: PathBuf,
     },
     Show {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
     },
     Execute {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long)]
         confirmation: String,
     },
     Materialize {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
     },
     Reconcile {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
     },
     Logs {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
     },
     Progress {
-        #[arg(long)]
-        project: String,
         runtime: String,
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 pub struct Plan {
@@ -60,8 +62,12 @@ fn invalid() -> Error {
 }
 impl Command {
     pub fn plan(&self) -> Result<Plan, Error> {
-        let (project, runtime) = match self {
-            Self::Prepare { project, .. } | Self::List { project } => (project, None),
+        self.plan_with_default(None)
+    }
+
+    pub fn plan_with_default(&self, default_project: Option<&str>) -> Result<Plan, Error> {
+        let (project_opt, runtime) = match self {
+            Self::Prepare { project, .. } | Self::List { project } => (project.as_deref(), None),
             Self::Show { project, runtime }
             | Self::Execute {
                 project, runtime, ..
@@ -69,8 +75,11 @@ impl Command {
             | Self::Materialize { project, runtime }
             | Self::Reconcile { project, runtime }
             | Self::Logs { project, runtime }
-            | Self::Progress { project, runtime } => (project, Some(runtime)),
+            | Self::Progress { project, runtime } => (project.as_deref(), Some(runtime)),
         };
+        let project = project_opt.or(default_project).ok_or(Error::Observation(
+            "pass --project, set `project` in ml-exp.toml, or run `ml-exp config set --project P`",
+        ))?;
         ml_exp_core::identity::validate_id(project).map_err(|_| invalid())?;
         if runtime.is_some_and(|id| {
             id.strip_prefix("runtime.")
@@ -124,7 +133,7 @@ impl Command {
         Ok(Plan {
             path,
             body,
-            project: project.clone(),
+            project: project.to_owned(),
             runtime: runtime.cloned(),
         })
     }

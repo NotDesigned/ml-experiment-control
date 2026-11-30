@@ -22,6 +22,7 @@ pub struct RepoConfig {
     pub retry_on_preempt: Option<u32>,
     pub keep_state: Option<bool>,
     pub torchrun: Option<bool>,
+    pub auto_update: Option<bool>,
     pub gpus: Option<u32>,
     pub cpus: Option<u32>,
     pub memory: Option<u32>,
@@ -251,6 +252,11 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "torchrun" => {
             cfg.torchrun =
                 Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "torchrun must be boolean"))?);
+        }
+        "auto_update" => {
+            cfg.auto_update = Some(
+                parse_bool(rhs).ok_or_else(|| parse_err(line, "auto_update must be boolean"))?,
+            );
         }
         "gpus" => {
             cfg.gpus = Some(

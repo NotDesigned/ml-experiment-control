@@ -12,9 +12,12 @@ These variables are the same on Slurm and PAI DLC:
 | Variable | Purpose |
 |---|---|
 | `DATA_DIR` | This Project's data directory on backend storage, or with `data_preparation` the verified tree that script wrote. See [data](data.md#paths-in-the-job) |
-| `DATASETS_JSON` | Declared `data` inputs: each name maps to its verified directory. Set only when the Run declares `data` |
+| `DATASETS_JSON` | Declared `data` inputs: each name maps to its verified directory (also symlinked at `./data/<name>`). Set only when the Run declares `data` |
+| `PROJECT_CACHE_DIR` | Persistent shared cache directory for this Project (`<run_root>/<project>/_shared_cache`) across Runs |
+| `MOUNTED_RUNS_JSON` | Read-only map of upstream Runs mounted via `--mount-run` (also symlinked at `./mounted_runs/<alias>`) |
 | `STATE_DIR` | This Attempt's persistent complete recovery generations |
-| `OUTPUT_DIR` | Results. Everything below it is archived on collection |
+| `RESUME_STATE_DIR` | Previous Attempt's `state/` directory when continuing after preemption or `ml-exp retry` |
+| `OUTPUT_DIR` | Results. Everything below it (plus small text/JSON summaries in top-level `STATE_DIR`) is archived on collection |
 | `METRICS_PATH` | [Metric records](metrics.md), at `OUTPUT_DIR/metrics.jsonl` |
 | `RESUME_DIR` | Exact verified prior generation. Set only on a restoring Attempt |
 | `RESUME_CHECKPOINT_ID`, `RESUME_STEP` | That generation's checkpoint ID and step. Set only on a restoring Attempt |
@@ -97,7 +100,11 @@ The initial `resume_from` is frozen in the Run. A retry can explicitly select a
 checkpoint the Run registered before it stopped:
 
 ```bash
-ml-exp retry --run training --checkpoint checkpoint.ACTUAL_64_HEX_HASH
+ml-exp retry training --checkpoint checkpoint.ACTUAL_64_HEX_HASH
+# Or adjust GPU/time/allocation shape while inheriting STATE_DIR / checkpoint:
+ml-exp retry training --gpus 4 --time 6h
+# Or evaluate an ended Run's weights read-only without copying or risking purge:
+ml-exp submit eval-training --gpus 1 --mount-run base=training -- python eval.py
 ```
 
 This continues the same Run from that checkpoint as a new

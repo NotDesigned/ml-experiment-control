@@ -29,8 +29,12 @@ bash install-native.sh --version X.Y.Z
 
 Keep the token in a private file. Subsequent calls reuse the saved URL and token.
 `ml-exp update` selects the latest stable native release and refuses an
-automatic downgrade. Windows users download `install-native.ps1` from the same
-release and run `./install-native.ps1 -Version X.Y.Z` in PowerShell.
+automatic downgrade. During everyday human CLI usage, `ml-exp` automatically detects
+newer versions (both instantly from the connected server's `/api/health` and via a
+throttled 12-hour release check) and prints a one-line notice; set `auto_update = true`
+in `ml-exp.toml` (or `ML_EXPD_AUTO_UPDATE=1`) for hands-free self-updates. Windows users
+download `install-native.ps1` from the same release and run `./install-native.ps1 -Version X.Y.Z`
+in PowerShell.
 
 Install with the installer once; later updates use `ml-exp update`. A client from an
 earlier release cannot update itself to this one, and its saved configuration is not

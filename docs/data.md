@@ -38,13 +38,21 @@ not change: `STATE_DIR` is still `STATE_DIR`. The storage scope that checks
 
 ## Upload and reuse
 
-Select an executor from `ml-exp backend`, then upload regular files:
+Upload regular files directly (inheriting `project` and `executor` from `ml-exp.toml` or `ml-exp config` when omitted) and optionally bind a human-friendly `@alias`:
 
 ```bash
-ml-exp data upload --project study --executor pai-h200 --directory ./data
-ml-exp data list --project study --executor pai-h200
-ml-exp data show --project study --executor pai-h200 --asset asset.ACTUAL_HASH
+ml-exp data upload ./data/eval_suite --alias eval-v1
+ml-exp data ls
+ml-exp data alias eval-v1
+ml-exp data show asset.ACTUAL_HASH
+ml-exp data download asset.ACTUAL_HASH -o ./eval_suite.tar
 ```
+
+Pass datasets to `ml-exp submit` via `--data eval=@eval-v1` (or `[data]` in `ml-exp.toml`). Inside the container:
+- `DATASETS_JSON` maps each logical name (`"eval"`) to its verified read-only directory on backend storage; and
+- `./data/<name>` (`./data/eval`) is automatically symlinked in the Run's working directory so training code can read relative paths (`data/eval/...`) without platform-specific wrapper scripts.
+
+For multi-gigabyte datasets downloaded or tokenized directly on remote compute nodes (such as FineWeb `.bin` shards), write them under `$PROJECT_CACHE_DIR` (`<run_root>/<project>/_shared_cache`), which persists across Runs and is never removed by per-Attempt `state/` purges.
 
 The native client creates a deterministic plain tar in a temporary local file,
 then sends 16 MiB parts, holding about one part in memory on the direct path. It needs

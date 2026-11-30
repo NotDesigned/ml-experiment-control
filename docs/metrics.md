@@ -51,7 +51,14 @@ one append-only JSONL file. Do not replace it during final export. Write and flu
 complete lines. The image needs no client package, API token, W&B SDK/key or direct
 W&B connection.
 
-Query a Run, repeating `--name` to select more metrics:
+Compare structured metrics across one or multiple Runs aligned by `step` (or pin a north-star metric column in `ml-exp list`):
+
+```bash
+ml-exp metrics trial-001,trial-002 --keys train_loss,validation_loss
+ml-exp list --metric validation_loss
+```
+
+Or query the raw single-Attempt protocol payload directly (`--json` or Layer-2 `run metrics`):
 
 ```bash
 ml-exp run metrics --project my-study --run trial-001 \

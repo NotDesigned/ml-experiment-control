@@ -47,13 +47,14 @@ changing them.
 
 By default, a new Run publishes to every configured destination (MLflow and W&B)
 unless `projects` restricts MLflow to selected ML-Expd projects. Choose
-destinations at submission time with `ml-exp submit`:
+destinations in `ml-exp.toml` (`tracking = "mlflow,wandb"`, `mlflow_experiment = "my-study/ablation"`)
+or at submission time with `ml-exp submit`:
 
 ```sh
-ml-exp submit ~/my-repo --gpus 1 --time 2h --tracking mlflow -- python3 train.py
-ml-exp submit ~/my-repo --gpus 1 --time 2h --tracking mlflow,wandb \
+ml-exp submit trial-mlflow --gpus 1 --time 2h --tracking mlflow -- python3 train.py
+ml-exp submit trial-both --gpus 1 --time 2h --tracking mlflow,wandb \
   --mlflow-experiment my-study/ablation --wandb-project ablation -- python3 train.py
-ml-exp submit ~/my-repo --gpus 1 --time 2h --tracking none -- python3 train.py
+ml-exp submit trial-local --gpus 1 --time 2h --tracking none -- python3 train.py
 ```
 
 Or in an experiment JSON (`run.mlflow`) or local registration request:

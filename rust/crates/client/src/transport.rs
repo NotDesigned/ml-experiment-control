@@ -118,6 +118,7 @@ impl Client {
     pub fn health(&self) -> Result<serde_json::Value, Error> {
         let health = self.get("/api/health")?;
         crate::session::validate_health(&health)?;
+        crate::update::observe_server_version(&health, None);
         Ok(health)
     }
 

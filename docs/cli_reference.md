@@ -1,26 +1,54 @@
 # Native client commands
 
-Run `ml-exp --help`, then `ml-exp <group> --help` for the installed version's
-exact flags. `--help` lists what most people need; `ml-exp --help-all` hides nothing. The client stores its default URL and token in private config;
-commands do not require SSH, Docker or cloud credentials.
+Run `ml-exp --help`, then `ml-exp <command> --help` for the installed version's
+exact flags. The CLI has a clean two-layer architecture:
+- **Layer 1 (`ml-exp --help`)**: concise, human-first commands centered on a single **Run** (`submit`, `list`, `status`, `logs`, `metrics`, `results`, `retry`, `cancel`, `purge`) plus resource/config utilities (`backend`, `data`, `env`, `config`, `update`).
+- **Layer 2 (`ml-exp --help-all`)**: low-level protocol, audit, and recovery operations (`run`, `project`, `source`, `debug`, `admin`, `check`, `get`) that emit structured JSON.
+
+The client stores its default URL and token in private config (`~/.config/ml-exp/client.json`) and automatically discovers repository-level defaults from `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`); commands require no local SSH, Docker, or cloud credentials.
+
+## Layer-1 everyday commands (`ml-exp --help`)
+
+Every single-Run command requires an explicit `<RUN>` argument (`<RUN>` in the active project, or `<PROJECT>/<RUN>` across projects) rather than implicitly acting on the last local submission, preventing accidental cancellations or cross-run confusion during concurrent experiments.
+
+| Command | Purpose |
+| --- | --- |
+| `submit [RUN_OR_DIR]` | Package source, build/reuse Runtime, and submit a Run asynchronously by default (`-w` to follow, `--confirm` to prompt); supports `--torchrun`, `--seeds`, `--min-gpus`, `--retry-on-preempt`, `--mount-run`, and `--resume-from` |
+| `list` (`ls`) | Tabular overview of Runs in the project; `--metric val/loss` pins north-star metric columns |
+| `status [RUN]` | Bare `ml-exp status` shows `ml-exp list -n 10`; `ml-exp status <RUN>` shows a stage-folded Run summary (`-w` to watch, `-v` for diagnostic detail) |
+| `logs <RUN>` | Plain-text stdout/stderr tail (`-n N`, `--stream`, `--grep PATTERN`) |
+| `metrics <RUN1,RUN2,...>` (`compare`) | Step-aligned multi-Run structured metric comparison table (`--keys k1,k2`, `--max-points`) |
+| `results <RUN>` | Verify and extract result files directly into `./results/<RUN>/` (`-o DIR` or `-o archive.tar`), keeping server copies by default (`--release` to free OSS archive) |
+| `retry <RUN>` | Start a new Attempt on an ended Run; supports cross-shape adjustments (`--gpus`, `--cpus`, `--memory`, `--time`, `--allocation`) and automatic `STATE_DIR` inheritance |
+| `cancel <RUN>` | Stop a running or queued Run (`-y` skips interactive confirmation) |
+| `purge <RUN>` | Explicitly purge an ended Attempt's remote `state/` directory on CPFS (`-y` skips prompt) |
+| `backend [EXECUTOR]` | Inspect executors, quota usage, and live queue fragmentation (`--refresh` queries provider) |
+| `data` | Upload (`ml-exp data upload <DIR> --alias NAME`), list (`data ls`), alias, inspect, or download dataset assets |
+| `env` | List (`ml-exp env ls`), inspect, or stream build logs/progress of immutable Runtimes |
+| `config` | Save or inspect the API connection (`set`, `show`) and global fallback Project/executor |
+| `update` | Check (`--check`) or install the latest stable native `ml-exp` client; automatic update notices run by default on human commands |
+
+### Configuration inheritance order
+
+Options resolve in strict precedence from highest to lowest:
+1. Explicit CLI flags (`--project`, `--executor`, `--gpus`, `--env`, `--wandb-project`, ...)
+2. `--file experiment.json` (on `submit`)
+3. Repository config (`ml-exp.toml` or `pyproject.toml` `[tool.ml-exp]` discovered from current/parent directories)
+4. User client config (`~/.config/ml-exp/client.json` via `ml-exp config set`)
+
+Pass `--json` to any command for machine-parseable JSON output on `stdout` (with automatic update banners suppressed on `stderr`).
+
+## Layer-2 protocol & administrative commands (`ml-exp --help-all`)
 
 | Group | Purpose |
 | --- | --- |
-| `submit` | Confirm once, then build, send and follow a job; see the [quickstart](api-quickstart.md#run-a-repository) |
-| `status`, `logs`, `results` | Read the latest submission from this machine, or one named with `--project` and `--run` |
-| `cancel`, `retry` | Ask, then stop the latest submission or run it again |
-| `config` | Save or inspect the API connection, and the default Project and executor |
-| `check` | Validate the connection and read API capabilities |
-| `backend` | List executors, read cached capacity or request a refresh |
-| `source` | Upload immutable source or inspect its identity |
-| `project` | Register and manage Project tracking |
-| `run` | Prepare, submit, observe, cancel or recover an experiment |
-| `env` | Prepare and reconcile an immutable Runtime |
-| `data` | Upload, inspect, publish or download dataset assets |
-| `debug` | Create, inspect and stop a leased SSH debug machine |
-| `admin` | Plan and execute administrative removal or Run retirement |
-| `update` | Discover and install the latest stable native client |
-| `get` | Read a supported exact API resource |
+| `check` | Validate the authenticated connection and read `/api/health` capabilities & `server_version` |
+| `run` | Low-level two-phase protocol (`start`, `continue`, `prepare`, `execute`, `reconcile`, `sync`, `checkpoints`, `append-derived`, `rebuild-wandb`, `attach`, `purge-state`) |
+| `source` | Upload immutable source or inspect its `source.<sha256>` identity |
+| `project` | Create, register, pause, resume, archive, or restore Project tracking |
+| `debug` | Create, inspect, refresh, stop, and delete leased SSH debug machines (PAI DSW) |
+| `admin` | Plan and execute administrative storage deletion or Run retirement |
+| `get` | Read a supported exact `/api/...` resource |
 
 Recovery examples:
 

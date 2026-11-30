@@ -30,6 +30,26 @@ time with `ml-exp project create NAME [--title TITLE]`.
 
 ## Run a repository
 
+Drop a minimal `ml-exp.toml` in your repository root (or `[tool.ml-exp]` in `pyproject.toml`) so you never have to repeat boilerplate flags:
+
+```toml
+project = "my-study"
+wandb_project = "my-repo"          # decouples W&B project name from ML-Expd project namespace
+executor = "pai-h200"
+dockerfile = "Docker/Dockerfile"
+allocation = "allow_idle"
+retry_on_preempt = 5               # auto-resume preempted idle jobs up to 5 times
+path_prepend = ["/opt/venv/bin"]   # lets commands invoke `python` without full `/opt/venv/bin/python`
+metrics = ["val/loss", "eval/acc"] # default columns in `ml-exp list` and `ml-exp metrics`
+
+[env]
+OMP_NUM_THREADS = "4"
+PYTHONUNBUFFERED = "1"
+
+[data]
+fineweb = "@fineweb-edu"           # auto-mounted at ./data/fineweb and in $DATASETS_JSON
+```
+
 The repository needs a Dockerfile whose external `FROM` lines are pinned by digest;
 `docker buildx imagetools inspect IMAGE` prints the digest to pin, and the
 [Dockerfile rules](builds.md#dockerfile-contract) say what else is required. Have it `COPY`
@@ -43,88 +63,63 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --no-install-project
 ```
 
-The code reads where to write from its environment:
+Training code writes structured JSONL metrics to `METRICS_PATH` and checkpoints to `STATE_DIR`. Small summary files (`*.json`, `*.yaml`, `*.jsonl`, `*.csv`, `*.txt`, `*.md` up to 16 MiB) written to either `OUTPUT_DIR` or top-level `STATE_DIR` are collected automatically:
 
 ```python
 import json, os
 
 with open(os.environ["METRICS_PATH"], "a") as metrics:
-    metrics.write(json.dumps({"name": "loss", "value": 0.05, "unit": "dimensionless", "step": 1}) + "\n")
+    metrics.write(json.dumps({"name": "val/loss", "value": 2.41, "unit": "nats/token", "step": 100}) + "\n")
 with open(os.path.join(os.environ["OUTPUT_DIR"], "summary.json"), "w") as summary:
-    json.dump({"final_loss": 0.05}, summary)
+    json.dump({"final_loss": 2.41}, summary)
 ```
 
-Then one command does the rest:
+Submit asynchronously in one line (like `sbatch` / `kubectl apply`):
 
 ```sh
-ml-exp submit ~/my-repo --gpus 1 --time 2h --env PYTHONPATH=src -- python3 train.py
+ml-exp submit exp-baseline --gpus 4 --time 4h --torchrun -- src/train.py --lr 3e-4
 ```
 
-```text
-Run my-repo-3fa81c2e
-  executor  pai-h200
-  command   python3 train.py
-  image     registry.example/base@sha256:...
-  source    42 files from /home/me/my-repo
-  environment will be built from 3 files; 42 code files go with the job
-  resources 1 GPU, 8 CPU, 32 GB
-  time      up to 7200 seconds
-  spend     up to 2 GPU hours
-Proceed? [y/N]
-```
+- By default `submit` packages source, builds or reuses the Runtime image, dispatches the Run without interactive prompts, prints a concise submission line (`Submitted my-study/exp-baseline ...`), and returns immediately.
+- Add `-w` (`--wait`) to follow live progress until completion, or `--confirm` for an interactive spend/resource prompt before dispatch.
+- `--torchrun` automatically wraps your Python script in `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS` (recomputing `$GPUS` dynamically if `--min-gpus` steps down on queue fragmentation or `retry --gpus` changes shape).
+- `--seeds 0,1,2` packages and uploads source **once** and spawns `exp-baseline-s0`, `exp-baseline-s1`, `exp-baseline-s2` (`SEED` env var injected into each Run).
 
-After you answer, it uploads the source, builds the image, prepares and sends the job,
-then shows the backend's status until the job ends. Anything already done is skipped: the
-next time, if only code changed, the question says `environment reused` and nothing is
-built. The job starts in its own read-only copy of the code, at `SOURCE_DIR`, not in
-`/ml-expd/source`. On Slurm, or if the Dockerfile copies everything with `COPY . /app`, the
-code stays in the image and any change builds it again; the question says so, and
-[the Dockerfile rules](builds.md#code-delivered-to-the-job) have the details.
-Ctrl-C stops the watching, and a job already sent keeps running. The command fails if
-the job does not end in success. Afterwards:
+Inspect, compare, and retrieve results using explicit Run names (`<RUN>` or `<PROJECT>/<RUN>`):
 
 ```sh
-ml-exp status     # the latest submission from this machine
-ml-exp logs
-ml-exp results    # download and verify the results
-ml-exp cancel     # ask, then stop it
-ml-exp retry      # ask, then run it again; --checkpoint resumes from one
+ml-exp status                                    # tabular summary of recent 10 Runs
+ml-exp list --metric val/loss                    # list Runs with pinned north-star metric
+ml-exp status exp-baseline                       # stage-folded status of one Run (-w to watch, -v for details)
+ml-exp logs exp-baseline -n 50 --grep "val/loss" # plain-text log tail with substring filtering
+ml-exp metrics exp-baseline,exp-v2               # step-aligned multi-Run metric table
+ml-exp results exp-baseline                      # verify & unpack files to ./results/exp-baseline/ (read-only)
+ml-exp cancel exp-baseline -y                    # cancel a Run (always requires explicit <RUN>)
+ml-exp retry exp-baseline --gpus 4 --time 6h     # resume ended/failed Run (inherits previous STATE_DIR)
+ml-exp purge exp-baseline -y                     # explicitly free remote CPFS state/ early
 ```
 
-A retry without `--checkpoint` starts where the Run was frozen to start: from step 0, or
-from the checkpoint it was created with using `resume_from`.
+If a job ended before its result archive was published, `ml-exp results exp-baseline --collect` publishes it via a zero-GPU collector job without rerunning training.
 
-`results`, `cancel` and `retry` act on your latest submission unless given `--run NAME`.
-If a job ended but its results were not published, `ml-exp results --collect` publishes
-them with a zero-GPU job, without running training again.
+**Idempotency & sweeps.** Repeating the exact same `submit` command reconciles the existing Run without duplicating jobs. Change the `<RUN>` name, parameters, `--seed`, or `--seeds 0,1,2` for new experiments.
 
-**Running it again.** The job's identity comes from the directory name, the code and the
-settings, so repeating the same command goes back to the same job and sends nothing new.
-This is what makes it safe to repeat after a lost connection. To run again, change the
-code or settings, or pass `--seed` or `--run`. A failed job is run again with `ml-exp retry`.
+**Source limits.** Git-tracked and non-ignored files are packed (up to 20,000 files, 256 MiB uncompressed, 64 MiB compressed). Put datasets in [`ml-exp data upload <DIR> --alias NAME`](data.md) or write online-tokenized shards to `$PROJECT_CACHE_DIR` on shared backend storage so every Run in the project reuses them without re-downloading.
 
-**What is uploaded.** In a git repository, the files git tracks and the files it does not
-ignore, with nested repositories following their own rules. Elsewhere, every file except
-`.git`, `.venv` and `__pycache__`. The question shows how many. Keep data and outputs out;
-the limits are 20,000 files, 256 MiB and 64 MiB compressed. Above 64 MiB of files the code
-cannot go with the job, so it stays in the image and each change builds again; move large
-files to data with `ml-exp data upload` to avoid that.
-
-**Preparation needs the client.** Closing it during a build pauses the work, and repeating
-the command resumes it. Use `--detach` to return right after the job is sent, and `--yes`
-to skip the question in a script; without a terminal `--yes` is required.
-
-### Options
+### Key `submit` options
 
 | Need | Option |
 | --- | --- |
-| Another backend | `--executor pai-h200`. A prefix of fixed shapes takes the smallest that fits |
-| CPUs and memory | `--cpus`, `--memory`. Sized from `--gpus` unless given. A fixed shape always runs whole |
-| Another Dockerfile | `--dockerfile docker/train.Dockerfile` |
-| Environment variables | `--env KEY=VALUE`. Platform names are refused |
-| An uploaded dataset | `--data train=asset.HASH`, from [`ml-exp data upload`](data.md); read its path from `DATASETS_JSON` |
-| Tracking destinations | `--tracking mlflow,wandb`, `mlflow`, `wandb` or `none`; `--mlflow-experiment NAME`; `--wandb-project NAME` |
-| Everything else | `--file experiment.json` |
+| Explicit Run name | Positional `ml-exp submit <RUN> ...` or `--run <RUN>` (`<PROJECT>/<RUN>` also supported) |
+| Elastic GPU step-down | `--gpus 8 --min-gpus 4 --queue-timeout 3m` (auto-falls back to 4 GPUs if 8-GPU slot is fragmented) |
+| Idle preemption auto-retry | `--allocation allow_idle --retry-on-preempt 5` (server auto-creates new Attempts with `$RESUME_STATE_DIR`) |
+| Multi-GPU PyTorch launcher | `--torchrun` (wraps script in `torch.distributed.run --standalone --nproc_per_node=$GPUS`) |
+| Multi-seed single upload | `--seeds 0,1,2` (packs source once and dispatches `<run>-s0`, `<run>-s1`, `<run>-s2`) |
+| Read-only checkpoint mount | `--mount-run train-2p5b` or `--mount-run base=train-2p5b` (exposes `./mounted_runs/<alias>` & `$MOUNTED_RUNS_JSON`, and pins source `state/` from auto-purge while active) |
+| Resume into a new Run | `--resume-from <SOURCE_RUN>` or `--resume-from <RUN>:<CHECKPOINT_ID>` |
+| Uploaded dataset | `--data train=@my-alias` or `--data train=asset.HASH` (auto-symlinked at `./data/train` + `$DATASETS_JSON`) |
+| Retain `state/` beyond TTL | `--keep-state` (exempts Run from automatic `purge_delay_seconds` CPFS cleanup) |
+| Tracking overrides | `--tracking mlflow,wandb`, `--wandb-project NAME`, `--mlflow-experiment NAME` |
+| Advanced schema JSON | `--file experiment.json` |
 
 `--file` takes the experiment file below, with everything `submit` derives left out, for
 metrics, W&B, scheduling and required files. Options win over the file, and the file over

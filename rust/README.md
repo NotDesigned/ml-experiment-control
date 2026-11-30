@@ -98,7 +98,12 @@ files, without Unix executable mode bits.
 Python releases, drafts and prereleases are excluded. Network or listing errors
 stop the update, and an older default target is refused. Use `--version` only for
 an intentional exact selection. Existing hash, platform and atomic replacement
-checks apply to both paths.
+checks apply to both paths. On everyday human commands (`submit`, `list`, `status`,
+`logs`, `metrics`, `results`, `backend`, `data`, `env`), `ml-exp` also checks
+`/api/health`'s `server_version` at zero extra latency and performs a 12-hour cached
+release check (`update-check.json`), printing a one-line notice when an update is
+available (or self-updating automatically when `auto_update = true` is set in
+`ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1`). Set `ML_EXPD_NO_UPDATE_CHECK=1` to disable.
 
 A native client does not require Python. Put the API token in a private file;
 never paste it into a shell command or a repository.

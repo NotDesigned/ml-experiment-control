@@ -74,13 +74,22 @@ idle resources. `UseOversoldResource` reports actual allocation, not permission.
 Priority is an integer from 1 to 9, with larger values scheduled at higher
 priority. The catalogue advertises these options. Slurm refuses `scheduling` altogether.
 
-**A job on idle resources can be preempted when they are reclaimed.** Nothing restarts
-it: provider restart is off, and running again is your explicit `ml-exp retry`. A long
-Run should write checkpoints to `STATE_DIR` often enough to lose little. PAI reports no
-preempted state: such a job reads as `FAILED` or `CANCELLED`, the same as a failure or
-a cancellation. `ml-exp submit` says so when a job that ran on idle resources ends that
-way, using `UseOversoldResource`, and says nothing for a job you stopped. The provider's
-own reason, shown beside the note, may or may not say more.
+**A job on idle resources can be preempted when they are reclaimed.** Provider-level
+opaque restart is disabled so every execution remains an audited Attempt (`attempt-001`,
+`attempt-002`, ...), but **server-managed preemption retry** is built in: pass
+`--retry-on-preempt <N>` (up to 20, or set `retry_on_preempt = 5` in `ml-exp.toml`).
+When `ml-expd` observes an `allow_idle` / `idle_only` Attempt end due to provider resource
+reclamation (`UseOversoldResource` + preemption reason), it marks the Attempt `PREEMPTED`
+and automatically creates & dispatches the next Attempt with `RESUME_STATE_DIR` pointing
+to the preempted Attempt's `state/` directory (or verified OSS checkpoint archive).
+
+If a multi-GPU job hits cluster fragmentation (for example, 8 GPUs free in total quota
+but split across two 4-GPU half-nodes), pass `--gpus 8 --min-gpus 4 --queue-timeout 3m`
+(or set `min_gpus` / `queue_timeout` in `ml-exp.toml`): if the 8-GPU Attempt remains queued
+past the timeout with a fragmentation/resource blocker, the server cancels the queued pod
+and automatically re-dispatches the next Attempt at 4 GPUs. Run `ml-exp backend pai-h200 --refresh`
+to inspect live quota totals, `UsedQuota` breakdown, and active `ListQuotaWorkloads` queue
+positions/blockers before submitting.
 
 `max_gpu_hours` is unchanged by the allocation. It bounds GPU count times duration for
 one Attempt, whichever resources it runs on, and it is not a bill. A retry is a new
@@ -205,12 +214,19 @@ Runs created before this keep their checkpoints only on CPFS.
 With a `collector` configured, zero-GPU CPU jobs run on explicit request: `data publish`
 prepares a dataset before training ([data](data.md#pai-preparation-using-an-existing-image)),
 `run sync` recovers results and copies checkpoints after training
-([recovery](recovery.md#native-cpu-sync-recovery)), `run purge-state` removes an ended
-Attempt's `state/` ([state purge](recovery.md#checkpoint-copies-and-the-state-purge)) and
+([recovery](recovery.md#native-cpu-sync-recovery)), `ml-exp purge <RUN>` (or low-level
+`run purge-state`) removes an ended Attempt's `state/`
+([state purge](recovery.md#checkpoint-copies-and-the-state-purge)) and
 `admin execute` removes an Attempt's bytes ([deletion](resource-deletion.md)). The one CPU
 job the server starts by itself is that same state purge, when
 `checkpoint_archive.automatic_purge` is on (the default) and every condition has held for
-`purge_delay_seconds`. A missing result upload never starts a CPU job by itself.
+`purge_delay_seconds` (configurable per deployment, e.g. 72 hours so post-training
+evaluation Runs can mount recent weights directly from CPFS). Pass `--keep-state` on `submit`
+to exempt a Run from automatic purge, or `--mount-run <SOURCE_RUN>` on a downstream evaluation
+Run to mount the source Run's `state/` read-only (`$MOUNTED_RUNS_JSON` and `./mounted_runs/<alias>`)
+while automatically pinning the source `state/` against TTL purge until the evaluation finishes.
+For large online-tokenized datasets generated on-cluster, write to `$PROJECT_CACHE_DIR`
+(`<run_root>/<project>/_shared_cache`) so all Runs in the project share a persistent cache on CPFS.
 
 Ended Attempts' `state/` used to stay on CPFS for ever. On 2026-11-08 about 330 GB of it
 filled the personal directory's quota while `df` showed the filesystem 29% used, and
