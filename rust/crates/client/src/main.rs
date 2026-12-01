@@ -17,6 +17,9 @@ struct Args {
     url: Option<String>,
     #[arg(long, global = true, env = "ML_EXPD_CLIENT_CONFIG")]
     config: Option<PathBuf>,
+    /// Explicit proxy URL for API & update traffic (`http://`, `https://`, `socks5://`, `socks5h://`, `system`, or `direct`; also `ML_EXPD_PROXY`).
+    #[arg(long, global = true)]
+    proxy: Option<String>,
     /// Return complete JSON rather than the human status summary.
     #[arg(long, global = true)]
     json: bool,
@@ -636,6 +639,9 @@ enum Config {
         /// The executor `submit` uses when none is given.
         #[arg(long)]
         executor: Option<String>,
+        /// Opt in (`true`) or out (`false`) of ambient `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`.
+        #[arg(long)]
+        use_system_proxy: Option<bool>,
     },
     Show,
 }
@@ -1294,7 +1300,20 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Command::Update { version, check } = &args.command {
-        let value = ml_exp_client::update::run(version.as_deref(), *check)?;
+        let config_file = config_path(args.config.clone());
+        let settings = credentials::load_settings(&config_file).unwrap_or_default();
+        let cli_or_env_proxy = args
+            .proxy
+            .clone()
+            .or_else(|| std::env::var("ML_EXPD_PROXY").ok());
+        let env_use_system_proxy = std::env::var("ML_EXPD_USE_SYSTEM_PROXY")
+            .ok()
+            .map(|raw| config::parse_bool_env(&raw))
+            .transpose()?;
+        let proxy_policy =
+            settings.resolve_proxy(cli_or_env_proxy.as_deref(), env_use_system_proxy)?;
+        let value =
+            ml_exp_client::update::run_with_proxy(version.as_deref(), *check, &proxy_policy)?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
@@ -1598,16 +1617,44 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     token_file,
                     project,
                     executor,
+                    use_system_proxy,
                 },
         } => {
-            if token_file.is_none() && project.is_none() && executor.is_none() {
-                return Err("set --token-file, --project or --executor".into());
+            if token_file.is_none()
+                && project.is_none()
+                && executor.is_none()
+                && args.proxy.is_none()
+                && use_system_proxy.is_none()
+            {
+                return Err(
+                    "set --token-file, --project, --executor, --proxy or --use-system-proxy".into(),
+                );
             }
             for id in [&project, &executor].into_iter().flatten() {
                 ml_exp_core::identity::validate_id(id)?;
             }
             let project = project.or_else(|| settings.project.clone());
             let executor = executor.or_else(|| settings.executor.clone());
+            let mut saved_proxy = settings.proxy.clone();
+            let mut saved_use_system_proxy = settings.use_system_proxy;
+            if let Some(raw_proxy) = args.proxy.as_deref() {
+                match config::parse_proxy_override(raw_proxy)? {
+                    config::ProxyPolicy::Direct => {
+                        saved_proxy = None;
+                        saved_use_system_proxy = false;
+                    }
+                    config::ProxyPolicy::System => {
+                        saved_proxy = None;
+                        saved_use_system_proxy = true;
+                    }
+                    config::ProxyPolicy::Explicit(url) => {
+                        saved_proxy = Some(url);
+                    }
+                }
+            }
+            if let Some(flag) = use_system_proxy {
+                saved_use_system_proxy = flag;
+            }
             let mut settings = match token_file {
                 Some(token_file) => {
                     let url = args
@@ -1621,6 +1668,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             };
             settings.project = project;
             settings.executor = executor;
+            settings.proxy = saved_proxy;
+            settings.use_system_proxy = saved_use_system_proxy;
             credentials::save_settings(&settings, &config)?;
             Output::Json(settings.public())
         }
@@ -1635,6 +1684,16 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .transpose()?;
             let env_token = std::env::var("ML_EXPD_API_TOKEN").ok();
             let env_file = std::env::var_os("ML_EXPD_API_TOKEN_FILE").map(PathBuf::from);
+            let cli_or_env_proxy = args
+                .proxy
+                .clone()
+                .or_else(|| std::env::var("ML_EXPD_PROXY").ok());
+            let env_use_system_proxy = std::env::var("ML_EXPD_USE_SYSTEM_PROXY")
+                .ok()
+                .map(|raw| config::parse_bool_env(&raw))
+                .transpose()?;
+            let proxy_policy =
+                settings.resolve_proxy(cli_or_env_proxy.as_deref(), env_use_system_proxy)?;
             let plan = session::connection(
                 &settings,
                 args.url.as_deref(),
@@ -1649,7 +1708,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 observation::begin(&plan.base_url, saved.as_ref(), target.selection())?;
             }
             let token = credentials::load_token(plan.token_source)?;
-            let client = Client::new(&plan.base_url, token)?;
+            let client = Client::new_with_proxy(&plan.base_url, token, &proxy_policy)?;
             if is_human_layer1 {
                 let cache_dir = config.parent().unwrap_or(std::path::Path::new("."));
                 ml_exp_client::update::set_cache_dir(cache_dir.to_path_buf());
@@ -1657,6 +1716,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     cache_dir,
                     Some(&plan.base_url),
                     ambient_repo_cfg.auto_update == Some(true),
+                    &proxy_policy,
                 );
             }
             match command {

@@ -26,7 +26,10 @@ pub mod update;
 pub mod wandb_rebuild;
 pub mod watch;
 
-pub use config::{ConnectionPlan, Settings, TokenSource, normalize_url};
+pub use config::{
+    ConnectionPlan, ProxyPolicy, Settings, TokenSource, normalize_url, parse_proxy_override,
+    redact_proxy_url, validate_proxy_url,
+};
 pub use transport::Client;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,10 @@ pub enum Error {
          A configuration from before 0.2 needs `ml-exp config set` again"
     )]
     Url,
+    #[error(
+        "invalid proxy setting; use http://, https://, socks5://, socks5h://, `system`, or `direct`"
+    )]
+    Proxy,
     #[error("invalid API token")]
     Token,
     #[error("cannot read or write private client configuration")]
@@ -87,6 +94,7 @@ impl Error {
         match self {
             Self::DatasetOutcomeUnknown { .. } => "DATASET_OUTCOME_UNKNOWN",
             Self::Url => "INVALID_API_URL",
+            Self::Proxy => "INVALID_PROXY_URL",
             Self::Token => "INVALID_API_TOKEN",
             Self::Config => "CLIENT_CONFIG_UNAVAILABLE",
             Self::CredentialScope => "CREDENTIAL_SCOPE_MISMATCH",
