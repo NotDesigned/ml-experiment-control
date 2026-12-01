@@ -215,4 +215,115 @@ impl Service {
         }
         Ok(())
     }
+
+    /// Fast local-only metadata for project-wide Run listing (`ml-exp list`).
+    /// Makes zero SSH/provider requests.
+    pub fn run_list_meta(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let prepared = match attempt {
+            Some(a) => self.saved_attempt(project, run, a)?,
+            None => self.saved(project, run)?,
+        };
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let Some(action_id) = prepared.plan["action_id"].as_str() else {
+            return Ok(None);
+        };
+        let action_doc = self.actions.observe(action_id).ok();
+        let created_at = prepared
+            .plan
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let started_at = action_doc
+            .as_ref()
+            .and_then(|d| d["execution"]["started_at"].as_str())
+            .map(str::to_owned);
+        let backend_id = prepared
+            .plan
+            .pointer("/preflight_summary/backend")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let gpus = prepared
+            .plan
+            .pointer("/preflight_summary/resources/gpus")
+            .and_then(Value::as_u64);
+
+        let cancel_obs = self
+            .cancellation_state(&prepared)
+            .ok()
+            .flatten()
+            .filter(|c| c.termination_verified)
+            .and_then(|c| c.observation);
+        let sched_obs = self
+            .scheduler_observation(&prepared)
+            .ok()
+            .flatten()
+            .map(|s| s.observation);
+        let status_val = if let Some(c) = cancel_obs {
+            serde_json::to_value(c.status).ok()
+        } else if let Some(s) = sched_obs {
+            serde_json::to_value(s.status).ok()
+        } else {
+            action_doc
+                .as_ref()
+                .and_then(|d| d.pointer("/execution/result/observation/status"))
+                .cloned()
+        };
+
+        let state = status_val
+            .as_ref()
+            .and_then(|s| s["state"].as_str())
+            .map(str::to_owned);
+        let raw_state = status_val
+            .as_ref()
+            .and_then(|s| s["raw_state"].as_str())
+            .map(str::to_owned);
+        let partition = status_val
+            .as_ref()
+            .and_then(|s| s["partition"].as_str())
+            .map(str::to_owned);
+        let queue_note = status_val.as_ref().and_then(|s| {
+            let reason = s
+                .pointer("/queue/reason")
+                .and_then(Value::as_str)
+                .or_else(|| s["reason"].as_str());
+            let pos = s.pointer("/queue/position").and_then(Value::as_u64);
+            let tot = s.pointer("/queue/pending_total").and_then(Value::as_u64);
+            let pos_prefix = match (pos, tot) {
+                (Some(p), Some(t)) => Some(format!("pos {p}/{t}")),
+                (Some(p), None) => Some(format!("pos {p}")),
+                _ => None,
+            };
+            match (pos_prefix, reason) {
+                (Some(px), Some(r)) => Some(format!("{px}: {r}")),
+                (Some(px), None) => Some(px),
+                (None, Some(r)) => Some(r.to_owned()),
+                (None, None) => None,
+            }
+        });
+        let worker_observed_at = self
+            .observation(&prepared)
+            .ok()
+            .flatten()
+            .map(|w| w.observed_at);
+
+        Ok(Some(json!({
+            "attempt_id": prepared.binding.attempt_id,
+            "backend_id": backend_id,
+            "partition": partition,
+            "gpus": gpus,
+            "state": state,
+            "raw_state": raw_state,
+            "queue_reason": queue_note,
+            "created_at": created_at,
+            "started_at": started_at,
+            "worker_observed_at": worker_observed_at,
+        })))
+    }
 }

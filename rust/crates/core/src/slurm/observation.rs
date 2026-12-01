@@ -108,6 +108,10 @@ pub struct QueueDetail {
     pub source: String,
     pub availability: Availability,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_total: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobStatus {
@@ -155,12 +159,22 @@ impl JobStatus {
             parse_job_status(&row.join("|"), &scope, source, self.observed_at.as_deref())?
                 .ok_or(Error::Evidence("missing status"))?;
         if let Some(queue) = &self.queue {
+            let valid_pos = match (queue.position, queue.pending_total) {
+                (None, None) => true,
+                (Some(p), None) => (1..=1_000_000).contains(&p),
+                (Some(p), Some(t)) => (1..=1_000_000).contains(&p) && t >= p && t <= 1_000_000,
+                (None, Some(t)) => t <= 1_000_000,
+            };
             if self.state != RunState::Queued
-                || source != StatusSource::Sacct
+                || !matches!(source, StatusSource::Sacct | StatusSource::Squeue)
                 || queue.source != "slurm-squeue"
                 || queue.reason != self.reason
                 || self.reason.as_deref().is_some_and(|v| !printable(v, 1024))
-                || queue.availability != Availability::Observed && self.reason.is_some()
+                || (queue.availability != Availability::Observed
+                    && (self.reason.is_some()
+                        || queue.position.is_some()
+                        || queue.pending_total.is_some()))
+                || !valid_pos
             {
                 return Err(Error::Evidence("queue detail"));
             }
@@ -535,6 +549,8 @@ fn observe_with(
             source: "slurm-squeue".into(),
             availability: Availability::NotObserved,
             reason: None,
+            position: None,
+            pending_total: None,
         };
         match queue {
             Query::Failed => {
@@ -598,4 +614,48 @@ fn observe_queue(
         diagnostic,
         retained_previous,
     })
+}
+
+/// Compute 1-based queue position and total visible pending entries from
+/// `squeue -p <partition> -t PENDING -h -S '-p,i' -o '%i'`.
+pub fn parse_partition_queue_position(output: &str, job_id: &JobId) -> Option<(u64, u64)> {
+    if output.len() > MAX_OUTPUT {
+        return None;
+    }
+    let target = job_id.as_str();
+    let mut total = 0u64;
+    let mut found_pos = None;
+    for raw in output.lines() {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !id.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || b"_[],-%:".contains(&c))
+        {
+            return None;
+        }
+        total = total.saturating_add(1);
+        if found_pos.is_none() && id == target {
+            found_pos = Some(total);
+        }
+    }
+    found_pos.map(|pos| (pos, total))
+}
+
+#[cfg(test)]
+mod queue_pos_tests {
+    use super::*;
+
+    #[test]
+    fn partition_queue_position_ranks_priority_sorted_pending_jobs() {
+        let job = JobId::parse("24827").unwrap();
+        let out = "24810\n24820_[1-4]\n24827\n24899\n";
+        assert_eq!(parse_partition_queue_position(out, &job), Some((3, 4)));
+        let missing = JobId::parse("99999").unwrap();
+        assert_eq!(parse_partition_queue_position(out, &missing), None);
+    }
 }

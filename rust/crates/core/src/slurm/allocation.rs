@@ -183,3 +183,214 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
         pending_queue_entries,
     })
 }
+
+/// Whether a Slurm node's state allows new single-node allocations to start on it.
+/// Excludes `DOWN`, `DRAIN*`, `MAINT`, `FAIL*`, `RESERVED`, `NOT_RESPONDING`,
+/// `POWER_DOWN`, `REBOOT_*`, `FUTURE`, and `UNKNOWN` flags/states.
+pub fn node_is_schedulable(state: &str) -> bool {
+    let mut saw_token = false;
+    for raw_part in state.split('+') {
+        let token = raw_part
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .to_ascii_uppercase();
+        if token.is_empty() {
+            continue;
+        }
+        saw_token = true;
+        if matches!(
+            token.as_str(),
+            "DOWN"
+                | "DRAIN"
+                | "DRAINED"
+                | "DRAINING"
+                | "FAIL"
+                | "FAILING"
+                | "MAINT"
+                | "RESERVED"
+                | "NOT_RESPONDING"
+                | "POWER_DOWN"
+                | "POWERING_DOWN"
+                | "REBOOT_ISSUED"
+                | "REBOOT_REQUESTED"
+                | "FUTURE"
+                | "UNKNOWN"
+                | "INVAL"
+        ) {
+            return false;
+        }
+    }
+    saw_token
+}
+
+/// Summarize healthy contiguous GPU slots, fragmented headroom, drained/down GPUs,
+/// and partition pending queue entries from an [`AllocationSnapshot`].
+pub fn summarize_allocation(snapshot: &AllocationSnapshot) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut usable_gpus_free = 0u64;
+    let mut unavailable_gpus_free = 0u64;
+    let mut usable_cpus_free = 0u64;
+    let mut usable_memory_bytes_free = 0u64;
+    let mut usable_nodes = 0u64;
+    let mut unavailable_nodes = 0u64;
+    let mut max_single_node_free_gpus = 0u64;
+    let mut slots_8 = 0u64;
+    let mut slots_4 = 0u64;
+    let mut slots_2 = 0u64;
+    let mut slots_1 = 0u64;
+    let mut free_nodes = Vec::new();
+    let mut unavailable_node_list = Vec::new();
+
+    for n in &snapshot.nodes {
+        let g_free = n.resources.gpus.unallocated;
+        let g_tot = n.resources.gpus.total;
+        let c_free = n.resources.cpus.unallocated;
+        let m_free = n.resources.memory_bytes.unallocated;
+        if node_is_schedulable(&n.state) {
+            usable_nodes += 1;
+            usable_cpus_free = usable_cpus_free.saturating_add(c_free);
+            usable_memory_bytes_free = usable_memory_bytes_free.saturating_add(m_free);
+            // A node with 0 free CPUs or 0 free RAM cannot launch a new GPU job even if GPUs are unallocated.
+            let launchable_gpus = if c_free > 0 && m_free > 0 { g_free } else { 0 };
+            usable_gpus_free = usable_gpus_free.saturating_add(launchable_gpus);
+            if launchable_gpus > max_single_node_free_gpus {
+                max_single_node_free_gpus = launchable_gpus;
+            }
+            if c_free >= 8 && m_free > 0 {
+                slots_8 = slots_8.saturating_add(launchable_gpus / 8);
+            }
+            if c_free >= 4 && m_free > 0 {
+                slots_4 = slots_4.saturating_add(launchable_gpus / 4);
+            }
+            if c_free >= 2 && m_free > 0 {
+                slots_2 = slots_2.saturating_add(launchable_gpus / 2);
+            }
+            if c_free >= 1 && m_free > 0 {
+                slots_1 = slots_1.saturating_add(launchable_gpus);
+            }
+            if g_free > 0 {
+                free_nodes.push((
+                    launchable_gpus,
+                    json!({
+                        "node": n.node,
+                        "state": n.state,
+                        "free_gpus": g_free,
+                        "launchable_gpus": launchable_gpus,
+                        "total_gpus": g_tot,
+                        "free_cpus": c_free,
+                        "free_mem_gib": m_free / (1024 * 1024 * 1024),
+                    }),
+                ));
+            }
+        } else {
+            unavailable_nodes += 1;
+            unavailable_gpus_free = unavailable_gpus_free.saturating_add(g_free);
+            unavailable_node_list.push(json!({
+                "node": n.node,
+                "state": n.state,
+                "free_gpus": g_free,
+                "total_gpus": g_tot,
+            }));
+        }
+    }
+
+    free_nodes.sort_by(|a, b| b.0.cmp(&a.0));
+    let free_nodes: Vec<_> = free_nodes.into_iter().map(|(_, v)| v).collect();
+
+    let min_fragment_blocked_gpus = if usable_gpus_free >= 8 && slots_8 == 0 {
+        Some(8u64)
+    } else if usable_gpus_free >= 4 && slots_4 == 0 {
+        Some(4u64)
+    } else if usable_gpus_free >= 2 && slots_2 == 0 {
+        Some(2u64)
+    } else {
+        None
+    };
+
+    let pending = snapshot.pending_queue_entries;
+    let dispatch_hint = if usable_gpus_free == 0 {
+        if unavailable_gpus_free > 0 {
+            format!(
+                "{pending} pending in partition; 0 usable GPUs free ({unavailable_gpus_free} unallocated on {unavailable_nodes} drained/down node(s))"
+            )
+        } else {
+            format!("{pending} pending in partition; 0 GPUs free now")
+        }
+    } else if let Some(blocked) = min_fragment_blocked_gpus {
+        let fallback = max_single_node_free_gpus.max(1);
+        let fallback_slots = match fallback {
+            4..=7 => slots_4,
+            2..=3 => slots_2,
+            _ => slots_1,
+        };
+        format!(
+            "{pending} pending in partition; {blocked}-GPU contiguous: 0 (fragmented across nodes, max {max_single_node_free_gpus}/node); {fallback}-GPU: {fallback_slots} slot(s) available now"
+        )
+    } else {
+        let mut slot_parts = Vec::new();
+        for (k, s) in [(8u64, slots_8), (4, slots_4), (2, slots_2), (1, slots_1)] {
+            if s > 0 {
+                slot_parts.push(format!("{k}-GPU: {s}"));
+            }
+        }
+        format!(
+            "{pending} pending in partition; {} slot(s) available now",
+            slot_parts.join(", ")
+        )
+    };
+
+    json!({
+        "queued_workloads": pending,
+        "usable_gpus_free": usable_gpus_free,
+        "unavailable_gpus_free": unavailable_gpus_free,
+        "usable_cpus_free": usable_cpus_free,
+        "usable_memory_bytes_free": usable_memory_bytes_free,
+        "usable_nodes": usable_nodes,
+        "unavailable_nodes": unavailable_nodes,
+        "max_single_node_free_gpus": max_single_node_free_gpus,
+        "min_fragment_blocked_gpus": min_fragment_blocked_gpus,
+        "slots_by_gpus": {
+            "8": slots_8,
+            "4": slots_4,
+            "2": slots_2,
+            "1": slots_1,
+        },
+        "free_nodes": free_nodes,
+        "unavailable_node_list": unavailable_node_list,
+        "dispatch_hint": dispatch_hint,
+    })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn summarize_allocation_detects_fragmentation_and_excludes_drained_nodes() {
+        let raw = concat!(
+            "NodeName=n1 Partitions=gpu CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=32,gres/gpu=4 CPUTot=64 CPUAlloc=32 RealMemory=512000 AllocMem=256000 State=MIXED\n",
+            "NodeName=n2 Partitions=gpu CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=32,gres/gpu=4 CPUTot=64 CPUAlloc=32 RealMemory=512000 AllocMem=256000 State=MIXED\n",
+            "NodeName=n3 Partitions=gpu CfgTRES=cpu=64,gres/gpu=8 AllocTRES= CPUTot=64 CPUAlloc=0 RealMemory=512000 AllocMem=0 State=IDLE+DRAIN\n",
+            "\nML_EXPD_QUEUE\n1001\n1002\n"
+        );
+        let snap = parse_allocation(raw, "gpu").unwrap();
+        assert_eq!(snap.resources.gpus.unallocated, 16);
+        let sum = summarize_allocation(&snap);
+        assert_eq!(sum["usable_gpus_free"], 8);
+        assert_eq!(sum["unavailable_gpus_free"], 8);
+        assert_eq!(sum["usable_nodes"], 2);
+        assert_eq!(sum["unavailable_nodes"], 1);
+        assert_eq!(sum["max_single_node_free_gpus"], 4);
+        assert_eq!(sum["min_fragment_blocked_gpus"], 8);
+        assert_eq!(sum["slots_by_gpus"]["8"], 0);
+        assert_eq!(sum["slots_by_gpus"]["4"], 2);
+        assert_eq!(sum["slots_by_gpus"]["2"], 4);
+        assert_eq!(sum["queued_workloads"], 2);
+        assert!(
+            sum["dispatch_hint"]
+                .as_str()
+                .unwrap()
+                .contains("8-GPU contiguous: 0 (fragmented")
+        );
+    }
+}

@@ -110,6 +110,8 @@ pub struct Receipt {
     pub request: Request,
     pub request_sha256: String,
     pub reserved_gpu_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_resources: Option<slurm::Resources>,
     pub created_at: String,
 }
 
@@ -137,6 +139,9 @@ fn reservation(run: &Value, count: u32) -> Result<u64> {
     let gpus = run["resources"]["gpus"]
         .as_u64()
         .ok_or(Error("GPU reservation"))?;
+    reservation_for_gpus(run, gpus, count)
+}
+fn reservation_for_gpus(run: &Value, gpus: u64, count: u32) -> Result<u64> {
     let seconds = slurm::walltime_seconds(field(&run["backend"], "time")?)
         .map_err(|_| Error("walltime reservation"))?;
     gpus.checked_mul(seconds)
@@ -151,6 +156,18 @@ impl Receipt {
         status
             .validate()
             .map_err(|_| Error("retry terminal evidence"))?;
+        let valid_budget = if let Some(fb) = &self.fallback_resources {
+            fb.validate_compute()
+                .map_err(|_| Error("fallback resources"))?;
+            let max_g = run["resources"]["gpus"]
+                .as_u64()
+                .ok_or(Error("GPU reservation"))?;
+            u64::from(fb.gpus) >= 1
+                && u64::from(fb.gpus) <= max_g
+                && self.reserved_gpu_seconds == reservation_for_gpus(run, u64::from(fb.gpus), 1)?
+        } else {
+            [reservation(run, 1)?, reservation(run, count)?].contains(&self.reserved_gpu_seconds)
+        };
         if self.contract != CONTRACT
             || next(&parent.attempt_id)? != attempt_id
             || parent.project != field(run, "project")?
@@ -166,8 +183,7 @@ impl Receipt {
             || status.ssh_alias != self.backend_id
             || !slurm::component(&self.backend_id)
             || status.partition != field(&run["backend"], "partition")?
-            || ![reservation(run, 1)?, reservation(run, count)?]
-                .contains(&self.reserved_gpu_seconds)
+            || !valid_budget
             || OffsetDateTime::parse(&self.created_at, &Rfc3339).is_err()
             || [
                 &parent.project_sha256,
@@ -210,7 +226,14 @@ pub fn validate_attempt(run: &Value, attempt: &Value, binding: &Binding) -> Resu
         }
         Ok(Value::Object(value))
     };
-    if strip(run)? != strip(attempt)? {
+    let mut expected_run = run.clone();
+    if let Some(fb) = &receipt.fallback_resources {
+        let gpu =
+            slurm::parse_gres(field(&run["backend"], "gres")?).map_err(|_| Error("GPU request"))?;
+        expected_run["resources"] = json!(fb);
+        expected_run["backend"]["gres"] = json!(format!("gpu:{}:{}", gpu.gpu_type, fb.gpus));
+    }
+    if strip(&expected_run)? != strip(attempt)? {
         return Err(Error("retry changed scientific manifest"));
     }
     Ok(receipt)
@@ -224,6 +247,15 @@ pub struct Authority<'a> {
     pub checkpoint: &'a Value,
 }
 pub fn plan(run: &Value, request: Request, authority: Authority<'_>, now: &str) -> Result<Value> {
+    plan_with_resources(run, request, authority, None, now)
+}
+pub fn plan_with_resources(
+    run: &Value,
+    request: Request,
+    authority: Authority<'_>,
+    fallback_resources: Option<slurm::Resources>,
+    now: &str,
+) -> Result<Value> {
     let Authority {
         backend_id,
         parent,
@@ -233,6 +265,10 @@ pub fn plan(run: &Value, request: Request, authority: Authority<'_>, now: &str) 
         checkpoint,
     } = authority;
     let attempt_id = next(&parent.attempt_id)?;
+    let reserved_gpu_seconds = match &fallback_resources {
+        Some(fb) => reservation_for_gpus(run, u64::from(fb.gpus), 1)?,
+        None => reservation(run, 1)?,
+    };
     let receipt = Receipt {
         contract: CONTRACT.into(),
         parent_action: action.into(),
@@ -242,7 +278,8 @@ pub fn plan(run: &Value, request: Request, authority: Authority<'_>, now: &str) 
         termination,
         request: request.clone(),
         request_sha256: request.identity(action)?,
-        reserved_gpu_seconds: reservation(run, 1)?,
+        reserved_gpu_seconds,
+        fallback_resources: fallback_resources.clone(),
         created_at: now.into(),
     };
     receipt.validate(run, &attempt_id)?;
@@ -262,6 +299,12 @@ pub fn plan(run: &Value, request: Request, authority: Authority<'_>, now: &str) 
         return Err(Error("restart checkpoint"));
     }
     let mut attempt = run.clone();
+    if let Some(fb) = &fallback_resources {
+        let gpu =
+            slurm::parse_gres(field(&run["backend"], "gres")?).map_err(|_| Error("GPU request"))?;
+        attempt["resources"] = json!(fb);
+        attempt["backend"]["gres"] = json!(format!("gpu:{}:{}", gpu.gpu_type, fb.gpus));
+    }
     attempt["attempt_id"] = json!(attempt_id);
     attempt["attempt_created_at"] = json!(now);
     attempt["resume_from"] = json!(request.resume_from);

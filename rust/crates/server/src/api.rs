@@ -1063,9 +1063,7 @@ impl Api {
                 .ok()
                 .map(|t| t.unix_timestamp())
         };
-        let now_rfc3339 = time::OffsetDateTime::from_unix_timestamp_nanos((now_unix * 1e9) as i128)
-            .map_err(|_| invalid_query())?
-            .format(&time::format_description::well_known::Rfc3339)
+        let _ = time::OffsetDateTime::from_unix_timestamp_nanos((now_unix * 1e9) as i128)
             .map_err(|_| invalid_query())?;
 
         let mut matched = Vec::new();
@@ -1151,15 +1149,33 @@ impl Api {
                     }
                 }
             } else if let Some(slurm) = &self.submissions {
-                if let Ok(sub) = slurm.for_run(project, &reference.run_id, &now_rfc3339) {
-                    if let Some(st) = sub["observation"]["state"].as_str() {
+                if let Ok(Some(meta)) =
+                    slurm.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
+                {
+                    if let Some(a) = meta["attempt_id"].as_str() {
+                        attempt_id = Some(a.to_owned());
+                    }
+                    if let Some(st) = meta["state"].as_str() {
                         state = st.to_uppercase();
                     }
-                    if created_at.is_none() {
-                        created_at = sub["execution"]["started_at"].as_str().map(str::to_owned);
+                    if let Some(g) = meta["gpus"].as_u64() {
+                        gpus = Some(g);
                     }
-                    started_at = sub["execution"]["started_at"].as_str().map(str::to_owned);
-                    note = sub["observation"]["raw_state"].as_str().map(str::to_owned);
+                    if let Some(b) = meta["backend_id"].as_str() {
+                        executor = Some(b.to_owned());
+                    }
+                    if let Some(p) = meta["partition"].as_str() {
+                        allocation = Some(p.to_owned());
+                    }
+                    if created_at.is_none() {
+                        created_at = meta["created_at"].as_str().map(str::to_owned);
+                    }
+                    started_at = meta["started_at"].as_str().map(str::to_owned);
+                    end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                    note = meta["queue_reason"]
+                        .as_str()
+                        .or_else(|| meta["raw_state"].as_str())
+                        .map(str::to_owned);
                 }
             }
 

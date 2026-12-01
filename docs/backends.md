@@ -79,7 +79,12 @@ not an admission guarantee. Queue ETA remains null without reliable backend data
 `nodes` includes each unique node's state and allocation; normal/debug partitions
 sharing nodes are separate views of the same resources, and must not be added together.
 `pending_queue_entries` counts visible pending `squeue` rows (an array may be
-compressed into one row); it exposes no users, job names or commands.
+compressed into one row); it exposes no users, job names or commands. `queue_summary`
+additionally summarizes `usable_gpus_free` (excluding `DOWN`/`DRAIN`/`MAINT`/`RESERVED`
+nodes and nodes with 0 free CPUs/RAM), `unavailable_gpus_free`, `slots_by_gpus`
+(`8`, `4`, `2`, `1` single-node contiguous slots), `free_nodes`, and `dispatch_hint`
+for `ml-exp backend <executor> [--refresh]`. Individual queued Slurm Runs also include
+priority-sorted `position` and `pending_total` in `queue`.
 
 The server advertises `resources.inventory_query=true` for Slurm. This server
 endpoint does not change the generic core adapter's capabilities or executor

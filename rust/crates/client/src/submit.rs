@@ -1317,15 +1317,41 @@ fn over(submission: &Value) -> bool {
 /// The backend's own words when it gives them, such as PAI's `EnvPreparing`.
 fn describe(submission: &Value) -> Option<String> {
     let state = job_state(submission)?;
-    let observation = &submission["cloud_observation"]["observation"];
-    let own = observation["provider_state"]
+    let cloud_obs = &submission["cloud_observation"]["observation"];
+    let slurm_obs = submission
+        .pointer("/execution/result/observation/status")
+        .unwrap_or(&Value::Null);
+    let own = cloud_obs["provider_state"]
         .as_str()
+        .or_else(|| slurm_obs["raw_state"].as_str())
         .filter(|own| !own.eq_ignore_ascii_case(state));
-    let mut line = match own {
-        Some(own) => format!("[job] {state} ({own})"),
-        None => format!("[job] {state}"),
+    let pos_tag = cloud_obs
+        .pointer("/queue/position")
+        .and_then(Value::as_u64)
+        .map(|p| format!("pos {p}"))
+        .or_else(|| {
+            let p = slurm_obs
+                .pointer("/queue/position")
+                .and_then(Value::as_u64)?;
+            match slurm_obs
+                .pointer("/queue/pending_total")
+                .and_then(Value::as_u64)
+            {
+                Some(t) => Some(format!("pos {p}/{t}")),
+                None => Some(format!("pos {p}")),
+            }
+        });
+    let mut line = match (own, pos_tag) {
+        (Some(own), Some(pt)) => format!("[job] {state} ({own}, {pt})"),
+        (Some(own), None) => format!("[job] {state} ({own})"),
+        (None, Some(pt)) => format!("[job] {state} ({pt})"),
+        (None, None) => format!("[job] {state}"),
     };
-    if let Some(reason) = observation["queue"]["reason"].as_str() {
+    let reason = cloud_obs["queue"]["reason"]
+        .as_str()
+        .or_else(|| slurm_obs.pointer("/queue/reason").and_then(Value::as_str))
+        .or_else(|| slurm_obs["reason"].as_str());
+    if let Some(reason) = reason {
         line.push_str(&format!(": {reason}"));
     }
     Some(line)

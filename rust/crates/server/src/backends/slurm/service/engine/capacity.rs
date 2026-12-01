@@ -122,6 +122,7 @@ impl Service {
             value["source"] = json!("slurm");
             value["scope"] = json!("partition");
             value["partition"] = json!(backend.profile.partition);
+            value["queue_summary"] = ml_exp_core::slurm::summarize_allocation(&snapshot);
             Ok(value)
         })();
         let next = capacity::refresh(old, data.map_err(|_: Error| "unavailable"), now)

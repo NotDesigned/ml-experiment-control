@@ -494,7 +494,7 @@ pub fn execution(
     Ok(result)
 }
 
-fn wrap_torchrun(command: &[String], gpus: u32) -> Vec<String> {
+pub(crate) fn wrap_torchrun(command: &[String], gpus: u32) -> Vec<String> {
     if command.is_empty() {
         return Vec::new();
     }
