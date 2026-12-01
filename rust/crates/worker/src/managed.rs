@@ -574,6 +574,12 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         None,
         initial.runtime_environment_sha256.clone(),
     )?;
+    // Only link `./data/<name>` and `./mounted_runs/<name>` AFTER `require_published`
+    // has verified the frozen source tree and `Phase::Started` has been committed,
+    // and never inside a shared cross-Run Slurm code directory (`code_source_id`).
+    if config.code_source_id.is_none() {
+        link_workspace_inputs(&config.workdir, &environment);
+    }
     let execution = crate::process::execute_explicit(
         &config.workdir,
         &output_path,
@@ -610,4 +616,72 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         return Err(Error::Uncertain);
     }
     Ok(finished)
+}
+
+#[cfg(unix)]
+fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parse_non_empty = |key: &str| -> Option<BTreeMap<String, String>> {
+        let raw = environment.get(key)?;
+        let map: BTreeMap<String, String> = serde_json::from_str(raw).ok()?;
+        (!map.is_empty()).then_some(map)
+    };
+    let ds_map = parse_non_empty("DATASETS_JSON");
+    let mr_map = parse_non_empty("MOUNTED_RUNS_JSON");
+    if ds_map.is_none() && mr_map.is_none() {
+        return;
+    }
+    let Ok(work_meta) = std::fs::metadata(workdir) else {
+        return;
+    };
+    if !work_meta.is_dir() {
+        return;
+    }
+    let orig_work_mode = work_meta.permissions().mode();
+    if orig_work_mode & 0o200 == 0 {
+        let _ = std::fs::set_permissions(
+            workdir,
+            std::fs::Permissions::from_mode(orig_work_mode | 0o200),
+        );
+    }
+    for (subdir, maybe_map) in [("data", ds_map), ("mounted_runs", mr_map)] {
+        let Some(map) = maybe_map else {
+            continue;
+        };
+        let parent = workdir.join(subdir);
+        let existed = match std::fs::symlink_metadata(&parent) {
+            Ok(m) if m.is_dir() => true,
+            Ok(_) => continue,
+            Err(_) => false,
+        };
+        let orig_sub_mode = if existed {
+            std::fs::metadata(&parent)
+                .ok()
+                .map(|m| m.permissions().mode())
+        } else {
+            if std::fs::create_dir(&parent).is_err() {
+                continue;
+            }
+            None
+        };
+        if let Some(m) = orig_sub_mode {
+            if m & 0o200 == 0 {
+                let _ =
+                    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m | 0o200));
+            }
+        }
+        for (name, target) in map {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                continue;
+            }
+            let dst = parent.join(&name);
+            if dst.symlink_metadata().is_err() {
+                let _ = std::os::unix::fs::symlink(target, dst);
+            }
+        }
+        let restore_sub = orig_sub_mode.unwrap_or(orig_work_mode & 0o777 & !0o222);
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(restore_sub));
+    }
+    let _ = std::fs::set_permissions(workdir, std::fs::Permissions::from_mode(orig_work_mode));
 }
