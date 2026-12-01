@@ -44,7 +44,7 @@ impl Materializer {
             local_cwd: s.local_cwd.clone(),
             agent_socket: s.agent_socket.clone(),
             budget: crate::backends::slurm::Budget {
-                timeout: Duration::from_secs(3600),
+                timeout: Duration::from_secs(7200),
                 connect_timeout_seconds: s.connect_timeout_seconds,
                 termination_grace: Duration::from_secs(3),
                 drain_grace: Duration::from_secs(3),
@@ -538,10 +538,96 @@ impl Service {
                 if service
                     .builds
                     .as_ref()
-                    .is_some_and(|s| s.slurm.values().any(|_| true))
+                    .is_some_and(|s| s.slurm.contains_key(&record.definition.executor))
                 {
-                    let _ = service.materialize_runtime(&project, &id, true);
+                    let should_materialize = if let Ok(_lock) =
+                        service.lock("builds.execute_runtime#3")
+                    {
+                        if let Ok(mut current) = service.build_record(&project, &id) {
+                            if current.runtime.is_some() && current.slurm_runtime.is_none() {
+                                current.diagnostic = Some(json!({
+                                    "code": "OCI_TO_SIF_EXECUTING",
+                                    "phase": "OCI_TO_SIF",
+                                    "retry_safe": false,
+                                    "scheduler_submitted": false,
+                                }));
+                                if let (Ok(slot), Ok(bytes)) = (name(&id), encode(&current)) {
+                                    let _ =
+                                        service.slots.replace_regular(OsStr::new(&slot), &bytes);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if should_materialize {
+                        let _ = service.materialize_runtime(&project, &id, true);
+                    }
                 }
+            })
+            .map_err(why!(cloud::Error {
+                code: "BUILD_DISPATCH_UNCERTAIN".into(),
+                http_status: None,
+                uncertain: true,
+            }))?;
+        Ok(response)
+    }
+    pub fn start_materialize_runtime(
+        self: &Arc<Self>,
+        project: &str,
+        id: &str,
+    ) -> cloud::Result<Value> {
+        let lock = self.lock("builds.start_materialize_runtime")?;
+        let mut record = self.build_record(project, id)?;
+        if !self.enabled {
+            return Err(cloud::Error::configuration());
+        }
+        if record.slurm_runtime.is_some() || self.active_builds.lock().is_ok_and(|s| s.contains(id))
+        {
+            return Ok(self.build_view(&record));
+        }
+        if record.runtime.is_none() {
+            return Err(cloud::Error::evidence());
+        }
+        if !self
+            .builds
+            .as_ref()
+            .is_some_and(|s| s.slurm.contains_key(&record.definition.executor))
+        {
+            return Err(cloud::Error::configuration());
+        }
+        record.diagnostic = Some(json!({
+            "code": "OCI_TO_SIF_EXECUTING",
+            "phase": "OCI_TO_SIF",
+            "retry_safe": false,
+            "scheduler_submitted": false,
+        }));
+        self.slots
+            .replace_regular(OsStr::new(&name(id)?), &encode(&record)?)
+            .map_err(io)?;
+        drop(lock);
+        self.active_builds
+            .lock()
+            .map_err(|_| cloud::Error::evidence())?
+            .insert(id.to_owned());
+        let response = self.build_view(&record);
+        let service = Arc::clone(self);
+        let project = project.to_owned();
+        let id = id.to_owned();
+        let activity = Activity {
+            active: Arc::clone(&self.active_builds),
+            id: id.clone(),
+        };
+        std::thread::Builder::new()
+            .name("native-image-materialize".into())
+            .spawn(move || {
+                let _activity = activity;
+                let _ = service.materialize_runtime(&project, &id, true);
             })
             .map_err(why!(cloud::Error {
                 code: "BUILD_DISPATCH_UNCERTAIN".into(),

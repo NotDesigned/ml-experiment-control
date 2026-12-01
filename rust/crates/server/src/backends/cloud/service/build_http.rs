@@ -130,7 +130,7 @@ async fn change(
         if execute {
             service.execute_runtime(&project, &runtime, &format!("BUILD {runtime}"))
         } else if operation == "materialize" {
-            service.materialize_runtime(&project, &runtime, true)
+            service.start_materialize_runtime(&project, &runtime)
         } else {
             service.reconcile_runtime(&project, &runtime)
         }
