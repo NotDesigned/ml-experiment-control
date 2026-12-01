@@ -558,6 +558,9 @@ mod tests {
                 request.starts_with("put /signed-part http/1.1"),
                 "expected direct origin-form PUT, got: {request}"
             );
+            let mut body = [0u8; 9];
+            socket.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"hello-oss");
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
