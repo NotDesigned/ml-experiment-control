@@ -19,8 +19,18 @@ pub struct Config {
     pub executor: String,
     pub apptainer: PathBuf,
     pub registry_auth_file: Option<PathBuf>,
+    /// Optional local scratch directory for `APPTAINER_TMPDIR` (e.g. local ext4 `/tmp/ml-expd-apptainer`
+    /// instead of a network/cluster filesystem holding final `.sif` images).
+    #[serde(default)]
+    pub tmpdir: Option<PathBuf>,
     pub timeout_seconds: u64,
     pub min_free_bytes: u64,
+}
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,10 +41,19 @@ struct Receipt {
 fn invalid() -> std::io::Error {
     std::io::Error::other("native OCI conversion configuration, receipt or filesystem is invalid")
 }
+fn not_ready() -> std::io::Error {
+    std::io::Error::other(
+        "OCI_TO_SIF_NOT_READY: SIF receipt does not exist yet; run `ml-exp env materialize`",
+    )
+}
 impl Config {
     fn validate(&self) -> std::io::Result<()> {
         if !ml_exp_core::managed::absolute(&self.root)
             || !ml_exp_core::managed::absolute(&self.apptainer)
+            || self
+                .tmpdir
+                .as_ref()
+                .is_some_and(|dir| !ml_exp_core::managed::absolute(dir))
             || !(60..=7200).contains(&self.timeout_seconds)
             || self.min_free_bytes == 0
         {
@@ -52,19 +71,29 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
         return Err(invalid());
     }
     let root = Directory::open(&config.root, false)?;
-    let _lock = root.lock(
-        OsStr::new(".materializer.lock"),
-        LockOptions {
-            create: true,
-            ..Default::default()
-        },
-    )?;
+    let _lock = root
+        .lock(
+            OsStr::new(".materializer.lock"),
+            LockOptions {
+                create: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                std::io::Error::other(
+                    "OCI_TO_SIF_IN_PROGRESS: another OCI-to-SIF conversion holds the gateway lock",
+                )
+            } else {
+                err
+            }
+        })?;
     let name = OsStr::new(&request.runtime.runtime_id);
     let directory = if root.entry_exists(name)? {
         root.child(name, false)?
     } else {
         if request.operation == "get" {
-            return Err(invalid());
+            return Err(not_ready());
         }
         root.create_new_child(name)?
     };
@@ -96,11 +125,24 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
         return Ok(serde_json::json!({"runtime":receipt.runtime}));
     }
     if !build {
-        return Err(invalid());
+        return Err(not_ready());
     }
-    // Only this operation's unpublished temporary file can be replaced.
+    // Only this operation's unpublished temporary files can be replaced.
     if directory.entry_exists(OsStr::new("image.partial.sif"))? {
         directory.remove_staged_regular(OsStr::new("image.partial.sif"))?;
+    }
+    if let Ok(entries) = std::fs::read_dir(directory.path()) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if (name_str.starts_with("build-temp-") || name_str.starts_with("bundle-temp-"))
+                && entry.file_type().is_ok_and(|ft| ft.is_dir())
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
     if directory.entry_exists(OsStr::new("image.sif"))? {
         return Err(invalid());
@@ -109,16 +151,32 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
     if capacity.insufficient(config.min_free_bytes, 1024) {
         return Err(std::io::Error::other("BUILD_STORAGE_INSUFFICIENT"));
     }
+    let (_tmp_guard, apptainer_tmpdir) = if let Some(base) = &config.tmpdir {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(base)?;
+        let _ = std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700));
+        let scratch = base.join(format!(
+            "{}-{}",
+            request.runtime.runtime_id,
+            std::process::id()
+        ));
+        if scratch.exists() {
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+        std::fs::create_dir(&scratch)?;
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))?;
+        let rendered = scratch.to_string_lossy().into_owned();
+        (Some(TempDirGuard(scratch)), rendered)
+    } else {
+        (None, directory.path().to_string_lossy().into_owned())
+    };
     let environment = BTreeMap::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
         (
             "HOME".into(),
             directory.path().to_string_lossy().into_owned(),
         ),
-        (
-            "APPTAINER_TMPDIR".into(),
-            directory.path().to_string_lossy().into_owned(),
-        ),
+        ("APPTAINER_TMPDIR".into(), apptainer_tmpdir),
     ]);
     let mut argv = vec![
         config.apptainer.to_str().ok_or_else(invalid)?.to_owned(),
@@ -221,6 +279,7 @@ mod tests {
             executor: "slurm-test".into(),
             apptainer: binary.clone(),
             registry_auth_file: None,
+            tmpdir: None,
             timeout_seconds: 60,
             min_free_bytes,
         };
@@ -288,6 +347,31 @@ mod tests {
             !root
                 .join(format!("runtime.{}/receipt.json", "4".repeat(64)))
                 .exists()
+        );
+        let get_missing = run(config(1), request("get", "4")).unwrap_err().to_string();
+        assert!(
+            get_missing.contains("OCI_TO_SIF_NOT_READY"),
+            "{get_missing}"
+        );
+
+        // Verify optional `tmpdir` routes APPTAINER_TMPDIR off the image root and cleans up scratch.
+        let scratch_base = temp.path().join("local-scratch");
+        fs::write(
+            &binary,
+            b"#!/bin/sh\nprintf '%s' \"$APPTAINER_TMPDIR\" > used-tmpdir\nprintf 'native fake SIF' > \"$3\"\n",
+        )
+        .unwrap();
+        let with_tmpdir = Config {
+            tmpdir: Some(scratch_base.clone()),
+            ..config(1)
+        };
+        run(with_tmpdir, request("build", "5")).unwrap();
+        let used = fs::read_to_string(root.join(format!("runtime.{}/used-tmpdir", "5".repeat(64))))
+            .unwrap();
+        assert!(used.starts_with(scratch_base.to_str().unwrap()), "{used}");
+        assert!(
+            !std::path::Path::new(&used).exists(),
+            "per-runtime scratch dir must be cleaned up after build"
         );
     }
 }
