@@ -220,6 +220,23 @@ pub fn plan_for_document(
         managed::execution_environment(&package.config, &package.manifest)
             .map_err(|_| helper::Error::Metadata)?;
     }
+    if document["native_creation"].get("torchrun") == Some(&serde_json::json!(true)) {
+        package.manifest.argv =
+            crate::cloud::run::wrap_torchrun(&package.manifest.argv, spec.resources.gpus.max(1));
+        package
+            .manifest
+            .environment
+            .entry("PYTHONUNBUFFERED".into())
+            .or_insert_with(|| "1".into());
+        package
+            .config
+            .local_binding
+            .as_mut()
+            .ok_or(helper::Error::Metadata)?
+            .sha256 = helper::sha256_bytes(&package.manifest_bytes()?)[7..].into();
+        managed::execution_environment(&package.config, &package.manifest)
+            .map_err(|_| helper::Error::Metadata)?;
+    }
     Ok(package)
 }
 pub fn command(package: &Package, runtime: &Runtime) -> helper::Result<Vec<String>> {

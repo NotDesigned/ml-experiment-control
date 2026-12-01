@@ -78,9 +78,25 @@ The SSH gateway needs access to image and data sources. A pre-job download scrip
 runs there when `script_preparation` is on. Do not rely on an offline compute node
 fetching data.
 
-The [allocation status endpoint](backends.md#slurm-allocation-status) exposes
-Slurm scheduler allocation/queue evidence. It does not measure GPU utilization
-or guarantee immediate allocation.
+The [allocation status endpoint](backends.md#slurm-allocation-status) (`ml-exp backend <executor> --refresh`)
+exposes Slurm partition idle slots, per-node GPU fragmentation (excluding `DOWN`/`DRAIN`/`MAINT`
+nodes from usable counts), and pending queue counts:
+
+```bash
+ml-exp backend wyd-h200 --refresh
+```
+
+- **Contiguous slot & node breakdown**: `Usable GPUs` separates launchable free GPUs on healthy
+  `IDLE`/`MIXED` nodes from unallocated GPUs sitting on `DRAIN`/`DOWN` nodes; `Slots Now` shows
+  immediate single-node capacity (`8-GPU`, `4-GPU`, `2-GPU`, `1-GPU`) and flags cross-node
+  fragmentation (e.g. `8-GPU: 0 (fragmented, max 4/node) · 4-GPU: 2`).
+- **Queue position & reason**: For queued Slurm Runs, `ml-exp list` and `ml-exp status <RUN>`
+  report both the Slurm `%R` pending reason (`Resources`, `Priority`, `QOSMaxGpuPerUserLimit`, ...)
+  and the priority-ordered partition rank (`pos P/T`).
+- **Elastic `--min-gpus` fallback & `--torchrun`**: `ml-exp submit <RUN> --gpus 8 --min-gpus 4 --queue-timeout 3m --torchrun -- train.py`
+  monitors queued Slurm Attempts and automatically cancels + re-dispatches the next Attempt at
+  half GPUs (`>= min_gpus`, accelerating to 20s when cached partition data already proves single-node
+  GPU fragmentation), dynamically adjusting `--nproc_per_node` when `--torchrun` is enabled.
 
 ## Delivered worker and code
 

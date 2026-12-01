@@ -285,7 +285,10 @@ impl Service {
         Self::background_admitted(&prepared)?;
         match phase {
             Phase::Scheduler => {
-                self.refresh_scheduler_with_limit(action, now, cancelled, Some(timeout))
+                let value =
+                    self.refresh_scheduler_with_limit(action, now, cancelled, Some(timeout))?;
+                let _ = self.maybe_fallback_queued_gpus(action, now, cancelled);
+                Ok(value)
             }
             Phase::Worker => self.refresh_with_limit(action, now, cancelled, Some(timeout)),
             Phase::History => {

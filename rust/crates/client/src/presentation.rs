@@ -264,7 +264,15 @@ fn queue_lines(queue: &Value, reason: &Value, waiting: bool) -> Result<Vec<Strin
     .map(show)
     .collect::<Vec<_>>();
     if number(get(queue, "position"))?.is_some() {
-        details.push(format!("position {}", show(get(queue, "position"))));
+        if number(get(queue, "pending_total"))?.is_some() {
+            details.push(format!(
+                "position {}/{}",
+                show(get(queue, "position")),
+                show(get(queue, "pending_total"))
+            ));
+        } else {
+            details.push(format!("position {}", show(get(queue, "position"))));
+        }
     }
     if !truth(reason) && details.is_empty() && !waiting {
         return Ok(Vec::new());
@@ -1274,6 +1282,11 @@ pub fn backend_summary(value: &Value) -> String {
                         .collect::<Vec<_>>()
                         .join(",")
                 })
+                .or_else(|| {
+                    get(ex, "partition")
+                        .as_str()
+                        .map(|p| format!("partition={p}"))
+                })
                 .unwrap_or_else(|| "-".into());
             rows.push(vec![id, kind, gpus, cpus, mem, allocs]);
         }
@@ -1283,22 +1296,62 @@ pub fn backend_summary(value: &Value) -> String {
     let executor = text(get(value, "executor_id"), "unknown");
     let status = text(get(value, "status"), "UNKNOWN");
     let data = object(get(value, "data"));
-    let mut lines = vec![format!("Backend: {executor} ({status})")];
+    let partition_label = get(data, "partition")
+        .as_str()
+        .map(|p| format!(" · partition {p}"))
+        .unwrap_or_default();
+    let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
     if truth(data) {
+        let computed_slurm_summary =
+            if get(data, "queue_summary").is_null() && get(data, "nodes").is_array() {
+                serde_json::from_value::<ml_exp_core::slurm::AllocationSnapshot>(data.clone())
+                    .ok()
+                    .map(|snap| ml_exp_core::slurm::summarize_allocation(&snap))
+            } else {
+                None
+            };
+        let queue_summary_val = computed_slurm_summary
+            .as_ref()
+            .unwrap_or_else(|| get(data, "queue_summary"));
+
         let res = object(get(data, "resources"));
         let gpus = object(get(res, "gpus"));
+        let is_slurm =
+            get(data, "source").as_str() == Some("slurm") || get(data, "nodes").is_array();
         if truth(gpus) {
-            let mut gpu_line = format!(
-                "Quota GPUs: {} free / {} total ({} allocated",
-                text(get(gpus, "unallocated"), "?"),
-                text(get(gpus, "total"), "?"),
-                text(get(gpus, "allocated"), "?")
-            );
-            if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
-                gpu_line.push_str(&format!(", {used_total} active incl. allow_idle"));
+            if is_slurm && queue_summary_val.is_object() {
+                let usable_free = queue_summary_val["usable_gpus_free"]
+                    .as_u64()
+                    .unwrap_or_else(|| get(gpus, "unallocated").as_u64().unwrap_or(0));
+                let unavail_free = queue_summary_val["unavailable_gpus_free"]
+                    .as_u64()
+                    .unwrap_or(0);
+                let unavail_nodes = queue_summary_val["unavailable_nodes"].as_u64().unwrap_or(0);
+                let mut gpu_line = format!(
+                    "Usable GPUs: {usable_free} free / {} total ({} allocated",
+                    text(get(gpus, "total"), "?"),
+                    text(get(gpus, "allocated"), "?")
+                );
+                if unavail_nodes > 0 {
+                    gpu_line.push_str(&format!(
+                        ", {unavail_free} on {unavail_nodes} drained/down node(s)"
+                    ));
+                }
+                gpu_line.push(')');
+                lines.push(gpu_line);
+            } else {
+                let mut gpu_line = format!(
+                    "Quota GPUs: {} free / {} total ({} allocated",
+                    text(get(gpus, "unallocated"), "?"),
+                    text(get(gpus, "total"), "?"),
+                    text(get(gpus, "allocated"), "?")
+                );
+                if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
+                    gpu_line.push_str(&format!(", {used_total} active incl. allow_idle"));
+                }
+                gpu_line.push(')');
+                lines.push(gpu_line);
             }
-            gpu_line.push(')');
-            lines.push(gpu_line);
         }
         let cpus = object(get(res, "cpus"));
         if truth(cpus) {
@@ -1314,7 +1367,85 @@ pub fn backend_summary(value: &Value) -> String {
                 mem_free / (1024 * 1024 * 1024)
             ));
         }
-        if let Some(queue_summary) = get(data, "queue_summary").as_object() {
+        if let Some(queue_summary) = queue_summary_val.as_object() {
+            if let Some(slots) = queue_summary
+                .get("slots_by_gpus")
+                .and_then(Value::as_object)
+            {
+                let s8 = slots.get("8").and_then(Value::as_u64).unwrap_or(0);
+                let s4 = slots.get("4").and_then(Value::as_u64).unwrap_or(0);
+                let s2 = slots.get("2").and_then(Value::as_u64).unwrap_or(0);
+                let s1 = slots.get("1").and_then(Value::as_u64).unwrap_or(0);
+                let max_node = queue_summary
+                    .get("max_single_node_free_gpus")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let usable = queue_summary
+                    .get("usable_gpus_free")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let s8_note = if usable >= 8 && s8 == 0 {
+                    format!("0 (fragmented, max {max_node}/node)")
+                } else {
+                    s8.to_string()
+                };
+                lines.push(format!(
+                    "Slots Now: 8-GPU: {s8_note} · 4-GPU: {s4} · 2-GPU: {s2} · 1-GPU: {s1}"
+                ));
+            }
+            if let Some(free_nodes) = queue_summary.get("free_nodes").and_then(Value::as_array) {
+                let mut node_parts: Vec<String> = free_nodes
+                    .iter()
+                    .take(8)
+                    .map(|n| {
+                        format!(
+                            "{}({} {}/{}g)",
+                            text(get(n, "node"), "?"),
+                            text(get(n, "state"), "?"),
+                            text(get(n, "launchable_gpus"), "?"),
+                            text(get(n, "total_gpus"), "?")
+                        )
+                    })
+                    .collect();
+                if free_nodes.len() > 8 {
+                    node_parts.push(format!("+{} more", free_nodes.len() - 8));
+                }
+                let unavail_suffix = queue_summary
+                    .get("unavailable_node_list")
+                    .and_then(Value::as_array)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| {
+                        let items: Vec<String> = u
+                            .iter()
+                            .take(4)
+                            .map(|n| {
+                                format!(
+                                    "{}({} {}/{}g)",
+                                    text(get(n, "node"), "?"),
+                                    text(get(n, "state"), "?"),
+                                    text(get(n, "free_gpus"), "?"),
+                                    text(get(n, "total_gpus"), "?")
+                                )
+                            })
+                            .collect();
+                        let extra = if u.len() > 4 {
+                            format!(", +{} more", u.len() - 4)
+                        } else {
+                            String::new()
+                        };
+                        format!(" [unavailable: {}{extra}]", items.join(", "))
+                    })
+                    .unwrap_or_default();
+                if !node_parts.is_empty() || !unavail_suffix.is_empty() {
+                    let body = if node_parts.is_empty() {
+                        "none".into()
+                    } else {
+                        node_parts.join(", ")
+                    };
+                    lines.push(format!("Free Nodes: {body}{unavail_suffix}"));
+                }
+            }
+
             let queued_count = queue_summary
                 .get("queued_workloads")
                 .and_then(Value::as_u64)
@@ -1615,5 +1746,50 @@ mod tests {
         assert!(rendered.contains("4(allow_idle)"));
         assert!(rendered.contains("s=1200 val/loss=2.7500"));
         assert!(rendered.contains("1h02m"));
+    }
+
+    #[test]
+    fn slurm_backend_summary_shows_usable_slots_fragmentation_and_drained_nodes() {
+        let raw = concat!(
+            "NodeName=gpu01 Partitions=h200 CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=32,gres/gpu=4 CPUTot=64 CPUAlloc=32 RealMemory=512000 AllocMem=256000 State=MIXED\n",
+            "NodeName=gpu02 Partitions=h200 CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=32,gres/gpu=4 CPUTot=64 CPUAlloc=32 RealMemory=512000 AllocMem=256000 State=MIXED\n",
+            "NodeName=gpu03 Partitions=h200 CfgTRES=cpu=64,gres/gpu=8 AllocTRES= CPUTot=64 CPUAlloc=0 RealMemory=512000 AllocMem=0 State=IDLE+DRAIN\n",
+            "\nML_EXPD_QUEUE\n2001\n2002\n2003\n"
+        );
+        let snap = ml_exp_core::slurm::parse_allocation(raw, "h200").unwrap();
+        let mut data = serde_json::to_value(&snap).unwrap();
+        data["source"] = json!("slurm");
+        data["partition"] = json!("h200");
+        data["queue_summary"] = ml_exp_core::slurm::summarize_allocation(&snap);
+        let rendered = backend_summary(&json!({
+            "executor_id": "wyd-h200",
+            "status": "OBSERVED",
+            "data": data,
+            "observed_at": "2026-12-01T12:00:00Z"
+        }));
+        assert!(
+            rendered.contains("Backend: wyd-h200 (OBSERVED · partition h200)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Usable GPUs: 8 free / 24 total (8 allocated, 8 on 1 drained/down node(s))"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Slots Now: 8-GPU: 0 (fragmented, max 4/node) · 4-GPU: 2 · 2-GPU: 4 · 1-GPU: 8"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Free Nodes: gpu01(MIXED 4/8g), gpu02(MIXED 4/8g) [unavailable: gpu03(IDLE+DRAIN 8/8g)]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Queue Insight: 3 pending in partition; 8-GPU contiguous: 0"),
+            "{rendered}"
+        );
     }
 }

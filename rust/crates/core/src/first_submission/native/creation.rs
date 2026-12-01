@@ -340,6 +340,9 @@ pub fn plan(
     if let Some(code) = &request.code_source_id {
         protocol["code_source_id"] = json!(code);
     }
+    if request.torchrun {
+        protocol["torchrun"] = json!(true);
+    }
     match (&request.resume_from, authority.checkpoint) {
         (Some(reference), Some(value)) => {
             crate::checkpoints::selected(
@@ -398,6 +401,15 @@ pub fn plan(
     run["native_creation"]["runtime_sha256"] = json!(
         canonical::protocol_identity(&json!(runtime)).map_err(|_| Error("runtime identity"))?
     );
+    if request.torchrun {
+        run["native_creation"]["torchrun"] = json!(true);
+    }
+    if let Some(min_g) = request.min_gpus {
+        run["native_creation"]["min_gpus"] = json!(min_g);
+        if let Some(ft) = request.fallback_timeout_seconds {
+            run["native_creation"]["fallback_timeout_seconds"] = json!(ft);
+        }
+    }
     let mut attempt = run.clone();
     attempt["attempt_id"] = json!("attempt-001");
     let binding = Binding {

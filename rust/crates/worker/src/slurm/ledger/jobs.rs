@@ -366,6 +366,52 @@ impl Helper {
                 },
             });
         }
+        if observation.status.state == ml_exp_core::state::RunState::Queued
+            && matches!(
+                observation.status.observation_source,
+                Some(
+                    ml_exp_core::slurm::StatusSource::Sacct
+                        | ml_exp_core::slurm::StatusSource::Squeue
+                )
+            )
+        {
+            if let Ok(Some(pending_list)) = self.scheduler_command(
+                request,
+                lock,
+                &[
+                    tools.squeue_program.display().to_string(),
+                    "-p".into(),
+                    scope.partition.clone(),
+                    "-t".into(),
+                    "PENDING".into(),
+                    "-h".into(),
+                    "-S".into(),
+                    "-p,i".into(),
+                    "-o".into(),
+                    "%i".into(),
+                ],
+                deadline,
+                cancelled,
+            ) {
+                if let Some((pos, total)) =
+                    ml_exp_core::slurm::parse_partition_queue_position(&pending_list, &scope.job_id)
+                {
+                    let q = observation.status.queue.get_or_insert_with(|| {
+                        ml_exp_core::slurm::QueueDetail {
+                            source: "slurm-squeue".into(),
+                            availability: ml_exp_core::slurm::Availability::Observed,
+                            reason: observation.status.reason.clone(),
+                            position: None,
+                            pending_total: None,
+                        }
+                    });
+                    if q.availability == ml_exp_core::slurm::Availability::Observed {
+                        q.position = Some(pos);
+                        q.pending_total = Some(total);
+                    }
+                }
+            }
+        }
         let outcome = ReplyOutcome::JobObserved {
             observation: Box::new(observation),
         };
