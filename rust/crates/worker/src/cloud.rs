@@ -304,7 +304,6 @@ pub fn run(
                 if prepared {
                     crate::cloud_checkpoints::restore(package, cancelled)
                         .and_then(|_| seed_resume_state(package, cancelled))
-                        .map(|_| link_workspace_inputs(package))
                 } else {
                     Ok(())
                 }
@@ -402,45 +401,6 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
         Ok(())
     }
     copy_tree(src_path, &dst_path, cancelled, 0)
-}
-
-/// Best-effort workspace symlinks (`./data/<name>` and `./mounted_runs/<name>`) so
-/// standard training scripts can read datasets and mounted Runs via relative paths.
-fn link_workspace_inputs(package: &Package) {
-    let workdir = &package.config.workdir;
-    if !workdir.is_dir() {
-        return;
-    }
-    let link_map = |subdir: &str, json_str: &str| {
-        let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(json_str) else {
-            return;
-        };
-        if map.is_empty() {
-            return;
-        }
-        let parent = workdir.join(subdir);
-        if parent.exists() && !parent.is_dir() {
-            return;
-        }
-        if std::fs::create_dir_all(&parent).is_err() {
-            return;
-        }
-        for (name, target) in map {
-            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-                continue;
-            }
-            let dst = parent.join(&name);
-            if dst.symlink_metadata().is_err() {
-                let _ = std::os::unix::fs::symlink(target, dst);
-            }
-        }
-    };
-    if let Some(ds) = package.manifest.environment.get("DATASETS_JSON") {
-        link_map("data", ds);
-    }
-    if let Some(mr) = package.manifest.environment.get("MOUNTED_RUNS_JSON") {
-        link_map("mounted_runs", mr);
-    }
 }
 
 /// Best-effort collection of small structured/text summaries written to `STATE_DIR`

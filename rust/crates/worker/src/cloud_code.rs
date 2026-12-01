@@ -1022,4 +1022,132 @@ mod tests {
         assert_eq!(read("bytecode"), "1");
         assert_eq!(read("code"), "print('one')\n");
     }
+
+    #[test]
+    fn delivered_code_with_datasets_and_mounted_runs_links_inputs_after_verification() {
+        use ml_exp_core::{
+            artifacts::FileReceipt,
+            datasets::{self, Definition, Mount, Receipt},
+            slurm::helper::{self, Target},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runs");
+        let data_root = temp.path().join("datasets");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+
+        let shard_bytes = b"toks";
+        let shard_sha = helper::sha256_bytes(shard_bytes)[7..].to_owned();
+        let definition = Definition {
+            sha256: "e".repeat(64),
+            archive_bytes: shard_bytes.len() as u64,
+            files: vec![FileReceipt {
+                path: "shard.txt".into(),
+                bytes: shard_bytes.len() as u64,
+                sha256: shard_sha,
+            }],
+        };
+        let asset_id = definition.asset_id();
+        let tree_path = data_root.join(format!("demo/{asset_id}/tree"));
+        fs::create_dir_all(&tree_path).unwrap();
+        let shard_file = tree_path.join("shard.txt");
+        fs::write(&shard_file, shard_bytes).unwrap();
+        fs::set_permissions(&shard_file, fs::Permissions::from_mode(0o400)).unwrap();
+        let tree_dir = ml_exp_io::directory::Directory::open(&tree_path, false).unwrap();
+        ml_exp_io::datasets::seal(&tree_dir).unwrap();
+
+        let mr_target = temp.path().join("upstream_state");
+        fs::create_dir_all(&mr_target).unwrap();
+        fs::write(mr_target.join("ckpt.txt"), b"weights").unwrap();
+
+        let (manifest, content) = train();
+        let (url, thread) = server(vec![
+            (200, serde_json::to_vec(&manifest).unwrap()),
+            (200, content),
+        ]);
+        let workdir = root.join("demo/train/attempt-001/code");
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat train.py > \"$STATE_DIR/code\"; \
+             cat data/fineweb/shard.txt > \"$STATE_DIR/ds\"; \
+             cat mounted_runs/base/ckpt.txt > \"$STATE_DIR/mr\""
+                .into(),
+        ];
+        let mut package = launch::compile(launch::Input {
+            root: root.to_str().unwrap(),
+            project: "demo",
+            run: "train",
+            attempt: "attempt-001",
+            workdir: workdir.to_str().unwrap(),
+            argv: &argv,
+            timeout_seconds: 30,
+            worker_sha256: &format!("sha256:{}", "a".repeat(64)),
+            storage: StorageLayout {
+                mount: temp.path().into(),
+                runs: root.clone(),
+                datasets: data_root.clone(),
+            },
+            channel: Channel {
+                url: "https://127.0.0.1:1/api/worker-exchange/demo/train/attempt-001".into(),
+                token: "b".repeat(64),
+            },
+        })
+        .unwrap();
+        package.code_source_id = Some(manifest.source_id.clone());
+        package.manifest.environment.extend([
+            (
+                "SOURCE_DIR".to_owned(),
+                workdir.to_str().unwrap().to_owned(),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+            (
+                "MOUNTED_RUNS_JSON".to_owned(),
+                serde_json::json!({"base": mr_target.to_str().unwrap()}).to_string(),
+            ),
+        ]);
+        let target = Target {
+            backend_id: "pai-h200".into(),
+            profile_sha256: format!("sha256:{}", "c".repeat(64)),
+            storage_scope: format!("sha256:{}", "d".repeat(64)),
+        };
+        package
+            .attach(
+                data_root.to_str().unwrap(),
+                vec![Mount {
+                    name: "fineweb".into(),
+                    receipt: Receipt {
+                        contract: datasets::CONTRACT.into(),
+                        project: "demo".into(),
+                        target,
+                        asset_id,
+                        root: tree_path.to_str().unwrap().into(),
+                        definition,
+                    },
+                }],
+                None,
+            )
+            .unwrap();
+
+        crate::cloud::prepare(&package, &BTreeMap::new()).unwrap();
+        deliver_with(&url, &package.config.attempt_root, &manifest.source_id).unwrap();
+        thread.join().unwrap();
+        let receipt =
+            crate::cloud::run(&package, &BTreeMap::new(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            receipt.receipt.as_ref().unwrap().training,
+            ml_exp_core::managed::evidence::Training::Completed
+        );
+        let state = package.config.attempt_root.join("state");
+        assert_eq!(
+            fs::read_to_string(state.join("code")).unwrap(),
+            "print('one')\n"
+        );
+        assert_eq!(fs::read_to_string(state.join("ds")).unwrap(), "toks");
+        assert_eq!(fs::read_to_string(state.join("mr")).unwrap(), "weights");
+        assert_eq!(
+            fs::metadata(&workdir).unwrap().permissions().mode() & 0o222,
+            0
+        );
+    }
 }

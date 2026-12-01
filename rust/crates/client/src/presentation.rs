@@ -1472,8 +1472,20 @@ pub fn backend_summary(value: &Value) -> String {
             }
         }
     }
+    if let Some(diag) = get(value, "diagnostic").as_str().filter(|s| !s.is_empty()) {
+        let hint = match diag {
+            "SCHEDULER_QUERY_UNAVAILABLE" => {
+                " (scheduler/SSH gateway unreachable or query timed out)"
+            }
+            "QUERY_IN_PROGRESS" => " (another refresh is already in flight)",
+            _ => "",
+        };
+        lines.push(format!("Diagnostic: {diag}{hint}"));
+    }
     if let Some(obs) = get(value, "observed_at").as_str() {
         lines.push(format!("Observed: {obs} (pass `--refresh` for live query)"));
+    } else if let Some(checked) = get(value, "checked_at").as_str() {
+        lines.push(format!("Checked: {checked}"));
     }
     lines.join("\n")
 }

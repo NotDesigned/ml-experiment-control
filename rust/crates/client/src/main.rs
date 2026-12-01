@@ -365,6 +365,9 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: Config,
     },
+    /// Print the installed `ml-exp` version.
+    #[command(hide = true)]
+    Version,
 }
 #[derive(Subcommand)]
 enum Data {
@@ -1277,6 +1280,19 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         } => Some(ml_exp_client::preparations::load(project, file)?),
         _ => None,
     };
+    if let Command::Version = &args.command {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION")
+                }))?
+            );
+        } else {
+            println!("ml-exp {}", env!("CARGO_PKG_VERSION"));
+        }
+        return Ok(());
+    }
     if let Command::Update { version, check } = &args.command {
         let value = ml_exp_client::update::run(version.as_deref(), *check)?;
         if args.json {
