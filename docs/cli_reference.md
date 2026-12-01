@@ -25,8 +25,8 @@ Every single-Run command requires an explicit `<RUN>` argument (`<RUN>` in the a
 | `backend [EXECUTOR]` | Inspect executors, quota usage, and live queue fragmentation (`--refresh` queries provider) |
 | `data` | Upload (`ml-exp data upload <DIR> --alias NAME`), list (`data ls`), alias, inspect, or download dataset assets |
 | `env` | List (`ml-exp env ls`), inspect, or stream build logs/progress of immutable Runtimes |
-| `config` | Save or inspect the API connection (`set`, `show`) and global fallback Project/executor |
-| `update` | Check (`--check`) or install the latest stable native `ml-exp` client; automatic update notices run by default on human commands |
+| `config` | Save or inspect the API connection (`set`, `show`), default Project/executor, and opt-in outbound proxy (`--proxy`, `--use-system-proxy`) |
+| `update` | Check (`--check`) or install the latest stable native `ml-exp` client (respects `--proxy` / `config` proxy settings); automatic update notices run by default on human commands |
 
 ### Configuration inheritance order
 

@@ -871,3 +871,155 @@ fn json_mode_prints_one_error_document_on_stdout_and_still_fails() {
         assert_eq!(value.as_object().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn explicit_proxy_config_redacts_secrets_and_routes_when_enabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let token_file = temp.path().join("token");
+    write_atomic(&token_file, b"proxy-cli-test-secret\n", true).unwrap();
+
+    // 1. Saving an authenticated proxy URL redacts credentials in `config show`.
+    let saved = json_output(
+        command(temp.path())
+            .args([
+                "config",
+                "set",
+                "--proxy",
+                "http://alice:proxy-super-secret@127.0.0.1:7897",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(saved["proxy"], "http://alice:***@127.0.0.1:7897");
+    assert!(!saved.to_string().contains("proxy-super-secret"));
+
+    // 2. Explicit `--proxy` routes API traffic through the specified HTTP proxy.
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_server = std::thread::spawn(move || {
+        let (mut socket, _) = proxy_listener.accept().unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut req = Vec::new();
+        while !req.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            socket.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+            assert!(req.len() < 8192);
+        }
+        let req = String::from_utf8(req).unwrap().to_lowercase();
+        assert!(
+            req.starts_with("get http://127.0.0.1:9/api/health http/1.1"),
+            "{req}"
+        );
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"ok\":true,\"capabilities\":[]}",
+            )
+            .unwrap();
+    });
+    let checked = json_output(
+        command(temp.path())
+            .env("ML_EXPD_API_URL", "http://127.0.0.1:9")
+            .env("ML_EXPD_API_TOKEN_FILE", &token_file)
+            .args(["--proxy", &format!("http://{proxy_addr}"), "check"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(checked, serde_json::json!({"ok":true,"capabilities":[]}));
+    proxy_server.join().unwrap();
+
+    // 3. `config set --proxy system` clears saved explicit proxy and opts in to HTTP_PROXY.
+    let sys_saved = json_output(
+        command(temp.path())
+            .args(["config", "set", "--proxy", "system"])
+            .output()
+            .unwrap(),
+    );
+    assert!(sys_saved.get("proxy").is_none());
+    assert_eq!(sys_saved["use_system_proxy"], true);
+
+    let sys_proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sys_proxy_addr = sys_proxy_listener.local_addr().unwrap();
+    let sys_proxy_server = std::thread::spawn(move || {
+        let (mut socket, _) = sys_proxy_listener.accept().unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut req = Vec::new();
+        while !req.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            socket.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+            assert!(req.len() < 8192);
+        }
+        let req = String::from_utf8(req).unwrap().to_lowercase();
+        assert!(
+            req.starts_with("get http://127.0.0.1:9/api/health http/1.1"),
+            "{req}"
+        );
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"ok\":true,\"capabilities\":[]}",
+            )
+            .unwrap();
+    });
+    let sys_checked = json_output(
+        command(temp.path())
+            .env("ML_EXPD_API_URL", "http://127.0.0.1:9")
+            .env("ML_EXPD_API_TOKEN_FILE", &token_file)
+            .env("HTTP_PROXY", format!("http://{sys_proxy_addr}"))
+            .env("NO_PROXY", "")
+            .arg("check")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        sys_checked,
+        serde_json::json!({"ok":true,"capabilities":[]})
+    );
+    sys_proxy_server.join().unwrap();
+
+    // 4. `--proxy direct` overrides saved `use_system_proxy: true` and ignores HTTP_PROXY.
+    let direct_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_base = format!("http://{}", direct_listener.local_addr().unwrap());
+    let direct_server = std::thread::spawn(move || {
+        let (mut socket, _) = direct_listener.accept().unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut req = Vec::new();
+        while !req.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            socket.read_exact(&mut b).unwrap();
+            req.push(b[0]);
+            assert!(req.len() < 8192);
+        }
+        let req = String::from_utf8(req).unwrap().to_lowercase();
+        assert!(req.starts_with("get /api/health http/1.1"), "{req}");
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"ok\":true,\"capabilities\":[]}",
+            )
+            .unwrap();
+    });
+    let direct_checked = json_output(
+        command(temp.path())
+            .env("ML_EXPD_API_URL", &direct_base)
+            .env("ML_EXPD_API_TOKEN_FILE", &token_file)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .args(["--proxy", "direct", "check"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        direct_checked,
+        serde_json::json!({"ok":true,"capabilities":[]})
+    );
+    direct_server.join().unwrap();
+}

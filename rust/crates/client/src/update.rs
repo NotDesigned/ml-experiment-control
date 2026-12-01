@@ -107,7 +107,12 @@ fn read_update_cache(dir: &Path) -> Option<(u64, String)> {
 /// Throttled (12h) public release check + optional hands-free self-update when
 /// `auto_update = true` in `ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1`.
 /// Skipped for non-HTTPS loopback test servers or when `ML_EXPD_NO_UPDATE_CHECK=1`.
-pub fn check_cached_or_auto_update(cache_dir: &Path, base_url: Option<&str>, auto_update: bool) {
+pub fn check_cached_or_auto_update(
+    cache_dir: &Path,
+    base_url: Option<&str>,
+    auto_update: bool,
+    proxy: &crate::ProxyPolicy,
+) {
     if checks_disabled() {
         return;
     }
@@ -124,7 +129,7 @@ pub fn check_cached_or_auto_update(cache_dir: &Path, base_url: Option<&str>, aut
             Some(ver.clone())
         }
         _ => {
-            let discovered = quick_discover();
+            let discovered = quick_discover(proxy);
             if let Some(ref ver) = discovered {
                 write_update_cache(cache_dir, ver);
             } else {
@@ -142,7 +147,7 @@ pub fn check_cached_or_auto_update(cache_dir: &Path, base_url: Option<&str>, aut
     let env_auto = std::env::var_os("ML_EXPD_AUTO_UPDATE").is_some_and(|v| v == "1" || v == "true");
     if (auto_update || env_auto) && std::env::var_os("ML_EXPD_REEXECED").is_none() {
         eprintln!("[ml-exp] Auto-updating client to v{latest}...");
-        if run(Some(&latest), false).is_ok() {
+        if run_with_proxy(Some(&latest), false, proxy).is_ok() {
             if let Ok(exe) = std::env::current_exe() {
                 #[cfg(unix)]
                 {
@@ -159,24 +164,26 @@ pub fn check_cached_or_auto_update(cache_dir: &Path, base_url: Option<&str>, aut
     emit_banner_once(&latest, "latest release");
 }
 
-fn quick_discover() -> Option<String> {
-    let http = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() < 3
-                && url.scheme() == "https"
-                && url.host_str().is_some_and(|h| h == "github.com")
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .connect_timeout(Duration::from_millis(1500))
-        .timeout(Duration::from_millis(2500))
-        .build()
-        .ok()?;
+fn quick_discover(proxy: &crate::ProxyPolicy) -> Option<String> {
+    let builder = crate::transport::apply_proxy(
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let url = attempt.url();
+                if attempt.previous().len() < 3
+                    && url.scheme() == "https"
+                    && url.host_str().is_some_and(|h| h == "github.com")
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2500)),
+        proxy,
+    )
+    .ok()?;
+    let http = builder.build().ok()?;
     discover_web(&http).ok()
 }
 fn fail() -> Error {
@@ -185,32 +192,42 @@ fn fail() -> Error {
     )
 }
 pub fn run(requested: Option<&str>, check: bool) -> Result<serde_json::Value, Error> {
+    run_with_proxy(requested, check, &crate::ProxyPolicy::Direct)
+}
+
+pub fn run_with_proxy(
+    requested: Option<&str>,
+    check: bool,
+    proxy: &crate::ProxyPolicy,
+) -> Result<serde_json::Value, Error> {
     if requested.is_some_and(|value| !distribution::version(value)) {
         return Err(fail());
     }
     let target = distribution::client_target(std::env::consts::OS, std::env::consts::ARCH)
         .map_err(Error::Observation)?;
-    let http = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() < 3
-                && url.scheme() == "https"
-                && url.host_str().is_some_and(|h| {
-                    h == "github.com"
-                        || h == "release-assets.githubusercontent.com"
-                        || h == "objects.githubusercontent.com"
-                })
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|_| fail())?;
+    let http = crate::transport::apply_proxy(
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let url = attempt.url();
+                if attempt.previous().len() < 3
+                    && url.scheme() == "https"
+                    && url.host_str().is_some_and(|h| {
+                        h == "github.com"
+                            || h == "release-assets.githubusercontent.com"
+                            || h == "objects.githubusercontent.com"
+                    })
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(180)),
+        proxy,
+    )?
+    .build()
+    .map_err(|_| fail())?;
     let version = match requested {
         Some(value) => value.to_owned(),
         None => {

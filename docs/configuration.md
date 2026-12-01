@@ -27,13 +27,39 @@ files, client state and downloads outside uploaded source.
 | Configuration file | `--config PATH`, `ML_EXPD_CLIENT_CONFIG` | Flag, then environment, then the default path |
 | API URL | `--url`, `ML_EXPD_API_URL`, saved `url` | In that order |
 | Token | `ML_EXPD_API_TOKEN` or `ML_EXPD_API_TOKEN_FILE`, saved token file | Environment overrides saved; setting both variables is an error |
+| Outbound proxy | `--proxy`, `ML_EXPD_PROXY`, `ML_EXPD_USE_SYSTEM_PROXY`, saved `proxy` / `use_system_proxy` | Flag > env > saved; defaults to direct (`.no_proxy()`) |
 
 Saved credentials are bound to their normalized URL: selecting a different URL
 without explicit environment credentials fails before any request. A saved state
 file binds recovery to its original server and contains no API token. URLs must be
 HTTPS, or HTTP to loopback; embedded credentials, queries and fragments are
-rejected. The client follows no redirects, ignores ambient proxy settings and does
-not retry requests automatically.
+rejected. The client follows no redirects, ignores ambient proxy settings by
+default, and does not retry requests automatically.
+
+### Outbound proxy (opt-in)
+
+By default, `ml-exp` ignores ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`
+variables so an unintended shell proxy cannot intercept API tokens. When your host
+needs a proxy to reach the control-plane API or GitHub releases (`ml-exp update`),
+opt in explicitly:
+
+```sh
+# Persist an explicit HTTP/HTTPS/SOCKS5 proxy (password is redacted in `config show`)
+ml-exp config set --proxy http://127.0.0.1:7897
+# Or socks5h://127.0.0.1:7897
+
+# Or opt in to standard shell proxy env vars (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY)
+ml-exp config set --use-system-proxy true
+# Equivalent shortcut:
+ml-exp config set --proxy system
+
+# Per-command overrides (also via ML_EXPD_PROXY / ML_EXPD_USE_SYSTEM_PROXY=1)
+ml-exp --proxy socks5h://127.0.0.1:7897 check
+ml-exp --proxy direct check            # bypass saved proxy for one command
+ml-exp config set --proxy direct       # clear saved proxy and return to direct mode
+```
+
+* **Traffic split**: Configured proxies apply to control-plane API calls and `ml-exp update` (including background release checks). Signed object-storage transfers (OSS dataset uploads and result archive downloads) **always connect directly** without proxy credentials so large transfers are never detoured through a proxy.
 
 `ml-exp update --check` looks for a newer stable native release. `ml-exp update`
 installs the highest one after checking hash, platform and version, and refuses an

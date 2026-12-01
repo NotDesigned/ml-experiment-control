@@ -5,15 +5,30 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::Error;
-use crate::config::{api_url, normalize_url, validate_token};
+use crate::config::{ProxyPolicy, api_url, normalize_url, validate_token};
 
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn apply_proxy(
+    builder: reqwest::blocking::ClientBuilder,
+    policy: &ProxyPolicy,
+) -> Result<reqwest::blocking::ClientBuilder, Error> {
+    match policy {
+        ProxyPolicy::Direct => Ok(builder.no_proxy()),
+        ProxyPolicy::System => Ok(builder),
+        ProxyPolicy::Explicit(url) => {
+            let proxy = reqwest::Proxy::all(url).map_err(|_| Error::Proxy)?;
+            Ok(builder.no_proxy().proxy(proxy))
+        }
+    }
+}
 
 // No Debug implementation: the bearer token must never be formatted.
 pub struct Client {
     base: String,
     token: String,
     http: reqwest::blocking::Client,
+    object_http: reqwest::blocking::Client,
 }
 
 /// Whether a downloaded part has the CRC-64 its ticket names. A ticket from an older
@@ -72,7 +87,7 @@ impl Client {
             return Err(Error::Response);
         }
         let response = self
-            .http
+            .object_http
             .get(uri)
             .timeout(Duration::from_secs(300))
             .send()
@@ -90,7 +105,7 @@ impl Client {
         uri: &url::Url,
         part: &crate::datasets::Part,
     ) -> Result<u16, String> {
-        self.http
+        self.object_http
             .put(uri.clone())
             .header("x-oss-forbid-overwrite", "true")
             .timeout(Duration::from_secs(600))
@@ -126,9 +141,23 @@ impl Client {
         &self.base
     }
     pub fn new(base: &str, token: String) -> Result<Self, Error> {
+        Self::new_with_proxy(base, token, &ProxyPolicy::Direct)
+    }
+
+    pub fn new_with_proxy(base: &str, token: String, proxy: &ProxyPolicy) -> Result<Self, Error> {
         let base = normalize_url(base)?;
         validate_token(&token)?;
-        let http = reqwest::blocking::Client::builder()
+        let http = apply_proxy(
+            reqwest::blocking::Client::builder()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60)),
+            proxy,
+        )?
+        .build()
+        .map_err(|_| Error::Transport)?;
+        let object_http = reqwest::blocking::Client::builder()
             .no_proxy()
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
@@ -136,7 +165,12 @@ impl Client {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|_| Error::Transport)?;
-        Ok(Self { base, token, http })
+        Ok(Self {
+            base,
+            token,
+            http,
+            object_http,
+        })
     }
 
     pub fn get(&self, path: &str) -> Result<serde_json::Value, Error> {
@@ -492,5 +526,57 @@ mod tests {
         let client = Client::new(&base, "native-test".into()).unwrap();
         assert!(matches!(client.get("/api/health"), Err(Error::Response)));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_proxy_routes_api_traffic_while_object_transfers_stay_direct() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut socket, _) = proxy_listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            assert!(
+                request.starts_with("get http://127.0.0.1:9/api/health http/1.1"),
+                "expected proxied absolute-form request, got: {request}"
+            );
+            let body = br#"{"capabilities":[]}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(body).unwrap();
+        });
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_thread = std::thread::spawn(move || {
+            let (mut socket, _) = direct_listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            assert!(
+                request.starts_with("put /signed-part http/1.1"),
+                "expected direct origin-form PUT, got: {request}"
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let client = Client::new_with_proxy(
+            "http://127.0.0.1:9",
+            "native-test".into(),
+            &ProxyPolicy::Explicit(format!("http://{proxy_addr}")),
+        )
+        .unwrap();
+        let health = client.health().unwrap();
+        assert_eq!(health, serde_json::json!({"capabilities": []}));
+        proxy_thread.join().unwrap();
+
+        let part = crate::datasets::Part::new(b"hello-oss".to_vec());
+        let uri = url::Url::parse(&format!("http://{direct_addr}/signed-part")).unwrap();
+        let status = client.put_object(&uri, &part).unwrap();
+        assert_eq!(status, 200);
+        direct_thread.join().unwrap();
     }
 }

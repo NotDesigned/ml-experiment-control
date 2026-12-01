@@ -44,6 +44,87 @@ pub(crate) fn validate_token(token: &str) -> Result<(), Error> {
     ml_exp_core::auth::validate_bearer(token, 1, 8192).map_err(|_| Error::Token)
 }
 
+/// Explicit outbound proxy policy for API and self-update requests.
+/// Signed object-storage transfers (OSS) always connect directly.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum ProxyPolicy {
+    /// Ignore ambient system/environment proxies (default).
+    #[default]
+    Direct,
+    /// Route API and update traffic through one validated proxy URL
+    /// (`http://`, `https://`, `socks5://`, `socks5h://`).
+    Explicit(String),
+    /// Opt in to standard environment proxy variables (`HTTPS_PROXY`,
+    /// `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
+    System,
+}
+
+impl std::fmt::Debug for ProxyPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => f.write_str("ProxyPolicy::Direct"),
+            Self::System => f.write_str("ProxyPolicy::System"),
+            Self::Explicit(url) => f
+                .debug_tuple("ProxyPolicy::Explicit")
+                .field(&redact_proxy_url(url))
+                .finish(),
+        }
+    }
+}
+
+pub fn validate_proxy_url(value: &str) -> Result<String, Error> {
+    if value.is_empty()
+        || value.len() > 8192
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::Proxy);
+    }
+    let url = Url::parse(value).map_err(|_| Error::Proxy)?;
+    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+        || url.host().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(Error::Proxy);
+    }
+    Ok(url.to_string().trim_end_matches('/').to_owned())
+}
+
+pub fn parse_proxy_override(value: &str) -> Result<ProxyPolicy, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(ProxyPolicy::Direct);
+    }
+    if trimmed.eq_ignore_ascii_case("system") {
+        return Ok(ProxyPolicy::System);
+    }
+    validate_proxy_url(trimmed).map(ProxyPolicy::Explicit)
+}
+
+pub fn redact_proxy_url(value: &str) -> String {
+    let Ok(mut url) = Url::parse(value) else {
+        return "<invalid-proxy>".to_owned();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    } else if !url.username().is_empty() {
+        let _ = url.set_username("***");
+    }
+    url.to_string().trim_end_matches('/').to_owned()
+}
+
+pub fn parse_bool_env(value: &str) -> Result<bool, Error> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(Error::Proxy),
+    }
+}
+
 pub fn default_config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
     xdg_config_home
         .map(Path::to_path_buf)
@@ -77,6 +158,14 @@ pub struct Settings {
     /// Used by `submit` when no `--executor` is given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// Optional explicit proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
+    /// for API and `ml-exp update` requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Opt in to ambient system/environment proxies (`HTTPS_PROXY`, `HTTP_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`) when no explicit proxy URL is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_system_proxy: bool,
 }
 
 impl Settings {
@@ -93,6 +182,9 @@ impl Settings {
     fn validate(&self) -> Result<(), Error> {
         if let Some(url) = &self.url {
             normalize_url(url)?;
+        }
+        if let Some(proxy) = &self.proxy {
+            validate_proxy_url(proxy)?;
         }
         if self.token_file.is_some() && self.url.is_none() {
             return Err(Error::Config);
@@ -119,7 +211,43 @@ impl Settings {
         if let Some(executor) = &self.executor {
             value["executor"] = executor.as_str().into();
         }
+        if let Some(proxy) = &self.proxy {
+            value["proxy"] = redact_proxy_url(proxy).into();
+        }
+        if self.use_system_proxy {
+            value["use_system_proxy"] = true.into();
+        }
         value
+    }
+
+    /// Resolve effective proxy policy for API and self-update requests.
+    /// Precedence:
+    /// 1. Explicit `--proxy` / `ML_EXPD_PROXY` (`direct`/`none`, `system`, or URL)
+    /// 2. Explicit `ML_EXPD_USE_SYSTEM_PROXY` (`true`/`false`)
+    /// 3. Saved `settings.proxy` URL
+    /// 4. Saved `settings.use_system_proxy`
+    /// 5. Direct (`.no_proxy()`, default)
+    pub fn resolve_proxy(
+        &self,
+        cli_or_env_proxy: Option<&str>,
+        env_use_system_proxy: Option<bool>,
+    ) -> Result<ProxyPolicy, Error> {
+        if let Some(raw) = cli_or_env_proxy {
+            return parse_proxy_override(raw);
+        }
+        if let Some(true) = env_use_system_proxy {
+            return Ok(ProxyPolicy::System);
+        }
+        if let Some(proxy) = &self.proxy {
+            return Ok(ProxyPolicy::Explicit(validate_proxy_url(proxy)?));
+        }
+        if env_use_system_proxy == Some(false) {
+            return Ok(ProxyPolicy::Direct);
+        }
+        if self.use_system_proxy {
+            return Ok(ProxyPolicy::System);
+        }
+        Ok(ProxyPolicy::Direct)
     }
 
     /// Explicit environment candidates are supplied by the shell. A saved token
@@ -317,5 +445,79 @@ mod tests {
             ),
             Path::new("/private/config/ml-exp/client.json")
         );
+    }
+
+    #[test]
+    fn proxy_validation_redaction_and_precedence() {
+        for ok in [
+            "http://127.0.0.1:7897",
+            "https://proxy.example.invalid:8443/",
+            "socks5://127.0.0.1:1080",
+            "socks5h://alice:s3cr3t@127.0.0.1:7897",
+        ] {
+            assert!(validate_proxy_url(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "ftp://127.0.0.1:21",
+            "http://127.0.0.1:7897/path",
+            "http://127.0.0.1:7897?a=1",
+            "http://127.0.0.1:7897#frag",
+            "http://127.0.0.1:7897\n",
+            "not-a-url",
+        ] {
+            assert!(validate_proxy_url(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            redact_proxy_url("http://alice:top-secret@127.0.0.1:7897"),
+            "http://alice:***@127.0.0.1:7897"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5h://tokenonly@127.0.0.1:7897"),
+            "socks5h://***@127.0.0.1:7897"
+        );
+        assert!(
+            !format!(
+                "{:?}",
+                ProxyPolicy::Explicit("http://alice:top-secret@127.0.0.1:7897".into())
+            )
+            .contains("top-secret")
+        );
+
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.resolve_proxy(None, None).unwrap(),
+            ProxyPolicy::Direct
+        );
+        settings.use_system_proxy = true;
+        assert_eq!(
+            settings.resolve_proxy(None, None).unwrap(),
+            ProxyPolicy::System
+        );
+        assert_eq!(
+            settings.resolve_proxy(None, Some(false)).unwrap(),
+            ProxyPolicy::Direct
+        );
+        settings.proxy = Some("socks5h://alice:top-secret@127.0.0.1:7897".into());
+        assert_eq!(
+            settings.resolve_proxy(None, None).unwrap(),
+            ProxyPolicy::Explicit("socks5h://alice:top-secret@127.0.0.1:7897".into())
+        );
+        assert_eq!(
+            settings.resolve_proxy(None, Some(true)).unwrap(),
+            ProxyPolicy::System
+        );
+        assert_eq!(
+            settings.resolve_proxy(Some("direct"), Some(true)).unwrap(),
+            ProxyPolicy::Direct
+        );
+        assert_eq!(
+            settings.resolve_proxy(Some("system"), Some(false)).unwrap(),
+            ProxyPolicy::System
+        );
+        let public = settings.public();
+        assert_eq!(public["proxy"], "socks5h://alice:***@127.0.0.1:7897");
+        assert_eq!(public["use_system_proxy"], true);
+        assert!(!public.to_string().contains("top-secret"));
     }
 }
