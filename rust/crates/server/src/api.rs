@@ -119,6 +119,13 @@ pub fn log_query(raw: Option<&str>) -> Result<LogQuery, Error> {
                 }
             }
             "lines" => query.lines = value.parse().map_err(|_| invalid_query())?,
+            "head" => {
+                query.head = match value.as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(invalid_query()),
+                }
+            }
             _ => return Err(invalid_query()),
         }
     }

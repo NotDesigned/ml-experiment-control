@@ -13,14 +13,15 @@ Every single-Run command requires an explicit `<RUN>` argument (`<RUN>` in the a
 
 | Command | Purpose |
 | --- | --- |
-| `submit [RUN_OR_DIR]` | Package source, build/reuse Runtime, and submit a Run asynchronously by default (`--preflight`/`--dry-run` validates config, Dockerfile, limits & backend capacity without uploading or submitting; `-w` to follow, `--confirm` to prompt); supports `--allocation auto`, `--torchrun`, `--seeds`, `--min-gpus`, `--retry-on-preempt`, `--mount-run`, and `--resume-from` |
-| `list` (`ls`) | Fast indexed overview of Runs in the project (`--active` for active runs including `PREPARING_IMAGE`; `--metric val/loss` pins north-star metric columns) |
-| `status [RUN]` | Bare `ml-exp status` shows `ml-exp list -n 10`; `ml-exp status <RUN>` shows a stage-folded Run summary including `PREPARING_IMAGE` phase/elapsed and `--min-gpus` step-down shape (`-w` to watch, `-v` for diagnostic detail) |
-| `logs <RUN>` | Plain-text stdout/stderr tail (`-n N`, `--stream`, `--grep PATTERN`) |
-| `metrics <RUN1,RUN2,...>` (`compare`) | Step-aligned multi-Run structured metric comparison table (`--keys k1,k2`, `--max-points`) |
-| `results <RUN>` | Verify and extract result files directly into `./results/<RUN>/` (`-o DIR` or `-o archive.tar`), keeping server copies by default (`--release` to free OSS archive) |
-| `wait <RUN>...` | Block until all (or `--any`) Runs satisfy `--until running\|terminal\|step>=N`; exits early with tail logs on failure (`--timeout`, `--interval`, `--tail`) |
+| `submit [RUN_OR_DIR]` | Package source, build/reuse Runtime, and submit a Run asynchronously by default (`--preflight`/`--dry-run` validates config, Dockerfile, limits & backend capacity without uploading or submitting; `-w` to follow, `--confirm` to prompt); supports `--profile NAME`, `--launcher torchrun`, `--allocation auto`, `--torchrun`, `--seeds`, `--min-gpus`, `--retry-on-preempt`, `--mount-run`, and `--resume-from` |
+| `list` (`ls`) | Fast indexed overview of Runs in the project (hides abandoned `NOT_SUBMITTED` rows unless `--all`/`--state`; `--active` for active runs including `PREPARING_IMAGE`; `--cols` / `--metric val/loss` pins north-star metric columns) |
+| `status [RUN...]` | Bare `ml-exp status` shows `ml-exp list -n 10`; `ml-exp status <RUN>` shows a stage-folded Run summary with `Timing:` (`running ... (queued ...) · ... left`), `PREPARING_IMAGE` phase/elapsed, and `--min-gpus` step-down shape (`-w` to watch, `-v` for diagnostic detail; `--json` emits compact JSON, `--verbose-json` emits full payload); multiple Runs or wildcards (`ml-exp status "pc-rgdn-*"`) render a 1-line-per-Run compact table |
+| `logs <RUN>` | Plain-text stdout/stderr tail with automatic multi-rank/duplicate stderr warning collapsing (`[xN] ...`; `--raw` disables folding); supports `-n N`, `--head N`, `--no-stderr`, `--summary` (~12-line startup + milestones + perf + alerts digest), `--stream`, and `--grep PATTERN` |
+| `metrics <RUN1,RUN2,...>` (`compare`) | Step-aligned multi-Run structured metric comparison table (`--metrics` / `--keys k1,k2`, `--steps 500,1000,1908` for a compact Markdown pipe table, `--max-points`) |
+| `results <RUN>...` | Verify and extract result files for one or more Runs directly into `./results/<RUN>/` (`-o DIR` or `-o archive.tar`, `-q`/`--quiet` for 1-line `<run>: N files OK` summary), keeping server copies by default (`--release` to free OSS archive) |
+| `wait <RUN>...` | Block until all (or `--any`) Runs satisfy `--until running\|terminal\|step>=N`; exits early with tail logs on failure (`--timeout 30m\|2h\|1800`, `--interval`, `--tail`) |
 | `cat <RUN> [PATH]` | Stream a single file from a Run's verified result archive to `stdout` without unpacking (omit `PATH` to list available files; `--max-bytes` caps output) |
+| `reconcile <RUN>` | Inspect and reconcile an uncertain or `RECONCILE_REQUIRED` scheduler submission against the live provider/Slurm queue |
 | `retry <RUN>` | Start a new Attempt on an ended Run; supports cross-shape adjustments (`--gpus`, `--cpus`, `--memory`, `--time`, `--allocation`) and automatic `STATE_DIR` inheritance |
 | `cancel <RUN>` | Stop a running or queued Run (`-y` skips interactive confirmation) |
 | `purge <RUN>` | Explicitly purge an ended Attempt's remote `state/` directory on CPFS (`-y` skips prompt) |

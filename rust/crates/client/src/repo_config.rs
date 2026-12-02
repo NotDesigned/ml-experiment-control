@@ -31,85 +31,113 @@ pub struct RepoConfig {
     pub fallback_timeout_seconds: Option<u64>,
     pub path_prepend: Vec<String>,
     pub metrics: Vec<String>,
+    pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub data: Vec<(String, String)>,
     /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
     /// `[tool.ml-exp.executors.<name>]` in `pyproject.toml`).
     pub executors: BTreeMap<String, RepoConfig>,
+    /// Reusable task profile templates (`[profiles.<name>]` in `ml-exp.toml` or
+    /// `[tool.ml-exp.profiles.<name>]` in `pyproject.toml`).
+    pub profiles: BTreeMap<String, RepoConfig>,
 }
 
 impl RepoConfig {
+    fn merge_from(&mut self, ov: &RepoConfig) {
+        if ov.project.is_some() {
+            self.project = ov.project.clone();
+        }
+        if ov.executor.is_some() {
+            self.executor = ov.executor.clone();
+        }
+        if ov.dockerfile.is_some() {
+            self.dockerfile = ov.dockerfile.clone();
+        }
+        if ov.wandb_project.is_some() {
+            self.wandb_project = ov.wandb_project.clone();
+        }
+        if ov.mlflow_experiment.is_some() {
+            self.mlflow_experiment = ov.mlflow_experiment.clone();
+        }
+        if ov.tracking.is_some() {
+            self.tracking = ov.tracking;
+        }
+        if ov.allocation.is_some() {
+            self.allocation = ov.allocation.clone();
+        }
+        if ov.retry_on_preempt.is_some() {
+            self.retry_on_preempt = ov.retry_on_preempt;
+        }
+        if ov.keep_state.is_some() {
+            self.keep_state = ov.keep_state;
+        }
+        if ov.torchrun.is_some() {
+            self.torchrun = ov.torchrun;
+        }
+        if ov.auto_update.is_some() {
+            self.auto_update = ov.auto_update;
+        }
+        if ov.gpus.is_some() {
+            self.gpus = ov.gpus;
+        }
+        if ov.cpus.is_some() {
+            self.cpus = ov.cpus;
+        }
+        if ov.memory.is_some() {
+            self.memory = ov.memory;
+        }
+        if ov.walltime_seconds.is_some() {
+            self.walltime_seconds = ov.walltime_seconds;
+        }
+        if ov.min_gpus.is_some() {
+            self.min_gpus = ov.min_gpus;
+        }
+        if ov.fallback_timeout_seconds.is_some() {
+            self.fallback_timeout_seconds = ov.fallback_timeout_seconds;
+        }
+        if !ov.path_prepend.is_empty() {
+            self.path_prepend = ov.path_prepend.clone();
+        }
+        if !ov.metrics.is_empty() {
+            self.metrics = ov.metrics.clone();
+        }
+        if !ov.command.is_empty() {
+            self.command = ov.command.clone();
+        }
+        for (k, v) in &ov.env {
+            self.env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.data {
+            self.data.retain(|(existing, _)| existing != k);
+            self.data.push((k.clone(), v.clone()));
+        }
+    }
+
     /// Merge `[executors.<chosen>]` overrides on top of top-level defaults.
     pub fn for_executor(&self, executor: Option<&str>) -> Self {
         let mut merged = self.clone();
-        let Some(name) = executor else {
-            return merged;
-        };
-        let Some(ov) = self.executors.get(name) else {
-            return merged;
-        };
-        if ov.project.is_some() {
-            merged.project = ov.project.clone();
-        }
-        if ov.dockerfile.is_some() {
-            merged.dockerfile = ov.dockerfile.clone();
-        }
-        if ov.wandb_project.is_some() {
-            merged.wandb_project = ov.wandb_project.clone();
-        }
-        if ov.mlflow_experiment.is_some() {
-            merged.mlflow_experiment = ov.mlflow_experiment.clone();
-        }
-        if ov.tracking.is_some() {
-            merged.tracking = ov.tracking;
-        }
-        if ov.allocation.is_some() {
-            merged.allocation = ov.allocation.clone();
-        }
-        if ov.retry_on_preempt.is_some() {
-            merged.retry_on_preempt = ov.retry_on_preempt;
-        }
-        if ov.keep_state.is_some() {
-            merged.keep_state = ov.keep_state;
-        }
-        if ov.torchrun.is_some() {
-            merged.torchrun = ov.torchrun;
-        }
-        if ov.auto_update.is_some() {
-            merged.auto_update = ov.auto_update;
-        }
-        if ov.gpus.is_some() {
-            merged.gpus = ov.gpus;
-        }
-        if ov.cpus.is_some() {
-            merged.cpus = ov.cpus;
-        }
-        if ov.memory.is_some() {
-            merged.memory = ov.memory;
-        }
-        if ov.walltime_seconds.is_some() {
-            merged.walltime_seconds = ov.walltime_seconds;
-        }
-        if ov.min_gpus.is_some() {
-            merged.min_gpus = ov.min_gpus;
-        }
-        if ov.fallback_timeout_seconds.is_some() {
-            merged.fallback_timeout_seconds = ov.fallback_timeout_seconds;
-        }
-        if !ov.path_prepend.is_empty() {
-            merged.path_prepend = ov.path_prepend.clone();
-        }
-        if !ov.metrics.is_empty() {
-            merged.metrics = ov.metrics.clone();
-        }
-        for (k, v) in &ov.env {
-            merged.env.insert(k.clone(), v.clone());
-        }
-        for (k, v) in &ov.data {
-            merged.data.retain(|(existing, _)| existing != k);
-            merged.data.push((k.clone(), v.clone()));
+        if let Some(ov) = executor.and_then(|name| self.executors.get(name)) {
+            merged.merge_from(ov);
         }
         merged
+    }
+
+    /// Apply `[profiles.<name>]` task template overrides on top of this config.
+    pub fn with_profile(&self, profile: &str) -> Result<Self, Error> {
+        let Some(ov) = self.profiles.get(profile) else {
+            let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+            let hint = if known.is_empty() {
+                "no [profiles.<name>] sections defined in ml-exp.toml".into()
+            } else {
+                format!("available profiles: {}", known.join(", "))
+            };
+            return Err(Error::Submit(format!(
+                "unknown profile '{profile}' ({hint})"
+            )));
+        };
+        let mut merged = self.clone();
+        merged.merge_from(ov);
+        Ok(merged)
     }
     /// Discover `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`) walking upward from `start`.
     pub fn discover(start: &Path) -> Result<Self, Error> {
@@ -183,26 +211,33 @@ enum Section {
     ExecutorRoot(String),
     ExecutorEnv(String),
     ExecutorData(String),
+    ProfileRoot(String),
+    ProfileEnv(String),
+    ProfileData(String),
     Ignored,
 }
 
-fn parse_executor_section(rest: &str) -> Section {
+fn parse_named_section(rest: &str, is_profile: bool) -> Section {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return Section::Ignored;
     }
-    if let Some(exec) = trimmed.strip_suffix(".env") {
-        let name = unquote_key(exec.trim());
+    if let Some(sub) = trimmed.strip_suffix(".env") {
+        let name = unquote_key(sub.trim());
         return if name.is_empty() {
             Section::Ignored
+        } else if is_profile {
+            Section::ProfileEnv(name)
         } else {
             Section::ExecutorEnv(name)
         };
     }
-    if let Some(exec) = trimmed.strip_suffix(".data") {
-        let name = unquote_key(exec.trim());
+    if let Some(sub) = trimmed.strip_suffix(".data") {
+        let name = unquote_key(sub.trim());
         return if name.is_empty() {
             Section::Ignored
+        } else if is_profile {
+            Section::ProfileData(name)
         } else {
             Section::ExecutorData(name)
         };
@@ -210,6 +245,8 @@ fn parse_executor_section(rest: &str) -> Section {
     let name = unquote_key(trimmed);
     if name.is_empty() || name.contains('.') {
         Section::Ignored
+    } else if is_profile {
+        Section::ProfileRoot(name)
     } else {
         Section::ExecutorRoot(name)
     }
@@ -256,7 +293,16 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                             .strip_prefix("tool.ml-exp.executors.")
                             .or_else(|| other.strip_prefix("tool.ml_exp.executors."))
                         {
-                            let s = parse_executor_section(rest);
+                            let s = parse_named_section(rest, false);
+                            if s != Section::Ignored {
+                                found_tool = true;
+                            }
+                            s
+                        } else if let Some(rest) = other
+                            .strip_prefix("tool.ml-exp.profiles.")
+                            .or_else(|| other.strip_prefix("tool.ml_exp.profiles."))
+                        {
+                            let s = parse_named_section(rest, true);
                             if s != Section::Ignored {
                                 found_tool = true;
                             }
@@ -277,7 +323,13 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                             .or_else(|| other.strip_prefix("ml-exp.executors."))
                             .or_else(|| other.strip_prefix("ml_exp.executors."))
                         {
-                            parse_executor_section(rest)
+                            parse_named_section(rest, false)
+                        } else if let Some(rest) = other
+                            .strip_prefix("profiles.")
+                            .or_else(|| other.strip_prefix("ml-exp.profiles."))
+                            .or_else(|| other.strip_prefix("ml_exp.profiles."))
+                        {
+                            parse_named_section(rest, true)
                         } else {
                             Section::Ignored
                         }
@@ -340,6 +392,28 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                 let parsed = submit::parse_data(&format!("{key}={val}"))
                     .map_err(|e| parse_err(lineno + 1, &e))?;
                 let entry = cfg.executors.entry(name.clone()).or_default();
+                entry.data.retain(|(n, _)| n != &parsed.0);
+                entry.data.push(parsed);
+            }
+            Section::ProfileRoot(name) => {
+                let entry = cfg.profiles.entry(name.clone()).or_default();
+                apply_root_key(entry, &key, &rhs, lineno + 1)?;
+            }
+            Section::ProfileEnv(name) => {
+                let val = parse_scalar_as_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
+                cfg.profiles
+                    .entry(name.clone())
+                    .or_default()
+                    .env
+                    .insert(key, val);
+            }
+            Section::ProfileData(name) => {
+                let val = parse_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
+                let parsed = submit::parse_data(&format!("{key}={val}"))
+                    .map_err(|e| parse_err(lineno + 1, &e))?;
+                let entry = cfg.profiles.entry(name.clone()).or_default();
                 entry.data.retain(|(n, _)| n != &parsed.0);
                 entry.data.push(parsed);
             }
@@ -473,6 +547,23 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "metric" | "metrics" => {
             cfg.metrics = parse_string_array(rhs)
                 .ok_or_else(|| parse_err(line, "metrics must be string or array of strings"))?;
+        }
+        "command" => {
+            cfg.command = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "command must be array of strings"))?;
+        }
+        "launcher" => {
+            let s = parse_string(rhs).ok_or_else(|| parse_err(line, "launcher must be string"))?;
+            match s.as_str() {
+                "torchrun" => cfg.torchrun = Some(true),
+                "direct" | "none" => cfg.torchrun = Some(false),
+                _ => {
+                    return Err(parse_err(
+                        line,
+                        "launcher must be torchrun, direct, or none",
+                    ));
+                }
+            }
         }
         "env" => {
             for (k, v) in parse_inline_table(rhs)
@@ -737,5 +828,32 @@ TOKENIZERS_PARALLELISM = "false"
         assert_eq!(py_cfg.project.as_deref(), Some("r-gdn"));
         assert_eq!(py_cfg.gpus, Some(4));
         assert_eq!(py_cfg.env["TOKENIZERS_PARALLELISM"], "false");
+
+        let profiled = r#"
+project = "demo"
+gpus = 1
+
+[profiles.lm500m]
+gpus = 2
+time = "6h"
+keep_state = true
+launcher = "torchrun"
+command = ["python3", "train.py", "--batch-size", "32"]
+
+[profiles.lm500m.env]
+HF_HUB_OFFLINE = "1"
+"#;
+        let base = RepoConfig::parse_ml_exp_toml(profiled).unwrap();
+        let prof = base.with_profile("lm500m").unwrap();
+        assert_eq!(prof.gpus, Some(2));
+        assert_eq!(prof.walltime_seconds, Some(21600));
+        assert_eq!(prof.keep_state, Some(true));
+        assert_eq!(prof.torchrun, Some(true));
+        assert_eq!(
+            prof.command,
+            vec!["python3", "train.py", "--batch-size", "32"]
+        );
+        assert_eq!(prof.env["HF_HUB_OFFLINE"], "1");
+        assert!(base.with_profile("missing").is_err());
     }
 }

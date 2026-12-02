@@ -34,6 +34,8 @@ pub struct LogQuery {
     pub stream: LogStream,
     #[serde(default = "default_lines")]
     pub lines: usize,
+    #[serde(default)]
+    pub head: bool,
 }
 const fn default_lines() -> usize {
     80
@@ -43,6 +45,7 @@ impl Default for LogQuery {
         Self {
             stream: LogStream::Both,
             lines: default_lines(),
+            head: false,
         }
     }
 }
@@ -687,30 +690,44 @@ fn loaded(diagnostics: &[crate::experiments::Diagnostic]) -> Result<()> {
         Ok(())
     }
 }
-fn stream_view(tail: &LogTail, process: &Value, name: &str, lines: usize) -> Result<Value> {
+fn stream_view(
+    tail: &LogTail,
+    process: &Value,
+    name: &str,
+    lines: usize,
+    head: bool,
+) -> Result<Value> {
     loaded(&tail.diagnostics)?;
     let local = tail.source.is_some();
     let archived = process
         .get(format!("{name}_tail"))
         .and_then(Value::as_array);
     let selected = if local {
-        tail.lines
-            .iter()
-            .rev()
-            .take(lines)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
+        if head {
+            tail.lines.iter().take(lines).cloned().collect::<Vec<_>>()
+        } else {
+            tail.lines
+                .iter()
+                .rev()
+                .take(lines)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+        }
     } else {
         archived
             .map(|items| {
-                items
-                    .iter()
-                    .rev()
-                    .take(lines)
-                    .rev()
-                    .map(json_text)
-                    .collect()
+                if head {
+                    items.iter().take(lines).map(json_text).collect()
+                } else {
+                    items
+                        .iter()
+                        .rev()
+                        .take(lines)
+                        .rev()
+                        .map(json_text)
+                        .collect()
+                }
             })
             .unwrap_or_default()
     };
@@ -742,7 +759,13 @@ pub fn attempt_logs(snapshot: &Snapshot, attempt_id: &str, query: &LogQuery) -> 
         {
             streams.insert(
                 name.into(),
-                stream_view(tail, &collected["process_evidence"], name, query.lines)?,
+                stream_view(
+                    tail,
+                    &collected["process_evidence"],
+                    name,
+                    query.lines,
+                    query.head,
+                )?,
             );
         }
     }

@@ -17,6 +17,8 @@ pub enum View {
     Logs {
         stream: String,
         lines: i64,
+        #[serde(default)]
+        head: bool,
     },
     Metrics {
         max_points: i64,
@@ -76,16 +78,21 @@ fn quote_plus(value: &str) -> String {
 }
 fn query(view: View) -> Result<Query, Error> {
     let (view, pairs) = match view {
-        View::Logs { stream, lines } => {
+        View::Logs {
+            stream,
+            lines,
+            head,
+        } => {
             if !matches!(stream.as_str(), "both" | "stdout" | "stderr")
                 || !(1..=10000).contains(&lines)
             {
                 return Err(fail("logs require stdout/stderr/both and 1..10000 lines"));
             }
-            (
-                "logs",
-                vec![("stream", stream), ("lines", lines.to_string())],
-            )
+            let mut pairs = vec![("stream", stream), ("lines", lines.to_string())];
+            if head {
+                pairs.push(("head", "1".into()));
+            }
+            ("logs", pairs)
         }
         View::Metrics { max_points, names } => {
             if max_points <= 0 {
