@@ -264,9 +264,13 @@ impl Service {
                 Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
             )
         });
+        let oci_in_progress = in_progress_diag
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("OCI_TO_SIF_EXECUTING");
         let status = if ready {
             "READY"
-        } else if active || in_progress_diag.is_some() {
+        } else if active || oci_in_progress {
             "EXECUTING"
         } else if record.started {
             "RECONCILE_REQUIRED"
