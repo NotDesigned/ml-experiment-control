@@ -2079,6 +2079,71 @@ pub fn run(
     )
 }
 
+fn preflight_capacity_warnings(
+    chosen_id: &str,
+    allocation: Option<&str>,
+    gpus: u32,
+    cap_doc: &Value,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let qs = cap_doc
+        .pointer("/data/queue_summary")
+        .or_else(|| cap_doc.get("queue_summary"));
+    if allocation == Some("guaranteed") {
+        let self_quota = qs.and_then(|q| q.get("self_quota").or_else(|| q.get("self")));
+        if let Some(self_cap) = self_quota
+            .and_then(|sq| sq.get("guaranteed_cap_gpus"))
+            .and_then(Value::as_u64)
+        {
+            if u64::from(gpus) > self_cap {
+                warnings.push(format!(
+                    "requested {gpus} GPUs with --allocation guaranteed exceeds your personal guaranteed cap ({self_cap} GPUs) — this Run cannot start in guaranteed mode; use --allocation auto, --allocation allow_idle, or --gpus <= {self_cap}"
+                ));
+            } else {
+                let self_free = self_quota
+                    .and_then(|sq| sq.get("free_gpus"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        self_quota
+                            .and_then(|sq| sq.get("guaranteed_running_gpus"))
+                            .and_then(Value::as_u64)
+                            .map(|running| self_cap.saturating_sub(running))
+                    });
+                if let Some(free) = self_free {
+                    if u64::from(gpus) > free {
+                        warnings.push(format!(
+                            "requested {gpus} guaranteed GPUs but only {free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if gpus > 0 {
+        let slot_key = match gpus {
+            1 => Some("1"),
+            2 => Some("2"),
+            3..=4 => Some("4"),
+            5..=8 => Some("8"),
+            _ => None,
+        };
+        if let Some(sk) = slot_key {
+            let slot_count = qs
+                .and_then(|q| {
+                    q.pointer(&format!("/slots_by_gpus/{sk}"))
+                        .or_else(|| q.pointer(&format!("/slots_now/{sk}")))
+                })
+                .and_then(Value::as_u64);
+            if slot_count == Some(0) {
+                warnings.push(format!(
+                    "{chosen_id} currently has 0 immediate {sk}-GPU slot(s) free (job will queue)"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// Submit multiple seeds from a single local directory scan/pack (`--seeds 0,1,2`).
 /// Validate configuration, Dockerfile, executor limits, datasets and live backend
 /// capacity without uploading source, creating a preparation, or submitting a job.
@@ -2144,51 +2209,12 @@ pub fn preflight_with_seeds(
     let backend = client
         .get(&format!("/api/backends/{chosen_id}/capacity"))
         .ok();
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(ref cap_doc) = backend {
-        let qs = cap_doc.pointer("/data/queue_summary");
-        if allocation.as_deref() == Some("guaranteed") {
-            if let Some(self_cap) = qs
-                .and_then(|q| q.pointer("/self/guaranteed_cap_gpus"))
-                .and_then(Value::as_u64)
-            {
-                if u64::from(gpus) > self_cap {
-                    warnings.push(format!(
-                        "requested {gpus} GPUs with --allocation guaranteed exceeds your personal guaranteed cap ({self_cap} GPUs) — this Run cannot start in guaranteed mode; use --allocation auto, --allocation allow_idle, or --gpus <= {self_cap}"
-                    ));
-                } else if let Some(self_free) = qs
-                    .and_then(|q| q.pointer("/self/free_gpus"))
-                    .and_then(Value::as_u64)
-                {
-                    if u64::from(gpus) > self_free {
-                        warnings.push(format!(
-                            "requested {gpus} guaranteed GPUs but only {self_free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
-                        ));
-                    }
-                }
-            }
-        }
-        if gpus > 0 {
-            let slot_key = match gpus {
-                1 => Some("1"),
-                2 => Some("2"),
-                3..=4 => Some("4"),
-                5..=8 => Some("8"),
-                _ => None,
-            };
-            if let Some(sk) = slot_key {
-                if qs
-                    .and_then(|q| q.pointer(&format!("/slots_now/{sk}")))
-                    .and_then(Value::as_u64)
-                    == Some(0)
-                {
-                    warnings.push(format!(
-                        "{chosen_id} currently has 0 immediate {sk}-GPU slot(s) free (job will queue)"
-                    ));
-                }
-            }
-        }
-    }
+    let warnings = backend
+        .as_ref()
+        .map(|cap_doc| {
+            preflight_capacity_warnings(&chosen_id, allocation.as_deref(), gpus, cap_doc)
+        })
+        .unwrap_or_default();
     let is_torchrun = spec.extra.get("torchrun") == Some(&json!(true));
     let resolved_command = if is_torchrun {
         ml_exp_core::cloud::run::wrap_torchrun(&spec.command, gpus.max(1))
@@ -4153,5 +4179,43 @@ mod tests {
         assert!(req.runtime.is_none());
         assert_eq!(req.run["runtime_id"], rt_id);
         assert_eq!(req.run["code_source_id"], code_src);
+    }
+
+    #[test]
+    fn preflight_capacity_warnings_checks_self_quota_and_slots_by_gpus() {
+        let cap = json!({
+            "executor_id": "pai-h200",
+            "status": "FRESH",
+            "data": {
+                "queue_summary": {
+                    "self_quota": {
+                        "guaranteed_cap_gpus": 4,
+                        "guaranteed_running_gpus": 4,
+                        "free_gpus": 0,
+                        "self_quota_blocked": true
+                    },
+                    "slots_by_gpus": { "1": 4, "2": 2, "4": 1, "8": 0 }
+                }
+            }
+        });
+        let w8 = preflight_capacity_warnings("pai-h200", Some("guaranteed"), 8, &cap);
+        assert!(
+            w8.iter()
+                .any(|w| w.contains("exceeds your personal guaranteed cap (4 GPUs)")),
+            "{w8:?}"
+        );
+        assert!(
+            w8.iter()
+                .any(|w| w.contains("0 immediate 8-GPU slot(s) free")),
+            "{w8:?}"
+        );
+        let w2 = preflight_capacity_warnings("pai-h200", Some("guaranteed"), 2, &cap);
+        assert!(
+            w2.iter()
+                .any(|w| w.contains("only 0/4 personal guaranteed GPU(s) free")),
+            "{w2:?}"
+        );
+        let w_idle = preflight_capacity_warnings("pai-h200", Some("allow_idle"), 2, &cap);
+        assert!(w_idle.is_empty(), "{w_idle:?}");
     }
 }
