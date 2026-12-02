@@ -1340,13 +1340,58 @@ pub fn backend_summary(value: &Value) -> String {
                 gpu_line.push(')');
                 lines.push(gpu_line);
             } else {
+                if let Some(sq) = queue_summary_val
+                    .get("self_quota")
+                    .and_then(Value::as_object)
+                {
+                    let running = sq
+                        .get("guaranteed_running_gpus")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let idle_running = sq
+                        .get("idle_running_gpus")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let blocked = sq
+                        .get("self_quota_blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut self_line =
+                        if let Some(cap) = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64) {
+                            let free = sq
+                                .get("free_gpus")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| cap.saturating_sub(running));
+                            format!("Self Guaranteed: {free} free / {cap} cap ({running} running")
+                        } else {
+                            format!("Self Guaranteed: {running} running")
+                        };
+                    if idle_running > 0 {
+                        self_line.push_str(&format!(", +{idle_running} allow_idle"));
+                    }
+                    if blocked {
+                        self_line.push_str(", self-quota blocked");
+                    }
+                    self_line.push(')');
+                    lines.push(self_line);
+                }
+                let label = if queue_summary_val.get("self_quota").is_some() {
+                    "Workspace Pool"
+                } else {
+                    "Quota GPUs"
+                };
                 let mut gpu_line = format!(
-                    "Quota GPUs: {} free / {} total ({} allocated",
+                    "{label}: {} free / {} total ({} allocated",
                     text(get(gpus, "unallocated"), "?"),
                     text(get(gpus, "total"), "?"),
                     text(get(gpus, "allocated"), "?")
                 );
-                if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
+                if let Some(ws_idle) = queue_summary_val
+                    .get("workspace_idle_gpus")
+                    .and_then(Value::as_u64)
+                {
+                    gpu_line.push_str(&format!(", {ws_idle} idle-preemptible"));
+                } else if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
                     gpu_line.push_str(&format!(", {used_total} active incl. allow_idle"));
                 }
                 gpu_line.push(')');
@@ -1801,6 +1846,65 @@ mod tests {
         );
         assert!(
             rendered.contains("Queue Insight: 3 pending in partition; 8-GPU contiguous: 0"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn pai_backend_summary_renders_two_layer_quota_and_per_node_slots() {
+        let dequeued = json!({
+            "Workloads": [
+                {"WorkloadId": "dlc-mine-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "3"}},
+                {"WorkloadId": "dlc-other-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u2", "UseOversoldResource": true, "Resource": {"GPU": "4"}}
+            ]
+        });
+        let enqueued = json!({
+            "Workloads": [
+                {"WorkloadId": "dlc-mine-q", "Status": "Enqueued", "WorkloadStatus": "Queuing", "UserId": "u1", "Resource": {"GPU": "1"}, "Code": "CheckSelfQuotaFailed", "Reason": "GuaranteedCheckSelfFail"}
+            ]
+        });
+        let nodes = json!({
+            "Nodes": [
+                {"NodeName": "rg-node0", "NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "7"},
+                {"NodeName": "rg-node1", "NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "8"}
+            ]
+        });
+        let qs = ml_exp_core::cloud::pai::quota_capacity_summary(
+            Some(&dequeued),
+            Some(&enqueued),
+            Some(&nodes),
+            1,
+            None,
+            None,
+            &["dlc-mine-1".into()],
+        );
+        let rendered = backend_summary(&json!({
+            "executor_id": "pai-h200",
+            "status": "OBSERVED",
+            "data": {
+                "source": "pai-quota",
+                "resources": {
+                    "gpus": {"total": 64, "allocated": 63, "unallocated": 1}
+                },
+                "queue_summary": qs
+            },
+            "observed_at": "2026-12-02T03:00:00Z"
+        }));
+        assert!(
+            rendered.contains("Self Guaranteed: 0 free / 3 cap (3 running, self-quota blocked)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("Workspace Pool: 1 free / 64 total (63 allocated, 4 idle-preemptible)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Slots Now: 8-GPU: 0 · 4-GPU: 0 · 2-GPU: 0 · 1-GPU: 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Free Nodes: node0(Ready 1/8g)"),
             "{rendered}"
         );
     }

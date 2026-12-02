@@ -13,8 +13,8 @@ Every single-Run command requires an explicit `<RUN>` argument (`<RUN>` in the a
 
 | Command | Purpose |
 | --- | --- |
-| `submit [RUN_OR_DIR]` | Package source, build/reuse Runtime, and submit a Run asynchronously by default (`-w` to follow, `--confirm` to prompt); supports `--torchrun`, `--seeds`, `--min-gpus`, `--retry-on-preempt`, `--mount-run`, and `--resume-from` |
-| `list` (`ls`) | Tabular overview of Runs in the project; `--metric val/loss` pins north-star metric columns |
+| `submit [RUN_OR_DIR]` | Package source, build/reuse Runtime, and submit a Run asynchronously by default (`-w` to follow, `--confirm` to prompt); supports `--allocation auto`, `--torchrun`, `--seeds`, `--min-gpus`, `--retry-on-preempt`, `--mount-run`, and `--resume-from` |
+| `list` (`ls`) | Fast indexed overview of Runs in the project (`--active` for active runs only; `--metric val/loss` pins north-star metric columns) |
 | `status [RUN]` | Bare `ml-exp status` shows `ml-exp list -n 10`; `ml-exp status <RUN>` shows a stage-folded Run summary (`-w` to watch, `-v` for diagnostic detail) |
 | `logs <RUN>` | Plain-text stdout/stderr tail (`-n N`, `--stream`, `--grep PATTERN`) |
 | `metrics <RUN1,RUN2,...>` (`compare`) | Step-aligned multi-Run structured metric comparison table (`--keys k1,k2`, `--max-points`) |

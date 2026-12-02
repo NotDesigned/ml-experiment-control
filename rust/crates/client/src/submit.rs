@@ -41,6 +41,8 @@ pub struct Spec {
     pub extra: Map<String, Value>,
     pub max_gpu_hours: Option<f64>,
     pub reason: Option<String>,
+    /// True when `scheduling.allocation` came only from `ml-exp.toml` rather than CLI/`--file`.
+    pub allocation_from_config: bool,
 }
 
 /// Which tracking destinations `submit --tracking` asks for.
@@ -69,6 +71,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// `--allocation`, as a name clap has already checked.
     pub allocation: Option<String>,
+    /// True when `allocation` was inherited from `ml-exp.toml` rather than explicit CLI `--allocation`.
+    pub allocation_from_config: bool,
     pub tracking: Option<Tracking>,
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
@@ -190,6 +194,7 @@ pub fn spec(
     }
     // Into the Run fields the identity already covers, the same as the file's spelling.
     // Left out, the identity is what it always was, so a repeat still finds its old job.
+    let file_has_scheduling = file.run.extra.contains_key("scheduling");
     let mut extra = file.run.extra;
     if let Some(allocation) = options.allocation {
         extra
@@ -378,6 +383,7 @@ pub fn spec(
         extra,
         max_gpu_hours: file.approval.max_gpu_hours,
         reason: file.approval.reason,
+        allocation_from_config: options.allocation_from_config && !file_has_scheduling,
     })
 }
 
@@ -903,9 +909,21 @@ fn allocation(
                 .unwrap_or(Allocation::for_new_run(gpus).name())
                 .to_owned(),
         )),
-        Some("slurm") if scheduling.is_some() => Err(Error::Submit(format!(
-            "{chosen} is a Slurm executor, which has no allocation or priority choice"
-        ))),
+        Some("slurm") if scheduling.is_some() => {
+            let only_alloc = scheduling
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
+            if spec.allocation_from_config && only_alloc {
+                eprintln!(
+                    "note: ignoring PAI-only 'allocation' from ml-exp.toml on Slurm executor {chosen}"
+                );
+                Ok(None)
+            } else {
+                Err(Error::Submit(format!(
+                    "{chosen} is a Slurm executor, which has no allocation or priority choice"
+                )))
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -1041,6 +1059,9 @@ fn request(
     }
     if let Value::Object(run) = &mut run {
         run.extend(spec.extra.clone());
+        if plan.allocation.is_none() && spec.allocation_from_config {
+            run.remove("scheduling");
+        }
     }
     if let Some(code) = code_source_id {
         run["code_source_id"] = json!(code);
@@ -2802,6 +2823,12 @@ mod tests {
             on(&choosing("guaranteed"), &row("slurm-h100", "slurm")),
             Err(Error::Submit(_))
         ));
+        // When `allocation` came only from `ml-exp.toml`, Slurm ignores it gracefully and strips `scheduling`.
+        let mut from_cfg = choosing("auto");
+        from_cfg.allocation_from_config = true;
+        let plan_cfg = on(&from_cfg, &row("slurm-h100", "slurm")).unwrap();
+        assert_eq!(plan_cfg.allocation, None);
+        assert!(!frozen_run(&from_cfg, &plan_cfg).contains_key("scheduling"));
     }
     #[test]
     fn a_saved_preparation_is_shown_as_it_was_frozen() {

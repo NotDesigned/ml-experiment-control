@@ -69,8 +69,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Environment variable for the job, as `KEY=VALUE`.
         #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
         env: Vec<(String, String)>,
-        /// PAI allocation: `allow_idle`, `idle_only`, or `guaranteed`.
-        #[arg(long, value_parser = ["guaranteed", "allow_idle", "idle_only"])]
+        /// PAI allocation: `auto`, `allow_idle`, `idle_only`, or `guaranteed`.
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
         allocation: Option<String>,
         /// Where the server publishes metrics: `mlflow,wandb`, `mlflow`, `wandb` or `none`.
         #[arg(long, value_parser = ml_exp_client::submit::parse_tracking)]
@@ -139,6 +139,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Comma-separated state filter, e.g. `running,queued,failed`.
         #[arg(long)]
         state: Option<String>,
+        /// Show only active Runs (`running,starting,queued,building,preparing_image`).
+        #[arg(long, conflicts_with = "state")]
+        active: bool,
         /// Pin specific metric column(s), e.g. `--metric val/loss,eval/recall6_f1_mean`.
         #[arg(long, value_delimiter = ',')]
         metric: Vec<String>,
@@ -1167,6 +1170,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     project: target.project,
                     limit: if all { 50 } else { 10 },
                     state: None,
+                    active: false,
                     metric: Vec::new(),
                     all,
                 });
@@ -1778,7 +1782,15 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         None => (None, None),
                     };
-                    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
+                    let raw_repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
+                    let target_executor = executor
+                        .as_deref()
+                        .or(raw_repo_cfg.executor.as_deref())
+                        .or(settings.executor.as_deref());
+                    let repo_cfg = raw_repo_cfg.for_executor(target_executor);
+                    let allocation_from_config =
+                        allocation.is_none() && repo_cfg.allocation.is_some();
                     let mut merged_env: Vec<(String, String)> =
                         repo_cfg.effective_env().into_iter().collect();
                     for (k, v) in env {
@@ -1813,6 +1825,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             data: merged_data,
                             env: merged_env,
                             allocation: allocation.or(repo_cfg.allocation),
+                            allocation_from_config,
                             tracking: tracking.or(repo_cfg.tracking),
                             mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
                             wandb_project: wandb_project.or(repo_cfg.wandb_project),
@@ -2204,6 +2217,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     project,
                     limit,
                     state,
+                    active,
                     metric,
                     all,
                 } => {
@@ -2231,7 +2245,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         "/api/runs/{}?limit={limit}",
                         observation::segment(&project)?
                     );
-                    if let Some(st) = state.as_deref() {
+                    let effective_state = if active {
+                        Some("running,starting,queued,building,preparing_image")
+                    } else {
+                        state.as_deref()
+                    };
+                    if let Some(st) = effective_state {
                         let cleaned: Vec<&str> = st
                             .split(',')
                             .map(str::trim)

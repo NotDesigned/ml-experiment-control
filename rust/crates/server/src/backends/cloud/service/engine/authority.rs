@@ -471,6 +471,41 @@ impl Service {
             channel,
         )
         .map_err(launch_error)?;
+        // Explicit fallback allocation from a retry receipt (e.g. --allocation auto
+        // stepping down from guaranteed to allow_idle after CheckSelfQuotaFailed).
+        if let Some(fallback_alloc) = attempt
+            .get("native_cloud_retry")
+            .and_then(|r| r.get("fallback_allocation"))
+            .and_then(|v| {
+                serde_json::from_value::<ml_exp_core::cloud::pai::Allocation>(v.clone()).ok()
+            })
+        {
+            execution.allocation = fallback_alloc;
+        } else if execution.allocation == ml_exp_core::cloud::pai::Allocation::Auto {
+            // Upfront resolution using cached self-quota evidence when available:
+            // if self guaranteed cap is already exhausted, start directly as allow_idle;
+            // otherwise start as guaranteed (background watcher falls back if PAI blocks it).
+            let cap_file = format!("capacity-{}.json", request.executor);
+            let self_full = self
+                .slots
+                .entry_exists(OsStr::new(&cap_file))
+                .ok()
+                .filter(|&ok| ok)
+                .and_then(|_| read(&self.slots, &cap_file).ok())
+                .map(|doc| {
+                    let sq = &doc["data"]["queue_summary"]["self_quota"];
+                    sq["self_quota_blocked"] == true
+                        || sq["free_gpus"]
+                            .as_u64()
+                            .is_some_and(|free| free < u64::from(execution.job.gpus))
+                })
+                .unwrap_or(false);
+            execution.allocation = if self_full {
+                ml_exp_core::cloud::pai::Allocation::AllowIdle
+            } else {
+                ml_exp_core::cloud::pai::Allocation::Guaranteed
+            };
+        }
         let mut package = execution
             .package()
             .map_err(why!(cloud::Error::evidence()))?;

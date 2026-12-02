@@ -24,6 +24,8 @@ pub struct Receipt {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_resources: Option<crate::slurm::Resources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_allocation: Option<pai::Allocation>,
 }
 impl Receipt {
     pub fn validate(&self, run: &Value, attempt: &str) -> Result<()> {

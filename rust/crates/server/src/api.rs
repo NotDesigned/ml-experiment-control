@@ -182,6 +182,22 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
     Ok((limit, states, metrics))
 }
 
+#[derive(Clone)]
+struct CachedRunListRow {
+    fingerprint: u128,
+    created_unix: i64,
+    attempt_id: Option<String>,
+    state: String,
+    executor: Option<String>,
+    gpus: Option<u64>,
+    allocation: Option<String>,
+    created_at: Option<String>,
+    started_at: Option<String>,
+    end_at: Option<String>,
+    note: Option<String>,
+    is_terminal: bool,
+}
+
 pub struct Api {
     store: Store,
     settings: read_config::Settings,
@@ -201,6 +217,8 @@ pub struct Api {
     administration: Option<Arc<crate::administration::Service>>,
     local_roots: BTreeMap<String, PathBuf>,
     local_tracking: ml_exp_core::tracking::RoutingSettings,
+    run_list_cache:
+        std::sync::RwLock<std::collections::HashMap<(String, String), CachedRunListRow>>,
 }
 impl Api {
     pub fn open(settings: read_config::Settings) -> Result<Self, read_config::Error> {
@@ -271,6 +289,7 @@ impl Api {
             submissions: None,
             cloud: None,
             administration: None,
+            run_list_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
     }
     pub fn with_lifecycle(
@@ -1066,60 +1085,96 @@ impl Api {
         let _ = time::OffsetDateTime::from_unix_timestamp_nanos((now_unix * 1e9) as i128)
             .map_err(|_| invalid_query())?;
 
-        let mut matched = Vec::new();
-        for reference in references {
-            let Ok(_guard) = self
-                .fence
-                .existing_observation_guard(project, &reference.run_id)
-            else {
-                continue;
-            };
-            let snapshot = match self.store.snapshot_metadata(reference) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let kind = RunKind::of(&snapshot.run.metadata);
-            let mut attempt_id = snapshot.current_attempt_id.clone();
-            let mut state = read_model::run_summary(&snapshot, now_unix)
-                .ok()
-                .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| "UNKNOWN".into());
-            let mut executor = snapshot
-                .run
-                .metadata
-                .get("backend")
-                .and_then(|b| b["executor"].as_str())
-                .map(str::to_owned);
-            let mut gpus = snapshot
-                .run
-                .metadata
-                .get("resources")
-                .and_then(|r| r["gpus"].as_u64());
-            let mut allocation = snapshot
-                .run
-                .metadata
-                .get("native_cloud")
-                .and_then(|nc| nc["scheduling"]["allocation"].as_str())
-                .map(str::to_owned);
-            let mut created_at = snapshot
-                .run
-                .metadata
-                .get("created_at")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let mut started_at: Option<String> = None;
-            let mut end_at: Option<String> = None;
-            let mut note: Option<String> = None;
+        let hydrate_run =
+            |reference: &RunRef,
+             fingerprint: u128,
+             include_cloud_action: bool|
+             -> Option<(CachedRunListRow, Option<crate::experiments::Snapshot>)> {
+                let _guard = self
+                    .fence
+                    .existing_observation_guard(project, &reference.run_id)
+                    .ok()?;
+                let snapshot = self.store.snapshot_metadata(reference).ok()?;
+                let kind = RunKind::of(&snapshot.run.metadata);
+                let mut attempt_id = snapshot.current_attempt_id.clone();
+                let mut state = read_model::run_summary(&snapshot, now_unix)
+                    .ok()
+                    .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "UNKNOWN".into());
+                let mut executor = snapshot
+                    .run
+                    .metadata
+                    .get("backend")
+                    .and_then(|b| b["executor"].as_str())
+                    .map(str::to_owned);
+                let mut gpus = snapshot
+                    .run
+                    .metadata
+                    .get("resources")
+                    .and_then(|r| r["gpus"].as_u64());
+                let mut allocation = snapshot
+                    .run
+                    .metadata
+                    .get("native_cloud")
+                    .and_then(|nc| nc["scheduling"]["allocation"].as_str())
+                    .map(str::to_owned);
+                let mut created_at = snapshot
+                    .run
+                    .metadata
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mut started_at: Option<String> = None;
+                let mut end_at: Option<String> = None;
+                let mut note: Option<String> = None;
 
-            if let Ok(Some(local)) = self.local_tracking_status(project, &reference.run_id) {
-                executor = Some("local".into());
-                if let Some(st) = local["status"].as_str() {
-                    state = st.to_uppercase();
-                }
-            } else if kind == RunKind::Cloud {
-                if let Some(cloud) = &self.cloud {
+                if let Ok(Some(local)) = self.local_tracking_status(project, &reference.run_id) {
+                    executor = Some("local".into());
+                    if let Some(st) = local["status"].as_str() {
+                        state = st.to_uppercase();
+                    }
+                } else if kind == RunKind::Cloud {
+                    if let Some(cloud) = &self.cloud {
+                        let meta_res = if include_cloud_action {
+                            cloud.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
+                        } else {
+                            cloud.run_list_meta_fast(
+                                project,
+                                &reference.run_id,
+                                attempt_id.as_deref(),
+                            )
+                        };
+                        if let Ok(Some(meta)) = meta_res {
+                            if let Some(a) = meta["attempt_id"].as_str() {
+                                attempt_id = Some(a.to_owned());
+                            }
+                            if let Some(st) = meta["state"].as_str() {
+                                state = st.to_uppercase();
+                            }
+                            if let Some(alloc) = meta["allocation"].as_str() {
+                                allocation = Some(alloc.to_owned());
+                            }
+                            if let Some(g) = meta["gpus"].as_u64() {
+                                gpus = Some(g);
+                            }
+                            if let Some(b) = meta["backend_id"].as_str() {
+                                executor = Some(b.to_owned());
+                            }
+                            if created_at.is_none() {
+                                created_at = meta["created_at"].as_str().map(str::to_owned);
+                            }
+                            started_at = meta["started_at"].as_str().map(str::to_owned);
+                            end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                            note = meta["queue_reason"]
+                                .as_str()
+                                .or_else(|| meta["startup_failure"].as_str())
+                                .or_else(|| meta["provider_state"].as_str())
+                                .map(str::to_owned);
+                        }
+                    }
+                } else if let Some(slurm) = &self.submissions {
                     if let Ok(Some(meta)) =
-                        cloud.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
+                        slurm.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
                     {
                         if let Some(a) = meta["attempt_id"].as_str() {
                             attempt_id = Some(a.to_owned());
@@ -1127,14 +1182,14 @@ impl Api {
                         if let Some(st) = meta["state"].as_str() {
                             state = st.to_uppercase();
                         }
-                        if let Some(alloc) = meta["allocation"].as_str() {
-                            allocation = Some(alloc.to_owned());
-                        }
                         if let Some(g) = meta["gpus"].as_u64() {
                             gpus = Some(g);
                         }
                         if let Some(b) = meta["backend_id"].as_str() {
                             executor = Some(b.to_owned());
+                        }
+                        if let Some(p) = meta["partition"].as_str() {
+                            allocation = Some(p.to_owned());
                         }
                         if created_at.is_none() {
                             created_at = meta["created_at"].as_str().map(str::to_owned);
@@ -1143,92 +1198,156 @@ impl Api {
                         end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
                         note = meta["queue_reason"]
                             .as_str()
-                            .or_else(|| meta["startup_failure"].as_str())
-                            .or_else(|| meta["provider_state"].as_str())
+                            .or_else(|| meta["raw_state"].as_str())
                             .map(str::to_owned);
                     }
                 }
-            } else if let Some(slurm) = &self.submissions {
-                if let Ok(Some(meta)) =
-                    slurm.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
-                {
-                    if let Some(a) = meta["attempt_id"].as_str() {
-                        attempt_id = Some(a.to_owned());
+                let created_unix = parse_ts(created_at.as_deref())
+                    .or_else(|| parse_ts(started_at.as_deref()))
+                    .unwrap_or(0);
+                let is_terminal = matches!(state.as_str(), "SUCCEEDED" | "FAILED" | "CANCELLED");
+                let entry = CachedRunListRow {
+                    fingerprint,
+                    created_unix,
+                    attempt_id,
+                    state,
+                    executor,
+                    gpus,
+                    allocation,
+                    created_at,
+                    started_at,
+                    end_at,
+                    note,
+                    is_terminal,
+                };
+                if is_terminal {
+                    if let Ok(mut guard) = self.run_list_cache.write() {
+                        if guard.len() >= 20_000 {
+                            guard.clear();
+                        }
+                        guard.insert(
+                            (project.to_owned(), reference.run_id.clone()),
+                            entry.clone(),
+                        );
                     }
-                    if let Some(st) = meta["state"].as_str() {
-                        state = st.to_uppercase();
-                    }
-                    if let Some(g) = meta["gpus"].as_u64() {
-                        gpus = Some(g);
-                    }
-                    if let Some(b) = meta["backend_id"].as_str() {
-                        executor = Some(b.to_owned());
-                    }
-                    if let Some(p) = meta["partition"].as_str() {
-                        allocation = Some(p.to_owned());
-                    }
-                    if created_at.is_none() {
-                        created_at = meta["created_at"].as_str().map(str::to_owned);
-                    }
-                    started_at = meta["started_at"].as_str().map(str::to_owned);
-                    end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
-                    note = meta["queue_reason"]
-                        .as_str()
-                        .or_else(|| meta["raw_state"].as_str())
-                        .map(str::to_owned);
+                }
+                Some((entry, Some(snapshot)))
+            };
+
+        enum Candidate<'a> {
+            Cached(
+                Box<(CachedRunListRow, Option<crate::experiments::Snapshot>)>,
+                &'a RunRef,
+            ),
+            Deferred(i64, u128, &'a RunRef),
+        }
+        impl Candidate<'_> {
+            fn sort_key(&self) -> (i64, &str) {
+                match self {
+                    Self::Cached(boxed, r) => (boxed.0.created_unix, r.run_id.as_str()),
+                    Self::Deferred(ts, _, r) => (*ts, r.run_id.as_str()),
                 }
             }
-
-            if states.is_some_and(|wanted| !wanted.contains(&state.to_ascii_lowercase())) {
-                continue;
-            }
-            let created_unix = parse_ts(created_at.as_deref())
-                .or_else(|| parse_ts(started_at.as_deref()))
-                .unwrap_or(0);
-            let is_active = matches!(state.as_str(), "RUNNING" | "STARTING" | "QUEUED");
-            let elapsed_seconds = parse_ts(started_at.as_deref().or(created_at.as_deref()))
-                .and_then(|start| {
-                    let end = if is_active {
-                        now_unix as i64
-                    } else {
-                        parse_ts(end_at.as_deref())?
-                    };
-                    (end >= start).then_some((end - start) as u64)
-                });
-
-            matched.push((
-                created_unix,
-                snapshot,
-                attempt_id,
-                state,
-                executor,
-                gpus,
-                allocation,
-                created_at,
-                elapsed_seconds,
-                note,
-            ));
         }
 
-        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.run_id.cmp(&a.1.run_id)));
-        let total_matched = matched.len();
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(references.len());
+        for reference in references {
+            let (fp, fallback_ts) = self.store.run_list_fingerprint(reference).unwrap_or((0, 0));
+            let cached = self
+                .run_list_cache
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get(&(project.to_owned(), reference.run_id.clone()))
+                        .cloned()
+                })
+                .filter(|c| c.is_terminal && c.fingerprint == fp && fp != 0);
+            if let Some(row) = cached {
+                if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
+                    continue;
+                }
+                candidates.push(Candidate::Cached(Box::new((row, None)), reference));
+                continue;
+            }
+            if states.is_none() {
+                // Fast-path: sort all runs by lightweight `run.json` created_at (no flock,
+                // no attempts scan, no SQLite) and hydrate only the top `limit` runs below.
+                let created_unix = self
+                    .store
+                    .run_created_at(reference)
+                    .and_then(|s| parse_ts(Some(s.as_str())))
+                    .unwrap_or(fallback_ts);
+                candidates.push(Candidate::Deferred(created_unix, fp, reference));
+            } else if let Some((row, snapshot)) = hydrate_run(reference, fp, false) {
+                if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
+                    continue;
+                }
+                candidates.push(Candidate::Cached(Box::new((row, snapshot)), reference));
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            let ka = a.sort_key();
+            let kb = b.sort_key();
+            kb.0.cmp(&ka.0).then_with(|| kb.1.cmp(ka.1))
+        });
+        let total_matched = candidates.len();
         let mut rows = Vec::new();
         let mut row_bytes = 2;
-        for (
-            _,
-            snapshot,
-            attempt_id,
-            state,
-            executor,
-            gpus,
-            allocation,
-            created_at,
-            elapsed_seconds,
-            note,
-        ) in matched.into_iter().take(limit)
-        {
+        for candidate in candidates.into_iter().take(limit) {
+            let (mut row_meta, reference, snapshot_opt) = match candidate {
+                Candidate::Cached(boxed, r) => (boxed.0, r, boxed.1),
+                Candidate::Deferred(_, fp, r) => match hydrate_run(r, fp, true) {
+                    Some((row, snap)) => (row, r, snap),
+                    None => continue,
+                },
+            };
+            // For active/filtered rows that skipped SQLite `actions.observe` during the
+            // scan pass, enrich `started_at` now for the bounded `<= limit` rows only.
+            if states.is_some()
+                && row_meta.started_at.is_none()
+                && !row_meta.is_terminal
+                && self.cloud.is_some()
+            {
+                if let Some(cloud) = &self.cloud {
+                    if let Ok(Some(meta)) = cloud.run_list_meta(
+                        project,
+                        &reference.run_id,
+                        row_meta.attempt_id.as_deref(),
+                    ) {
+                        if let Some(s) = meta["started_at"].as_str() {
+                            row_meta.started_at = Some(s.to_owned());
+                        }
+                    }
+                }
+            }
+            let snapshot = match snapshot_opt {
+                Some(s) => s,
+                None => match self.store.snapshot_metadata(reference) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                },
+            };
+            let is_active = matches!(
+                row_meta.state.as_str(),
+                "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE"
+            );
+            let elapsed_seconds = parse_ts(
+                row_meta
+                    .started_at
+                    .as_deref()
+                    .or(row_meta.created_at.as_deref()),
+            )
+            .and_then(|start| {
+                let end = if is_active {
+                    now_unix as i64
+                } else {
+                    parse_ts(row_meta.end_at.as_deref())?
+                };
+                (end >= start).then_some((end - start) as u64)
+            });
             let latest_obs = self
-                .latest_live_metric(&snapshot, attempt_id.as_deref())
+                .latest_live_metric(&snapshot, row_meta.attempt_id.as_deref())
                 .ok()
                 .and_then(|mut v| v.pop())
                 .unwrap_or(Value::Null);
@@ -1243,7 +1362,7 @@ impl Api {
             };
             let mut selected_metrics = serde_json::Map::new();
             if !metric_columns.is_empty() {
-                if let Ok(records) = self.live_metrics(&snapshot, attempt_id.as_deref()) {
+                if let Ok(records) = self.live_metrics(&snapshot, row_meta.attempt_id.as_deref()) {
                     for record in records.iter().rev() {
                         if step.is_null() {
                             if let Some(s) = record.get("step").filter(|v| !v.is_null()) {
@@ -1269,17 +1388,17 @@ impl Api {
             let row = experiment_redact::redact_json(serde_json::json!({
                 "project": project,
                 "run_id": snapshot.run_id,
-                "attempt_id": attempt_id,
-                "state": state,
-                "executor": executor,
-                "gpus": gpus,
-                "allocation": allocation,
+                "attempt_id": row_meta.attempt_id,
+                "state": row_meta.state,
+                "executor": row_meta.executor,
+                "gpus": row_meta.gpus,
+                "allocation": row_meta.allocation,
                 "step": step,
                 "latest_metric": latest_metric,
                 "metrics": selected_metrics,
-                "created_at": created_at,
+                "created_at": row_meta.created_at,
                 "elapsed_seconds": elapsed_seconds,
-                "queue_reason": note,
+                "queue_reason": row_meta.note,
             }));
             row_bytes = read_model::array_size(row_bytes, &row)?;
             rows.push(row);
