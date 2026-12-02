@@ -349,12 +349,10 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
     let Some(src_raw) = package.manifest.environment.get("RESUME_STATE_DIR") else {
         return Ok(());
     };
-    let binding = package.config.binding()?;
-    let project_root = package.root.join(&binding.identity.project);
     let src_path = std::path::Path::new(src_raw);
     let dst_path = package.config.attempt_root.join("state");
     if src_path == dst_path
-        || !src_path.starts_with(&project_root)
+        || !src_path.starts_with(&package.root)
         || src_path.file_name().and_then(|s| s.to_str()) != Some("state")
     {
         return Err(managed::Error::Configuration);
@@ -450,6 +448,13 @@ pub fn collect_lightweight_state_dir(state_dir: &std::path::Path, out_dir: &std:
             if name.starts_with('.')
                 || name == "checkpoints"
                 || name.starts_with("checkpoint.")
+                || name == "cache"
+                || name == "triton"
+                || name == "__pycache__"
+                || name == "wandb"
+                || name == "tmp"
+                || name == "node_modules"
+                || name == "torch_extensions"
                 || name == "stdout.log"
                 || name == "stderr.log"
                 || name == "metrics.jsonl"

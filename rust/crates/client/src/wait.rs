@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub enum WaitUntil {
     Running,
     Terminal,
+    Succeeded,
     StepAtLeast(i64),
 }
 
@@ -17,6 +18,7 @@ impl WaitUntil {
         match s.as_str() {
             "running" => Ok(Self::Running),
             "terminal" | "done" | "finished" => Ok(Self::Terminal),
+            "succeeded" | "success" | "ok" => Ok(Self::Succeeded),
             _ => {
                 if let Some(rest) = s
                     .strip_prefix("step>=")
@@ -25,7 +27,7 @@ impl WaitUntil {
                 {
                     let n: i64 = rest.trim().parse().map_err(|_| {
                         Error::Submit(format!(
-                            "invalid --until '{raw}': expected running, terminal, or step>=N"
+                            "invalid --until '{raw}': expected running, terminal, succeeded, or step>=N"
                         ))
                     })?;
                     if n < 0 {
@@ -36,7 +38,7 @@ impl WaitUntil {
                     Ok(Self::StepAtLeast(n))
                 } else {
                     Err(Error::Submit(format!(
-                        "invalid --until '{raw}': expected running, terminal, or step>=N"
+                        "invalid --until '{raw}': expected running, terminal, succeeded, or step>=N"
                     )))
                 }
             }
@@ -47,6 +49,7 @@ impl WaitUntil {
         match self {
             Self::Running => "running".into(),
             Self::Terminal => "terminal".into(),
+            Self::Succeeded => "succeeded".into(),
             Self::StepAtLeast(n) => format!("step>={n}"),
         }
     }
@@ -112,6 +115,15 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
                 } else {
                     RunOutcome::Satisfied
                 }
+            } else {
+                RunOutcome::Pending
+            }
+        }
+        WaitUntil::Succeeded => {
+            if state == "SUCCEEDED" {
+                RunOutcome::Satisfied
+            } else if is_failure(state) {
+                RunOutcome::FailedEarly
             } else {
                 RunOutcome::Pending
             }

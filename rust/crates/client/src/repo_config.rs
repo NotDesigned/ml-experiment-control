@@ -32,6 +32,7 @@ pub struct RepoConfig {
     pub path_prepend: Vec<String>,
     pub metrics: Vec<String>,
     pub command: Vec<String>,
+    pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub data: Vec<(String, String)>,
     /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
@@ -103,6 +104,9 @@ impl RepoConfig {
         }
         if !ov.command.is_empty() {
             self.command = ov.command.clone();
+        }
+        if !ov.args.is_empty() {
+            self.args = ov.args.clone();
         }
         for (k, v) in &ov.env {
             self.env.insert(k.clone(), v.clone());
@@ -551,6 +555,10 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "command" => {
             cfg.command = parse_string_array(rhs)
                 .ok_or_else(|| parse_err(line, "command must be array of strings"))?;
+        }
+        "args" => {
+            cfg.args = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "args must be array of strings"))?;
         }
         "launcher" => {
             let s = parse_string(rhs).ok_or_else(|| parse_err(line, "launcher must be string"))?;

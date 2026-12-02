@@ -136,10 +136,13 @@ impl Service {
             attempt_id: att,
             checkpoint_id: cid,
         });
-        req.resume_state_from = Some(ml_exp_core::first_submission::native::retry::StartFrom {
-            run_id: parent_run.into(),
-            attempt_id: parent_attempt.clone(),
-        });
+        req.resume_state_from = Some(
+            ml_exp_core::first_submission::native::creation::StateSource {
+                project: None,
+                run_id: parent_run.into(),
+                attempt_id: parent_attempt.clone(),
+            },
+        );
 
         let new_run_id = match overrides.new_run_id {
             Some(id) => id,

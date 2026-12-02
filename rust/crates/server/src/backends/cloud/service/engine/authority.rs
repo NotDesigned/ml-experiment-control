@@ -264,16 +264,18 @@ impl Service {
             None
         };
         if let Some(src) = &request.resume_state_from {
+            let src_proj = src.project.as_deref().unwrap_or(project);
             if self
-                .saved_attempt(project, &src.run_id, &src.attempt_id)?
+                .saved_attempt(src_proj, &src.run_id, &src.attempt_id)?
                 .is_none()
             {
                 return Err(missing());
             }
         }
         for m in &request.mount_runs {
+            let src_proj = m.project.as_deref().unwrap_or(project);
             if self
-                .saved_attempt(project, &m.run_id, &m.attempt_id)?
+                .saved_attempt(src_proj, &m.run_id, &m.attempt_id)?
                 .is_none()
             {
                 return Err(missing());
@@ -376,7 +378,8 @@ impl Service {
             documents.attempt["native_cloud"]["checkpoint_archive"] = archive;
         }
         for m in &request.mount_runs {
-            self.pin_mounted_source(project, &m.run_id, &m.attempt_id, &request.run_id)?;
+            let src_proj = m.project.as_deref().unwrap_or(project);
+            self.pin_mounted_source(src_proj, &m.run_id, &m.attempt_id, &request.run_id)?;
         }
         Ok(documents)
     }

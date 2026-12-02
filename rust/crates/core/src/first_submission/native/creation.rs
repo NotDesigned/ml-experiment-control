@@ -31,6 +31,17 @@ fn is_zero_u32(value: &u32) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct MountedRun {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub run_id: String,
+    pub attempt_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub run_id: String,
     pub attempt_id: String,
 }
@@ -57,9 +68,9 @@ pub struct Request {
     pub metrics_schema: MetricSchema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<crate::checkpoints::Reference>,
-    /// Inherit raw `state/` files from a prior Run/Attempt in the same Project on CPFS.
+    /// Inherit raw `state/` files from a prior Run/Attempt (same or cross-Project) on shared storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_state_from: Option<super::retry::StartFrom>,
+    pub resume_state_from: Option<StateSource>,
     /// Read-only reference mounts of prior Runs' `state/` directories (`MOUNTED_RUNS_JSON`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount_runs: Vec<MountedRun>,
@@ -146,10 +157,14 @@ impl Request {
             }
         }
         if let Some(src) = &self.resume_state_from {
+            if let Some(ref p) = src.project {
+                identity::validate_id(p).map_err(|_| Error("resume_state_from project"))?;
+            }
             identity::validate_id(&src.run_id).map_err(|_| Error("resume_state_from run_id"))?;
             identity::validate_attempt(&src.attempt_id)
                 .map_err(|_| Error("resume_state_from attempt_id"))?;
-            if src.run_id == self.run_id {
+            let same_project = src.project.as_deref().is_none_or(|p| p == project);
+            if same_project && src.run_id == self.run_id {
                 return Err(Error("resume_state_from source is the new Run"));
             }
         }
@@ -162,10 +177,14 @@ impl Request {
         let mut mount_names = std::collections::BTreeSet::new();
         for m in &self.mount_runs {
             identity::validate_id(&m.name).map_err(|_| Error("mount_runs name"))?;
+            if let Some(ref p) = m.project {
+                identity::validate_id(p).map_err(|_| Error("mount_runs project"))?;
+            }
             identity::validate_id(&m.run_id).map_err(|_| Error("mount_runs run_id"))?;
             identity::validate_attempt(&m.attempt_id)
                 .map_err(|_| Error("mount_runs attempt_id"))?;
-            if m.run_id == self.run_id || !mount_names.insert(m.name.as_str()) {
+            let same_project = m.project.as_deref().is_none_or(|p| p == project);
+            if (same_project && m.run_id == self.run_id) || !mount_names.insert(m.name.as_str()) {
                 return Err(Error("mount_runs duplicate or self-reference"));
             }
         }
