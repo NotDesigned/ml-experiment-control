@@ -15,17 +15,22 @@ pub struct RunInfo {
     pub start_time: i64,
 }
 
+pub enum Auth {
+    Basic(String, String),
+    Bearer(String),
+}
+
 pub struct Client {
     http: reqwest::blocking::Client,
     /// `https://host:port[/prefix]/api/2.0/mlflow/`
     api: String,
-    auth: Option<(String, String)>,
+    auth: Option<Auth>,
 }
 
 impl Client {
     pub fn new(
         base: &str,
-        auth: Option<(String, String)>,
+        auth: Option<Auth>,
         ca_pem: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Self, Error> {
@@ -65,8 +70,14 @@ impl Client {
             url.query_pairs_mut().extend_pairs(query);
         }
         let mut request = self.http.request(method, url);
-        if let Some((username, password)) = &self.auth {
-            request = request.basic_auth(username, Some(password));
+        match &self.auth {
+            Some(Auth::Basic(username, password)) => {
+                request = request.basic_auth(username, Some(password));
+            }
+            Some(Auth::Bearer(token)) => {
+                request = request.bearer_auth(token);
+            }
+            None => {}
         }
         if let Some(body) = body {
             request = request

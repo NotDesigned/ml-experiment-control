@@ -586,10 +586,13 @@ fn the_tracking_file_reads_both_destinations_and_stays_backward_compatible() {
 
     for bad in [
         json!({"url":"http://mlflow.example:5000","username":"admin","password_file":"/p"}),
+        json!({"url":"http://mlflow.example:5000","token_file":"/t"}),
         json!({"url":"https://admin:pw@mlflow.example"}),
         json!({"url":"ftp://mlflow.example"}),
         json!({"url":"https://mlflow.example","username":"admin"}),
         json!({"url":"https://mlflow.example","password_file":"relative"}),
+        json!({"url":"https://mlflow.example","token_file":"relative"}),
+        json!({"url":"https://mlflow.example","username":"admin","password_file":"/p","token_file":"/t"}),
         json!({"url":"https://mlflow.example","unknown":true}),
         json!({"url":"https://mlflow.example","projects":["../x"]}),
         json!({"url":"https://mlflow.example","timeout_seconds":0}),
@@ -598,10 +601,31 @@ fn the_tracking_file_reads_both_destinations_and_stays_backward_compatible() {
     }
     assert!(
         Config::from_value(
+            json!({"url":"https://mlflow.example","token_file":"/etc/ml-exp/mlflow.token"})
+        )
+        .is_ok()
+    );
+    assert!(
+        Config::from_value(
             json!({"url":"https://mlflow.example","projects":["demo"],"enabled":false})
         )
         .is_ok()
     );
+
+    // Verify end-to-end Bearer Token auth against fake MLflow server on loopback.
+    let server = fake::Server::start_bearer("mlflow-secret-tok-123");
+    let tok_file = temp.path().join("mlflow.token");
+    std::fs::write(&tok_file, "mlflow-secret-tok-123\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cfg = Config::from_value(json!({"url": server.url, "token_file": tok_file})).unwrap();
+    cfg.check_references().unwrap();
+    let rt = Runtime::open(cfg).unwrap();
+    let exp_id = rt.client.ensure_experiment("bearer-test").unwrap();
+    assert!(!exp_id.is_empty());
 }
 
 #[test]

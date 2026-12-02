@@ -36,9 +36,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .ops/native-release-target
-          key: native-release-v1-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
+          key: native-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            native-release-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
+            native-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-
+            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
       - name: Select and validate exact version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -55,7 +56,7 @@ jobs:
           with open('rust/Cargo.toml','rb') as stream: assert tomllib.load(stream)['workspace']['package']['version']==value
           PY
           echo "NATIVE_RELEASE_VERSION=$native_version" >> "$GITHUB_ENV"
-      - run: cargo build --locked --release --manifest-path rust/Cargo.toml --workspace --bins
+      - run: cargo build --locked --release --manifest-path rust/Cargo.toml -p ml-exp-client -p ml-exp-server --bins
       - name: Build a worker independent of the training image's glibc
         run: |
           sudo apt-get update -qq
@@ -91,6 +92,8 @@ jobs:
   checks:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: .ops/cargo-target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -105,10 +108,10 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            .ops/native-release-target
-          key: native-release-checks-v1-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
+            .ops/cargo-target
+          key: rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            native-release-checks-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
+            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
       - run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - run: cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
@@ -119,7 +122,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            .ops/native-release-target
+            .ops/cargo-target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   clients:
@@ -158,9 +161,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .ops/native-release-target
-          key: native-client-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: native-client-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            native-client-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+            native-client-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+            native-client-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - if: runner.os == 'macOS'
@@ -173,10 +177,10 @@ jobs:
           set -euo pipefail
           native_version="${GITHUB_REF_NAME#native-v}"
           if [[ "$GITHUB_REF" != refs/tags/native-v* ]]; then native_version="$REQUESTED_VERSION"; fi
-          if [[ "$RUNNER_OS" != macOS ]]; then
-            cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-client --target ${{ matrix.target }}
-          fi
           cargo build --locked --release --manifest-path rust/Cargo.toml -p ml-exp-client --target ${{ matrix.target }}
+          if [[ "$RUNNER_OS" != macOS ]]; then
+            cargo test --locked --release --manifest-path rust/Cargo.toml -p ml-exp-client --lib --target ${{ matrix.target }}
+          fi
           native_suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then native_suffix=.exe; fi
           native_binary="$CARGO_TARGET_DIR/${{ matrix.target }}/release/ml-exp$native_suffix"
