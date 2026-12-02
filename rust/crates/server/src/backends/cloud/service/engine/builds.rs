@@ -168,16 +168,10 @@ impl Service {
     /// once a server holds a `worker_store`.
     pub(super) fn bootstrap_identity(&self, executor: &str) -> Option<&'static str> {
         let settings = self.builds.as_ref()?;
-        if settings.worker_store.is_none() {
-            return None;
-        }
-        if (self.has_exchange() && self.accepts(executor) && !settings.slurm.contains_key(executor))
-            || settings.slurm.contains_key(executor)
-        {
-            Some(BOOTSTRAP)
-        } else {
-            None
-        }
+        settings.worker_store.as_ref()?;
+        ((self.has_exchange() && self.accepts(executor) && !settings.slurm.contains_key(executor))
+            || settings.slurm.contains_key(executor))
+        .then_some(BOOTSTRAP)
     }
     /// Told by the stored identity, which a record cannot disagree with. A Runtime named in
     /// a backend's configuration has no record, and is built with the worker it names.
