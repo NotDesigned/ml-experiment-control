@@ -58,7 +58,7 @@ async fn project_runs(
     let Ok(Path(project)) = path else {
         return bad_path();
     };
-    let (limit, states, metrics) = match api::project_runs_query(raw.as_deref()) {
+    let (limit, states, metrics, prefix) = match api::project_runs_query(raw.as_deref()) {
         Ok(value) => value,
         Err(e) => return failure(e),
     };
@@ -66,7 +66,16 @@ async fn project_runs(
         state,
         OnTimeout::NoEffect,
         std::time::Duration::from_secs(30),
-        move |api, now| api.project_runs(&project, limit, states.as_ref(), &metrics, now),
+        move |api, now| {
+            api.project_runs(
+                &project,
+                limit,
+                states.as_ref(),
+                &metrics,
+                prefix.as_deref(),
+                now,
+            )
+        },
     )
     .await
 }

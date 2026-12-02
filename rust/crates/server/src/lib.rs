@@ -367,7 +367,7 @@ fn schema_document() -> serde_json::Value {
         "/api/runs/{project}/{run}/tracking":operation("Frozen W&B and MLflow destinations and local publication cursors; never queries external services or creates a binding",run()),
         "/api/v2/openapi.json":operation("This static contract",vec![]),
         "/api/projects":operation("List only configured projects, without filesystem paths or private configuration",vec![]),
-        "/api/runs/{project}":operation("Compact project-wide Run overview using retained local scheduler and metric evidence; never queries external providers",vec![parameter("project"),json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":500,"default":30}}),json!({"in":"query","name":"state","schema":{"type":"string"}})]),
+        "/api/runs/{project}":operation("Compact project-wide Run overview using retained local scheduler and metric evidence; never queries external providers",vec![parameter("project"),json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":500,"default":30}}),json!({"in":"query","name":"state","schema":{"type":"string"}}),json!({"in":"query","name":"prefix","schema":{"type":"string"}})]),
         "/api/submissions/{identity}":operation("Read one committed Submission from existing Action storage; never repairs or submits",vec![parameter("submission")]),
         "/api/runs/{project}/{run}":operation("Current explicitly bound Attempt and independent evidence layers; missing scheduler evidence is unknown",run()),
         "/api/runs/{project}/{run}/attempts":operation("Verified Attempt manifests; no latest-attempt guessing",run()),

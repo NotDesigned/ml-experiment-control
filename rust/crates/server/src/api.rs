@@ -139,12 +139,13 @@ pub fn exact_identity(identity: &str) -> Result<(String, String), Error> {
     Ok((run.into(), attempt.into()))
 }
 
-pub type ProjectRunsQuery = (usize, Option<BTreeSet<String>>, Vec<String>);
+pub type ProjectRunsQuery = (usize, Option<BTreeSet<String>>, Vec<String>, Option<String>);
 
 pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> {
     let mut limit: usize = 30;
     let mut states: Option<BTreeSet<String>> = None;
     let mut metrics: Vec<String> = Vec::new();
+    let mut prefix: Option<String> = None;
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {
         if key != "metric" && !seen.insert(key.clone()) {
@@ -183,10 +184,21 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
                     return Err(invalid_query());
                 }
             }
+            "prefix" => {
+                if value.is_empty()
+                    || value.len() > 128
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(invalid_query());
+                }
+                prefix = Some(value);
+            }
             _ => return Err(invalid_query()),
         }
     }
-    Ok((limit, states, metrics))
+    Ok((limit, states, metrics, prefix))
 }
 
 #[derive(Clone)]
@@ -1073,6 +1085,7 @@ impl Api {
         limit: usize,
         states: Option<&BTreeSet<String>>,
         metric_columns: &[String],
+        prefix: Option<&str>,
         now_unix: f64,
     ) -> Result<Value, Error> {
         validate_id(project).map_err(|_| invalid_query())?;
@@ -1090,11 +1103,16 @@ impl Api {
             None
         };
         let references: Vec<_> = match &discovery {
-            Some(found) => found.runs.iter().map(|r| &r.reference).collect(),
+            Some(found) => found
+                .runs
+                .iter()
+                .map(|r| &r.reference)
+                .filter(|r| prefix.is_none_or(|p| r.run_id.starts_with(p)))
+                .collect(),
             None => self
                 .runs
                 .values()
-                .filter(|r| r.project == project)
+                .filter(|r| r.project == project && prefix.is_none_or(|p| r.run_id.starts_with(p)))
                 .collect(),
         };
         let parse_ts = |s: Option<&str>| -> Option<i64> {
@@ -1283,6 +1301,9 @@ impl Api {
                     let Some(run_id) = prep["run_id"].as_str().map(str::to_owned) else {
                         continue;
                     };
+                    if prefix.is_some_and(|p| !run_id.starts_with(p)) {
+                        continue;
+                    }
                     if materialized_run_ids.contains(run_id.as_str())
                         || !seen_prep_runs.insert(run_id.clone())
                     {

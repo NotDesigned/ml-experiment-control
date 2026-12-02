@@ -613,6 +613,7 @@ fn the_tracking_file_reads_both_destinations_and_stays_backward_compatible() {
     );
 
     // Verify end-to-end Bearer Token auth against fake MLflow server on loopback.
+    let temp = tempfile::tempdir().unwrap();
     let server = fake::Server::start_bearer("mlflow-secret-tok-123");
     let tok_file = temp.path().join("mlflow.token");
     std::fs::write(&tok_file, "mlflow-secret-tok-123\n").unwrap();
@@ -624,8 +625,21 @@ fn the_tracking_file_reads_both_destinations_and_stays_backward_compatible() {
     let cfg = Config::from_value(json!({"url": server.url, "token_file": tok_file})).unwrap();
     cfg.check_references().unwrap();
     let rt = Runtime::open(cfg).unwrap();
-    let exp_id = rt.client.ensure_experiment("bearer-test").unwrap();
+    let exp_id = rt.client.create_experiment("bearer-test").unwrap();
     assert!(!exp_id.is_empty());
+    let wrong_file = temp.path().join("mlflow-wrong.token");
+    std::fs::write(&wrong_file, "wrong-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrong_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_cfg = Config::from_value(json!({"url": server.url, "token_file": wrong_file})).unwrap();
+    let bad_rt = Runtime::open(bad_cfg).unwrap();
+    assert!(matches!(
+        bad_rt.client.create_experiment("bearer-fail"),
+        Err(rest::Error::AuthFailed)
+    ));
 }
 
 #[test]
