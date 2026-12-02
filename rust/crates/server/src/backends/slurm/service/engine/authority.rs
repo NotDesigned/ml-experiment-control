@@ -11,7 +11,7 @@ impl Service {
         self.require_live(project, run)
     }
     /// The project lifecycle gate. An archived project takes no further effect.
-    fn require_active(&self, project: &str) -> Result<()> {
+    pub(super) fn require_active(&self, project: &str) -> Result<()> {
         if let Some(lifecycle) = &self.lifecycle {
             if !lifecycle
                 .active_projects()

@@ -230,6 +230,7 @@ mod checkpoints;
 mod creation;
 mod datasets;
 mod delivery;
+mod experiment_preparations;
 mod history;
 mod journal;
 mod observation;

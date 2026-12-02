@@ -2540,10 +2540,14 @@ pub fn preflight_summary(value: &Value) -> String {
         text(get(value, "executor"), "-")
     ));
     if let Some(img) = get(value, "base_image").as_str() {
-        lines.push(format!(
-            "Image: {} (base {img})",
-            text(get(value, "dockerfile"), "Dockerfile")
-        ));
+        if get(value, "dockerfile").is_null() {
+            lines.push(format!("Image: prebuilt ({img})"));
+        } else {
+            lines.push(format!(
+                "Image: {} (base {img})",
+                text(get(value, "dockerfile"), "Dockerfile")
+            ));
+        }
     }
     if let Some(data) = get(value, "data").as_array().filter(|a| !a.is_empty()) {
         let names: Vec<String> = data

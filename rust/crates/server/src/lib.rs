@@ -228,6 +228,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         }
         if api.submissions().is_some() || api.cloud().is_some() {
             enabled.push("backend-capacity.v1");
+            enabled.push("native-experiment-preparations.v1");
         }
         if api.administration().is_some() {
             enabled.push("native-administration.v1");

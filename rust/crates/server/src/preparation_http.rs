@@ -58,7 +58,10 @@ async fn discover(
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         let preparation = match api.cloud() {
             Some(cloud) => cloud.experiment_for_run(&project, &run)?,
-            None => None,
+            None => match api.submissions() {
+                Some(slurm) => slurm.experiment_for_run(&project, &run)?,
+                None => None,
+            },
         };
         if let Some(value) = preparation {
             return Ok(value);
@@ -97,6 +100,18 @@ async fn prepare(
         return http_effect::failure(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        if let Some(cloud) = api.cloud() {
+            return cloud
+                .experiment_prepare(&project, request, external(&api.submissions()).as_ref())
+                .map_err(Into::into);
+        }
+        if request.runtime.is_none() {
+            if let Some(slurm) = api.submissions() {
+                return slurm
+                    .experiment_prepare(&project, request)
+                    .map_err(Into::into);
+            }
+        }
         api.cloud_only()?
             .experiment_prepare(&project, request, external(&api.submissions()).as_ref())
             .map_err(Into::into)
@@ -112,6 +127,12 @@ async fn show(
         return http_effect::failure(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        if let Some(cloud) = api.cloud() {
+            return cloud.experiment_status(&project, &id).map_err(Into::into);
+        }
+        if let Some(slurm) = api.submissions() {
+            return slurm.experiment_status(&project, &id).map_err(Into::into);
+        }
         api.cloud_only()?
             .experiment_status(&project, &id)
             .map_err(Into::into)
@@ -146,6 +167,13 @@ async fn advance(
             expires: &expires,
             transition_id: &transition,
         };
+        if api.cloud().is_none() {
+            if let Some(slurm) = api.submissions() {
+                return slurm
+                    .experiment_continue(&project, &id, &confirmation, context)
+                    .map_err(Into::into);
+            }
+        }
         let cloud = api.cloud_only()?;
         let slurm = api.submissions();
         match cloud.experiment_continue(
