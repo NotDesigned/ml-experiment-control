@@ -1788,6 +1788,72 @@ pub fn update_summary(value: &Value) -> String {
     }
 }
 
+pub fn preflight_summary(value: &Value) -> String {
+    let mut lines = vec![format!(
+        "Preflight: {} ({}/{})",
+        text(get(value, "preflight"), "OK"),
+        text(get(value, "project"), "-"),
+        text(get(value, "run_id"), "-")
+    )];
+    let gpus = get(value, "gpus").as_u64().unwrap_or(0);
+    let cpus = get(value, "cpus").as_u64().unwrap_or(0);
+    let mem = get(value, "memory_gb").as_u64().unwrap_or(0);
+    let wall = format_duration_short(get(value, "walltime_seconds").as_u64());
+    let alloc = get(value, "allocation")
+        .as_str()
+        .map(|a| format!(" · allocation {a}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "Executor: {} ({gpus} GPU, {cpus} CPU, {mem} GiB, time {wall}{alloc})",
+        text(get(value, "executor"), "-")
+    ));
+    if let Some(img) = get(value, "base_image").as_str() {
+        lines.push(format!(
+            "Image: {} (base {img})",
+            text(get(value, "dockerfile"), "Dockerfile")
+        ));
+    }
+    if let Some(data) = get(value, "data").as_array().filter(|a| !a.is_empty()) {
+        let names: Vec<String> = data
+            .iter()
+            .filter_map(|d| {
+                Some(format!(
+                    "{}={}",
+                    d["name"].as_str()?,
+                    d["asset_id"].as_str()?
+                ))
+            })
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!("Data: {}", names.join(", ")));
+        }
+    }
+    if let Some(backend) = value.get("backend").filter(|v| v.is_object()) {
+        lines.push(backend_summary(backend));
+    }
+    lines.join("\n")
+}
+
+pub fn wait_summary(value: &Value) -> String {
+    let status = text(get(value, "status"), "UNKNOWN");
+    let until = text(get(value, "until"), "terminal");
+    let elapsed = format_duration_short(get(value, "elapsed_seconds").as_u64());
+    let mut lines = vec![format!("Wait: {status} (until {until}, elapsed {elapsed})")];
+    if let Some(runs) = get(value, "runs").as_array() {
+        for r in runs {
+            let run_id = text(get(r, "run_id"), "-");
+            let state = text(get(r, "state"), "UNKNOWN");
+            let outcome = text(get(r, "outcome"), "-");
+            let step = get(r, "step")
+                .as_i64()
+                .map(|s| format!(" · step {s}"))
+                .unwrap_or_default();
+            lines.push(format!("  {run_id}: {outcome} ({state}{step})"));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2105,70 +2171,4 @@ mod tests {
             "{rendered}"
         );
     }
-}
-
-pub fn preflight_summary(value: &Value) -> String {
-    let mut lines = vec![format!(
-        "Preflight: {} ({}/{})",
-        text(get(value, "preflight"), "OK"),
-        text(get(value, "project"), "-"),
-        text(get(value, "run_id"), "-")
-    )];
-    let gpus = get(value, "gpus").as_u64().unwrap_or(0);
-    let cpus = get(value, "cpus").as_u64().unwrap_or(0);
-    let mem = get(value, "memory_gb").as_u64().unwrap_or(0);
-    let wall = format_duration_short(get(value, "walltime_seconds").as_u64());
-    let alloc = get(value, "allocation")
-        .as_str()
-        .map(|a| format!(" · allocation {a}"))
-        .unwrap_or_default();
-    lines.push(format!(
-        "Executor: {} ({gpus} GPU, {cpus} CPU, {mem} GiB, time {wall}{alloc})",
-        text(get(value, "executor"), "-")
-    ));
-    if let Some(img) = get(value, "base_image").as_str() {
-        lines.push(format!(
-            "Image: {} (base {img})",
-            text(get(value, "dockerfile"), "Dockerfile")
-        ));
-    }
-    if let Some(data) = get(value, "data").as_array().filter(|a| !a.is_empty()) {
-        let names: Vec<String> = data
-            .iter()
-            .filter_map(|d| {
-                Some(format!(
-                    "{}={}",
-                    d["name"].as_str()?,
-                    d["asset_id"].as_str()?
-                ))
-            })
-            .collect();
-        if !names.is_empty() {
-            lines.push(format!("Data: {}", names.join(", ")));
-        }
-    }
-    if let Some(backend) = value.get("backend").filter(|v| v.is_object()) {
-        lines.push(backend_summary(backend));
-    }
-    lines.join("\n")
-}
-
-pub fn wait_summary(value: &Value) -> String {
-    let status = text(get(value, "status"), "UNKNOWN");
-    let until = text(get(value, "until"), "terminal");
-    let elapsed = format_duration_short(get(value, "elapsed_seconds").as_u64());
-    let mut lines = vec![format!("Wait: {status} (until {until}, elapsed {elapsed})")];
-    if let Some(runs) = get(value, "runs").as_array() {
-        for r in runs {
-            let run_id = text(get(r, "run_id"), "-");
-            let state = text(get(r, "state"), "UNKNOWN");
-            let outcome = text(get(r, "outcome"), "-");
-            let step = get(r, "step")
-                .as_i64()
-                .map(|s| format!(" · step {s}"))
-                .unwrap_or_default();
-            lines.push(format!("  {run_id}: {outcome} ({state}{step})"));
-        }
-    }
-    lines.join("\n")
 }
