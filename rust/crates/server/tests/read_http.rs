@@ -284,6 +284,7 @@ fn saved_submission_reads_committed_identity_without_bootstrap_or_latest_guess()
             read::View::Logs {
                 stream: "both".into(),
                 lines: 80,
+                head: false,
             },
         )
         .unwrap();
@@ -391,6 +392,7 @@ fn native_clients_pin_exact_attempt_and_keep_scientific_metric_dimensions() {
         read::View::Logs {
             stream: "stdout".into(),
             lines: 80,
+            head: false,
         },
     )
     .unwrap();

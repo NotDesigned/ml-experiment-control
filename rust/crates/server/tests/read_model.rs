@@ -533,6 +533,7 @@ fn logs_are_exact_bounded_redacted_and_never_contact_a_provider() {
         &LogQuery {
             stream: LogStream::Both,
             lines: 2,
+            head: false,
         },
     )
     .unwrap();

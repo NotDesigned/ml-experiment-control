@@ -239,6 +239,7 @@ pub fn run(
                         read::View::Logs {
                             stream: "both".into(),
                             lines: options.tail_lines,
+                            head: false,
                         },
                     ) {
                         let rendered = presentation::logs(&logs, "both");

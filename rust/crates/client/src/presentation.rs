@@ -818,6 +818,64 @@ pub fn filter_logs(value: &mut Value, grep: &str, max_lines: usize) {
 
 /// Render bounded Attempt log streams as plain text for terminal inspection.
 pub fn logs(value: &Value, stream: &str) -> String {
+    logs_with_options(value, stream, false)
+}
+
+fn normalize_warning_key(line: &str) -> String {
+    let s = line.trim();
+    // Strip leading multi-rank prefixes like `[rank0]:`, `[rank 3]`, `rank0:`
+    let s = if let Some(rest) = s.strip_prefix("[rank") {
+        rest.find(']')
+            .map(|i| rest[i + 1..].trim_start_matches([':', ' ']))
+            .unwrap_or(s)
+    } else if let Some(rest) = s.strip_prefix("rank") {
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != ' ')
+            .unwrap_or(0);
+        if digits_end > 0 && rest[digits_end..].starts_with(':') {
+            rest[digits_end + 1..].trim_start()
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    s.to_owned()
+}
+
+/// Collapse repeated identical lines (including identical PyTorch/Triton warnings
+/// duplicated across multi-GPU torchrun ranks) into `[xN] <line>`.
+pub fn fold_repeated_stderr(lines: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: std::collections::HashMap<String, (usize, String)> =
+        std::collections::HashMap::new();
+    for line in lines {
+        let key = normalize_warning_key(line);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some((cnt, _)) = counts.get_mut(&key) {
+            *cnt += 1;
+        } else {
+            order.push(key.clone());
+            counts.insert(key, (1, line.clone()));
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| {
+            let (cnt, sample) = counts.remove(&key)?;
+            if cnt > 1 {
+                Some(format!("[x{cnt}] {key}"))
+            } else {
+                Some(sample)
+            }
+        })
+        .collect()
+}
+
+/// Render Attempt logs with optional stderr duplicate folding (enabled by default in CLI).
+pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> String {
     let extract = |name: &str| -> Vec<String> {
         value["streams"][name]["lines"]
             .as_array()
@@ -830,12 +888,20 @@ pub fn logs(value: &Value, stream: &str) -> String {
             })
             .unwrap_or_default()
     };
+    let render_err = || -> Vec<String> {
+        let raw = extract("stderr");
+        if fold_stderr {
+            fold_repeated_stderr(&raw)
+        } else {
+            raw
+        }
+    };
     match stream {
         "stdout" => extract("stdout").join("\n"),
-        "stderr" => extract("stderr").join("\n"),
+        "stderr" => render_err().join("\n"),
         _ => {
             let out = extract("stdout");
-            let err = extract("stderr");
+            let err = render_err();
             match (out.is_empty(), err.is_empty()) {
                 (false, true) => out.join("\n"),
                 (true, false) => format!("--- stderr ---\n{}", err.join("\n")),
@@ -844,6 +910,148 @@ pub fn logs(value: &Value, stream: &str) -> String {
             }
         }
     }
+}
+
+/// Fixed ~12-line (<200 tokens) digest of a Run's logs and structured metrics.
+pub fn logs_summary(run_id: &str, logs_val: &Value, metrics_val: Option<&Value>) -> String {
+    let mut out_lines = vec![format!("Log Summary: {run_id}")];
+    let stdout: Vec<String> = logs_val["streams"]["stdout"]["lines"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(clean_log_line)
+                .filter(|l| !l.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let stderr: Vec<String> = logs_val["streams"]["stderr"]["lines"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(clean_log_line)
+                .filter(|l| !l.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Config / startup lines (up to 3)
+    let mut cfg_lines: Vec<&str> = stdout
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("param")
+                || low.contains("world")
+                || low.contains("config")
+                || low.contains("lr=")
+                || low.contains("warmup")
+                || low.contains("batch")
+                || low.contains("model")
+        })
+        .take(3)
+        .collect();
+    if cfg_lines.is_empty() {
+        cfg_lines = stdout.iter().map(String::as_str).take(2).collect();
+    }
+    if !cfg_lines.is_empty() {
+        out_lines.push("Startup:".into());
+        for l in cfg_lines {
+            out_lines.push(format!("  {}", truncate_cell(l.trim(), 110)));
+        }
+    }
+
+    // 2. Structured metrics: val/eval milestones + latest throughput/perf
+    if let Some(records) = metrics_val.and_then(|v| v["records"].as_array()) {
+        let mut latest_by_name: std::collections::BTreeMap<String, (i64, String)> =
+            std::collections::BTreeMap::new();
+        let mut recent_perf: std::collections::BTreeMap<String, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for (seq, rec) in records.iter().enumerate() {
+            let Some(name) = rec.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let step = rec
+                .get("step")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(seq as i64);
+            let val_str = fmt_metric_number(rec.get("value").unwrap_or(&Value::Null));
+            latest_by_name.insert(name.to_owned(), (step, val_str));
+            let low = name.to_ascii_lowercase();
+            if (low.contains("tok")
+                || low.contains("step_time")
+                || low.contains("peak_mem")
+                || low.contains("loss")
+                || low.contains("grad"))
+                && !low.starts_with("val/")
+                && !low.starts_with("eval/")
+            {
+                if let Some(f) = rec.get("value").and_then(Value::as_f64) {
+                    recent_perf.entry(name.to_owned()).or_default().push(f);
+                }
+            }
+        }
+        let val_items: Vec<String> = latest_by_name
+            .iter()
+            .filter(|(k, _)| k.starts_with("val/") || k.starts_with("eval/"))
+            .take(6)
+            .map(|(k, (s, v))| format!("{k}={v} (@s={s})"))
+            .collect();
+        if !val_items.is_empty() {
+            out_lines.push(format!("Milestones: {}", val_items.join(" · ")));
+        }
+        let perf_items: Vec<String> = recent_perf
+            .iter()
+            .take(5)
+            .map(|(k, vals)| {
+                let tail: &[f64] = &vals[vals.len().saturating_sub(3)..];
+                let avg = tail.iter().sum::<f64>() / tail.len().max(1) as f64;
+                format!("{k}={avg:.4}")
+            })
+            .collect();
+        if !perf_items.is_empty() {
+            out_lines.push(format!("Recent(avg 3): {}", perf_items.join(" · ")));
+        }
+    }
+
+    // 3. Last 2 stdout lines
+    if !stdout.is_empty() {
+        out_lines.push("Latest stdout:".into());
+        for l in &stdout[stdout.len().saturating_sub(2)..] {
+            out_lines.push(format!("  {}", truncate_cell(l.trim(), 110)));
+        }
+    }
+
+    // 4. Anomalies / collapsed stderr count
+    let folded_err = fold_repeated_stderr(&stderr);
+    let anomalies: Vec<&str> = stdout
+        .iter()
+        .chain(folded_err.iter())
+        .map(String::as_str)
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("traceback")
+                || low.contains("out of memory")
+                || low.contains("cuda error")
+                || low.contains("nan")
+                || low.contains("runtimeerror")
+        })
+        .take(3)
+        .collect();
+    if !anomalies.is_empty() {
+        out_lines.push("Alerts:".into());
+        for a in anomalies {
+            out_lines.push(format!("  {}", truncate_cell(a.trim(), 110)));
+        }
+    } else if !stderr.is_empty() {
+        out_lines.push(format!(
+            "Stderr: {} raw line(s) collapsed to {} unique warning(s)",
+            stderr.len(),
+            folded_err.len()
+        ));
+    }
+    out_lines.join("\n")
 }
 
 fn format_duration_short(seconds: Option<u64>) -> String {
@@ -917,13 +1125,35 @@ fn fmt_table(headers: &[String], rows: &[Vec<String>]) -> String {
 
 /// Compact tabular overview for `ml-exp list`.
 pub fn run_list(value: &Value) -> String {
+    run_list_filtered(value, false)
+}
+
+pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
     let project = text(get(value, "project"), "unknown");
     let total = get(value, "total_matched").as_u64().unwrap_or(0);
-    let Some(rows) = get(value, "runs").as_array() else {
+    let Some(all_rows) = get(value, "runs").as_array() else {
         return format!("Project: {project} (0 runs)");
     };
+    let hidden_unsubmitted = if hide_unsubmitted {
+        all_rows
+            .iter()
+            .filter(|r| get(r, "state").as_str() == Some("NOT_SUBMITTED"))
+            .count()
+    } else {
+        0
+    };
+    let rows: Vec<&Value> = all_rows
+        .iter()
+        .filter(|r| !hide_unsubmitted || get(r, "state").as_str() != Some("NOT_SUBMITTED"))
+        .collect();
     if rows.is_empty() {
-        return format!("Project: {project} (0 matching runs)");
+        return if hidden_unsubmitted > 0 {
+            format!(
+                "Project: {project} (0 submitted runs; {hidden_unsubmitted} NOT_SUBMITTED hidden, pass --all)"
+            )
+        } else {
+            format!("Project: {project} (0 matching runs)")
+        };
     }
     let custom_cols: Vec<String> = get(value, "metric_columns")
         .as_array()
@@ -935,7 +1165,14 @@ pub fn run_list(value: &Value) -> String {
         })
         .unwrap_or_default();
 
-    let mut header = format!("Project: {project} (showing {} of {total})", rows.len());
+    let mut header = if hidden_unsubmitted > 0 {
+        format!(
+            "Project: {project} (showing {} of {total}; {hidden_unsubmitted} NOT_SUBMITTED hidden)",
+            rows.len()
+        )
+    } else {
+        format!("Project: {project} (showing {} of {total})", rows.len())
+    };
     let mut headers = vec![
         "RUN".to_owned(),
         "STATE".to_owned(),
@@ -1014,6 +1251,17 @@ pub fn metrics_compare(
     requested_keys: &[String],
     max_rows: usize,
 ) -> String {
+    metrics_compare_at_steps(runs, requested_keys, &[], max_rows)
+}
+
+/// Align structured metrics by step; when `exact_steps` is non-empty, outputs a
+/// compact Markdown pipe table pinned to those milestone steps.
+pub fn metrics_compare_at_steps(
+    runs: &[(String, Value)],
+    requested_keys: &[String],
+    exact_steps: &[i64],
+    max_rows: usize,
+) -> String {
     use std::collections::{BTreeMap, BTreeSet};
 
     if runs.is_empty() {
@@ -1087,10 +1335,23 @@ pub fn metrics_compare(
         }
     }
 
-    let all_steps: Vec<_> = by_step.into_iter().collect();
-    let start = all_steps.len().saturating_sub(max_rows.max(1));
+    type StepCells = BTreeMap<(usize, usize), String>;
+    let selected: Vec<(i64, StepCells)> = if !exact_steps.is_empty() {
+        exact_steps
+            .iter()
+            .copied()
+            .map(|target| {
+                let cells = by_step.get(&target).cloned().unwrap_or_default();
+                (target, cells)
+            })
+            .collect()
+    } else {
+        let all_steps: Vec<_> = by_step.into_iter().collect();
+        let start = all_steps.len().saturating_sub(max_rows.max(1));
+        all_steps[start..].to_vec()
+    };
     let mut rows = Vec::new();
-    for (step, cells_map) in &all_steps[start..] {
+    for (step, cells_map) in &selected {
         let mut row = vec![step.to_string()];
         for r_idx in 0..runs.len() {
             for k_idx in 0..keys.len() {
@@ -1103,6 +1364,26 @@ pub fn metrics_compare(
             }
         }
         rows.push(row);
+    }
+
+    if !exact_steps.is_empty() {
+        let mut md = Vec::with_capacity(rows.len() + 3);
+        if !header_note.is_empty() {
+            md.push(header_note);
+        }
+        md.push(format!("| {} |", headers.join(" | ")));
+        md.push(format!(
+            "| {} |",
+            headers
+                .iter()
+                .map(|_| "---")
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ));
+        for row in rows {
+            md.push(format!("| {} |", row.join(" | ")));
+        }
+        return md.join("\n");
     }
 
     if header_note.is_empty() {
@@ -1885,6 +2166,154 @@ pub fn wait_summary(value: &Value) -> String {
     lines.join("\n")
 }
 
+/// Simple `*` / `?` glob matcher for multi-run `ml-exp status "prefix-*"`.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Strip null/NOT_OBSERVED/UNKNOWN boilerplate and long 64-char sha256 identity hashes
+/// from `ml-exp status --json` (~80% smaller for Agent contexts; full JSON stays in `--verbose-json`).
+pub fn compact_status_json(value: &Value) -> Value {
+    fn prune(v: &Value) -> Option<Value> {
+        match v {
+            Value::Null => None,
+            Value::String(s) if s == "NOT_OBSERVED" || s == "UNKNOWN" => None,
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    if matches!(
+                        k.as_str(),
+                        "identity"
+                            | "stale"
+                            | "observed_at"
+                            | "metric_record"
+                            | "protocol_id"
+                            | "environment_source_id"
+                            | "runtime_id"
+                            | "image_id"
+                            | "source_id"
+                            | "config_sha256"
+                    ) {
+                        continue;
+                    }
+                    if let Some(kept) = prune(val) {
+                        out.insert(k.clone(), kept);
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(out))
+                }
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(arr.clone()))
+                }
+            }
+            other => Some(other.clone()),
+        }
+    }
+    prune(value).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Compact 1-line-per-run aligned table for multi-run / glob `ml-exp status`.
+pub fn compact_status_table(statuses: &[Value]) -> String {
+    if statuses.is_empty() {
+        return "No matching Runs.".into();
+    }
+    let headers = vec![
+        "RUN".to_owned(),
+        "STATE".to_owned(),
+        "GPU".to_owned(),
+        "STEP".to_owned(),
+        "METRIC".to_owned(),
+        "TIMING".to_owned(),
+    ];
+    let mut rows = Vec::with_capacity(statuses.len());
+    for val in statuses {
+        let run_id = truncate_cell(&text(get(val, "run_id"), "-"), 36);
+        let state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
+        let gpu = val
+            .get("shape")
+            .and_then(|s| s.get("gpus"))
+            .and_then(Value::as_u64)
+            .map(|g| {
+                let alloc = val["shape"]["allocation"].as_str();
+                match alloc {
+                    Some(a) => format!("{g}({a})"),
+                    None => g.to_string(),
+                }
+            })
+            .unwrap_or_else(|| "-".into());
+        let step = val
+            .pointer("/model/step")
+            .and_then(|s| s.as_i64().or_else(|| s.as_u64().map(|u| u as i64)))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "-".into());
+        let metric = val
+            .pointer("/model/last_metric")
+            .filter(|m| m.is_object() && m["name"].is_string())
+            .map(|m| {
+                truncate_cell(
+                    &format!(
+                        "{}={}",
+                        m["name"].as_str().unwrap_or(""),
+                        fmt_metric_number(&m["value"])
+                    ),
+                    24,
+                )
+            })
+            .unwrap_or_else(|| "-".into());
+        let timing = val
+            .get("timing")
+            .filter(|t| t.is_object())
+            .map(|t| {
+                let r = t.get("running_seconds").and_then(Value::as_u64);
+                let rem = t.get("remaining_seconds").and_then(Value::as_u64);
+                let q = t.get("queued_seconds").and_then(Value::as_u64);
+                match (r, rem, q) {
+                    (Some(ran), Some(left), _) => format!(
+                        "{}/{} left",
+                        format_duration_short(Some(ran)),
+                        format_duration_short(Some(left))
+                    ),
+                    (Some(ran), None, _) => format_duration_short(Some(ran)),
+                    (None, _, Some(queued)) => format!("q {}", format_duration_short(Some(queued))),
+                    _ => "-".into(),
+                }
+            })
+            .unwrap_or_else(|| "-".into());
+        rows.push(vec![run_id, state, gpu, step, metric, timing]);
+    }
+    fmt_table(&headers, &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,5 +2647,168 @@ mod tests {
             t_rendered.contains("Timing: running 1h12m (queued 4m00s) · 2h48m left"),
             "{t_rendered}"
         );
+    }
+
+    #[test]
+    fn fold_repeated_stderr_collapses_ranks_and_duplicates() {
+        let lines: Vec<String> = vec![
+            "[rank0]: UserWarning: tl.make_block_ptr is deprecated".into(),
+            "[rank1]: UserWarning: tl.make_block_ptr is deprecated".into(),
+            "[rank2]: UserWarning: tl.make_block_ptr is deprecated".into(),
+            "unique error line".into(),
+            "same warning".into(),
+            "same warning".into(),
+        ];
+        let folded = fold_repeated_stderr(&lines);
+        assert_eq!(folded.len(), 3);
+        assert!(folded[0].starts_with("[x3] "), "{:?}", folded);
+        assert_eq!(folded[1], "unique error line");
+        assert_eq!(folded[2], "[x2] same warning");
+    }
+
+    #[test]
+    fn logs_summary_extracts_startup_milestones_and_alerts() {
+        let logs = json!({
+            "streams": {
+                "stdout": {
+                    "lines": [
+                        "Starting run: params=340M world_size=4 lr=3e-4 warmup=200",
+                        "step 100 | train/loss=4.12 | tok/s=120000",
+                        "step 500 | val/loss=3.45 | ppl=31.5",
+                        "step 1000 | val/loss=3.10 | ppl=22.2"
+                    ]
+                },
+                "stderr": {
+                    "lines": [
+                        "UserWarning: deprecated",
+                        "UserWarning: deprecated",
+                        "CUDA out of memory near step 1001"
+                    ]
+                }
+            }
+        });
+        let metrics = json!({
+            "records": [
+                {"step": 500, "name": "val/loss", "value": 3.45},
+                {"step": 1000, "name": "val/loss", "value": 3.10},
+                {"step": 998, "name": "perf/tok_s", "value": 120000.0},
+                {"step": 999, "name": "perf/tok_s", "value": 121000.0},
+                {"step": 1000, "name": "perf/tok_s", "value": 122000.0}
+            ]
+        });
+        let summary = logs_summary("rgdn-demo", &logs, Some(&metrics));
+        assert!(summary.contains("Log Summary: rgdn-demo"), "{summary}");
+        assert!(summary.contains("Startup:"), "{summary}");
+        assert!(summary.contains("Milestones:"), "{summary}");
+        assert!(summary.contains("Recent(avg 3):"), "{summary}");
+        assert!(summary.contains("Alerts:"), "{summary}");
+    }
+
+    #[test]
+    fn compact_status_json_strips_nulls_and_long_hashes() {
+        let raw = json!({
+            "project": "demo",
+            "run_id": "r1",
+            "attempt_id": "attempt-001",
+            "scheduler": {
+                "state": "RUNNING",
+                "backend": "pai-h200",
+                "reason": null,
+                "native_state": "UNKNOWN"
+            },
+            "preparation": {
+                "status": "NOT_OBSERVED",
+                "phase": null,
+                "runtime_id": "runtime.45924380e3a53d0580db73fce99f5f778cc44357f2542ba4626347785b095345"
+            },
+            "identity": {
+                "protocol_id": "45924380e3a53d0580db73fce99f5f778cc44357f2542ba4626347785b095345"
+            },
+            "queue": null,
+            "model": { "step": 500, "state": "step 500" }
+        });
+        let compact = compact_status_json(&raw);
+        assert_eq!(compact["project"], "demo");
+        assert_eq!(compact["scheduler"]["state"], "RUNNING");
+        assert!(compact["scheduler"].get("reason").is_none());
+        assert!(compact["scheduler"].get("native_state").is_none());
+        assert!(compact.get("identity").is_none());
+        assert!(compact.get("queue").is_none());
+        assert!(compact.get("preparation").is_none());
+    }
+
+    #[test]
+    fn compact_status_table_and_glob_match_work() {
+        assert!(glob_match("pc-rgdn-*", "pc-rgdn-postb-1"));
+        assert!(glob_match("run-?-a", "run-2-a"));
+        assert!(!glob_match("pc-rgdn-*", "other-1"));
+
+        let statuses = vec![
+            json!({
+                "run_id": "r-a",
+                "scheduler": {"state": "RUNNING", "backend": "pai-h200"},
+                "shape": {"gpus": 4},
+                "model": {"step": 500, "last_metric": {"name": "val/loss", "value": 3.12}},
+                "timing": {"running_seconds": 3600, "walltime_seconds": 14400, "remaining_seconds": 10800}
+            }),
+            json!({
+                "run_id": "r-b",
+                "scheduler": {"state": "SUCCEEDED", "backend": "wyd-h200"},
+                "shape": {"gpus": 2},
+                "model": {"step": 1000},
+                "timing": {"running_seconds": 7200}
+            }),
+        ];
+        let table = compact_status_table(&statuses);
+        assert!(table.contains("RUN"), "{table}");
+        assert!(table.contains("r-a"), "{table}");
+        assert!(table.contains("r-b"), "{table}");
+        assert!(table.contains("RUNNING"), "{table}");
+        assert!(table.contains("SUCCEEDED"), "{table}");
+    }
+
+    #[test]
+    fn metrics_compare_at_steps_renders_markdown_pipe_table() {
+        let runs = vec![
+            (
+                "base".into(),
+                json!({
+                    "records": [
+                        {"step": 500, "name": "val/loss", "value": 3.5},
+                        {"step": 1000, "name": "val/loss", "value": 3.1}
+                    ]
+                }),
+            ),
+            (
+                "exp".into(),
+                json!({
+                    "records": [
+                        {"step": 500, "name": "val/loss", "value": 3.4},
+                        {"step": 1000, "name": "val/loss", "value": 2.95}
+                    ]
+                }),
+            ),
+        ];
+        let md = metrics_compare_at_steps(&runs, &["val/loss".into()], &[500, 1000], 20);
+        assert!(md.contains("| STEP |"), "{md}");
+        assert!(md.contains("| --- |"), "{md}");
+        assert!(md.contains("| 500 |"), "{md}");
+        assert!(md.contains("| 1000 |"), "{md}");
+    }
+
+    #[test]
+    fn run_list_filtered_hides_unsubmitted_by_default() {
+        let payload = json!({
+            "project": "demo",
+            "runs": [
+                {"run_id": "good-run", "state": "RUNNING", "executor": "pai-h200"},
+                {"run_id": "abandoned-run", "state": "NOT_SUBMITTED", "executor": "pai-h200"}
+            ]
+        });
+        let filtered = run_list_filtered(&payload, true);
+        assert!(filtered.contains("good-run"), "{filtered}");
+        assert!(!filtered.contains("abandoned-run"), "{filtered}");
+        let full = run_list_filtered(&payload, false);
+        assert!(full.contains("abandoned-run"), "{full}");
     }
 }

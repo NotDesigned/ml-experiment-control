@@ -168,6 +168,7 @@ fn duplicate_current_attempts_are_rejected_and_a_resolved_attempt_stays_pinned()
             View::Logs {
                 stream: "both".into(),
                 lines: 80,
+                head: false,
             },
         )
         .unwrap()

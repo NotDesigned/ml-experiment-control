@@ -96,6 +96,12 @@ Repeating the same command finds the same job and sends nothing new."
         /// Wrap command with `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS`.
         #[arg(long)]
         torchrun: bool,
+        /// Launcher mode (`torchrun`, `direct`, or `none`); `--launcher torchrun` is an alias for `--torchrun`.
+        #[arg(long, value_parser = ["torchrun", "direct", "none"])]
+        launcher: Option<String>,
+        /// Apply a reusable `[profiles.<NAME>]` task template from `ml-exp.toml`.
+        #[arg(long)]
+        profile: Option<String>,
         /// Single seed (0 unless given).
         #[arg(long, conflicts_with = "seeds")]
         seed: Option<i64>,
@@ -145,22 +151,26 @@ Repeating the same command finds the same job and sends nothing new."
         /// Show only active Runs (`running,starting,queued,building,preparing_image`).
         #[arg(long, conflicts_with = "state")]
         active: bool,
-        /// Pin specific metric column(s), e.g. `--metric val/loss,eval/recall6_f1_mean`.
-        #[arg(long, value_delimiter = ',')]
+        /// Pin specific metric column(s), e.g. `--cols val/loss,eval/recall6_f1_mean`.
+        #[arg(long, visible_alias = "cols", value_delimiter = ',')]
         metric: Vec<String>,
-        /// Show up to 100 Runs unless `--limit` was given.
+        /// Show up to 100 Runs (including unsubmitted `NOT_SUBMITTED` rows) unless `--limit` was given.
         #[arg(long)]
         all: bool,
     },
-    /// Show recent Project Runs (when bare) or concise stage-aware status of `<RUN>`.
+    /// Show recent Project Runs (when bare), concise status of `<RUN>`, or a compact table for multiple Runs / globs.
     Status {
-        /// Run name (`RUN` or `PROJECT/RUN`). Omit to list the 10 most recent Runs.
-        run_pos: Option<String>,
+        /// Run name(s) or glob pattern(s) (`RUN`, `A B`, `A,B`, `pc-rgdn-*`). Omit to list recent Runs.
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
         #[command(flatten)]
         target: Target,
         /// Show full multi-layer protocol diagnostics.
         #[arg(long, short = 'v', visible_alias = "verbose")]
         details: bool,
+        /// Emit full unpruned protocol JSON (with `--json`; default `--json` omits null/hash boilerplate).
+        #[arg(long)]
+        verbose_json: bool,
         /// Show a compact overview of recent Runs in the Project (`ml-exp list`).
         #[arg(long, conflicts_with_all = ["details", "watch"])]
         all: bool,
@@ -171,7 +181,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, default_value_t = 1800.0)]
         seconds: f64,
     },
-    /// Stream plain-text logs of `<RUN>` (`-n` to tail, `--grep` to filter).
+    /// Stream plain-text logs of `<RUN>` (`-n` tail, `--head`, `--summary`, `--no-stderr`, `--grep`).
     Logs {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -179,8 +189,20 @@ Repeating the same command finds the same job and sends nothing new."
         target: Target,
         #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
         stream: String,
+        /// Omit stderr stream (shorthand for `--stream stdout`).
+        #[arg(long)]
+        no_stderr: bool,
         #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
         lines: i64,
+        /// Return the first N lines of the log buffer instead of tailing.
+        #[arg(long, conflicts_with = "lines")]
+        head: Option<i64>,
+        /// Emit a compact ~12-line digest (startup config + val milestones + recent perf + alerts).
+        #[arg(long)]
+        summary: bool,
+        /// Disable automatic collapsing of repeated stderr / multi-rank warnings.
+        #[arg(long)]
+        raw: bool,
         /// Keep only lines containing this substring.
         #[arg(long)]
         grep: Option<String>,
@@ -197,9 +219,12 @@ Repeating the same command finds the same job and sends nothing new."
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
-        /// Metric key(s) to display, e.g. `--keys val/loss,eval/passkey_acc_mean`.
-        #[arg(long, short = 'k', visible_alias = "metric", value_delimiter = ',')]
+        /// Metric key(s) to display, e.g. `--metrics val/loss,eval/passkey_acc_mean`.
+        #[arg(long, short = 'k', visible_aliases = ["metric", "metrics"], value_delimiter = ',')]
         keys: Vec<String>,
+        /// Exact milestone step(s) to align as a compact Markdown table, e.g. `--steps 500,1000,1908`.
+        #[arg(long, value_delimiter = ',')]
+        steps: Vec<i64>,
         /// Maximum step rows to print.
         #[arg(long, short = 'n', default_value_t = 40)]
         rows: usize,
@@ -207,19 +232,23 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, default_value_t = 2000)]
         max_points: i64,
     },
-    /// Verify and unpack results of `<RUN>` into a local directory (read-only on server by default).
+    /// Verify and unpack results of one or more Runs into local directories (read-only on server by default).
     Results {
-        /// Run name (`RUN` or `PROJECT/RUN`).
-        run_pos: Option<String>,
+        /// Run name(s) (`RUN`, `A B`, `A,B`, or `PROJECT/RUN`).
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
         /// Optional `--run` flag alias.
-        #[arg(long)]
-        run: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        run: Vec<String>,
         /// Optional Project override.
         #[arg(long)]
         project: Option<String>,
-        /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar`.
-        #[arg(long, short = 'o')]
+        /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar` (single Run).
+        #[arg(long, short = 'o', visible_alias = "out-dir")]
         output: Option<PathBuf>,
+        /// Print compact one-line summary per Run (`<run>: N files OK`).
+        #[arg(long, short = 'q')]
+        quiet: bool,
         /// Accepted for backwards compatibility (server copy is now kept by default).
         #[arg(long, hide = true)]
         keep: bool,
@@ -961,6 +990,8 @@ enum Run {
         seconds: f64,
         #[arg(skip)]
         concise: bool,
+        #[arg(skip)]
+        verbose_json: bool,
     },
     /// Read bounded logs from the bound Attempt.
     Logs {
@@ -970,6 +1001,15 @@ enum Run {
         stream: String,
         #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
         lines: i64,
+        /// Return the first N lines instead of tailing.
+        #[arg(long)]
+        head: bool,
+        /// Compact ~12-line digest (startup + milestones + perf + alerts).
+        #[arg(long)]
+        summary: bool,
+        /// Disable stderr duplicate warning collapsing.
+        #[arg(long)]
+        raw: bool,
         /// Keep only lines containing this substring.
         #[arg(long)]
         grep: Option<String>,
@@ -1207,13 +1247,30 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
     let unnamed = |target: &Target| target.state.is_none() && target.run.is_none();
     Ok(match command {
         Command::Status {
-            run_pos,
+            runs_pos,
             mut target,
             details,
+            verbose_json,
             all,
             watch,
             seconds,
         } => {
+            let is_multi_or_glob = runs_pos.len() > 1
+                || runs_pos
+                    .first()
+                    .is_some_and(|s| s.contains('*') || s.contains('?'));
+            if is_multi_or_glob {
+                return Ok(Command::Status {
+                    runs_pos,
+                    target,
+                    details,
+                    verbose_json,
+                    all,
+                    watch,
+                    seconds,
+                });
+            }
+            let run_pos = runs_pos.into_iter().next();
             merge_positional_run(&mut target, run_pos, config, &directory)?;
             if all || (unnamed(&target) && !watch && !details) {
                 return Ok(Command::List {
@@ -1237,6 +1294,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     watch,
                     seconds,
                     concise: !details,
+                    verbose_json: verbose_json || details,
                 },
             }
         }
@@ -1244,7 +1302,11 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             run_pos,
             mut target,
             stream,
+            no_stderr,
             lines,
+            head,
+            summary,
+            raw,
             grep,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
@@ -1253,20 +1315,32 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     "specify which Run to inspect: `ml-exp logs <RUN>`".into(),
                 ));
             }
+            let effective_stream = if no_stderr {
+                "stdout".to_owned()
+            } else {
+                stream
+            };
+            let (effective_lines, is_head) = match head {
+                Some(h) => (h, true),
+                None => (lines, false),
+            };
             Command::Run {
                 command: Run::Logs {
                     target,
-                    stream,
-                    lines,
+                    stream: effective_stream,
+                    lines: effective_lines,
+                    head: is_head,
+                    summary,
+                    raw,
                     grep,
                 },
             }
         }
         Command::Results {
-            ref run_pos,
+            ref runs_pos,
             ref run,
             ..
-        } if run_pos.is_none() && run.is_none() => {
+        } if runs_pos.is_empty() && run.is_empty() => {
             return Err(ml_exp_client::Error::Submit(
                 "specify which Run to fetch results from: `ml-exp results <RUN>`".into(),
             ));
@@ -1799,6 +1873,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     resume_from,
                     mount_runs,
                     torchrun,
+                    launcher,
+                    profile,
                     seed,
                     seeds,
                     run,
@@ -1811,6 +1887,14 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     detach: _,
                     command,
                 } => {
+                    if let Some(ref l) = launcher {
+                        if !l.eq_ignore_ascii_case("torchrun") {
+                            return Err(format!(
+                                "unsupported --launcher '{l}' (supported: torchrun)"
+                            )
+                            .into());
+                        }
+                    }
                     let (directory, resolved_run) = match (dir, target, run) {
                         (Some(d), Some(t), None) => (d, Some(t)),
                         (Some(_), Some(_), Some(_)) => {
@@ -1838,11 +1922,15 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let raw_repo_cfg =
                         ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
+                    let profiled_cfg = match profile.as_deref() {
+                        Some(name) => raw_repo_cfg.with_profile(name)?,
+                        None => raw_repo_cfg,
+                    };
                     let target_executor = executor
                         .as_deref()
-                        .or(raw_repo_cfg.executor.as_deref())
+                        .or(profiled_cfg.executor.as_deref())
                         .or(settings.executor.as_deref());
-                    let repo_cfg = raw_repo_cfg.for_executor(target_executor);
+                    let repo_cfg = profiled_cfg.for_executor(target_executor);
                     let allocation_from_config =
                         allocation.is_none() && repo_cfg.allocation.is_some();
                     let mut merged_env: Vec<(String, String)> =
@@ -1856,6 +1944,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         merged_data.retain(|(dn, _)| dn != &name);
                         merged_data.push((name, val));
                     }
+                    let effective_command = if command.is_empty() {
+                        repo_cfg.command.clone()
+                    } else if !repo_cfg.command.is_empty()
+                        && command.first().is_some_and(|first| first.starts_with('-'))
+                    {
+                        let mut combined = repo_cfg.command.clone();
+                        combined.extend(command);
+                        combined
+                    } else {
+                        command
+                    };
+                    let effective_torchrun = torchrun
+                        || launcher
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case("torchrun"))
+                        || repo_cfg.torchrun == Some(true);
                     let file = file
                         .map(|path| {
                             std::fs::read(&path).map_err(|_| {
@@ -1869,7 +1973,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             executor: executor.or(repo_cfg.executor),
                             directory,
                             dockerfile: dockerfile.or(repo_cfg.dockerfile),
-                            command,
+                            command: effective_command,
                             gpus: gpus.or(repo_cfg.gpus),
                             cpus: cpus.or(repo_cfg.cpus),
                             memory_gb: memory.or(repo_cfg.memory),
@@ -1887,7 +1991,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                             resume_from,
                             mount_runs,
-                            torchrun: torchrun || repo_cfg.torchrun == Some(true),
+                            torchrun: effective_torchrun,
                             min_gpus: min_gpus.or(repo_cfg.min_gpus),
                             fallback_timeout_seconds: queue_timeout
                                 .or(repo_cfg.fallback_timeout_seconds),
@@ -1934,11 +2038,133 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         report(value, args.json)?
                     }
                 }
+                Command::Status {
+                    runs_pos,
+                    target,
+                    details,
+                    verbose_json,
+                    ..
+                } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let state_dir = submissions_directory(&config);
+                    let default_proj = target
+                        .project
+                        .as_deref()
+                        .or(repo_cfg.project.as_deref())
+                        .or(settings.project.as_deref())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            ml_exp_client::submit::latest(&state_dir)
+                                .ok()
+                                .map(|l| l.project)
+                        });
+                    let health = client.health()?;
+                    let mut cached_lists: std::collections::BTreeMap<String, Vec<String>> =
+                        std::collections::BTreeMap::new();
+                    let mut resolved: Vec<(String, String)> = Vec::new();
+                    for raw in &runs_pos {
+                        let (inline_p, r_pat) = if let Some((p, r)) = raw.split_once('/') {
+                            (Some(p), r)
+                        } else {
+                            (None, raw.as_str())
+                        };
+                        let proj = inline_p
+                            .or(default_proj.as_deref())
+                            .ok_or(
+                                "pass --project, set `project` in ml-exp.toml, or save one with `ml-exp config set --project P`",
+                            )?
+                            .to_owned();
+                        ml_exp_core::identity::validate_id(&proj)?;
+                        if r_pat.contains('*') || r_pat.contains('?') {
+                            let names = match cached_lists.get(&proj) {
+                                Some(list) => list.clone(),
+                                None => {
+                                    let path = format!(
+                                        "/api/runs/{}?limit=200",
+                                        observation::segment(&proj)?
+                                    );
+                                    let list_val = client.get(&path)?;
+                                    let ids: Vec<String> = list_val["runs"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|r| {
+                                                    r.get("run_id")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::to_owned)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    cached_lists.insert(proj.clone(), ids.clone());
+                                    ids
+                                }
+                            };
+                            for id in names {
+                                if presentation::glob_match(r_pat, &id) {
+                                    let pair = (proj.clone(), id);
+                                    if !resolved.contains(&pair) {
+                                        resolved.push(pair);
+                                    }
+                                }
+                            }
+                        } else {
+                            ml_exp_core::identity::validate_id(r_pat)?;
+                            let pair = (proj, r_pat.to_owned());
+                            if !resolved.contains(&pair) {
+                                resolved.push(pair);
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        if args.json {
+                            Output::Json(serde_json::json!([]))
+                        } else {
+                            Output::Text("No Runs matched.".into())
+                        }
+                    } else {
+                        const MAX_MULTI_STATUS: usize = 30;
+                        if resolved.len() > MAX_MULTI_STATUS {
+                            eprintln!(
+                                "note: showing first {MAX_MULTI_STATUS} of {} matched Runs",
+                                resolved.len()
+                            );
+                            resolved.truncate(MAX_MULTI_STATUS);
+                        }
+                        let mut statuses = Vec::with_capacity(resolved.len());
+                        for (proj, run_id) in &resolved {
+                            let sel = observation::Selection {
+                                project: Some(proj.as_str()),
+                                run: Some(run_id.as_str()),
+                                attempt: None,
+                            };
+                            let val = status::observe(&client, &health, None, sel, details)?;
+                            statuses.push(val);
+                        }
+                        if args.json {
+                            if verbose_json || details {
+                                Output::Json(serde_json::Value::Array(statuses))
+                            } else {
+                                Output::Json(serde_json::Value::Array(
+                                    statuses
+                                        .iter()
+                                        .map(presentation::compact_status_json)
+                                        .collect(),
+                                ))
+                            }
+                        } else {
+                            Output::Text(presentation::compact_status_table(&statuses))
+                        }
+                    }
+                }
                 Command::Metrics {
                     runs_pos,
                     runs_flag,
                     project,
                     keys,
+                    steps,
                     rows,
                     max_points,
                 } => {
@@ -2006,11 +2232,16 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             Output::Json(serde_json::Value::Object(map))
                         }
                     } else {
-                        Output::Text(presentation::metrics_compare(&fetched, &wanted_keys, rows))
+                        Output::Text(presentation::metrics_compare_at_steps(
+                            &fetched,
+                            &wanted_keys,
+                            &steps,
+                            rows,
+                        ))
                     }
                 }
                 Command::Results {
-                    run_pos,
+                    runs_pos,
                     run,
                     project,
                     output,
@@ -2018,9 +2249,27 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     purge_server,
                     keep_state,
                     collect,
+                    quiet,
                 } => {
-                    if run_pos.is_some() && run.is_some() {
-                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    let mut targets = runs_pos;
+                    targets.extend(run);
+                    targets.retain(|s| !s.trim().is_empty());
+                    if targets.is_empty() {
+                        return Err(
+                            "specify which Run's results to fetch: `ml-exp results <RUN> [<RUN2>...]`"
+                                .into(),
+                        );
+                    }
+                    let is_tar_output = output
+                        .as_ref()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+                    if targets.len() > 1 && is_tar_output {
+                        return Err(
+                            "--output *.tar can only be used with a single Run; pass a directory for multiple Runs"
+                                .into(),
+                        );
                     }
                     let repo_cfg =
                         ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
@@ -2028,61 +2277,103 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let health = client.health()?;
-                    let raw_target = run_pos
-                        .or(run)
-                        .ok_or("specify which Run's results to fetch: `ml-exp results <RUN>`")?;
-                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
-                        &client,
-                        &state_dir,
-                        project.as_deref(),
-                        default_proj,
-                        &raw_target,
-                    )?;
-                    let latest = ml_exp_client::submit::latest(&chosen_dir)?;
-                    let submission =
-                        latest
-                            .submission_id
-                            .ok_or(ml_exp_client::Error::Observation(
-                                "this Run is still being prepared, so it has no results yet",
-                            ))?;
-                    let val = if collect {
-                        artifacts::observe(&client, &submission, true, &health)?
-                    } else {
-                        if keep_state {
-                            ml_exp_client::purge_state::set_keep_state_for_submission(
-                                &client,
-                                &submission,
-                                true,
-                            )?;
-                        }
-                        let dest =
-                            output.unwrap_or_else(|| PathBuf::from("results").join(&latest.run_id));
-                        let is_tar = dest
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
-                        let mut downloaded = if is_tar {
-                            artifacts::download(&client, &submission, &dest, purge_server, &health)?
+                    let multi = targets.len() > 1;
+                    let mut collected: Vec<(String, String, serde_json::Value)> =
+                        Vec::with_capacity(targets.len());
+                    for raw_target in &targets {
+                        let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                            &client,
+                            &state_dir,
+                            project.as_deref(),
+                            default_proj,
+                            raw_target,
+                        )?;
+                        let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                        let submission =
+                            latest
+                                .submission_id
+                                .ok_or(ml_exp_client::Error::Observation(
+                                    "this Run is still being prepared, so it has no results yet",
+                                ))?;
+                        let val = if collect {
+                            artifacts::observe(&client, &submission, true, &health)?
                         } else {
-                            artifacts::download_and_extract(
-                                &client,
-                                &submission,
-                                &dest,
-                                purge_server,
-                                &health,
-                            )?
-                        };
-                        if keep_state {
-                            if let Some(obj) = downloaded.as_object_mut() {
-                                obj.insert("keep_state".into(), serde_json::json!(true));
+                            if keep_state {
+                                ml_exp_client::purge_state::set_keep_state_for_submission(
+                                    &client,
+                                    &submission,
+                                    true,
+                                )?;
                             }
-                        }
-                        downloaded
-                    };
+                            let dest = match output.as_ref() {
+                                Some(base) if multi => base.join(&latest.run_id),
+                                Some(base) => base.clone(),
+                                None => PathBuf::from("results").join(&latest.run_id),
+                            };
+                            let is_tar = dest
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+                            let mut downloaded = if is_tar {
+                                artifacts::download(
+                                    &client,
+                                    &submission,
+                                    &dest,
+                                    purge_server,
+                                    &health,
+                                )?
+                            } else {
+                                artifacts::download_and_extract(
+                                    &client,
+                                    &submission,
+                                    &dest,
+                                    purge_server,
+                                    &health,
+                                )?
+                            };
+                            if keep_state {
+                                if let Some(obj) = downloaded.as_object_mut() {
+                                    obj.insert("keep_state".into(), serde_json::json!(true));
+                                }
+                            }
+                            downloaded
+                        };
+                        collected.push((latest.project, latest.run_id, val));
+                    }
                     if args.json {
-                        Output::Json(val)
+                        if collected.len() == 1 {
+                            Output::Json(collected.remove(0).2)
+                        } else {
+                            let arr: Vec<_> = collected.into_iter().map(|(_, _, v)| v).collect();
+                            Output::Json(serde_json::json!({ "results": arr }))
+                        }
+                    } else if quiet || multi {
+                        let lines: Vec<String> = collected
+                            .iter()
+                            .map(|(_, r, v)| {
+                                if let Some(dir) = v.get("extracted_dir").and_then(|x| x.as_str()) {
+                                    let count = v
+                                        .get("files_extracted")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0);
+                                    format!("{r}: {count} files OK -> {dir}")
+                                } else if let Some(arch) =
+                                    v.get("local_archive").and_then(|x| x.as_str())
+                                {
+                                    format!("{r}: verified -> {arch}")
+                                } else {
+                                    let st = v
+                                        .get("status")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("collection requested");
+                                    format!("{r}: {st}")
+                                }
+                            })
+                            .collect();
+                        Output::Text(lines.join("\n"))
                     } else {
-                        Output::Text(presentation::results(&latest.project, &latest.run_id, &val))
+                        let (p, r, v) = &collected[0];
+                        Output::Text(presentation::results(p, r, v))
                     }
                 }
                 Command::Wait {
@@ -2514,7 +2805,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     };
                     for m in &wanted_metrics {
                         let trimmed = m.trim();
-                        if !trimmed.is_empty() {
+                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("step") {
                             let enc: String =
                                 url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
                             path.push_str(&format!("&metric={enc}"));
@@ -2524,7 +2815,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     if args.json {
                         Output::Json(value)
                     } else {
-                        Output::Text(presentation::run_list(&value))
+                        let hide_unsubmitted = state.is_none() && !active && !all;
+                        Output::Text(presentation::run_list_filtered(&value, hide_unsubmitted))
                     }
                 }
                 Command::Backend { executor, refresh } => {
@@ -2967,6 +3259,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             target,
                             details,
                             concise,
+                            verbose_json,
                             ..
                         } => {
                             let named = target.attempt.is_some();
@@ -2975,6 +3268,13 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     presentation::concise_status_for(val, named)
                                 } else {
                                     presentation::status_summary_for(val, named)
+                                }
+                            };
+                            let json_view = |val: &serde_json::Value| {
+                                if !concise || verbose_json || details {
+                                    val.clone()
+                                } else {
+                                    presentation::compact_status_json(val)
                                 }
                             };
                             let value = if let Some(duration) = watch_duration {
@@ -2987,7 +3287,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     duration,
                                     |value| {
                                         let update = if args.json {
-                                            serde_json::to_string(value)
+                                            serde_json::to_string(&json_view(value))
                                                 .map_err(|_| ml_exp_client::Error::Response)?
                                         } else {
                                             render(value).map_err(|_| {
@@ -3010,7 +3310,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 )?
                             };
                             if args.json {
-                                Output::Json(value)
+                                Output::Json(json_view(&value))
                             } else {
                                 Output::Text(render(&value)?)
                             }
@@ -3019,35 +3319,82 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             target,
                             stream,
                             lines,
+                            head,
+                            summary,
+                            raw,
                             grep,
                         } => {
-                            if !(1..=10000).contains(&lines) {
-                                return Err(ml_exp_client::Error::Observation(
-                                    "logs require stdout/stderr/both and 1..10000 lines",
+                            if summary {
+                                let logs_val = read::observe(
+                                    &client,
+                                    saved.as_ref(),
+                                    target.selection(),
+                                    read::View::Logs {
+                                        stream: "both".into(),
+                                        lines: 200,
+                                        head: false,
+                                    },
+                                )?;
+                                let metrics_val = read::observe(
+                                    &client,
+                                    saved.as_ref(),
+                                    target.selection(),
+                                    read::View::Metrics {
+                                        max_points: 200,
+                                        names: None,
+                                    },
                                 )
-                                .into());
-                            }
-                            let fetch_lines = if grep.is_some() {
-                                lines.clamp(2000, 10000)
+                                .ok();
+                                let run_label = target
+                                    .run
+                                    .as_deref()
+                                    .or_else(|| logs_val["run_id"].as_str())
+                                    .unwrap_or("run");
+                                let digest = presentation::logs_summary(
+                                    run_label,
+                                    &logs_val,
+                                    metrics_val.as_ref(),
+                                );
+                                if args.json {
+                                    Output::Json(serde_json::json!({
+                                        "run_id": run_label,
+                                        "summary": digest,
+                                    }))
+                                } else {
+                                    Output::Text(digest)
+                                }
                             } else {
-                                lines
-                            };
-                            let mut value = read::observe(
-                                &client,
-                                saved.as_ref(),
-                                target.selection(),
-                                read::View::Logs {
-                                    stream: stream.clone(),
-                                    lines: fetch_lines,
-                                },
-                            )?;
-                            if let Some(pat) = grep.as_deref() {
-                                presentation::filter_logs(&mut value, pat, lines as usize);
-                            }
-                            if args.json {
-                                Output::Json(value)
-                            } else {
-                                Output::Text(presentation::logs(&value, &stream))
+                                if !(1..=10000).contains(&lines) {
+                                    return Err(ml_exp_client::Error::Observation(
+                                        "logs require stdout/stderr/both and 1..10000 lines",
+                                    )
+                                    .into());
+                                }
+                                let fetch_lines = if grep.is_some() {
+                                    lines.clamp(2000, 10000)
+                                } else {
+                                    lines
+                                };
+                                let mut value = read::observe(
+                                    &client,
+                                    saved.as_ref(),
+                                    target.selection(),
+                                    read::View::Logs {
+                                        stream: stream.clone(),
+                                        lines: fetch_lines,
+                                        head,
+                                    },
+                                )?;
+                                if let Some(pat) = grep.as_deref() {
+                                    presentation::filter_logs(&mut value, pat, lines as usize);
+                                }
+                                if args.json {
+                                    Output::Json(value)
+                                } else {
+                                    Output::Text(presentation::logs_with_options(
+                                        &value, &stream, !raw,
+                                    ))
+                                }
                             }
                         }
                         Run::AppendDerived {

@@ -187,6 +187,7 @@ fn attempt_logs_prefer_local_files_and_fall_back_to_the_collected_tail() {
         let query = read_model::LogQuery {
             stream: serde_json::from_value(input["stream"].clone()).unwrap(),
             lines: input["lines"].as_u64().unwrap() as usize,
+            head: false,
         };
         let mut result = read_model::attempt_logs(&snapshot, "attempt-001", &query).unwrap();
         assert_eq!(result["follow_supported"], false);

@@ -112,9 +112,18 @@ allocation = "auto"                # uses guaranteed when self-quota has headroo
 [executors.wyd-h200]
 gpus = 8
 time = "12h"
+
+# Optional reusable task templates (`ml-exp submit my-run --profile train -- --lr 3e-4`)
+[profiles.train]
+gpus = 4
+launcher = "torchrun"              # equivalent to `torchrun = true`
+command = ["train.py", "--batch-size", "32"]
+
+[profiles.train.env]
+TOKENIZERS_PARALLELISM = "false"
 ```
 
-When targeting a Slurm executor, any PAI-only `allocation` inherited from top-level `ml-exp.toml` is ignored with a one-line `note:` on `stderr` rather than aborting submission (explicit CLI `--allocation` on Slurm is still rejected).
+When targeting a Slurm executor, any PAI-only `allocation` (whether from `ml-exp.toml` or CLI `--allocation`) is ignored with a one-line `note:` on `stderr` rather than aborting submission. Profiles compose cleanly with `[executors.<name>]` overrides; trailing CLI flags starting with `-` (e.g. `-- --lr 1e-4`) append to the profile's `command`, while an explicit program overrides it.
 
 `ml-exp check` validates the authenticated connection and returns the
 server's version, capabilities and source limits. `ml-exp backend` lists executors.
