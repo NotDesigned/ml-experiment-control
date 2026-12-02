@@ -298,7 +298,7 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
                 external(&slurm).as_ref(),
                 context,
             ) {
-                Ok(Continue::View(v)) => Ok(v),
+                Ok(Continue::View(v)) => v,
                 Ok(Continue::SubmitElsewhere { run, approval }) => {
                     if let Ok(slurm) = api.slurm_only() {
                         let run_id = run.run_id.clone();
@@ -315,7 +315,7 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
                                     .experiment_finish(&project, &prep_id, sub)
                                     .map_err(Error::from)
                             }) {
-                            Ok(v) => Ok(v),
+                            Ok(v) => v,
                             Err(_) => continue,
                         }
                     } else {
@@ -324,9 +324,9 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
                 }
                 Err(_) => continue,
             };
-            if let Ok(v) = advanced {
-                submission_id = v["submission"]["submission_id"].as_str().map(str::to_owned);
-            }
+            submission_id = advanced["submission"]["submission_id"]
+                .as_str()
+                .map(str::to_owned);
         }
         let Some(sub_id) = submission_id else {
             continue;
