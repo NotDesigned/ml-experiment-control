@@ -163,15 +163,14 @@ impl Service {
     pub fn has_builds(&self) -> bool {
         self.builds.is_some()
     }
-    /// `Some` where a new Runtime on this executor can bootstrap: PAI, once a
-    /// server holds the workers to serve. Slurm builds and materializes per Runtime, and its
-    /// jobs have no exchange to fetch from, so its identity stays the worker's hash.
+    /// `Some` where a new Runtime on this executor is decoupled from `worker_sha256`
+    /// upgrades: PAI (via worker exchange) and Slurm (via shared-storage worker delivery),
+    /// once a server holds a `worker_store`.
     pub(super) fn bootstrap_identity(&self, executor: &str) -> Option<&'static str> {
         let settings = self.builds.as_ref()?;
-        (settings.worker_store.is_some()
-            && self.has_exchange()
-            && self.accepts(executor)
-            && !settings.slurm.contains_key(executor))
+        settings.worker_store.as_ref()?;
+        ((self.has_exchange() && self.accepts(executor) && !settings.slurm.contains_key(executor))
+            || settings.slurm.contains_key(executor))
         .then_some(BOOTSTRAP)
     }
     /// Told by the stored identity, which a record cannot disagree with. A Runtime named in

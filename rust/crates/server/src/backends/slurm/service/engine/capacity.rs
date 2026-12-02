@@ -48,10 +48,14 @@ impl Service {
             if !prebuilt.is_empty() {
                 value["capabilities"]["prebuilt_runtimes"] = json!(prebuilt);
             }
-            // What a client needs to name the Runtime before it uploads anything: Slurm
-            // Runtimes are named by the worker they were built with.
+            // What a client needs to name the Runtime before it uploads anything: when
+            // delivery is configured, the worker is delivered to shared storage, so the
+            // Runtime identity stays decoupled from `worker_sha256` upgrades.
             if let Some((_, worker)) = self.delivery_offer(b) {
-                value["capabilities"]["code_delivery"] = json!({"worker_sha256":worker});
+                value["capabilities"]["code_delivery"] = json!({
+                    "worker_sha256": worker,
+                    "runtime_identity": ml_exp_core::cloud::build::BOOTSTRAP,
+                });
             }
             value
         }).collect()
