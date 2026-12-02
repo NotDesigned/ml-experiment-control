@@ -219,12 +219,33 @@ pub fn cat(
                 .find(|f| f.path == candidate_without_outputs || f.path == candidate_with_outputs)
         })
         .ok_or_else(|| {
-            let sample: Vec<&str> = receipt
-                .files
-                .iter()
-                .take(12)
-                .map(|f| f.path.as_str())
-                .collect();
+            let is_cache = |p: &str| {
+                let t = p.trim_start_matches("./").trim_start_matches('/');
+                t.starts_with("cache/")
+                    || t.starts_with(".cache/")
+                    || t.starts_with("triton/")
+                    || t.starts_with(".triton/")
+                    || t.starts_with("__pycache__/")
+                    || t.starts_with("wandb/")
+                    || t.contains("/triton/")
+                    || t.contains("/__pycache__/")
+            };
+            let mut candidates: Vec<&str> = receipt.files.iter().map(|f| f.path.as_str()).collect();
+            candidates.sort_by_key(|p| {
+                let depth = p.bytes().filter(|&b| b == b'/').count();
+                (is_cache(p), depth, *p)
+            });
+            let non_cache_count = candidates.iter().filter(|p| !is_cache(p)).count();
+            let sample: Vec<&str> = if non_cache_count > 0 {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| !is_cache(p))
+                    .take(12)
+                    .collect()
+            } else {
+                candidates.iter().copied().take(12).collect()
+            };
             let suffix = if receipt.files.len() > sample.len() {
                 format!(" (+{} more)", receipt.files.len() - sample.len())
             } else {

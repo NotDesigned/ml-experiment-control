@@ -259,17 +259,33 @@ pub fn plan_for_document(
         .run_dir
         .rsplit_once('/')
         .map(|(parent, _)| parent);
+    let resolve_slurm_state =
+        |src_proj: Option<&str>, src_run: &str, src_att: &str| -> Option<String> {
+            let proj_root = project_runs_root?;
+            if let Some(p) = src_proj.filter(|p| *p != scope.project) {
+                let base = proj_root
+                    .strip_suffix(&format!("/{}", scope.project))
+                    .or_else(|| proj_root.rsplit_once('/').map(|(b, _)| b))?;
+                Some(format!("{base}/{p}/{src_run}/attempts/{src_att}/state"))
+            } else {
+                Some(format!("{proj_root}/{src_run}/attempts/{src_att}/state"))
+            }
+        };
     let mut env_mutated = false;
     if let Some(src) = document["native_creation"].get("resume_state_from") {
+        let src_proj = src.get("project").and_then(serde_json::Value::as_str);
+        if let Some(p) = src_proj {
+            crate::identity::validate_id(p).map_err(|_| helper::Error::Metadata)?;
+        }
         let src_run = src["run_id"].as_str().ok_or(helper::Error::Metadata)?;
         let src_att = src["attempt_id"].as_str().ok_or(helper::Error::Metadata)?;
         crate::identity::validate_id(src_run).map_err(|_| helper::Error::Metadata)?;
         crate::identity::validate_attempt(src_att).map_err(|_| helper::Error::Metadata)?;
-        if let Some(runs_root) = project_runs_root {
-            package.manifest.environment.insert(
-                "RESUME_STATE_DIR".into(),
-                format!("{runs_root}/{src_run}/attempts/{src_att}/state"),
-            );
+        if let Some(state_path) = resolve_slurm_state(src_proj, src_run, src_att) {
+            package
+                .manifest
+                .environment
+                .insert("RESUME_STATE_DIR".into(), state_path);
             env_mutated = true;
         }
     }
@@ -277,18 +293,22 @@ pub fn plan_for_document(
         let mounts: Vec<crate::first_submission::native::creation::MountedRun> =
             serde_json::from_value(mounts_val.clone()).map_err(|_| helper::Error::Metadata)?;
         if !mounts.is_empty() {
-            if let Some(runs_root) = project_runs_root {
-                let mut map = BTreeMap::new();
-                for m in mounts {
-                    crate::identity::validate_id(&m.name).map_err(|_| helper::Error::Metadata)?;
-                    crate::identity::validate_id(&m.run_id).map_err(|_| helper::Error::Metadata)?;
-                    crate::identity::validate_attempt(&m.attempt_id)
-                        .map_err(|_| helper::Error::Metadata)?;
-                    map.insert(
-                        m.name,
-                        format!("{runs_root}/{}/attempts/{}/state", m.run_id, m.attempt_id),
-                    );
+            let mut map = BTreeMap::new();
+            for m in mounts {
+                crate::identity::validate_id(&m.name).map_err(|_| helper::Error::Metadata)?;
+                if let Some(ref p) = m.project {
+                    crate::identity::validate_id(p).map_err(|_| helper::Error::Metadata)?;
                 }
+                crate::identity::validate_id(&m.run_id).map_err(|_| helper::Error::Metadata)?;
+                crate::identity::validate_attempt(&m.attempt_id)
+                    .map_err(|_| helper::Error::Metadata)?;
+                if let Some(state_path) =
+                    resolve_slurm_state(m.project.as_deref(), &m.run_id, &m.attempt_id)
+                {
+                    map.insert(m.name, state_path);
+                }
+            }
+            if !map.is_empty() {
                 package.manifest.environment.insert(
                     "MOUNTED_RUNS_JSON".into(),
                     serde_json::to_string(&map).map_err(|_| helper::Error::Metadata)?,

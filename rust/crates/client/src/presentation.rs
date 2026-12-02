@@ -914,59 +914,140 @@ pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> Stri
 
 /// Fixed ~12-line (<200 tokens) digest of a Run's logs and structured metrics.
 pub fn logs_summary(run_id: &str, logs_val: &Value, metrics_val: Option<&Value>) -> String {
-    let mut out_lines = vec![format!("Log Summary: {run_id}")];
-    let stdout: Vec<String> = logs_val["streams"]["stdout"]["lines"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(clean_log_line)
-                .filter(|l| !l.trim().is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let stderr: Vec<String> = logs_val["streams"]["stderr"]["lines"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(clean_log_line)
-                .filter(|l| !l.trim().is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    logs_summary_structured(run_id, None, logs_val, metrics_val, &[])["summary"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
 
-    // 1. Config / startup lines (up to 3)
-    let mut cfg_lines: Vec<&str> = stdout
+/// Structured + human digest of a Run's logs & metrics, pulling `Startup:` from
+/// `head_logs_val` (so long runs never lose early config lines), prioritizing
+/// north-star milestones (`preferred_metrics`, `val/loss`, `val/bpb`, `*_mean`),
+/// and excluding cumulative token counters from `Recent(avg 3)`.
+pub fn logs_summary_structured(
+    run_id: &str,
+    head_logs_val: Option<&Value>,
+    logs_val: &Value,
+    metrics_val: Option<&Value>,
+    preferred_metrics: &[String],
+) -> Value {
+    let extract_stream = |doc: &Value, name: &str| -> Vec<String> {
+        doc["streams"][name]["lines"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(clean_log_line)
+                    .filter(|l| !l.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let stdout = extract_stream(logs_val, "stdout");
+    let head_stdout = head_logs_val
+        .map(|h| extract_stream(h, "stdout"))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| stdout.clone());
+    let stderr = extract_stream(logs_val, "stderr");
+
+    fn compact_cluster_paths(raw: &str) -> String {
+        let mut s = raw.trim().to_owned();
+        for (marker, replacement) in [
+            ("/code/", "<code/>"),
+            ("/state/", "<state/>"),
+            ("/outputs/", "<outputs/>"),
+        ] {
+            while let Some(pos) = s.find(marker) {
+                let prefix = &s[..pos];
+                let start = prefix
+                    .rfind(|c: char| c.is_whitespace() || c == '=' || c == '\'' || c == '"')
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                if prefix[start..].starts_with("/mnt/")
+                    || prefix[start..].starts_with("/datapool/")
+                    || prefix[start..].contains("/ml-expd/")
+                {
+                    let mut next = String::with_capacity(s.len());
+                    next.push_str(&s[..start]);
+                    next.push_str(replacement);
+                    next.push_str(&s[pos + marker.len()..]);
+                    s = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        s
+    }
+
+    fn is_counter_metric(low: &str) -> bool {
+        low.ends_with("/tokens")
+            || low.ends_with("_tokens")
+            || low == "tokens"
+            || low.ends_with("/count")
+            || low.ends_with("_count")
+            || low.ends_with("/samples")
+            || low.ends_with("_samples")
+            || low.ends_with("/bytes")
+            || low.ends_with("_bytes")
+            || low == "step"
+            || low == "global_step"
+    }
+
+    let mut out_lines = vec![format!("Log Summary: {run_id}")];
+
+    // 1. Config / startup lines from HEAD of stdout (never slid off by long runs)
+    let is_config_line = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        low.contains("param")
+            || low.contains("world")
+            || low.contains("config")
+            || low.contains("lr=")
+            || low.contains("warmup")
+            || low.contains("accum")
+            || low.contains("steps=")
+            || low.contains("batch")
+            || low.contains("model")
+    };
+    let mut cfg_lines: Vec<&str> = head_stdout
         .iter()
         .map(String::as_str)
-        .filter(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("param")
-                || low.contains("world")
-                || low.contains("config")
-                || low.contains("lr=")
-                || low.contains("warmup")
-                || low.contains("batch")
-                || low.contains("model")
-        })
+        .filter(|l| is_config_line(l) && !l.starts_with("[pai] launching training"))
         .take(3)
         .collect();
-    if cfg_lines.is_empty() {
-        cfg_lines = stdout.iter().map(String::as_str).take(2).collect();
+    if cfg_lines.len() < 2 {
+        for l in head_stdout.iter().map(String::as_str) {
+            if cfg_lines.len() >= 3 {
+                break;
+            }
+            if is_config_line(l) && !cfg_lines.contains(&l) {
+                cfg_lines.push(l);
+            }
+        }
     }
-    if !cfg_lines.is_empty() {
+    if cfg_lines.is_empty() {
+        cfg_lines = head_stdout.iter().map(String::as_str).take(2).collect();
+    }
+    let startup_out: Vec<String> = cfg_lines
+        .iter()
+        .map(|l| truncate_cell(&compact_cluster_paths(l), 220))
+        .collect();
+    if !startup_out.is_empty() {
         out_lines.push("Startup:".into());
-        for l in cfg_lines {
-            out_lines.push(format!("  {}", truncate_cell(l.trim(), 110)));
+        for l in &startup_out {
+            out_lines.push(format!("  {l}"));
         }
     }
 
-    // 2. Structured metrics: val/eval milestones + latest throughput/perf
+    // 2. Structured metrics: priority-sorted val/eval milestones + step-sorted instantaneous perf
+    let mut milestones_out: Vec<String> = Vec::new();
+    let mut recent_avg_map = serde_json::Map::new();
+    let mut emitted_milestones = false;
+    let mut emitted_perf = false;
     if let Some(records) = metrics_val.and_then(|v| v["records"].as_array()) {
         let mut latest_by_name: std::collections::BTreeMap<String, (i64, String)> =
             std::collections::BTreeMap::new();
-        let mut recent_perf: std::collections::BTreeMap<String, Vec<f64>> =
+        let mut recent_perf: std::collections::BTreeMap<String, Vec<(i64, f64)>> =
             std::collections::BTreeMap::new();
         for (seq, rec) in records.iter().enumerate() {
             let Some(name) = rec.get("name").and_then(Value::as_str) else {
@@ -977,55 +1058,191 @@ pub fn logs_summary(run_id: &str, logs_val: &Value, metrics_val: Option<&Value>)
                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
                 .unwrap_or(seq as i64);
             let val_str = fmt_metric_number(rec.get("value").unwrap_or(&Value::Null));
-            latest_by_name.insert(name.to_owned(), (step, val_str));
+            let replace = latest_by_name
+                .get(name)
+                .is_none_or(|(prev_step, _)| step >= *prev_step);
+            if replace {
+                latest_by_name.insert(name.to_owned(), (step, val_str));
+            }
             let low = name.to_ascii_lowercase();
-            if (low.contains("tok")
-                || low.contains("step_time")
-                || low.contains("peak_mem")
-                || low.contains("loss")
-                || low.contains("grad"))
+            if !is_counter_metric(&low)
+                && (low.contains("tok_s")
+                    || low.contains("tok/s")
+                    || low.contains("tokens_per_sec")
+                    || low == "tps"
+                    || low.contains("step_time")
+                    || low.contains("peak_mem")
+                    || low.contains("loss")
+                    || low.contains("grad"))
                 && !low.starts_with("val/")
                 && !low.starts_with("eval/")
             {
                 if let Some(f) = rec.get("value").and_then(Value::as_f64) {
-                    recent_perf.entry(name.to_owned()).or_default().push(f);
+                    recent_perf
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push((step, f));
                 }
             }
         }
-        let val_items: Vec<String> = latest_by_name
+        let mut candidates: Vec<(u8, &String, &(i64, String))> = latest_by_name
             .iter()
-            .filter(|(k, _)| k.starts_with("val/") || k.starts_with("eval/"))
-            .take(6)
-            .map(|(k, (s, v))| format!("{k}={v} (@s={s})"))
+            .filter(|(k, _)| {
+                let low = k.to_ascii_lowercase();
+                !is_counter_metric(&low)
+                    && (preferred_metrics.iter().any(|p| p == *k)
+                        || low.starts_with("val/")
+                        || low.starts_with("eval/"))
+            })
+            .map(|(k, v)| {
+                let low = k.to_ascii_lowercase();
+                let rank = if preferred_metrics.iter().any(|p| p == k) {
+                    0
+                } else if matches!(low.as_str(), "val/loss" | "val/bpb" | "val/ppl") {
+                    1
+                } else if low.ends_with("_mean")
+                    || low.ends_with("_avg")
+                    || low == "eval/acc"
+                    || low == "eval/f1"
+                {
+                    2
+                } else if low.starts_with("val/") {
+                    3
+                } else {
+                    4
+                };
+                (rank, k, v)
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let val_items: Vec<String> = candidates
+            .into_iter()
+            .take(8)
+            .map(|(_, k, (s, v))| format!("{k}={v} (@s={s})"))
             .collect();
         if !val_items.is_empty() {
             out_lines.push(format!("Milestones: {}", val_items.join(" · ")));
+            milestones_out = val_items;
+            emitted_milestones = true;
         }
-        let perf_items: Vec<String> = recent_perf
-            .iter()
-            .take(5)
-            .map(|(k, vals)| {
+        let mut perf_items: Vec<String> = Vec::new();
+        for (k, mut pts) in recent_perf {
+            if perf_items.len() >= 5 {
+                break;
+            }
+            pts.sort_by_key(|(s, _)| *s);
+            let tail = &pts[pts.len().saturating_sub(3)..];
+            let avg = tail.iter().map(|(_, v)| *v).sum::<f64>() / tail.len().max(1) as f64;
+            perf_items.push(format!("{k}={avg:.4}"));
+            recent_avg_map.insert(k, json!((avg * 10000.0).round() / 10000.0));
+        }
+        if !perf_items.is_empty() {
+            out_lines.push(format!("Recent(avg 3): {}", perf_items.join(" · ")));
+            emitted_perf = true;
+        }
+    }
+
+    // Fallback: parse space/pipe-separated `key=val` milestones & perf directly from stdout
+    if !emitted_milestones || !emitted_perf {
+        let mut parsed_milestones: Vec<String> = Vec::new();
+        let mut parsed_perf: std::collections::BTreeMap<String, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for line in &stdout {
+            let mut step_tok: Option<String> = None;
+            let mut line_vals: Vec<String> = Vec::new();
+            let tokens: Vec<&str> = line
+                .split(|c: char| c.is_whitespace() || c == '|' || c == ',' || c == ';')
+                .filter(|t| !t.is_empty())
+                .collect();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if let Some((k, v)) = tok.split_once('=') {
+                    let key =
+                        k.trim_matches(|c: char| c == '[' || c == ']' || c == '(' || c == ')');
+                    let val = v.trim_matches(|c: char| c == ',' || c == ')' || c == ']');
+                    if val.is_empty() {
+                        continue;
+                    }
+                    let low_k = key.to_ascii_lowercase();
+                    if matches!(low_k.as_str(), "step" | "global_step" | "iter") {
+                        step_tok = Some(val.to_owned());
+                    } else if !is_counter_metric(&low_k)
+                        && (low_k.starts_with("val/")
+                            || low_k.starts_with("eval/")
+                            || low_k.starts_with("val_")
+                            || low_k.starts_with("eval_")
+                            || low_k == "ppl")
+                    {
+                        line_vals.push(format!("{key}={val}"));
+                    } else if !emitted_perf
+                        && !is_counter_metric(&low_k)
+                        && (low_k.contains("tok/s")
+                            || low_k.contains("tok_s")
+                            || low_k.contains("tokens_per_sec")
+                            || low_k == "tps"
+                            || low_k.contains("step_time")
+                            || low_k.contains("peak_mem")
+                            || low_k.contains("grad_norm")
+                            || low_k == "train/loss"
+                            || low_k == "loss")
+                    {
+                        let numeric =
+                            val.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '/');
+                        if let Ok(f) = numeric.parse::<f64>() {
+                            parsed_perf.entry(key.to_owned()).or_default().push(f);
+                        }
+                    }
+                } else if tok.eq_ignore_ascii_case("step") {
+                    if let Some(next_tok) = tokens.get(idx + 1) {
+                        if next_tok.chars().all(|c| c.is_ascii_digit()) {
+                            step_tok = Some((*next_tok).to_owned());
+                        }
+                    }
+                }
+            }
+            if !emitted_milestones && !line_vals.is_empty() {
+                let label = match step_tok {
+                    Some(s) => format!("s={s}: {}", line_vals.join(" ")),
+                    None => line_vals.join(" "),
+                };
+                parsed_milestones.push(label);
+            }
+        }
+        if !emitted_milestones && !parsed_milestones.is_empty() {
+            let start = parsed_milestones.len().saturating_sub(4);
+            out_lines.push("Milestones:".into());
+            for m in &parsed_milestones[start..] {
+                let c = truncate_cell(m, 200);
+                out_lines.push(format!("  {c}"));
+                milestones_out.push(c);
+            }
+        }
+        if !emitted_perf && !parsed_perf.is_empty() {
+            let mut perf_items: Vec<String> = Vec::new();
+            for (k, vals) in parsed_perf.into_iter().take(5) {
                 let tail: &[f64] = &vals[vals.len().saturating_sub(3)..];
                 let avg = tail.iter().sum::<f64>() / tail.len().max(1) as f64;
-                format!("{k}={avg:.4}")
-            })
-            .collect();
-        if !perf_items.is_empty() {
+                perf_items.push(format!("{k}={avg:.4}"));
+                recent_avg_map.insert(k, json!((avg * 10000.0).round() / 10000.0));
+            }
             out_lines.push(format!("Recent(avg 3): {}", perf_items.join(" · ")));
         }
     }
 
     // 3. Last 2 stdout lines
-    if !stdout.is_empty() {
+    let latest_stdout_out: Vec<String> = stdout[stdout.len().saturating_sub(2)..]
+        .iter()
+        .map(|l| truncate_cell(&compact_cluster_paths(l), 200))
+        .collect();
+    if !latest_stdout_out.is_empty() {
         out_lines.push("Latest stdout:".into());
-        for l in &stdout[stdout.len().saturating_sub(2)..] {
-            out_lines.push(format!("  {}", truncate_cell(l.trim(), 110)));
+        for l in &latest_stdout_out {
+            out_lines.push(format!("  {l}"));
         }
     }
 
     // 4. Anomalies / collapsed stderr count
     let folded_err = fold_repeated_stderr(&stderr);
-    let anomalies: Vec<&str> = stdout
+    let anomalies_out: Vec<String> = stdout
         .iter()
         .chain(folded_err.iter())
         .map(String::as_str)
@@ -1038,11 +1255,12 @@ pub fn logs_summary(run_id: &str, logs_val: &Value, metrics_val: Option<&Value>)
                 || low.contains("runtimeerror")
         })
         .take(3)
+        .map(|a| truncate_cell(a.trim(), 160))
         .collect();
-    if !anomalies.is_empty() {
+    if !anomalies_out.is_empty() {
         out_lines.push("Alerts:".into());
-        for a in anomalies {
-            out_lines.push(format!("  {}", truncate_cell(a.trim(), 110)));
+        for a in &anomalies_out {
+            out_lines.push(format!("  {a}"));
         }
     } else if !stderr.is_empty() {
         out_lines.push(format!(
@@ -1051,7 +1269,19 @@ pub fn logs_summary(run_id: &str, logs_val: &Value, metrics_val: Option<&Value>)
             folded_err.len()
         ));
     }
-    out_lines.join("\n")
+
+    let summary_text = out_lines.join("\n");
+    json!({
+        "run_id": run_id,
+        "startup": startup_out,
+        "milestones": milestones_out,
+        "recent_avg": Value::Object(recent_avg_map),
+        "latest_stdout": latest_stdout_out,
+        "alerts": anomalies_out,
+        "stderr_raw_lines": stderr.len(),
+        "stderr_unique_warnings": folded_err.len(),
+        "summary": summary_text,
+    })
 }
 
 fn format_duration_short(seconds: Option<u64>) -> String {
@@ -1315,25 +1545,76 @@ pub fn metrics_compare_at_steps(
         return format!("No matching metric points for keys: {}", keys.join(", "));
     }
 
+    // Strip shared run prefix (at `-`/`_` boundary) when comparing >= 2 long Run names
+    // so headers stay compact and never collide after truncation.
+    let shared_prefix = if runs.len() >= 2 {
+        let first = runs[0].0.as_bytes();
+        let mut common_len = first.len();
+        for (name, _) in &runs[1..] {
+            let bytes = name.as_bytes();
+            common_len = common_len.min(bytes.len());
+            for i in 0..common_len {
+                if first[i] != bytes[i] {
+                    common_len = i;
+                    break;
+                }
+            }
+        }
+        let raw_prefix = &runs[0].0[..common_len];
+        // Cut back to a `-` or `_` separator so suffixes remain readable words.
+        let cut = raw_prefix.rfind(['-', '_']).map(|i| i + 1).unwrap_or(0);
+        if cut >= 8 && runs.iter().all(|(n, _)| n.len() > cut) {
+            &runs[0].0[..cut]
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    fn short_run<'a>(name: &'a str, shared_prefix: &str) -> &'a str {
+        name.strip_prefix(shared_prefix).unwrap_or(name)
+    }
+
+    let is_markdown = !exact_steps.is_empty();
     let mut headers = vec!["STEP".to_owned()];
-    let mut header_note = String::new();
+    let mut header_notes: Vec<String> = Vec::new();
+    if !shared_prefix.is_empty() {
+        header_notes.push(format!("Runs prefix: {shared_prefix}*"));
+    }
     if runs.len() == 1 {
-        header_note = format!("Run: {}", truncate_cell(&runs[0].0, 48));
+        header_notes.push(format!("Run: {}", runs[0].0));
         for k in &keys {
-            headers.push(truncate_cell(k, 28));
+            headers.push(if is_markdown {
+                k.clone()
+            } else {
+                truncate_cell(k, 36)
+            });
         }
     } else if keys.len() == 1 {
-        header_note = format!("Metric: {}", truncate_cell(&keys[0], 48));
+        header_notes.push(format!("Metric: {}", keys[0]));
         for (run_name, _) in runs {
-            headers.push(truncate_cell(run_name, 28));
+            let label = short_run(run_name, shared_prefix);
+            headers.push(if is_markdown {
+                label.to_owned()
+            } else {
+                truncate_cell(label, 36)
+            });
         }
     } else {
         for (run_name, _) in runs {
+            let label = short_run(run_name, shared_prefix);
             for k in &keys {
-                headers.push(truncate_cell(&format!("{run_name}:{k}"), 32));
+                if is_markdown {
+                    headers.push(format!("{label}:{k}"));
+                } else {
+                    // Never truncate the metric name; only shorten the run part if needed.
+                    let run_part = truncate_cell(label, 24);
+                    headers.push(format!("{run_part}:{k}"));
+                }
             }
         }
     }
+    let header_note = header_notes.join(" · ");
 
     type StepCells = BTreeMap<(usize, usize), String>;
     let selected: Vec<(i64, StepCells)> = if !exact_steps.is_empty() {
@@ -2095,9 +2376,84 @@ pub fn update_summary(value: &Value) -> String {
     let target = text(get(value, "target"), "");
     if get(value, "installed") == true {
         format!("Updated ml-exp to v{ver} ({target}).")
+    } else if get(value, "up_to_date") == true
+        || (!ver.is_empty() && ver == env!("CARGO_PKG_VERSION"))
+    {
+        format!("ml-exp is up to date (v{ver}, {target}).")
     } else {
         format!("Latest available release: v{ver} ({target}) — run `ml-exp update` to install.")
     }
+}
+
+/// Format an archive file listing (`ml-exp cat <RUN>` / `ml-exp state ls <RUN>`),
+/// collapsing noisy cache trees (`cache/triton/*`, `__pycache__/*`, `wandb/*`) into
+/// single summary lines unless `show_all` is true.
+pub fn archive_file_list(project: &str, run: &str, listed: &Value, show_all: bool) -> String {
+    fn noise_group(path: &str) -> Option<String> {
+        let trimmed = path.trim_start_matches("./").trim_start_matches('/');
+        let mut parts = trimmed.split('/');
+        let first = parts.next()?;
+        let second = parts.next();
+        let is_noise = matches!(
+            first,
+            "cache" | ".cache" | "triton" | ".triton" | "__pycache__" | "wandb" | "tmp" | ".tmp"
+        ) || second
+            .is_some_and(|s| matches!(s, "triton" | ".triton" | "__pycache__"));
+        if !is_noise {
+            return None;
+        }
+        match second {
+            Some(s) if parts.next().is_some() => Some(format!("{first}/{s}/")),
+            _ => Some(format!("{first}/")),
+        }
+    }
+    fn fmt_bytes(b: u64) -> String {
+        if b >= 1024 * 1024 {
+            format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
+        } else if b >= 1024 {
+            format!("{:.1} KiB", b as f64 / 1024.0)
+        } else {
+            format!("{b} B")
+        }
+    }
+
+    let mut lines = vec![format!("Files in {project}/{run}:")];
+    let Some(files) = listed["files"].as_array() else {
+        lines.push("  (no files)".into());
+        return lines.join("\n");
+    };
+    if files.is_empty() {
+        lines.push("  (no files)".into());
+        return lines.join("\n");
+    }
+
+    let mut collapsed: std::collections::BTreeMap<String, (usize, u64)> =
+        std::collections::BTreeMap::new();
+    let mut kept: Vec<(&str, u64)> = Vec::new();
+    for f in files {
+        let p = f["path"].as_str().unwrap_or("-");
+        let bytes = f["bytes"].as_u64().unwrap_or(0);
+        if !show_all {
+            if let Some(group) = noise_group(p) {
+                let entry = collapsed.entry(group).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(bytes);
+                continue;
+            }
+        }
+        kept.push((p, bytes));
+    }
+
+    for (p, bytes) in &kept {
+        lines.push(format!("  {p:<48} {:>10}", fmt_bytes(*bytes)));
+    }
+    for (group, (count, total_bytes)) in &collapsed {
+        lines.push(format!(
+            "  {group:<48} ({count} files, {} — pass --all to expand)",
+            fmt_bytes(*total_bytes)
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn preflight_summary(value: &Value) -> String {
@@ -2138,6 +2494,33 @@ pub fn preflight_summary(value: &Value) -> String {
             .collect();
         if !names.is_empty() {
             lines.push(format!("Data: {}", names.join(", ")));
+        }
+    }
+    if let Some(cmd) = get(value, "resolved_command")
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let argv: Vec<&str> = cmd.iter().filter_map(Value::as_str).collect();
+        if !argv.is_empty() {
+            lines.push(format!("Command: {}", argv.join(" ")));
+        }
+    }
+    if let Some(expanded) = get(value, "expanded_runs")
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let runs: Vec<&str> = expanded.iter().filter_map(Value::as_str).collect();
+        let delivery = get(value, "seed_delivery")
+            .as_str()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        lines.push(format!("Expanded Runs: {}{delivery}", runs.join(", ")));
+    }
+    if let Some(warnings) = get(value, "warnings").as_array().filter(|a| !a.is_empty()) {
+        for w in warnings {
+            if let Some(msg) = w.as_str() {
+                lines.push(format!("Warning: {msg}"));
+            }
         }
     }
     if let Some(backend) = value.get("backend").filter(|v| v.is_object()) {
@@ -2810,5 +3193,169 @@ mod tests {
         assert!(!filtered.contains("abandoned-run"), "{filtered}");
         let full = run_list_filtered(&payload, false);
         assert!(full.contains("abandoned-run"), "{full}");
+    }
+
+    #[test]
+    fn archive_file_list_collapses_triton_cache_by_default() {
+        let listed = json!({
+            "files": [
+                {"path": "cache/triton/abc123/kernel.json", "bytes": 1024},
+                {"path": "cache/triton/def456/kernel.json", "bytes": 2048},
+                {"path": "eval_results.json", "bytes": 512},
+                {"path": "metrics.jsonl", "bytes": 4096}
+            ]
+        });
+        let compact = archive_file_list("demo", "r1", &listed, false);
+        assert!(compact.contains("eval_results.json"), "{compact}");
+        assert!(compact.contains("metrics.jsonl"), "{compact}");
+        assert!(compact.contains("cache/triton/"), "{compact}");
+        assert!(compact.contains("2 files"), "{compact}");
+        assert!(!compact.contains("abc123"), "{compact}");
+
+        let expanded = archive_file_list("demo", "r1", &listed, true);
+        assert!(
+            expanded.contains("cache/triton/abc123/kernel.json"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("cache/triton/def456/kernel.json"),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn logs_summary_parses_stdout_key_val_milestones_and_compacts_paths() {
+        let logs = json!({
+            "streams": {
+                "stdout": {
+                    "lines": [
+                        "[pai] launching training (1 GPU): /opt/venv/bin/python /mnt/workspace/ml-expd/v2/runs/pc-rgdn/r1/attempt-001/code/src/train.py --config /mnt/workspace/ml-expd/v2/runs/pc-rgdn/r1/attempt-001/code/cfg.yaml",
+                        "[train] params=500M steps=1908 accum=8 warmup=100 lr=3e-4",
+                        "global_step=500 val/loss=4.2399 val/bpb=1.3838 tok/s=98500",
+                        "global_step=1000 val/loss=3.8120 val/bpb=1.2450 tok/s=99100"
+                    ]
+                },
+                "stderr": { "lines": [] }
+            }
+        });
+        let summary = logs_summary("r1", &logs, None);
+        assert!(
+            summary.contains("params=500M steps=1908 accum=8 warmup=100"),
+            "{summary}"
+        );
+        assert!(summary.contains("<code/>src/train.py"), "{summary}");
+        assert!(summary.contains("Milestones:"), "{summary}");
+        assert!(
+            summary.contains("s=500: val/loss=4.2399 val/bpb=1.3838"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("s=1000: val/loss=3.8120 val/bpb=1.2450"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Recent(avg 3): tok/s=98800.0000"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn compare_strips_common_run_prefix_and_preserves_metric_names() {
+        let runs = vec![
+            (
+                "pc-rgdn-postb-softcasc-1g-500m-alpha".into(),
+                json!({
+                    "records": [
+                        {"step": 500, "name": "val/loss", "value": 4.2},
+                        {"step": 500, "name": "val/bpb", "value": 1.38}
+                    ]
+                }),
+            ),
+            (
+                "pc-rgdn-postb-softcasc-1g-500m-beta".into(),
+                json!({
+                    "records": [
+                        {"step": 500, "name": "val/loss", "value": 4.1},
+                        {"step": 500, "name": "val/bpb", "value": 1.35}
+                    ]
+                }),
+            ),
+        ];
+        let md =
+            metrics_compare_at_steps(&runs, &["val/loss".into(), "val/bpb".into()], &[500], 20);
+        assert!(
+            md.contains("Runs prefix: pc-rgdn-postb-softcasc-1g-500m-*"),
+            "{md}"
+        );
+        assert!(md.contains("alpha:val/loss"), "{md}");
+        assert!(md.contains("alpha:val/bpb"), "{md}");
+        assert!(md.contains("beta:val/loss"), "{md}");
+        assert!(md.contains("beta:val/bpb"), "{md}");
+    }
+
+    #[test]
+    fn update_summary_reports_up_to_date_when_equal() {
+        let up = json!({"version": "0.18.3", "current": "0.18.3", "up_to_date": true, "target": "x86_64-unknown-linux-musl", "installed": false});
+        let s = update_summary(&up);
+        assert!(s.contains("up to date (v0.18.3"), "{s}");
+
+        let newer = json!({"version": "0.19.0", "current": "0.18.3", "up_to_date": false, "target": "x86_64-unknown-linux-musl", "installed": false});
+        let s2 = update_summary(&newer);
+        assert!(s2.contains("Latest available release: v0.19.0"), "{s2}");
+    }
+
+    #[test]
+    fn logs_summary_structured_uses_head_prioritizes_val_loss_and_skips_token_counters() {
+        let head = json!({
+            "streams": {
+                "stdout": {
+                    "lines": [
+                        "[train] params=500M world_size=1 steps=1908 accum=8 warmup=100"
+                    ]
+                },
+                "stderr": { "lines": [] }
+            }
+        });
+        let tail = json!({
+            "streams": {
+                "stdout": {
+                    "lines": [
+                        "global_step=1908 train/loss=2.91"
+                    ]
+                },
+                "stderr": { "lines": [] }
+            }
+        });
+        let metrics = json!({
+            "records": [
+                {"step": 500, "name": "val/tokens", "value": 1998848.0},
+                {"step": 1908, "name": "val/loss", "value": 3.01},
+                {"step": 1908, "name": "val/bpb", "value": 1.1973},
+                {"step": 1908, "name": "eval/passkey_acc_mean", "value": 0.85},
+                {"step": 1908, "name": "eval/dacc_k4_len1024", "value": 0.42},
+                {"step": 100, "name": "train/tokens", "value": 1000000.0},
+                {"step": 1908, "name": "train/tokens", "value": 500000000.0},
+                {"step": 1906, "name": "perf/tokens_per_sec", "value": 66000.0},
+                {"step": 1907, "name": "perf/tokens_per_sec", "value": 66500.0},
+                {"step": 1908, "name": "perf/tokens_per_sec", "value": 67000.0}
+            ]
+        });
+        let doc = logs_summary_structured(
+            "long-run",
+            Some(&head),
+            &tail,
+            Some(&metrics),
+            &["val/loss".into()],
+        );
+        let summary = doc["summary"].as_str().unwrap();
+        assert!(summary.contains("params=500M"), "{summary}");
+        assert!(summary.contains("val/loss=3.0100 (@s=1908)"), "{summary}");
+        assert!(
+            summary.contains("eval/passkey_acc_mean=0.8500"),
+            "{summary}"
+        );
+        assert!(!summary.contains("val/tokens"), "{summary}");
+        assert!(!summary.contains("train/tokens"), "{summary}");
+        assert_eq!(doc["recent_avg"]["perf/tokens_per_sec"], json!(66500.0));
     }
 }

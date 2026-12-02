@@ -278,21 +278,36 @@ pub fn spec(
             ));
         }
         if let Some(fork_target) = trimmed.strip_prefix("state:") {
-            let (r, maybe_att) = match fork_target.split_once(':') {
-                Some((run_part, att_part)) => (run_part.trim(), Some(att_part.trim())),
+            let (run_part, maybe_att) = match fork_target.split_once(':') {
+                Some((rp, att_part)) => (rp.trim(), Some(att_part.trim())),
                 None => (fork_target.trim(), None),
             };
+            let (fork_proj, r) = split_project_run(None, run_part)
+                .map_err(|_| Error::Submit("--fork-state RUN is invalid".into()))?;
+            if let Some(p) = fork_proj {
+                identity::validate_id(p)
+                    .map_err(|_| Error::Submit("--fork-state PROJECT is invalid".into()))?;
+            }
             identity::validate_id(r)
                 .map_err(|_| Error::Submit("--fork-state RUN is invalid".into()))?;
             if let Some(att) = maybe_att {
-                identity::validate_attempt(att)
+                let norm_att = normalize_attempt_id(att);
+                identity::validate_attempt(&norm_att)
                     .map_err(|_| Error::Submit("--fork-state ATTEMPT is invalid".into()))?;
-                extra.insert(
-                    "resume_state_from".into(),
-                    json!({"run_id": r, "attempt_id": att}),
-                );
+                let mut obj = serde_json::Map::new();
+                if let Some(p) = fork_proj {
+                    obj.insert("project".into(), json!(p));
+                }
+                obj.insert("run_id".into(), json!(r));
+                obj.insert("attempt_id".into(), json!(norm_att));
+                extra.insert("resume_state_from".into(), Value::Object(obj));
             } else {
-                extra.insert("_unresolved_fork_state".into(), json!(r));
+                let mut obj = serde_json::Map::new();
+                if let Some(p) = fork_proj {
+                    obj.insert("project".into(), json!(p));
+                }
+                obj.insert("run_id".into(), json!(r));
+                extra.insert("_unresolved_fork_state".into(), Value::Object(obj));
             }
         } else if let Some((r, c)) = trimmed.split_once(':') {
             identity::validate_id(r)
@@ -319,20 +334,33 @@ pub fn spec(
         let mut parsed_mounts = Vec::new();
         let mut seen_names = std::collections::BTreeSet::new();
         for item in &options.mount_runs {
-            let (alias, src_run) = match item.split_once('=') {
-                Some((a, r)) => (a.trim(), r.trim()),
-                None => (item.trim(), item.trim()),
+            let (raw_alias, raw_target) = match item.split_once('=') {
+                Some((a, r)) => (Some(a.trim()), r.trim()),
+                None => (None, item.trim()),
             };
-            identity::validate_id(alias)
-                .map_err(|_| Error::Submit(format!("invalid --mount-run name `{alias}`")))?;
+            let (mount_proj, src_run) = split_project_run(None, raw_target)
+                .map_err(|_| Error::Submit(format!("invalid --mount-run Run `{raw_target}`")))?;
+            if let Some(p) = mount_proj {
+                identity::validate_id(p)
+                    .map_err(|_| Error::Submit(format!("invalid --mount-run Project `{p}`")))?;
+            }
             identity::validate_id(src_run)
                 .map_err(|_| Error::Submit(format!("invalid --mount-run Run `{src_run}`")))?;
+            let alias = raw_alias.unwrap_or(src_run);
+            identity::validate_id(alias)
+                .map_err(|_| Error::Submit(format!("invalid --mount-run name `{alias}`")))?;
             if !seen_names.insert(alias.to_owned()) {
                 return Err(Error::Submit(format!(
                     "duplicate --mount-run alias `{alias}`"
                 )));
             }
-            parsed_mounts.push(json!({"name": alias, "run_id": src_run}));
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(alias));
+            if let Some(p) = mount_proj {
+                obj.insert("project".into(), json!(p));
+            }
+            obj.insert("run_id".into(), json!(src_run));
+            parsed_mounts.push(Value::Object(obj));
         }
         extra.insert("_unresolved_mount_runs".into(), json!(parsed_mounts));
     }
@@ -1717,9 +1745,29 @@ pub fn report_any(value: &Value) -> String {
     }
     report(value)
 }
+/// Normalize short numeric attempt shorthands (`1` -> `attempt-001`, `02` -> `attempt-002`).
+pub fn normalize_attempt_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(n) = trimmed.parse::<u32>() {
+            if n > 0 {
+                return format!("attempt-{n:03}");
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
 pub fn report(value: &Value) -> String {
     let text = |key: &str| value[key].as_str().unwrap_or_default();
     let confirmed = value["status"] == "VERIFIED";
+    let run_id = text("run_id");
+    let state = value["job_state"].as_str().unwrap_or(text("status"));
+    if confirmed && value["already_submitted"] == true && value["job_over"] == true {
+        return format!(
+            "Run '{run_id}' already ended ({state}); nothing new was sent.\n  hint: run `ml-exp retry {run_id}` to launch a new attempt, or pick a new Run name."
+        );
+    }
     let mut lines = vec![format!(
         "{} {}: {}",
         if !confirmed {
@@ -1729,8 +1777,8 @@ pub fn report(value: &Value) -> String {
         } else {
             "Submitted"
         },
-        text("run_id"),
-        value["job_state"].as_str().unwrap_or(text("status"))
+        run_id,
+        state
     )];
     lines.extend(
         value["next"]
@@ -1812,39 +1860,69 @@ fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
         );
     }
     if let Some(fork_val) = next.extra.remove("_unresolved_fork_state") {
-        let src_run = fork_val.as_str().ok_or(Error::Response)?;
+        let (src_proj_opt, src_run) = if let Some(s) = fork_val.as_str() {
+            (None, s.to_owned())
+        } else {
+            let p = fork_val
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let r = fork_val
+                .get("run_id")
+                .and_then(Value::as_str)
+                .ok_or(Error::Response)?
+                .to_owned();
+            (p, r)
+        };
+        let lookup_proj = src_proj_opt.as_deref().unwrap_or(spec.project.as_str());
         let run_doc = client.get(&format!(
             "/api/runs/{}/{}",
-            observation::segment(&spec.project)?,
-            observation::segment(src_run)?
+            observation::segment(lookup_proj)?,
+            observation::segment(&src_run)?
         ))?;
         let src_att = run_doc["current_attempt_id"].as_str().ok_or_else(|| {
-            Error::Submit(format!("Run {src_run} has no Attempt to fork state from"))
+            Error::Submit(format!(
+                "Run {lookup_proj}/{src_run} has no Attempt to fork state from"
+            ))
         })?;
-        next.extra.insert(
-            "resume_state_from".into(),
-            json!({"run_id": src_run, "attempt_id": src_att}),
-        );
+        let mut obj = serde_json::Map::new();
+        if let Some(p) = src_proj_opt.filter(|p| p != &spec.project) {
+            obj.insert("project".into(), json!(p));
+        }
+        obj.insert("run_id".into(), json!(src_run));
+        obj.insert("attempt_id".into(), json!(src_att));
+        next.extra
+            .insert("resume_state_from".into(), Value::Object(obj));
     }
     if let Some(mounts_val) = next.extra.remove("_unresolved_mount_runs") {
         let items = mounts_val.as_array().ok_or(Error::Response)?;
         let mut resolved = Vec::with_capacity(items.len());
         for item in items {
             let name = item["name"].as_str().ok_or(Error::Response)?;
+            let src_proj_opt = item
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let src_run = item["run_id"].as_str().ok_or(Error::Response)?;
+            let lookup_proj = src_proj_opt.as_deref().unwrap_or(spec.project.as_str());
             let run_doc = client.get(&format!(
                 "/api/runs/{}/{}",
-                observation::segment(&spec.project)?,
+                observation::segment(lookup_proj)?,
                 observation::segment(src_run)?
             ))?;
-            let src_att = run_doc["current_attempt_id"]
-                .as_str()
-                .ok_or_else(|| Error::Submit(format!("mounted Run {src_run} has no Attempt")))?;
-            resolved.push(json!({
-                "name": name,
-                "run_id": src_run,
-                "attempt_id": src_att,
-            }));
+            let src_att = run_doc["current_attempt_id"].as_str().ok_or_else(|| {
+                Error::Submit(format!(
+                    "mounted Run {lookup_proj}/{src_run} has no Attempt"
+                ))
+            })?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(name));
+            if let Some(p) = src_proj_opt.filter(|p| p != &spec.project) {
+                obj.insert("project".into(), json!(p));
+            }
+            obj.insert("run_id".into(), json!(src_run));
+            obj.insert("attempt_id".into(), json!(src_att));
+            resolved.push(Value::Object(obj));
         }
         next.extra.insert("mount_runs".into(), json!(resolved));
     }
@@ -1876,6 +1954,14 @@ pub fn run(
 /// Validate configuration, Dockerfile, executor limits, datasets and live backend
 /// capacity without uploading source, creating a preparation, or submitting a job.
 pub fn preflight(client: &Client, base_spec: &Spec) -> Result<Value, Error> {
+    preflight_with_seeds(client, base_spec, &[])
+}
+
+pub fn preflight_with_seeds(
+    client: &Client,
+    base_spec: &Spec,
+    seeds: &[i64],
+) -> Result<Value, Error> {
     let _health = client.health()?;
     let spec = resolve_dynamic_spec(client, base_spec)?;
     let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
@@ -1918,16 +2004,88 @@ pub fn preflight(client: &Client, base_spec: &Spec) -> Result<Value, Error> {
             .map(str::to_owned)
             .or_else(|| chosen["default_allocation"].as_str().map(str::to_owned))
     };
-    let backend = client.get(&format!("/api/backends/{chosen_id}")).ok();
+    let backend = client
+        .get(&format!("/api/backends/{chosen_id}/capacity"))
+        .ok();
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref cap_doc) = backend {
+        let qs = cap_doc.pointer("/data/queue_summary");
+        if allocation.as_deref() == Some("guaranteed") {
+            if let Some(self_cap) = qs
+                .and_then(|q| q.pointer("/self/guaranteed_cap_gpus"))
+                .and_then(Value::as_u64)
+            {
+                if u64::from(gpus) > self_cap {
+                    warnings.push(format!(
+                        "requested {gpus} GPUs with --allocation guaranteed exceeds your personal guaranteed cap ({self_cap} GPUs) — this Run cannot start in guaranteed mode; use --allocation auto, --allocation allow_idle, or --gpus <= {self_cap}"
+                    ));
+                } else if let Some(self_free) = qs
+                    .and_then(|q| q.pointer("/self/free_gpus"))
+                    .and_then(Value::as_u64)
+                {
+                    if u64::from(gpus) > self_free {
+                        warnings.push(format!(
+                            "requested {gpus} guaranteed GPUs but only {self_free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
+                        ));
+                    }
+                }
+            }
+        }
+        if gpus > 0 {
+            let slot_key = match gpus {
+                1 => Some("1"),
+                2 => Some("2"),
+                3..=4 => Some("4"),
+                5..=8 => Some("8"),
+                _ => None,
+            };
+            if let Some(sk) = slot_key {
+                if qs
+                    .and_then(|q| q.pointer(&format!("/slots_now/{sk}")))
+                    .and_then(Value::as_u64)
+                    == Some(0)
+                {
+                    warnings.push(format!(
+                        "{chosen_id} currently has 0 immediate {sk}-GPU slot(s) free (job will queue)"
+                    ));
+                }
+            }
+        }
+    }
+    let is_torchrun = spec.extra.get("torchrun") == Some(&json!(true));
+    let resolved_command = if is_torchrun {
+        ml_exp_core::cloud::run::wrap_torchrun(&spec.command, gpus.max(1))
+    } else {
+        spec.command.clone()
+    };
+    let base_run_name = spec.run_id.clone().unwrap_or_else(|| "<auto>".into());
+    let expanded_runs: Vec<String> = if seeds.is_empty() {
+        Vec::new()
+    } else if seeds.len() == 1 {
+        vec![base_run_name.clone()]
+    } else {
+        seeds
+            .iter()
+            .map(|s| format!("{base_run_name}-s{s}"))
+            .collect()
+    };
     let data_rows: Vec<Value> = spec
         .data
         .iter()
         .map(|(name, asset_id)| json!({"name": name, "asset_id": asset_id}))
         .collect();
-    Ok(json!({
-        "preflight": "OK",
+    let status_label = if warnings
+        .iter()
+        .any(|w| w.contains("exceeds your personal guaranteed cap"))
+    {
+        "WARNING"
+    } else {
+        "OK"
+    };
+    let mut doc = json!({
+        "preflight": status_label,
         "project": spec.project,
-        "run_id": spec.run_id.unwrap_or_else(|| "<auto>".into()),
+        "run_id": base_run_name,
         "executor": chosen_id,
         "kind": chosen["kind"],
         "gpus": gpus,
@@ -1935,11 +2093,28 @@ pub fn preflight(client: &Client, base_spec: &Spec) -> Result<Value, Error> {
         "memory_gb": memory_gb,
         "walltime_seconds": spec.walltime_seconds,
         "allocation": allocation,
+        "torchrun": is_torchrun,
+        "resolved_command": resolved_command,
         "dockerfile": spec.dockerfile,
         "base_image": base,
         "data": data_rows,
+        "warnings": warnings,
         "backend": backend,
-    }))
+    });
+    if !expanded_runs.is_empty() {
+        doc["expanded_runs"] = json!(expanded_runs);
+        doc["seeds"] = json!(seeds);
+        doc["seed_delivery"] = json!(
+            "frozen in request.seed metadata & run_id suffix `-s<SEED>` (pass explicit CLI arg if your script reads a flag)"
+        );
+    }
+    if let Some(fork) = spec.extra.get("resume_state_from") {
+        doc["fork_state"] = fork.clone();
+    }
+    if let Some(mounts) = spec.extra.get("mount_runs") {
+        doc["mount_runs"] = mounts.clone();
+    }
+    Ok(doc)
 }
 
 pub fn run_seeds(
@@ -2190,6 +2365,8 @@ fn run_with_archive(
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
     let current = send(client, &id, health)?;
+    let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
+        || (saved.is_some() && over(&current));
     remember(
         state_directory,
         &latest_for(
@@ -2214,7 +2391,7 @@ fn run_with_archive(
         (&plan.run_id, &plan.preparation_id),
         &state,
         &current,
-        false,
+        was_already_submitted,
     ))
 }
 

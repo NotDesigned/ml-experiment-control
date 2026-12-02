@@ -264,9 +264,17 @@ pub fn run_with_proxy(
         .select(version, target, "ml-exp")
         .map_err(Error::Observation)?;
     if check {
-        return Ok(
-            serde_json::json!({"version":version,"target":target,"asset":asset.name,"sha256":asset.sha256,"installed":false}),
-        );
+        let current = env!("CARGO_PKG_VERSION");
+        let up_to_date = !is_newer(version, current);
+        return Ok(serde_json::json!({
+            "version": version,
+            "current": current,
+            "up_to_date": up_to_date,
+            "target": target,
+            "asset": asset.name,
+            "sha256": asset.sha256,
+            "installed": false
+        }));
     }
     let path = std::env::current_exe().map_err(|_| fail())?;
     let original = ml_exp_io::sha256_file(&path).map_err(|_| fail())?;

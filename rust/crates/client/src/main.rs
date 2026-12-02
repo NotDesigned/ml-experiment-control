@@ -268,7 +268,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, conflicts_with_all = ["output", "purge_server"])]
         collect: bool,
     },
-    /// Wait until one or more Runs reach a condition (`running`, `terminal`, or `step>=N`).
+    /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, or `step>=N`).
     Wait {
         /// Run(s) to wait on (`RUN`, `A,B`, or `PROJECT/RUN`).
         #[arg(required = true, value_delimiter = ',')]
@@ -276,7 +276,7 @@ Repeating the same command finds the same job and sends nothing new."
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
-        /// Condition to wait for: `running`, `terminal`, or `step>=N`.
+        /// Condition to wait for: `running`, `terminal`, `succeeded`, or `step>=N`.
         #[arg(long, default_value = "terminal")]
         until: String,
         /// Return as soon as ANY Run satisfies `--until` (default waits for all).
@@ -304,6 +304,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Maximum bytes to print (`262144` = 256 KiB by default).
         #[arg(long, default_value_t = 262_144)]
         max_bytes: usize,
+        /// Expand collapsed cache directories (e.g. `cache/triton/*`) when listing files.
+        #[arg(long)]
+        all: bool,
     },
     /// Cancel one or more explicitly named Runs (`ml-exp cancel <RUN>...`).
     Cancel {
@@ -540,6 +543,9 @@ enum StateCmd {
         /// Maximum time to wait for zero-GPU collection to finish (e.g. `3m`, `180`).
         #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
         timeout: u64,
+        /// Expand collapsed cache directories (e.g. `cache/triton/*`).
+        #[arg(long)]
+        all: bool,
     },
     /// Pull one lightweight file from `<RUN>`'s verified archive to stdout or `-o <PATH>`.
     #[command(visible_alias = "get")]
@@ -838,6 +844,10 @@ enum Config {
     },
     Show,
 }
+fn parse_attempt_arg(raw: &str) -> Result<String, String> {
+    Ok(ml_exp_client::submit::normalize_attempt_id(raw))
+}
+
 #[derive(clap::Args)]
 struct Target {
     /// Original private experiment JSON state.
@@ -847,7 +857,8 @@ struct Target {
     project: Option<String>,
     #[arg(long)]
     run: Option<String>,
-    #[arg(long)]
+    /// Attempt identity (`attempt-001` or short numeric `1`).
+    #[arg(long, value_parser = parse_attempt_arg)]
     attempt: Option<String>,
 }
 impl Target {
@@ -1532,14 +1543,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Command::Version = &args.command {
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "version": env!("CARGO_PKG_VERSION")
-                }))?
-            );
+            write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION")
+            }))?)?;
         } else {
-            println!("ml-exp {}", env!("CARGO_PKG_VERSION"));
+            write_stdout_line(&format!("ml-exp {}", env!("CARGO_PKG_VERSION")))?;
         }
         return Ok(());
     }
@@ -1559,9 +1567,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let value =
             ml_exp_client::update::run_with_proxy(version.as_deref(), *check, &proxy_policy)?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
         } else {
-            println!("{}", presentation::update_summary(&value));
+            write_stdout_line(&presentation::update_summary(&value))?;
         }
         return Ok(());
     }
@@ -2116,6 +2124,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 repo_cfg.command.clone()
                             };
+                            if !repo_cfg.args.is_empty() {
+                                eff_cmd.extend(repo_cfg.args.clone());
+                            }
                             eff_cmd.extend(item.args.clone());
 
                             let item_launcher = item
@@ -2237,10 +2248,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             match outcome {
                                 Ok(val) => {
                                     let st = if preflight {
-                                        if val["ok"] == true {
-                                            "PREFLIGHT_OK"
-                                        } else {
-                                            "PREFLIGHT_ERR"
+                                        match val["preflight"].as_str() {
+                                            Some("OK") => "PREFLIGHT_OK",
+                                            Some("WARNING") => "PREFLIGHT_WARN",
+                                            _ if val["ok"] == true => "PREFLIGHT_OK",
+                                            _ => "PREFLIGHT_ERR",
                                         }
                                     } else {
                                         val["job_state"]
@@ -2284,7 +2296,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 "runs": rows_json,
                             });
                             if had_error {
-                                println!("{}", serde_json::to_string_pretty(&doc)?);
+                                write_stdout_line(&serde_json::to_string_pretty(&doc)?)?;
                                 return Err(Box::new(Reported(
                                     "one or more batch Runs failed to submit".into(),
                                 )));
@@ -2324,7 +2336,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let rendered = out.join("\n");
                             if had_error {
-                                println!("{rendered}");
+                                write_stdout_line(&rendered)?;
                                 return Err(Box::new(Reported(
                                     "one or more batch Runs failed to submit".into(),
                                 )));
@@ -2365,15 +2377,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             merged_data.push((name, val));
                         }
                         let effective_command = if command.is_empty() {
-                            repo_cfg.command.clone()
+                            let mut combined = repo_cfg.command.clone();
+                            combined.extend(repo_cfg.args.clone());
+                            combined
                         } else if !repo_cfg.command.is_empty()
                             && command.first().is_some_and(|first| first.starts_with('-'))
                         {
                             let mut combined = repo_cfg.command.clone();
+                            combined.extend(repo_cfg.args.clone());
                             combined.extend(command);
                             combined
                         } else {
-                            command
+                            let mut combined = command;
+                            if !repo_cfg.args.is_empty() {
+                                combined.extend(repo_cfg.args.clone());
+                            }
+                            combined
                         };
                         let effective_torchrun = match launcher.as_deref() {
                             Some(l) if l.eq_ignore_ascii_case("torchrun") => true,
@@ -2423,7 +2442,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         ml_exp_core::identity::validate_id(&spec.project)?;
                         ml_exp_core::identity::validate_id(&spec.executor)?;
                         if preflight {
-                            let val = ml_exp_client::submit::preflight(&client, &spec)?;
+                            let val = ml_exp_client::submit::preflight_with_seeds(
+                                &client, &spec, &seeds,
+                            )?;
                             if args.json {
                                 Output::Json(val)
                             } else {
@@ -2464,6 +2485,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     target,
                     details,
                     verbose_json,
+                    all,
                     ..
                 } => {
                     let repo_cfg =
@@ -2511,6 +2533,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .as_array()
                                         .map(|arr| {
                                             arr.iter()
+                                                .filter(|r| {
+                                                    all || r.get("state").and_then(|v| v.as_str())
+                                                        != Some("NOT_SUBMITTED")
+                                                })
                                                 .filter_map(|r| {
                                                     r.get("run_id")
                                                         .and_then(|v| v.as_str())
@@ -2547,6 +2573,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else {
                         const MAX_MULTI_STATUS: usize = 30;
+                        const MAX_STATUS_CONCURRENCY: usize = 8;
                         if resolved.len() > MAX_MULTI_STATUS {
                             eprintln!(
                                 "note: showing first {MAX_MULTI_STATUS} of {} matched Runs",
@@ -2554,15 +2581,52 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             );
                             resolved.truncate(MAX_MULTI_STATUS);
                         }
-                        let mut statuses = Vec::with_capacity(resolved.len());
-                        for (proj, run_id) in &resolved {
-                            let sel = observation::Selection {
-                                project: Some(proj.as_str()),
-                                run: Some(run_id.as_str()),
-                                attempt: None,
-                            };
-                            let val = status::observe(&client, &health, None, sel, details)?;
-                            statuses.push(val);
+                        let total = resolved.len();
+                        let workers = total.min(MAX_STATUS_CONCURRENCY);
+                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                        let slots: Vec<
+                            std::sync::Mutex<
+                                Option<Result<serde_json::Value, ml_exp_client::Error>>,
+                            >,
+                        > = (0..total).map(|_| std::sync::Mutex::new(None)).collect();
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                let client_ref = &client;
+                                let health_ref = &health;
+                                let resolved_ref = &resolved;
+                                let next_ref = &next_idx;
+                                let slots_ref = &slots;
+                                scope.spawn(move || {
+                                    loop {
+                                        let idx = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if idx >= resolved_ref.len() {
+                                            break;
+                                        }
+                                        let (proj, run_id) = &resolved_ref[idx];
+                                        let sel = observation::Selection {
+                                            project: Some(proj.as_str()),
+                                            run: Some(run_id.as_str()),
+                                            attempt: None,
+                                        };
+                                        let res = status::observe(
+                                            client_ref, health_ref, None, sel, details,
+                                        );
+                                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                                            *guard = Some(res);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        let mut statuses = Vec::with_capacity(total);
+                        for slot in slots {
+                            let res = slot
+                                .into_inner()
+                                .ok()
+                                .flatten()
+                                .ok_or(ml_exp_client::Error::Response)?;
+                            statuses.push(res?);
                         }
                         if args.json {
                             if verbose_json || details {
@@ -2843,7 +2907,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     })?;
                     if !res.exit_ok {
                         if args.json {
-                            println!("{}", serde_json::to_string_pretty(&res.value)?);
+                            write_stdout_line(&serde_json::to_string_pretty(&res.value)?)?;
                         } else {
                             eprintln!("{}", presentation::wait_summary(&res.value));
                         }
@@ -2864,6 +2928,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     project,
                     max_bytes,
+                    all,
                 } => {
                     let repo_cfg =
                         ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
@@ -2891,18 +2956,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             if args.json {
                                 Output::Json(listed)
                             } else {
-                                let mut lines =
-                                    vec![format!("Files in {}/{}:", latest.project, latest.run_id)];
-                                if let Some(files) = listed["files"].as_array() {
-                                    for f in files {
-                                        lines.push(format!(
-                                            "  {} ({} bytes)",
-                                            f["path"].as_str().unwrap_or("-"),
-                                            f["bytes"].as_u64().unwrap_or(0)
-                                        ));
-                                    }
-                                }
-                                Output::Text(lines.join("\n"))
+                                Output::Text(presentation::archive_file_list(
+                                    &latest.project,
+                                    &latest.run_id,
+                                    &listed,
+                                    all,
+                                ))
                             }
                         }
                         Some(rel_path) => {
@@ -3265,6 +3324,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if !wait_ready {
                             return Ok(None);
                         }
+                        if !args.json {
+                            eprintln!(
+                                "waiting for 0-GPU state collector (up to {timeout_secs}s)..."
+                            );
+                        }
                         let deadline = std::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs);
                         loop {
@@ -3284,6 +3348,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             collect,
                             no_wait,
                             timeout,
+                            all,
                         } => {
                             let chosen_dir = ml_exp_client::submit::sync_run_directory(
                                 &client,
@@ -3304,23 +3369,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     if args.json {
                                         Output::Json(listed)
                                     } else {
-                                        let mut lines = vec![format!(
-                                            "Collected files in {}/{}:",
-                                            latest.project, latest.run_id
-                                        )];
-                                        if let Some(files) = listed["files"].as_array() {
-                                            for f in files {
-                                                lines.push(format!(
-                                                    "  {:<48} {:>10} B",
-                                                    f["path"].as_str().unwrap_or("-"),
-                                                    f["bytes"].as_u64().unwrap_or(0)
-                                                ));
-                                            }
-                                            if files.is_empty() {
-                                                lines.push("  (no files)".into());
-                                            }
-                                        }
-                                        Output::Text(lines.join("\n"))
+                                        Output::Text(presentation::archive_file_list(
+                                            &latest.project,
+                                            &latest.run_id,
+                                            &listed,
+                                            all,
+                                        ))
                                     }
                                 }
                                 None => {
@@ -3462,16 +3516,23 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         path.push_str(&format!("&state={}", cleaned.join(",")));
                     }
+                    let explicit_cols = !metric.is_empty();
                     let wanted_metrics = if metric.is_empty() {
                         repo_cfg.metrics
                     } else {
                         metric
                     };
+                    let mut requested_cols: Vec<String> = Vec::new();
                     for m in &wanted_metrics {
                         let trimmed = m.trim();
                         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("step") {
+                            let mapped = match trimmed.to_ascii_lowercase().as_str() {
+                                "tok/s" | "tps" | "tok_s" => "perf/tokens_per_sec",
+                                _ => trimmed,
+                            };
+                            requested_cols.push(mapped.to_owned());
                             let enc: String =
-                                url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+                                url::form_urlencoded::byte_serialize(mapped.as_bytes()).collect();
                             path.push_str(&format!("&metric={enc}"));
                         }
                     }
@@ -3480,6 +3541,26 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         Output::Json(value)
                     } else {
                         let hide_unsubmitted = state.is_none() && !active && !all;
+                        if explicit_cols && !requested_cols.is_empty() {
+                            if let Some(runs) = value["runs"].as_array() {
+                                let empty_cols: Vec<&str> = requested_cols
+                                    .iter()
+                                    .map(String::as_str)
+                                    .filter(|col| {
+                                        !runs.iter().any(|r| {
+                                            r.pointer(&format!("/metrics/{col}"))
+                                                .is_some_and(|v| !v.is_null())
+                                        })
+                                    })
+                                    .collect();
+                                if !empty_cols.is_empty() && !runs.is_empty() {
+                                    eprintln!(
+                                        "note: no values found for column(s) {} (common keys: val/loss, val/bpb, train/loss, perf/tokens_per_sec)",
+                                        empty_cols.join(", ")
+                                    );
+                                }
+                            }
+                        }
                         Output::Text(presentation::run_list_filtered(&value, hide_unsubmitted))
                     }
                 }
@@ -3762,7 +3843,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         mode,
                         |value| {
                             if watch {
-                                println!("{}", value);
+                                let _ = write_stdout_line(&value.to_string());
                             }
                         },
                     )?)
@@ -3989,6 +4070,17 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             grep,
                         } => {
                             if summary {
+                                let head_logs_val = read::observe(
+                                    &client,
+                                    saved.as_ref(),
+                                    target.selection(),
+                                    read::View::Logs {
+                                        stream: "stdout".into(),
+                                        lines: 25,
+                                        head: true,
+                                    },
+                                )
+                                .ok();
                                 let logs_val = read::observe(
                                     &client,
                                     saved.as_ref(),
@@ -4004,7 +4096,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     saved.as_ref(),
                                     target.selection(),
                                     read::View::Metrics {
-                                        max_points: 200,
+                                        max_points: 500,
                                         names: None,
                                     },
                                 )
@@ -4014,18 +4106,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     .as_deref()
                                     .or_else(|| logs_val["run_id"].as_str())
                                     .unwrap_or("run");
-                                let digest = presentation::logs_summary(
+                                let structured = presentation::logs_summary_structured(
                                     run_label,
+                                    head_logs_val.as_ref(),
                                     &logs_val,
                                     metrics_val.as_ref(),
+                                    &ambient_repo_cfg.metrics,
                                 );
                                 if args.json {
-                                    Output::Json(serde_json::json!({
-                                        "run_id": run_label,
-                                        "summary": digest,
-                                    }))
+                                    Output::Json(structured)
                                 } else {
-                                    Output::Text(digest)
+                                    Output::Text(
+                                        structured["summary"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    )
                                 }
                             } else {
                                 if !(1..=10000).contains(&lines) {
@@ -4116,10 +4212,23 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     match result {
-        Output::Json(value) => println!("{}", serde_json::to_string_pretty(&value)?),
-        Output::Text(text) => println!("{text}"),
+        Output::Json(value) => write_stdout_line(&serde_json::to_string_pretty(&value)?)?,
+        Output::Text(text) => write_stdout_line(&text)?,
     }
     Ok(())
+}
+/// Write one line to stdout without panicking when downstream pipes close early (`| head`, `| grep`).
+fn write_stdout_line(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match out
+        .write_all(text.as_bytes())
+        .and_then(|_| out.write_all(b"\n"))
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 type Confirm<'a> = &'a mut dyn FnMut(&str) -> Result<bool, ml_exp_client::Error>;
 fn hooks<'a>(
@@ -4152,8 +4261,8 @@ fn report(value: serde_json::Value, json: bool) -> Result<Output, Box<dyn std::e
         return Ok(output);
     };
     match output {
-        Output::Json(value) => println!("{}", serde_json::to_string_pretty(&value)?),
-        Output::Text(text) => println!("{text}"),
+        Output::Json(value) => write_stdout_line(&serde_json::to_string_pretty(&value)?)?,
+        Output::Text(text) => write_stdout_line(&text)?,
     }
     Err(Box::new(Reported(reason)))
 }
@@ -4213,7 +4322,7 @@ fn client() -> std::process::ExitCode {
         Err(error) => {
             // A caller parsing stdout still reads one document; the exit stays non-zero.
             if json && !error.is::<Reported>() {
-                println!("{}", ml_exp_client::error_document(&*error));
+                let _ = write_stdout_line(&ml_exp_client::error_document(&*error).to_string());
             }
             eprintln!("{error}");
             std::process::ExitCode::FAILURE

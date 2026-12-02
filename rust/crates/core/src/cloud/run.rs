@@ -328,12 +328,16 @@ pub fn execution(
             let mut map = BTreeMap::new();
             for m in mounts {
                 identity::validate_id(&m.name).map_err(|_| Error("frozen mount_runs"))?;
+                if let Some(ref p) = m.project {
+                    identity::validate_id(p).map_err(|_| Error("frozen mount_runs"))?;
+                }
                 identity::validate_id(&m.run_id).map_err(|_| Error("frozen mount_runs"))?;
                 identity::validate_attempt(&m.attempt_id)
                     .map_err(|_| Error("frozen mount_runs"))?;
+                let src_proj = m.project.as_deref().unwrap_or(project.as_str());
                 map.insert(
                     m.name,
-                    format!("{root}/{project}/{}/{}/state", m.run_id, m.attempt_id),
+                    format!("{root}/{src_proj}/{}/{}/state", m.run_id, m.attempt_id),
                 );
             }
             package.manifest.environment.insert(
@@ -390,12 +394,17 @@ pub fn execution(
                 .as_str()
                 .map(|parent_att| format!("{root}/{project}/{run_id}/{parent_att}/state"))
         } else if let Some(src) = run["native_cloud"].get("resume_state_from") {
+            let src_proj = src
+                .get("project")
+                .and_then(Value::as_str)
+                .unwrap_or(project.as_str());
             let src_run = src["run_id"]
                 .as_str()
                 .ok_or(Error("frozen resume_state_from"))?;
             let src_att = src["attempt_id"]
                 .as_str()
                 .ok_or(Error("frozen resume_state_from"))?;
+            identity::validate_id(src_proj).map_err(|_| Error("frozen resume_state_from"))?;
             identity::validate_id(src_run).map_err(|_| Error("frozen resume_state_from"))?;
             identity::validate_attempt(src_att).map_err(|_| Error("frozen resume_state_from"))?;
             let target_att = if attempt_id != "attempt-001" {
@@ -405,12 +414,14 @@ pub fn execution(
             } else {
                 src_att
             };
-            let target_run = if attempt_id != "attempt-001" {
-                run_id.as_str()
+            let (target_proj, target_run) = if attempt_id != "attempt-001" {
+                (project.as_str(), run_id.as_str())
             } else {
-                src_run
+                (src_proj, src_run)
             };
-            Some(format!("{root}/{project}/{target_run}/{target_att}/state"))
+            Some(format!(
+                "{root}/{target_proj}/{target_run}/{target_att}/state"
+            ))
         } else {
             None
         };
@@ -494,7 +505,7 @@ pub fn execution(
     Ok(result)
 }
 
-pub(crate) fn wrap_torchrun(command: &[String], gpus: u32) -> Vec<String> {
+pub fn wrap_torchrun(command: &[String], gpus: u32) -> Vec<String> {
     if command.is_empty() {
         return Vec::new();
     }
