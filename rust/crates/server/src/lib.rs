@@ -672,7 +672,7 @@ pub fn app(auth: Auth, api: Option<Arc<api::Api>>) -> Router {
     let state = Arc::new(AppState {
         auth,
         api,
-        effect_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        effect_slots: Arc::new(tokio::sync::Semaphore::new(12)),
         data_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         download_slots: Arc::new(tokio::sync::Semaphore::new(16)),
     });
