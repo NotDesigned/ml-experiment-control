@@ -23,6 +23,14 @@ pub struct Config {
     /// instead of a network/cluster filesystem holding final `.sif` images).
     #[serde(default)]
     pub tmpdir: Option<PathBuf>,
+    /// Optional persistent directory for `APPTAINER_CACHEDIR` (content-addressed OCI blob cache;
+    /// defaults to `<root>/.apptainer-cache` so base CUDA/PyTorch layers are never re-downloaded).
+    #[serde(default)]
+    pub cachedir: Option<PathBuf>,
+    /// Optional extra arguments passed via `apptainer build --mksquashfs-args <value>`
+    /// (e.g. `"-comp zstd -Xcompression-level 3"` for fast squashfs compression).
+    #[serde(default)]
+    pub mksquashfs_args: Option<String>,
     pub timeout_seconds: u64,
     pub min_free_bytes: u64,
 }
@@ -54,6 +62,13 @@ impl Config {
                 .tmpdir
                 .as_ref()
                 .is_some_and(|dir| !ml_exp_core::managed::absolute(dir))
+            || self
+                .cachedir
+                .as_ref()
+                .is_some_and(|dir| !ml_exp_core::managed::absolute(dir))
+            || self.mksquashfs_args.as_deref().is_some_and(|s| {
+                s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
+            })
             || !(60..=7200).contains(&self.timeout_seconds)
             || self.min_free_bytes == 0
         {
@@ -173,6 +188,16 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
     } else {
         (None, directory.path().to_string_lossy().into_owned())
     };
+    let cache_path = config
+        .cachedir
+        .clone()
+        .unwrap_or_else(|| config.root.join(".apptainer-cache"));
+    std::fs::create_dir_all(&cache_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o700));
+    }
     let environment = BTreeMap::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
         (
@@ -180,12 +205,18 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
             directory.path().to_string_lossy().into_owned(),
         ),
         ("APPTAINER_TMPDIR".into(), apptainer_tmpdir),
+        (
+            "APPTAINER_CACHEDIR".into(),
+            cache_path.to_string_lossy().into_owned(),
+        ),
     ]);
     let mut argv = vec![
         config.apptainer.to_str().ok_or_else(invalid)?.to_owned(),
         "build".into(),
-        "--disable-cache".into(),
     ];
+    if let Some(ref mksq) = config.mksquashfs_args {
+        argv.extend(["--mksquashfs-args".into(), mksq.clone()]);
+    }
     if let Some(path) = config.registry_auth_file {
         let value = ml_exp_io::read_private(&path, 1024 * 1024, true)?;
         let _: serde_json::Value = serde_json::from_slice(&value)?;
@@ -372,7 +403,7 @@ mod tests {
         let binary = temp.path().join("apptainer");
         fs::write(
             &binary,
-            b"#!/bin/sh\nif [ \"$3\" = --authfile ]; then printf '%s' \"$4\" > auth-argument; shift 2; fi\nprintf 'native fake SIF' > \"$3\"\nprintf x >> calls\n",
+            b"#!/bin/sh\nif [ \"$2\" = --mksquashfs-args ]; then printf '%s' \"$3\" > mksq-argument; shift 2; fi\nif [ \"$2\" = --authfile ]; then printf '%s' \"$3\" > auth-argument; shift 2; fi\nprintf '%s' \"$APPTAINER_CACHEDIR\" > used-cachedir\nprintf 'native fake SIF' > \"$2\"\nprintf x >> calls\n",
         )
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -382,6 +413,8 @@ mod tests {
             apptainer: binary.clone(),
             registry_auth_file: None,
             tmpdir: None,
+            cachedir: None,
+            mksquashfs_args: None,
             timeout_seconds: 60,
             min_free_bytes,
         };
@@ -458,13 +491,16 @@ mod tests {
 
         // Verify optional `tmpdir` routes APPTAINER_TMPDIR off the image root and cleans up scratch.
         let scratch_base = temp.path().join("local-scratch");
+        let cache_base = temp.path().join("oci-cache");
         fs::write(
             &binary,
-            b"#!/bin/sh\nprintf '%s' \"$APPTAINER_TMPDIR\" > used-tmpdir\nprintf 'native fake SIF' > \"$3\"\n",
+            b"#!/bin/sh\nif [ \"$2\" = --mksquashfs-args ]; then printf '%s' \"$3\" > used-mksq; shift 2; fi\nprintf '%s' \"$APPTAINER_TMPDIR\" > used-tmpdir\nprintf '%s' \"$APPTAINER_CACHEDIR\" > used-cachedir\nprintf 'native fake SIF' > \"$2\"\n",
         )
         .unwrap();
         let with_tmpdir = Config {
             tmpdir: Some(scratch_base.clone()),
+            cachedir: Some(cache_base.clone()),
+            mksquashfs_args: Some("-comp zstd -Xcompression-level 3".into()),
             ..config(1)
         };
         run(with_tmpdir, request("build", "5")).unwrap();
@@ -475,11 +511,20 @@ mod tests {
             !std::path::Path::new(&used).exists(),
             "per-runtime scratch dir must be cleaned up after build"
         );
+        assert_eq!(
+            fs::read_to_string(root.join(format!("runtime.{}/used-cachedir", "5".repeat(64))))
+                .unwrap(),
+            cache_base.to_str().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(format!("runtime.{}/used-mksq", "5".repeat(64)))).unwrap(),
+            "-comp zstd -Xcompression-level 3"
+        );
 
         // Verify lock-free `logs` operation returns redacted Apptainer output & status.
         fs::write(
             &binary,
-            b"#!/bin/sh\necho 'INFO: Copying blob sha256:abc'\necho 'INFO: Creating SIF file...' >&2\nprintf 'native fake SIF' > \"$3\"\n",
+            b"#!/bin/sh\necho 'INFO: Copying blob sha256:abc'\necho 'INFO: Creating SIF file...' >&2\nprintf 'native fake SIF' > \"$2\"\n",
         )
         .unwrap();
         let before = run(config(1), request("logs", "6")).unwrap();
