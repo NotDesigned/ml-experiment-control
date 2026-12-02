@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct BatchDefaults {
     pub project: Option<String>,
+    #[serde(default, alias = "campaign")]
+    pub group: Option<String>,
     pub executor: Option<String>,
     pub profile: Option<String>,
     pub dockerfile: Option<String>,
@@ -42,6 +44,8 @@ pub struct BatchDefaults {
 pub struct BatchRun {
     pub name: String,
     pub project: Option<String>,
+    #[serde(default, alias = "campaign")]
+    pub group: Option<String>,
     pub executor: Option<String>,
     pub profile: Option<String>,
     pub dockerfile: Option<String>,

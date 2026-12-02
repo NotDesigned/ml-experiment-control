@@ -876,8 +876,15 @@ pub fn fold_repeated_stderr(lines: &[String]) -> Vec<String> {
 
 /// Render Attempt logs with optional stderr duplicate folding (enabled by default in CLI).
 pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> String {
+    let streams = if value["streams"].is_object() {
+        &value["streams"]
+    } else if value["data"]["streams"].is_object() {
+        &value["data"]["streams"]
+    } else {
+        &Value::Null
+    };
     let extract = |name: &str| -> Vec<String> {
-        value["streams"][name]["lines"]
+        streams[name]["lines"]
             .as_array()
             .or_else(|| value[name].as_array())
             .map(|rows| {
@@ -910,6 +917,35 @@ pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> Stri
             }
         }
     }
+}
+
+/// Diagnostic line shown by `ml-exp logs` when human text output would otherwise be blank.
+pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> String {
+    if let Some(pat) = grep {
+        return format!("(no log lines matched --grep {pat:?})");
+    }
+    let streams = if value["streams"].is_object() {
+        &value["streams"]
+    } else {
+        &value["data"]["streams"]
+    };
+    let out_avail = streams["stdout"]["available_lines"].as_u64().unwrap_or(0);
+    let err_avail = streams["stderr"]["available_lines"].as_u64().unwrap_or(0);
+    let mode = streams["stdout"]["mode"]
+        .as_str()
+        .or_else(|| streams["stderr"]["mode"].as_str())
+        .unwrap_or("unknown");
+    if stream == "stdout" && err_avail > 0 {
+        return format!(
+            "(no stdout lines yet; stderr has {err_avail} line(s) — omit --no-stderr or pass --stream stderr)"
+        );
+    }
+    if stream == "stderr" && out_avail > 0 {
+        return format!(
+            "(no stderr lines yet; stdout has {out_avail} line(s) — pass --stream stdout)"
+        );
+    }
+    format!("(no log output yet; mode={mode}, stdout={out_avail} lines, stderr={err_avail} lines)")
 }
 
 /// Fixed ~12-line (<200 tokens) digest of a Run's logs and structured metrics.
@@ -1372,9 +1408,14 @@ pub fn run_list(value: &Value) -> String {
 
 pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
     let project = text(get(value, "project"), "unknown");
+    let group_filter = get(value, "group").as_str().filter(|s| !s.is_empty());
+    let scope_label = match group_filter {
+        Some(g) => format!("Project: {project} · Group: {g}"),
+        None => format!("Project: {project}"),
+    };
     let total = get(value, "total_matched").as_u64().unwrap_or(0);
     let Some(all_rows) = get(value, "runs").as_array() else {
-        return format!("Project: {project} (0 runs)");
+        return format!("{scope_label} (0 runs)");
     };
     let hidden_unsubmitted = if hide_unsubmitted {
         all_rows
@@ -1391,10 +1432,10 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
     if rows.is_empty() {
         return if hidden_unsubmitted > 0 {
             format!(
-                "Project: {project} (0 submitted runs; {hidden_unsubmitted} NOT_SUBMITTED hidden, pass --all)"
+                "{scope_label} (0 submitted runs; {hidden_unsubmitted} NOT_SUBMITTED hidden, pass --all)"
             )
         } else {
-            format!("Project: {project} (0 matching runs)")
+            format!("{scope_label} (0 matching runs)")
         };
     }
     let custom_cols: Vec<String> = get(value, "metric_columns")
@@ -1406,20 +1447,25 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    let show_group_col = group_filter.is_none()
+        && rows
+            .iter()
+            .any(|r| get(r, "group").as_str().is_some_and(|g| !g.is_empty()));
 
     let mut header = if hidden_unsubmitted > 0 {
         format!(
-            "Project: {project} (showing {} of {total}; {hidden_unsubmitted} NOT_SUBMITTED hidden)",
+            "{scope_label} (showing {} of {total}; {hidden_unsubmitted} NOT_SUBMITTED hidden)",
             rows.len()
         )
     } else {
-        format!("Project: {project} (showing {} of {total})", rows.len())
+        format!("{scope_label} (showing {} of {total})", rows.len())
     };
-    let mut headers = vec![
-        "RUN".to_owned(),
-        "STATE".to_owned(),
-        "GPUS(ALLOC)".to_owned(),
-    ];
+    let mut headers = vec!["RUN".to_owned()];
+    if show_group_col {
+        headers.push("GROUP".to_owned());
+    }
+    headers.push("STATE".to_owned());
+    headers.push("GPUS(ALLOC)".to_owned());
     if custom_cols.is_empty() {
         headers.push("STEP / LATEST_METRIC".into());
     } else {
@@ -1440,7 +1486,12 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
             (Some(g), None) => g.to_string(),
             _ => text(get(row, "executor"), "-"),
         };
-        let mut cells = vec![run_id, state, gpus];
+        let mut cells = vec![run_id];
+        if show_group_col {
+            cells.push(truncate_cell(&text(get(row, "group"), "-"), 20));
+        }
+        cells.push(state);
+        cells.push(gpus);
         if custom_cols.is_empty() {
             let step = get(row, "step")
                 .as_i64()
@@ -1485,6 +1536,124 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
     header.push('\n');
     header.push_str(&fmt_table(&headers, &table));
     header
+}
+
+/// Cross-project active Runs table + resource/quota summary for `ml-exp ps` and `list/status -A`.
+pub fn active_runs(value: &Value) -> String {
+    let total = get(value, "total_matched").as_u64().unwrap_or(0);
+    let scanned = get(value, "projects_scanned").as_u64().unwrap_or(0);
+    let group_filter = get(value, "group").as_str().filter(|s| !s.is_empty());
+    let exec_filter = get(value, "executor").as_str().filter(|s| !s.is_empty());
+    let mut filter_parts = Vec::new();
+    if let Some(g) = group_filter {
+        filter_parts.push(format!("group={g}"));
+    }
+    if let Some(e) = exec_filter {
+        filter_parts.push(format!("executor={e}"));
+    }
+    let filter_suffix = if filter_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", filter_parts.join(", "))
+    };
+    let rows = get(value, "runs")
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if rows.is_empty() {
+        return format!("No active Runs across {scanned} project(s){filter_suffix}.");
+    }
+    let show_group_col = rows
+        .iter()
+        .any(|r| get(r, "group").as_str().is_some_and(|g| !g.is_empty()));
+    let mut headers = vec!["PROJECT".to_owned(), "RUN".to_owned()];
+    if show_group_col {
+        headers.push("GROUP".to_owned());
+    }
+    headers.extend([
+        "STATE".to_owned(),
+        "EXECUTOR".to_owned(),
+        "GPUS(ALLOC)".to_owned(),
+        "STEP / LATEST_METRIC".to_owned(),
+        "ELAPSED".to_owned(),
+        "NOTE".to_owned(),
+    ]);
+    let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let proj = truncate_cell(&text(get(row, "project"), "-"), 24);
+        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 36);
+        let state = text(get(row, "state"), "UNKNOWN");
+        let exec = truncate_cell(&text(get(row, "executor"), "-"), 16);
+        let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
+            (Some(g), Some(alloc)) => format!("{g}({alloc})"),
+            (Some(g), None) => g.to_string(),
+            _ => "-".into(),
+        };
+        let step = get(row, "step")
+            .as_i64()
+            .map(|s| format!("s={s}"))
+            .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
+        let m = get(row, "latest_metric");
+        let m_str = if m.is_object() && m["name"].is_string() {
+            let name = text(&m["name"], "");
+            let val = fmt_metric_number(&m["value"]);
+            Some(format!("{name}={val}"))
+        } else {
+            None
+        };
+        let metric_col = match (step, m_str) {
+            (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 26),
+            (Some(s), None) => s,
+            (None, Some(ms)) => truncate_cell(&ms, 26),
+            (None, None) => "-".into(),
+        };
+        let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
+        let note = truncate_cell(&text(get(row, "queue_reason"), "-"), 26);
+        let mut cells = vec![proj, run_id];
+        if show_group_col {
+            cells.push(truncate_cell(&text(get(row, "group"), "-"), 18));
+        }
+        cells.extend([state, exec, gpus, metric_col, elapsed, note]);
+        table.push(cells);
+    }
+
+    let mut out = format!(
+        "Active Runs across {scanned} project(s) (showing {} of {total}){filter_suffix}\n",
+        rows.len()
+    );
+    out.push_str(&fmt_table(&headers, &table));
+
+    if let Some(by_exec) = value
+        .pointer("/summary/by_executor")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        let mut parts = Vec::new();
+        for (exec, info) in by_exec {
+            let gpus = info["gpus"].as_u64().unwrap_or(0);
+            let runs_n = info["runs"].as_u64().unwrap_or(0);
+            let unit = if exec.contains("ascend") { "npu" } else { "g" };
+            let alloc_detail = info["by_allocation"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{} {k}", v.as_u64().unwrap_or(0)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if gpus > 0 && !alloc_detail.is_empty() {
+                parts.push(format!("{exec}: {gpus}{unit} ({alloc_detail})"));
+            } else {
+                parts.push(format!("{exec}: {runs_n} run(s)"));
+            }
+        }
+        out.push_str(&format!(
+            "\nResources: {} · total {total} run(s)",
+            parts.join(" · ")
+        ));
+    }
+    out
 }
 
 /// Align structured metric records across one or more Runs by `step`.
@@ -3538,5 +3707,81 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("1:external(64.0/96G)"), "{rendered}");
+    }
+
+    #[test]
+    fn active_runs_renders_cross_project_table_with_groups_and_resource_summary() {
+        let payload = json!({
+            "total_matched": 2,
+            "projects_scanned": 5,
+            "runs": [
+                {
+                    "project": "r-gdn",
+                    "run_id": "gdn2-350m-s0",
+                    "group": "clean-mainline",
+                    "state": "RUNNING",
+                    "executor": "pai-h200",
+                    "gpus": 2,
+                    "allocation": "guaranteed",
+                    "step": 6320,
+                    "latest_metric": {"name": "val/loss", "value": 3.45},
+                    "elapsed_seconds": 3700,
+                    "queue_reason": "Running"
+                },
+                {
+                    "project": "slowrun-restart",
+                    "run_id": "sbm-ascend-s0",
+                    "group": null,
+                    "state": "RUNNING",
+                    "executor": "ascend-950dt",
+                    "gpus": 4,
+                    "allocation": "ascend950dt",
+                    "step": null,
+                    "latest_metric": null,
+                    "elapsed_seconds": 900,
+                    "queue_reason": "RUNNING"
+                }
+            ],
+            "summary": {
+                "total_runs": 2,
+                "total_gpus": 6,
+                "by_executor": {
+                    "ascend-950dt": {"runs": 1, "gpus": 4, "by_allocation": {"ascend950dt": 4}},
+                    "pai-h200": {"runs": 1, "gpus": 2, "by_allocation": {"guaranteed": 2}}
+                }
+            }
+        });
+        let rendered = active_runs(&payload);
+        assert!(rendered.contains("PROJECT"), "{rendered}");
+        assert!(rendered.contains("GROUP"), "{rendered}");
+        assert!(rendered.contains("clean-mainline"), "{rendered}");
+        assert!(
+            rendered.contains("ascend-950dt: 4npu (4 ascend950dt)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("pai-h200: 2g (2 guaranteed)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn empty_logs_hint_explains_empty_stream_and_other_stream_lines() {
+        let payload = json!({
+            "streams": {
+                "stdout": {"mode": "local_file", "lines": [], "available_lines": 0},
+                "stderr": {"mode": "local_file", "lines": ["err"], "available_lines": 1}
+            }
+        });
+        let hint = empty_logs_hint(&payload, "stdout", None);
+        assert!(hint.contains("stderr has 1 line(s)"), "{hint}");
+        let empty = json!({
+            "streams": {
+                "stdout": {"mode": "local_file", "lines": [], "available_lines": 0},
+                "stderr": {"mode": "local_file", "lines": [], "available_lines": 0}
+            }
+        });
+        let hint2 = empty_logs_hint(&empty, "both", None);
+        assert!(hint2.contains("mode=local_file"), "{hint2}");
     }
 }

@@ -86,12 +86,18 @@ def session(sdk, api, job):
         last = getattr(remote, "lastHistoryStep", None)
         if isinstance(last, int) and last >= 0:
             floor = last + 1
+    cfg_ml_expd = (job.get("config") or {}).get("ml_expd") if isinstance(job.get("config"), dict) else None
+    wandb_group = (
+        cfg_ml_expd.get("group")
+        if isinstance(cfg_ml_expd, dict) and isinstance(cfg_ml_expd.get("group"), str) and cfg_ml_expd.get("group")
+        else scope["project"] + "/" + scope["run"]
+    )
     directory = tempfile.TemporaryDirectory(prefix="ml-exp-wandb-")
     try:
         handle = request('INIT', lambda: sdk.init(
             entity=route["entity"], project=route["project"], id=identity,
             name=scope["run"] + "/" + scope["attempt"],
-            group=scope["project"] + "/" + scope["run"],
+            group=wandb_group,
             job_type="attempt", resume=job["resume"], reinit="create_new",
             config=job["config"], settings=sdk.Settings(
                 api_key=job["api_key"], base_url="https://api.wandb.ai",

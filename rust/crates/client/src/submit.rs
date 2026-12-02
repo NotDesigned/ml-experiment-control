@@ -85,6 +85,7 @@ pub struct Options {
     pub torchrun: bool,
     pub min_gpus: Option<u32>,
     pub fallback_timeout_seconds: Option<u64>,
+    pub group: Option<String>,
 }
 
 /// The experiment file `run start` reads, with everything `submit` derives optional.
@@ -368,6 +369,14 @@ pub fn spec(
     }
     if options.torchrun {
         extra.insert("torchrun".into(), json!(true));
+    }
+    if let Some(group) = options.group {
+        ml_exp_core::identity::validate_id(&group).map_err(|_| {
+            Error::Submit(format!(
+                "invalid --group `{group}` (use letters, digits, `_`, `.`, `-`)"
+            ))
+        })?;
+        extra.insert("group".into(), json!(group));
     }
     let resolved_gpus = options
         .gpus

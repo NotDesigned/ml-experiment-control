@@ -20,6 +20,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             get(projects).post(crate::projects::http::create_project),
         )
         .route("/api/runs/{project}", get(project_runs))
+        .route("/api/active-runs", get(active_runs))
         .route("/api/runs/{project}/{run}", get(run))
         .route("/api/runs/{project}/{run}/attempts", get(attempts))
         .route("/api/submissions/{identity}", get(submission))
@@ -58,7 +59,7 @@ async fn project_runs(
     let Ok(Path(project)) = path else {
         return bad_path();
     };
-    let (limit, states, metrics, prefix) = match api::project_runs_query(raw.as_deref()) {
+    let query = match api::project_runs_query(raw.as_deref()) {
         Ok(value) => value,
         Err(e) => return failure(e),
     };
@@ -66,16 +67,20 @@ async fn project_runs(
         state,
         OnTimeout::NoEffect,
         std::time::Duration::from_secs(30),
-        move |api, now| {
-            api.project_runs(
-                &project,
-                limit,
-                states.as_ref(),
-                &metrics,
-                prefix.as_deref(),
-                now,
-            )
-        },
+        move |api, now| api.project_runs(&project, &query, now),
+    )
+    .await
+}
+async fn active_runs(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -> Response {
+    let query = match api::active_runs_query(raw.as_deref()) {
+        Ok(value) => value,
+        Err(e) => return failure(e),
+    };
+    crate::http_effect::execute_timeout(
+        state,
+        OnTimeout::NoEffect,
+        std::time::Duration::from_secs(30),
+        move |api, now| api.active_runs(&query, now),
     )
     .await
 }

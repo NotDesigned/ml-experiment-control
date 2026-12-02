@@ -13,6 +13,7 @@ const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/
 pub struct RepoConfig {
     pub root: Option<PathBuf>,
     pub project: Option<String>,
+    pub group: Option<String>,
     pub executor: Option<String>,
     pub dockerfile: Option<String>,
     pub runtime: Option<String>,
@@ -48,6 +49,9 @@ impl RepoConfig {
     fn merge_from(&mut self, ov: &RepoConfig) {
         if ov.project.is_some() {
             self.project = ov.project.clone();
+        }
+        if ov.group.is_some() {
+            self.group = ov.group.clone();
         }
         if ov.executor.is_some() {
             self.executor = ov.executor.clone();
@@ -437,6 +441,10 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "project" => {
             cfg.project =
                 Some(parse_string(rhs).ok_or_else(|| parse_err(line, "project must be string"))?);
+        }
+        "group" | "campaign" => {
+            cfg.group =
+                Some(parse_string(rhs).ok_or_else(|| parse_err(line, "group must be string"))?);
         }
         "executor" => {
             cfg.executor =

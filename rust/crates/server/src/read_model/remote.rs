@@ -103,10 +103,11 @@ fn diagnostic(window: &Window, source: &str) -> Vec<Diagnostic> {
         .collect()
 }
 fn log_tail(window: &Window, source: &str) -> LogTail {
-    let lines: Vec<_> = window
-        .text
-        .lines()
-        .skip(usize::from(window.offset_bytes > 0))
+    let raw_lines: Vec<&str> = window.text.lines().collect();
+    let skip_first = usize::from(window.offset_bytes > 0 && raw_lines.len() > 1);
+    let lines: Vec<String> = raw_lines
+        .into_iter()
+        .skip(skip_first)
         .map(str::to_owned)
         .collect();
     LogTail {
@@ -278,5 +279,28 @@ mod tests {
         };
         assert_eq!(metadata["process_evidence"]["stdout_dropped_bytes"], 7);
         assert_eq!(metadata["process_evidence"]["stderr_dropped_bytes"], 0);
+    }
+
+    #[test]
+    fn log_tail_preserves_single_line_when_offset_is_nonzero() {
+        let win = Window {
+            text: "progress 99% [====]".into(),
+            offset_bytes: 128,
+            total_bytes: 147,
+            problem: Some(Problem::Truncated),
+        };
+        let tail = log_tail(&win, "native-worker-observation:a/stdout.log");
+        assert_eq!(tail.lines, vec!["progress 99% [====]"]);
+        assert_eq!(tail.available_lines, 1);
+
+        let multi = Window {
+            text: "partial\ncomplete line".into(),
+            offset_bytes: 128,
+            total_bytes: 149,
+            problem: Some(Problem::Truncated),
+        };
+        let tail2 = log_tail(&multi, "native-worker-observation:a/stdout.log");
+        assert_eq!(tail2.lines, vec!["complete line"]);
+        assert_eq!(tail2.available_lines, 1);
     }
 }

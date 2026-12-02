@@ -139,13 +139,31 @@ pub fn exact_identity(identity: &str) -> Result<(String, String), Error> {
     Ok((run.into(), attempt.into()))
 }
 
-pub type ProjectRunsQuery = (usize, Option<BTreeSet<String>>, Vec<String>, Option<String>);
+pub struct ProjectRunsQuery {
+    pub limit: usize,
+    pub states: Option<BTreeSet<String>>,
+    pub metrics: Vec<String>,
+    pub prefix: Option<String>,
+    pub group: Option<String>,
+    pub executor: Option<String>,
+}
+
+pub struct ActiveRunsQuery {
+    pub limit: usize,
+    pub states: Option<BTreeSet<String>>,
+    pub all_states: bool,
+    pub group: Option<String>,
+    pub executor: Option<String>,
+    pub project: Option<String>,
+}
 
 pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> {
     let mut limit: usize = 30;
     let mut states: Option<BTreeSet<String>> = None;
     let mut metrics: Vec<String> = Vec::new();
     let mut prefix: Option<String> = None;
+    let mut group: Option<String> = None;
+    let mut executor: Option<String> = None;
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {
         if key != "metric" && !seen.insert(key.clone()) {
@@ -195,10 +213,89 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
                 }
                 prefix = Some(value);
             }
+            "group" => {
+                validate_id(&value).map_err(|_| invalid_query())?;
+                group = Some(value);
+            }
+            "executor" => {
+                validate_id(&value).map_err(|_| invalid_query())?;
+                executor = Some(value);
+            }
             _ => return Err(invalid_query()),
         }
     }
-    Ok((limit, states, metrics, prefix))
+    Ok(ProjectRunsQuery {
+        limit,
+        states,
+        metrics,
+        prefix,
+        group,
+        executor,
+    })
+}
+
+pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
+    let mut limit: usize = 50;
+    let mut states: Option<BTreeSet<String>> = None;
+    let mut all_states = false;
+    let mut group: Option<String> = None;
+    let mut executor: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut seen = BTreeSet::new();
+    for (key, value) in parameters(raw)? {
+        if !seen.insert(key.clone()) {
+            return Err(invalid_query());
+        }
+        match key.as_str() {
+            "limit" => {
+                limit = value.parse().map_err(|_| invalid_query())?;
+                if !(1..=500).contains(&limit) {
+                    return Err(invalid_query());
+                }
+            }
+            "state" => {
+                if value.eq_ignore_ascii_case("all") {
+                    all_states = true;
+                } else {
+                    let mut parsed = BTreeSet::new();
+                    for part in value.split(',').map(str::trim) {
+                        if part.is_empty()
+                            || part.len() > 32
+                            || !part.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+                        {
+                            return Err(invalid_query());
+                        }
+                        parsed.insert(part.to_ascii_lowercase());
+                    }
+                    states = Some(parsed);
+                }
+            }
+            "all_states" => {
+                all_states = matches!(value.as_str(), "1" | "true");
+            }
+            "group" => {
+                validate_id(&value).map_err(|_| invalid_query())?;
+                group = Some(value);
+            }
+            "executor" => {
+                validate_id(&value).map_err(|_| invalid_query())?;
+                executor = Some(value);
+            }
+            "project" => {
+                validate_id(&value).map_err(|_| invalid_query())?;
+                project = Some(value);
+            }
+            _ => return Err(invalid_query()),
+        }
+    }
+    Ok(ActiveRunsQuery {
+        limit,
+        states,
+        all_states,
+        group,
+        executor,
+        project,
+    })
 }
 
 #[derive(Clone)]
@@ -208,6 +305,7 @@ struct CachedRunListRow {
     attempt_id: Option<String>,
     state: String,
     executor: Option<String>,
+    group: Option<String>,
     gpus: Option<u64>,
     allocation: Option<String>,
     created_at: Option<String>,
@@ -1082,12 +1180,17 @@ impl Api {
     pub fn project_runs(
         &self,
         project: &str,
-        limit: usize,
-        states: Option<&BTreeSet<String>>,
-        metric_columns: &[String],
-        prefix: Option<&str>,
+        query: &ProjectRunsQuery,
         now_unix: f64,
     ) -> Result<Value, Error> {
+        let limit = query.limit;
+        let states = query.states.as_ref();
+        let metric_columns = &query.metrics;
+        let prefix = query.prefix.as_deref();
+        let group_filter = query.group.as_deref();
+        let executor_filter = query.executor.as_deref();
+        let has_post_filter =
+            states.is_some() || group_filter.is_some() || executor_filter.is_some();
         validate_id(project).map_err(|_| invalid_query())?;
         if !now_unix.is_finite() {
             return Err(error(
@@ -1146,6 +1249,22 @@ impl Api {
                     .get("backend")
                     .and_then(|b| b["executor"].as_str())
                     .map(str::to_owned);
+                let default_campaign = format!("run-{}", reference.run_id);
+                let group = snapshot
+                    .run
+                    .metadata
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        snapshot
+                            .run
+                            .metadata
+                            .get("campaign")
+                            .and_then(Value::as_str)
+                            .filter(|c| !c.is_empty() && *c != default_campaign)
+                            .map(str::to_owned)
+                    });
                 let mut gpus = snapshot
                     .run
                     .metadata
@@ -1251,6 +1370,7 @@ impl Api {
                     attempt_id,
                     state,
                     executor,
+                    group,
                     gpus,
                     allocation,
                     created_at,
@@ -1361,6 +1481,14 @@ impl Api {
                     if states.is_some_and(|wanted| !wanted.contains(&state.to_ascii_lowercase())) {
                         continue;
                     }
+                    let prep_group = prep["frozen"]["group"].as_str();
+                    if group_filter.is_some_and(|g| prep_group != Some(g)) {
+                        continue;
+                    }
+                    let prep_executor = prep["frozen"]["executor"].as_str();
+                    if executor_filter.is_some_and(|e| prep_executor != Some(e)) {
+                        continue;
+                    }
                     let start_ts = parse_ts(started_at.as_deref()).unwrap_or(mtime_unix);
                     let elapsed_seconds = if state == "PREPARING_IMAGE" && start_ts > 0 {
                         let now_i = now_unix as i64;
@@ -1375,6 +1503,7 @@ impl Api {
                         "attempt_id": Value::Null,
                         "state": state,
                         "executor": prep["frozen"]["executor"],
+                        "group": prep_group,
                         "gpus": prep["frozen"]["gpus"],
                         "allocation": prep["frozen"]["allocation"],
                         "step": Value::Null,
@@ -1388,6 +1517,18 @@ impl Api {
                 }
             }
         }
+        let matches_filters = |row: &CachedRunListRow| -> bool {
+            if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
+                return false;
+            }
+            if group_filter.is_some_and(|g| row.group.as_deref() != Some(g)) {
+                return false;
+            }
+            if executor_filter.is_some_and(|e| row.executor.as_deref() != Some(e)) {
+                return false;
+            }
+            true
+        };
         for reference in references {
             let (fp, fallback_ts) = self.store.run_list_fingerprint(reference).unwrap_or((0, 0));
             let cached = self
@@ -1400,13 +1541,13 @@ impl Api {
                 })
                 .filter(|c| c.is_terminal && c.fingerprint == fp && fp != 0);
             if let Some(row) = cached {
-                if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
+                if !matches_filters(&row) {
                     continue;
                 }
                 candidates.push(Candidate::Cached(Box::new((row, None)), reference));
                 continue;
             }
-            if states.is_none() {
+            if !has_post_filter {
                 // Fast-path: sort all runs by lightweight `run.json` created_at (no flock,
                 // no attempts scan, no SQLite) and hydrate only the top `limit` runs below.
                 let created_unix = self
@@ -1416,7 +1557,7 @@ impl Api {
                     .unwrap_or(fallback_ts);
                 candidates.push(Candidate::Deferred(created_unix, fp, reference));
             } else if let Some((row, snapshot)) = hydrate_run(reference, fp, false) {
-                if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
+                if !matches_filters(&row) {
                     continue;
                 }
                 candidates.push(Candidate::Cached(Box::new((row, snapshot)), reference));
@@ -1446,7 +1587,7 @@ impl Api {
             };
             // For active/filtered rows that skipped SQLite `actions.observe` during the
             // scan pass, enrich `started_at` now for the bounded `<= limit` rows only.
-            if states.is_some()
+            if has_post_filter
                 && row_meta.started_at.is_none()
                 && !row_meta.is_terminal
                 && self.cloud.is_some()
@@ -1533,6 +1674,7 @@ impl Api {
                 "attempt_id": row_meta.attempt_id,
                 "state": row_meta.state,
                 "executor": row_meta.executor,
+                "group": row_meta.group,
                 "gpus": row_meta.gpus,
                 "allocation": row_meta.allocation,
                 "step": step,
@@ -1546,18 +1688,149 @@ impl Api {
             rows.push(row);
         }
 
-        read_model::encoded_size(&serde_json::json!({
+        let payload = serde_json::json!({
             "project": project,
-            "total_matched": total_matched,
-            "metric_columns": metric_columns,
-            "runs": &rows,
-        }))?;
-        Ok(serde_json::json!({
-            "project": project,
+            "group": group_filter,
             "total_matched": total_matched,
             "metric_columns": metric_columns,
             "runs": rows,
-        }))
+        });
+        read_model::encoded_size(&payload)?;
+        Ok(payload)
+    }
+
+    /// Aggregate active (or filtered) Runs across all active configured Projects,
+    /// with a per-executor / per-allocation GPU & NPU usage summary.
+    pub fn active_runs(&self, query: &ActiveRunsQuery, now_unix: f64) -> Result<Value, Error> {
+        if !now_unix.is_finite() {
+            return Err(error(
+                503,
+                "CLOCK_UNAVAILABLE",
+                "observation clock is unavailable",
+            ));
+        }
+        let visible = match &self.lifecycle {
+            Some(service) => Some(service.active_projects()?),
+            None => None,
+        };
+        let known: Vec<String> = self
+            .settings
+            .known_projects()
+            .map_err(|_| {
+                error(
+                    409,
+                    "PROJECT_EVIDENCE_UNAVAILABLE",
+                    "project directory listing is unavailable",
+                )
+            })?
+            .into_iter()
+            .map(|p| p.project)
+            .filter(|p| visible.as_ref().is_none_or(|vis| vis.contains(p)))
+            .filter(|p| query.project.as_deref().is_none_or(|wanted| wanted == p))
+            .collect();
+
+        let effective_states = if query.all_states {
+            None
+        } else if let Some(explicit) = &query.states {
+            Some(explicit.clone())
+        } else {
+            Some(
+                [
+                    "running",
+                    "starting",
+                    "queued",
+                    "building",
+                    "preparing_image",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            )
+        };
+
+        let per_project_query = ProjectRunsQuery {
+            limit: query.limit.min(200),
+            states: effective_states,
+            metrics: Vec::new(),
+            prefix: None,
+            group: query.group.clone(),
+            executor: query.executor.clone(),
+        };
+
+        let mut all_rows: Vec<Value> = Vec::new();
+        let mut projects_scanned: usize = 0;
+        for project in &known {
+            projects_scanned += 1;
+            if let Ok(doc) = self.project_runs(project, &per_project_query, now_unix) {
+                if let Some(runs) = doc["runs"].as_array() {
+                    all_rows.extend(runs.iter().cloned());
+                }
+            }
+        }
+
+        let parse_ts = |s: Option<&str>| -> i64 {
+            s.and_then(|v| {
+                time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339)
+                    .ok()
+                    .map(|t| t.unix_timestamp())
+            })
+            .unwrap_or(0)
+        };
+        all_rows.sort_by(|a, b| {
+            let ta = parse_ts(a["created_at"].as_str());
+            let tb = parse_ts(b["created_at"].as_str());
+            tb.cmp(&ta)
+                .then_with(|| a["project"].as_str().cmp(&b["project"].as_str()))
+                .then_with(|| a["run_id"].as_str().cmp(&b["run_id"].as_str()))
+        });
+
+        let total_matched = all_rows.len();
+        let mut by_executor: BTreeMap<String, (u64, u64, BTreeMap<String, u64>)> = BTreeMap::new();
+        let mut total_gpus: u64 = 0;
+        for row in &all_rows {
+            let exec = row["executor"].as_str().unwrap_or("unknown").to_owned();
+            let gpus = row["gpus"].as_u64().unwrap_or(0);
+            let alloc = row["allocation"].as_str().unwrap_or("default").to_owned();
+            total_gpus = total_gpus.saturating_add(gpus);
+            let entry = by_executor
+                .entry(exec)
+                .or_insert_with(|| (0, 0, BTreeMap::new()));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(gpus);
+            if gpus > 0 {
+                *entry.2.entry(alloc).or_insert(0) += gpus;
+            }
+        }
+        let by_executor_json: serde_json::Map<String, Value> = by_executor
+            .into_iter()
+            .map(|(exec, (runs_cnt, gpus_cnt, allocs))| {
+                (
+                    exec,
+                    serde_json::json!({
+                        "runs": runs_cnt,
+                        "gpus": gpus_cnt,
+                        "by_allocation": allocs,
+                    }),
+                )
+            })
+            .collect();
+
+        all_rows.truncate(query.limit);
+        let payload = serde_json::json!({
+            "runs": all_rows,
+            "total_matched": total_matched,
+            "projects_scanned": projects_scanned,
+            "group": query.group,
+            "executor": query.executor,
+            "project": query.project,
+            "summary": {
+                "total_runs": total_matched,
+                "total_gpus": total_gpus,
+                "by_executor": by_executor_json,
+            },
+        });
+        read_model::encoded_size(&payload)?;
+        Ok(payload)
     }
 }
 
