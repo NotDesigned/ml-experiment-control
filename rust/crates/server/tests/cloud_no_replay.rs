@@ -1203,8 +1203,11 @@ fn slurm_parts(f: &Fixture) -> (helper::Target, native::Runtime, native::Profile
         sif_path: format!("{mount}/images/train.sif"),
         sif_sha256: helper::sha256_bytes(b"synthetic materialized SIF"),
         oci_image: format!("registry.invalid/demo@{image}"),
+        prebuilt: false,
+        name: None,
     };
     let profile = native::Profile {
+        kind: native::BackendKind::Slurm,
         target: target.clone(),
         ssh_alias: "fake-gateway".into(),
         partition: "h100".into(),
@@ -1345,6 +1348,12 @@ fn slurm_open(
             data_helper_config: None,
             script_preparation: false,
             delivery: None,
+            worker_binary: None,
+            worker_sha256: None,
+            platform: None,
+            accelerator: None,
+            device_model: None,
+            default_runtime: None,
         }],
         true,
     )

@@ -95,6 +95,7 @@ pub enum StatusSource {
     Sacct,
     Squeue,
     Scontrol,
+    Docker,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

@@ -301,24 +301,37 @@ pub fn plan(
     .map_err(|_| Error("dataset receipt scope"))?;
     crate::datasets::manifest_budget(&datasets)
         .map_err(|_| Error(crate::datasets::ManifestsTooLarge::CAUSE))?;
+    let effective_source_id = if runtime.prebuilt {
+        request
+            .code_source_id
+            .as_deref()
+            .ok_or(Error("prebuilt runtime requires code_source_id"))?
+    } else {
+        runtime.source_id.as_str()
+    };
+    let baremetal = profile.kind.is_baremetal();
     let spec = slurm::JobSpec {
         run_id: request.run_id.clone(),
         attempt_id: "attempt-001".into(),
         image_id: runtime.image_id.clone(),
         backend: slurm::SlurmConfig {
-            kind: "slurm".into(),
+            kind: profile.kind.as_str().into(),
             ssh_alias: profile.ssh_alias.clone(),
             partition: profile.partition.clone(),
             account: profile.account.clone(),
             qos: profile.qos.clone(),
-            gres: format!("gpu:{}:{}", profile.gpu_type, request.resources.gpus),
+            gres: if baremetal {
+                format!("npu:{}:{}", profile.gpu_type, request.resources.gpus)
+            } else {
+                format!("gpu:{}:{}", profile.gpu_type, request.resources.gpus)
+            },
             time: format!(
                 "{:02}:{:02}:{:02}",
                 request.walltime_seconds / 3600,
                 request.walltime_seconds / 60 % 60,
                 request.walltime_seconds % 60
             ),
-            source_dir: format!("{}/sources/{}", profile.mount_root, runtime.source_id),
+            source_dir: format!("{}/sources/{}", profile.mount_root, effective_source_id),
             sif_path: runtime.sif_path.clone(),
             mount_root: profile.mount_root.clone(),
             oci_image: Some(runtime.oci_image.clone()),
@@ -344,7 +357,7 @@ pub fn plan(
         },
         command,
     };
-    let mut protocol = json!({"source_id":runtime.source_id,"image":runtime.oci_image,"runtime_id":runtime.runtime_id,
+    let mut protocol = json!({"source_id":effective_source_id,"image":runtime.oci_image,"runtime_id":runtime.runtime_id,
         "command":request.command,"parameters":request.parameters,"seed":request.seed,
         "evaluation":request.evaluation,"metrics_schema":request.metrics_schema});
     if !request.data.is_empty() {
@@ -384,7 +397,7 @@ pub fn plan(
         _ => return Err(Error("checkpoint evidence")),
     }
     let mut run = json!({"schema_version":1,"project":project,"run_id":request.run_id,
-        "created_at":now,"source_id":runtime.source_id,"image_id":runtime.image_id,
+        "created_at":now,"source_id":effective_source_id,"image_id":runtime.image_id,
         "config_path":"request.json","seed":request.seed,"campaign":format!("run-{}",request.run_id),
         "parameters":request.parameters,"backend":spec.backend,"storage":spec.storage,
         "resources":spec.resources,"execution":spec.execution,"command":spec.command,
@@ -631,6 +644,7 @@ mod tests {
             storage_scope: digest.clone(),
         };
         let profile = Profile {
+            kind: super::super::BackendKind::Slurm,
             target: target.clone(),
             ssh_alias: "cluster".into(),
             partition: "gpu".into(),
@@ -658,6 +672,8 @@ mod tests {
                 runtime_environment: Vec::new(),
             },
             source_dir: "/workspace".into(),
+            prebuilt: false,
+            name: None,
         };
         let receipt = crate::datasets::oversized_receipt("demo", &target, &profile.data_root);
         let mut value = request();
@@ -740,6 +756,7 @@ mod tests {
             storage_scope: digest.clone(),
         };
         let profile = Profile {
+            kind: super::super::BackendKind::Slurm,
             target,
             ssh_alias: "cluster".into(),
             partition: "gpu".into(),
@@ -767,6 +784,8 @@ mod tests {
                 runtime_environment: Vec::new(),
             },
             source_dir: "/workspace".into(),
+            prebuilt: false,
+            name: None,
         };
         let mut value = request();
         value["code_source_id"] = json!(format!("source.{}", "3".repeat(64)));
@@ -800,6 +819,7 @@ mod tests {
             storage_scope: digest.clone(),
         };
         let profile = Profile {
+            kind: super::super::BackendKind::Slurm,
             target,
             ssh_alias: "cluster".into(),
             partition: "gpu".into(),
@@ -827,6 +847,8 @@ mod tests {
                 runtime_environment: Vec::new(),
             },
             source_dir: "/workspace".into(),
+            prebuilt: false,
+            name: None,
         };
         let settings = slurm::delivery::Settings {
             root: "/shared/ml-exp".into(),

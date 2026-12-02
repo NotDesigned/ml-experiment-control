@@ -67,6 +67,15 @@ pub fn environment(values: &BTreeMap<String, String>) -> bool {
             .try_fold(0usize, |n, (k, v)| n.checked_add(k.len() + v.len() + 2))
             .is_some_and(|n| n <= 128 * 1024)
 }
+pub fn is_device_isolation_key(name: &str) -> bool {
+    matches!(
+        name,
+        "CUDA_VISIBLE_DEVICES"
+            | "NVIDIA_VISIBLE_DEVICES"
+            | "ASCEND_RT_VISIBLE_DEVICES"
+            | "ASCEND_VISIBLE_DEVICES"
+    )
+}
 fn runtime_key(name: &str) -> bool {
     matches!(
         name,
@@ -74,6 +83,24 @@ fn runtime_key(name: &str) -> bool {
             | "NVIDIA_VISIBLE_DEVICES"
             | "NVIDIA_DRIVER_CAPABILITIES"
             | "LD_LIBRARY_PATH"
+            | "ASCEND_RT_VISIBLE_DEVICES"
+            | "ASCEND_VISIBLE_DEVICES"
+            | "ASCEND_HOME_PATH"
+            | "ASCEND_OPP_PATH"
+            | "ASCEND_AICPU_PATH"
+            | "ASCEND_TOOLKIT_HOME"
+            | "ASCEND_TOOLKIT_LATEST_HOME"
+            | "ATB_HOME_PATH"
+            | "TOOLCHAIN_HOME"
+            | "CMAKE_PREFIX_PATH"
+            | "HCCL_WHITELIST_DISABLE"
+            | "HCCL_IF_IP"
+            | "HCCL_SOCKET_IFNAME"
+            | "PATH"
+            | "PYTHONPATH"
+            | "CONDA_PREFIX"
+            | "CONDA_DEFAULT_ENV"
+            | "VIRTUAL_ENV"
     )
 }
 pub fn environment_policy(base: &BTreeMap<String, String>, runtime: &[String]) -> bool {
@@ -92,7 +119,7 @@ pub fn environment_policy(base: &BTreeMap<String, String>, runtime: &[String]) -
                 ]
                 .contains(&name.as_str())
         })
-        && runtime.len() <= 4
+        && runtime.len() <= 32
         && runtime.iter().all(|name| runtime_key(name))
         && runtime.iter().all(|name| !base.contains_key(name))
         && runtime
@@ -309,10 +336,12 @@ pub fn execution_environment(
     }
     let program = Path::new(manifest.argv.first().ok_or(AdmissionError::Configuration)?);
     if !program.is_absolute() {
+        let runtime_provides_path = config.runtime_environment.iter().any(|k| k == "PATH");
         if manifest.argv[0].contains('/')
-            || !values.get("PATH").is_some_and(|path| {
-                !path.is_empty() && path.split(':').all(|part| absolute(Path::new(part)))
-            })
+            || (!runtime_provides_path
+                && !values.get("PATH").is_some_and(|path| {
+                    !path.is_empty() && path.split(':').all(|part| absolute(Path::new(part)))
+                }))
         {
             return Err(AdmissionError::Configuration);
         }

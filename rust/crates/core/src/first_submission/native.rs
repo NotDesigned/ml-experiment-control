@@ -159,9 +159,36 @@ pub fn project_attempt(mut value: Value, submission: &Value, scope: &Scope) -> R
     Ok(value)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    #[default]
+    Slurm,
+    Baremetal,
+}
+impl BackendKind {
+    pub fn is_slurm(&self) -> bool {
+        matches!(self, Self::Slurm)
+    }
+    pub fn is_baremetal(&self) -> bool {
+        matches!(self, Self::Baremetal)
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Slurm => "slurm",
+            Self::Baremetal => "baremetal",
+        }
+    }
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "BackendKind::is_slurm")]
+    pub kind: BackendKind,
     pub target: Target,
     pub ssh_alias: String,
     pub partition: String,
@@ -178,19 +205,30 @@ pub struct Profile {
 }
 
 /// A published code+environment image, already materialized by the builder
-/// shell. This is trusted operator/builder evidence, never an API assertion.
+/// shell, or an operator-registered prebuilt image on a bare-metal host.
+/// This is trusted operator/builder evidence, never an API assertion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Runtime {
     pub runtime_id: String,
+    #[serde(default)]
     pub source_id: String,
     pub image_id: String,
+    #[serde(default)]
     pub sif_path: String,
+    #[serde(default)]
     pub sif_sha256: String,
     pub oci_image: String,
     pub worker: slurm::managed::Runtime,
     /// Source directory inside the immutable image.
     pub source_dir: String,
+    /// Operator-registered shared image (e.g. pre-installed Ascend container on
+    /// bare metal) where each Run supplies its own `code_source_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prebuilt: bool,
+    /// Optional human-friendly alias (e.g. `"mindspeed-mm"`) exposed in `GET /api/executors`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -469,10 +507,22 @@ pub fn definition(
     {
         return Err(Error("backend policy or GPU budget"));
     }
-    if runtime.source_id != field(run, "source_id")?
+    let baremetal = profile.kind.is_baremetal();
+    if spec.backend.is_baremetal() != baremetal {
+        return Err(Error("backend kind"));
+    }
+    let expected_source = if runtime.prebuilt {
+        run.get("code_source_id")
+            .and_then(Value::as_str)
+            .ok_or(Error("prebuilt runtime requires code_source_id"))?
+    } else {
+        runtime.source_id.as_str()
+    };
+    if expected_source != field(run, "source_id")?
         || runtime.image_id != spec.image_id
-        || runtime.sif_path != spec.backend.sif_path
-        || !helper::valid_digest(&runtime.sif_sha256)
+        || (!baremetal
+            && (runtime.sif_path != spec.backend.sif_path
+                || !helper::valid_digest(&runtime.sif_sha256)))
         || spec.backend.oci_image.as_deref() != Some(&runtime.oci_image)
         || !slurm::absolute_path(&runtime.source_dir)
         || spec.execution.workdir
@@ -536,30 +586,66 @@ pub fn prepare(
     let mut launch_spec = spec.clone();
     launch_spec.command =
         slurm::managed::command(&package, &worker).map_err(|_| Error("managed launch command"))?;
-    let script = slurm::render_job_with_datasets(&launch_spec, Some(token), &datasets)
-        .map_err(|_| Error("script"))?;
-    let attempt_path = format!(
-        "{}/attempts/{}/attempt.json",
-        spec.storage.run_dir, binding.attempt_id
-    );
-    let verify = format!(
-        "set -euo pipefail\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_STAGING=FAILED code=ATTEMPT_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_STAGING=READY\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_RUNTIME=FAILED code=SIF_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_RUNTIME=VERIFIED\n",
-        slurm::shell_quote(&helper::sha256_bytes(manifest.as_bytes())[7..])
-            .map_err(|_| Error("Attempt hash"))?,
-        slurm::shell_quote(&attempt_path).map_err(|_| Error("Attempt path"))?,
-        slurm::shell_quote(&runtime.sif_sha256[7..]).map_err(|_| Error("SIF hash"))?,
-        slurm::shell_quote(&runtime.sif_path).map_err(|_| Error("SIF path"))?
-    );
-    // The worker a Run froze is the file of that hash, or the job stops before it starts.
-    let verify = match &delivery {
-        Some(frozen) => format!(
-            "{verify}if ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_WORKER=FAILED code=WORKER_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_WORKER=VERIFIED\n",
-            slurm::shell_quote(&frozen.worker_sha256[7..]).map_err(|_| Error("worker hash"))?,
-            slurm::shell_quote(&frozen.worker_path()).map_err(|_| Error("worker path"))?
-        ),
-        None => verify,
+    let scheduler_name = slurm::scheduler_job_name(&binding.run_id, &binding.attempt_id)
+        .map_err(|_| Error("scheduler name"))?;
+    let script = if profile.kind.is_baremetal() {
+        let walltime = slurm::walltime_seconds(&spec.backend.time).map_err(|_| Error("time"))?;
+        let attempt_dir = format!("{}/attempts/{}", spec.storage.run_dir, binding.attempt_id);
+        let submission_marker =
+            identity::submission_marker(token).map_err(|_| Error("submission marker"))?;
+        let dataset_roots: Vec<String> = datasets
+            .iter()
+            .map(|m| m.receipt.root.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let plan = crate::baremetal::LaunchPlan {
+            format: crate::baremetal::LAUNCH_FORMAT.into(),
+            job_name: scheduler_name.clone(),
+            submission_marker,
+            image: runtime.oci_image.clone(),
+            image_id: runtime.image_id.clone(),
+            npus: spec.resources.gpus,
+            cpus: spec.resources.cpus,
+            memory_gb: spec.resources.memory_gb,
+            walltime_seconds: walltime,
+            mount_root: spec.backend.mount_root.clone(),
+            run_dir: spec.storage.run_dir.clone(),
+            attempt_dir,
+            attempt_sha256: helper::sha256_bytes(manifest.as_bytes()),
+            worker_path: worker.program.clone(),
+            worker_sha256: delivery.as_ref().map(|d| d.worker_sha256.clone()),
+            workdir: spec.execution.workdir.clone(),
+            dataset_roots,
+            command: launch_spec.command.clone(),
+        };
+        plan.encode().map_err(|_| Error("baremetal launch plan"))?
+    } else {
+        let script = slurm::render_job_with_datasets(&launch_spec, Some(token), &datasets)
+            .map_err(|_| Error("script"))?;
+        let attempt_path = format!(
+            "{}/attempts/{}/attempt.json",
+            spec.storage.run_dir, binding.attempt_id
+        );
+        let verify = format!(
+            "set -euo pipefail\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_STAGING=FAILED code=ATTEMPT_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_STAGING=READY\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_RUNTIME=FAILED code=SIF_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_RUNTIME=VERIFIED\n",
+            slurm::shell_quote(&helper::sha256_bytes(manifest.as_bytes())[7..])
+                .map_err(|_| Error("Attempt hash"))?,
+            slurm::shell_quote(&attempt_path).map_err(|_| Error("Attempt path"))?,
+            slurm::shell_quote(&runtime.sif_sha256[7..]).map_err(|_| Error("SIF hash"))?,
+            slurm::shell_quote(&runtime.sif_path).map_err(|_| Error("SIF path"))?
+        );
+        // The worker a Run froze is the file of that hash, or the job stops before it starts.
+        let verify = match &delivery {
+            Some(frozen) => format!(
+                "{verify}if ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_WORKER=FAILED code=WORKER_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_WORKER=VERIFIED\n",
+                slurm::shell_quote(&frozen.worker_sha256[7..]).map_err(|_| Error("worker hash"))?,
+                slurm::shell_quote(&frozen.worker_path()).map_err(|_| Error("worker path"))?
+            ),
+            None => verify,
+        };
+        script.replacen("set -euo pipefail\n", &verify, 1)
     };
-    let script = script.replacen("set -euo pipefail\n", &verify, 1);
     let request = Request::prepare(
         FrozenIntent {
             target: profile.target.clone(),
@@ -569,8 +655,7 @@ pub fn prepare(
             },
             scope,
             submission_token: token.into(),
-            scheduler_name: slurm::scheduler_job_name(&binding.run_id, &binding.attempt_id)
-                .map_err(|_| Error("scheduler name"))?,
+            scheduler_name,
             manifest_sha256: helper::sha256_bytes(manifest.as_bytes()),
             script_sha256: helper::sha256_bytes(script.as_bytes()),
         },

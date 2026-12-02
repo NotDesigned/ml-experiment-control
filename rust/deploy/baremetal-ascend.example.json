@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "allow_run_creation": false,
+  "backends": [{
+    "profile": {
+      "kind": "baremetal",
+      "target": {
+        "backend_id": "ascend-950dt",
+        "profile_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "storage_scope": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "ssh_alias": "hidevlab-bj",
+      "partition": "ascend950dt",
+      "account": "baremetal",
+      "qos": "normal",
+      "gpu_type": "Ascend950DT",
+      "mount_root": "/mnt/share/ml-exp",
+      "run_root": "/mnt/share/ml-exp/runs",
+      "data_root": "/mnt/share/ml-exp/datasets",
+      "max_gpus": 8,
+      "max_cpus": 192,
+      "max_memory_gb": 2048,
+      "max_walltime_seconds": 86400
+    },
+    "ssh": {
+      "binary": "/usr/bin/ssh",
+      "config_file": "/etc/ml-exp/ssh/config",
+      "known_hosts_file": "/etc/ml-exp/ssh/known_hosts",
+      "helper_path": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+      "helper_config_path": "/mnt/share/ml-exp/helper.json",
+      "local_cwd": "/var/lib/ml-exp",
+      "agent_socket": null,
+      "timeout_seconds": 60,
+      "connect_timeout_seconds": 10
+    },
+    "data_helper_config": "/mnt/share/ml-exp/data-helper.json",
+    "script_preparation": false,
+    "delivery": {
+      "root": "/mnt/share/ml-exp/delivered"
+    },
+    "worker_binary": "/opt/ml-expd/workers/ml-exp-worker-rs-aarch64",
+    "worker_sha256": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "platform": "linux/arm64",
+    "accelerator": "npu",
+    "device_model": "Ascend950DT",
+    "default_runtime": "runtime.e0501142ad0691f7c48d3bae09afbf5178225672b21c931d6ad0325ba4858535",
+    "runtimes": {
+      "runtime.e0501142ad0691f7c48d3bae09afbf5178225672b21c931d6ad0325ba4858535": {
+        "runtime_id": "runtime.e0501142ad0691f7c48d3bae09afbf5178225672b21c931d6ad0325ba4858535",
+        "name": "mindspeed-mm",
+        "prebuilt": true,
+        "image_id": "sha256:e0501142ad0691f7c48d3bae09afbf5178225672b21c931d6ad0325ba4858535",
+        "oci_image": "swr.cn-south-1.myhuaweicloud.com/ascendhub/mindspeed-mm:v26.2.0-cann9.2.1-torch_npu2.10.0.post7-950-openeuler24.03-py3.12",
+        "source_dir": "/workspace",
+        "worker": {
+          "program": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+          "base_environment": {},
+          "runtime_environment": [
+            "ASCEND_RT_VISIBLE_DEVICES",
+            "ASCEND_VISIBLE_DEVICES",
+            "LD_LIBRARY_PATH",
+            "PATH",
+            "PYTHONPATH",
+            "ASCEND_HOME_PATH",
+            "ASCEND_OPP_PATH",
+            "ASCEND_AICPU_PATH",
+            "ASCEND_TOOLKIT_HOME",
+            "ASCEND_TOOLKIT_LATEST_HOME",
+            "ATB_HOME_PATH",
+            "TOOLCHAIN_HOME",
+            "CMAKE_PREFIX_PATH",
+            "HCCL_WHITELIST_DISABLE",
+            "CONDA_PREFIX",
+            "CONDA_DEFAULT_ENV"
+          ]
+        }
+      }
+    }
+  }],
+  "polling": {
+    "enabled": false,
+    "interval_seconds": 10,
+    "rpc_timeout_seconds": 10
+  }
+}

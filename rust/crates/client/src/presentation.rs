@@ -1959,7 +1959,11 @@ pub fn backend_summary(value: &Value) -> String {
         let mut rows = Vec::new();
         for ex in executors {
             let id = text(get(ex, "executor_id"), "-");
-            let kind = text(get(ex, "kind"), "-");
+            let kind_raw = text(get(ex, "kind"), "-");
+            let kind = match get(ex, "device_model").as_str() {
+                Some(model) => format!("{kind_raw}({model})"),
+                None => kind_raw,
+            };
             let limits = object(get(ex, "limits"));
             let gpus = text(get(limits, "gpus"), "-");
             let cpus = text(get(limits, "cpus"), "-");
@@ -1973,9 +1977,26 @@ pub fn backend_summary(value: &Value) -> String {
                         .join(",")
                 })
                 .or_else(|| {
-                    get(ex, "partition")
-                        .as_str()
-                        .map(|p| format!("partition={p}"))
+                    get(ex, "partition").as_str().map(|p| {
+                        let prebuilt: Vec<&str> = get(ex, "capabilities")
+                            .get("prebuilt_runtimes")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|r| {
+                                        r.get("name")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| r.get("runtime_id").and_then(Value::as_str))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if prebuilt.is_empty() {
+                            format!("partition={p}")
+                        } else {
+                            format!("partition={p} runtimes={}", prebuilt.join(","))
+                        }
+                    })
                 })
                 .unwrap_or_else(|| "-".into());
             rows.push(vec![id, kind, gpus, cpus, mem, allocs]);
@@ -2006,8 +2027,14 @@ pub fn backend_summary(value: &Value) -> String {
 
         let res = object(get(data, "resources"));
         let gpus = object(get(res, "gpus"));
-        let is_slurm =
-            get(data, "source").as_str() == Some("slurm") || get(data, "nodes").is_array();
+        let is_npu =
+            get(data, "accelerator").as_str() == Some("npu") || get(data, "ascend").is_object();
+        let dev_unit = if is_npu { "NPU" } else { "GPU" };
+        let is_slurm = matches!(get(data, "source").as_str(), Some("slurm" | "baremetal"))
+            || get(data, "nodes").is_array();
+        if let Some(model) = get(data, "device_model").as_str() {
+            lines.push(format!("Device: {model}"));
+        }
         if truth(gpus) {
             if is_slurm && queue_summary_val.is_object() {
                 let usable_free = queue_summary_val["usable_gpus_free"]
@@ -2018,7 +2045,7 @@ pub fn backend_summary(value: &Value) -> String {
                     .unwrap_or(0);
                 let unavail_nodes = queue_summary_val["unavailable_nodes"].as_u64().unwrap_or(0);
                 let mut gpu_line = format!(
-                    "Usable GPUs: {usable_free} free / {} total ({} allocated",
+                    "Usable {dev_unit}s: {usable_free} free / {} total ({} allocated",
                     text(get(gpus, "total"), "?"),
                     text(get(gpus, "allocated"), "?")
                 );
@@ -2127,8 +2154,45 @@ pub fn backend_summary(value: &Value) -> String {
                     s8.to_string()
                 };
                 lines.push(format!(
-                    "Slots Now: 8-GPU: {s8_note} · 4-GPU: {s4} · 2-GPU: {s2} · 1-GPU: {s1}"
+                    "Slots Now: 8-{dev_unit}: {s8_note} · 4-{dev_unit}: {s4} · 2-{dev_unit}: {s2} · 1-{dev_unit}: {s1}"
                 ));
+            }
+            if let Some(ascend) = get(data, "ascend").as_object() {
+                if let Some(free_ids) = ascend.get("free_npu_ids").and_then(Value::as_array) {
+                    let ids: Vec<String> = free_ids
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                        .collect();
+                    let label = if ids.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        ids.join(", ")
+                    };
+                    lines.push(format!("Free NPUs: {label}"));
+                }
+                if let Some(devices) = ascend.get("devices").and_then(Value::as_array) {
+                    let detail: Vec<String> = devices
+                        .iter()
+                        .map(|d| {
+                            let id = text(get(d, "npu_id"), "?");
+                            let owner = text(get(d, "owner"), "?");
+                            let used_g = d
+                                .get("hbm_used_mb")
+                                .and_then(Value::as_u64)
+                                .map(|m| m as f64 / 1024.0)
+                                .unwrap_or(0.0);
+                            let total_g = d
+                                .get("hbm_total_mb")
+                                .and_then(Value::as_u64)
+                                .map(|m| m / 1024)
+                                .unwrap_or(0);
+                            format!("{id}:{owner}({used_g:.1}/{total_g}G)")
+                        })
+                        .collect();
+                    if !detail.is_empty() {
+                        lines.push(format!("NPU Detail: {}", detail.join(" ")));
+                    }
+                }
             }
             if let Some(free_nodes) = queue_summary.get("free_nodes").and_then(Value::as_array) {
                 let mut node_parts: Vec<String> = free_nodes
@@ -2476,10 +2540,14 @@ pub fn preflight_summary(value: &Value) -> String {
         text(get(value, "executor"), "-")
     ));
     if let Some(img) = get(value, "base_image").as_str() {
-        lines.push(format!(
-            "Image: {} (base {img})",
-            text(get(value, "dockerfile"), "Dockerfile")
-        ));
+        if get(value, "dockerfile").is_null() {
+            lines.push(format!("Image: prebuilt ({img})"));
+        } else {
+            lines.push(format!(
+                "Image: {} (base {img})",
+                text(get(value, "dockerfile"), "Dockerfile")
+            ));
+        }
     }
     if let Some(data) = get(value, "data").as_array().filter(|a| !a.is_empty()) {
         let names: Vec<String> = data
@@ -3357,5 +3425,64 @@ mod tests {
         assert!(!summary.contains("val/tokens"), "{summary}");
         assert!(!summary.contains("train/tokens"), "{summary}");
         assert_eq!(doc["recent_avg"]["perf/tokens_per_sec"], json!(66500.0));
+    }
+
+    #[test]
+    fn baremetal_ascend_backend_summary_renders_npu_slots_and_free_ids() {
+        let cap = json!({
+            "executor_id": "ascend-950dt",
+            "status": "OBSERVED",
+            "observed_at": "2026-12-02T08:00:00Z",
+            "data": {
+                "source": "baremetal",
+                "scope": "node",
+                "accelerator": "npu",
+                "device_model": "Ascend950DT",
+                "resources": {
+                    "gpus": {"total": 8, "allocated": 1, "unallocated": 7},
+                    "cpus": {"total": 192, "allocated": 16, "unallocated": 176},
+                    "memory_bytes": {"total": 2_199_023_255_552u64, "allocated": 0, "unallocated": 2_199_023_255_552u64}
+                },
+                "nodes": [{
+                    "node": "hidevlab-bj",
+                    "state": "MIXED",
+                    "resources": {
+                        "gpus": {"total": 8, "allocated": 1, "unallocated": 7},
+                        "cpus": {"total": 192, "allocated": 16, "unallocated": 176},
+                        "memory_bytes": {"total": 2_199_023_255_552u64, "allocated": 0, "unallocated": 2_199_023_255_552u64}
+                    }
+                }],
+                "pending_queue_entries": 0,
+                "queue_summary": {
+                    "usable_gpus_free": 7,
+                    "unavailable_gpus_free": 0,
+                    "unavailable_nodes": 0,
+                    "max_single_node_free_gpus": 7,
+                    "slots_by_gpus": {"8": 0, "4": 1, "2": 3, "1": 7}
+                },
+                "ascend": {
+                    "free_npu_ids": [0, 2, 3, 4, 5, 6, 7],
+                    "devices": [
+                        {"npu_id": 0, "owner": "free", "hbm_used_mb": 4818, "hbm_total_mb": 98304},
+                        {"npu_id": 1, "owner": "external", "hbm_used_mb": 65536, "hbm_total_mb": 98304}
+                    ]
+                }
+            }
+        });
+        let rendered = backend_summary(&cap);
+        assert!(rendered.contains("Device: Ascend950DT"), "{rendered}");
+        assert!(
+            rendered.contains("Usable NPUs: 7 free / 8 total"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Slots Now: 8-NPU: 0 · 4-NPU: 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Free NPUs: 0, 2, 3, 4, 5, 6, 7"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("1:external(64.0/96G)"), "{rendered}");
     }
 }

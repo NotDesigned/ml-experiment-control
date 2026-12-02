@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 pub mod artifacts;
 pub mod auth;
+pub mod baremetal;
 pub mod canonical;
 pub mod checkpoints;
 pub mod cloud;

@@ -35,6 +35,8 @@ pub struct Settings {
     pub token_file: PathBuf,
     pub read_config: PathBuf,
     pub submission_config: Option<PathBuf>,
+    #[serde(default)]
+    pub baremetal_config: Option<PathBuf>,
     pub cloud_config: Option<PathBuf>,
     pub tracking_config: Option<PathBuf>,
     #[serde(default)]
@@ -53,6 +55,7 @@ impl Settings {
             || std::iter::once(&self.token_file)
                 .chain(std::iter::once(&self.read_config))
                 .chain(self.submission_config.iter())
+                .chain(self.baremetal_config.iter())
                 .chain(self.cloud_config.iter())
                 .chain(self.tracking_config.iter())
                 .any(|p| {
@@ -66,6 +69,7 @@ impl Settings {
                 })
             || !self.source_archives
                 && (self.submission_config.is_some()
+                    || self.baremetal_config.is_some()
                     || self.cloud_config.is_some()
                     || self.administration)
         {
@@ -145,16 +149,31 @@ impl Settings {
             }
         }
         let mut executors = BTreeSet::new();
-        if let Some(path) = &self.submission_config {
-            let slurm = crate::backends::slurm::service::config::load(path)
-                .map_err(why!(at("slurm_config")))?;
-            for backend in slurm.backends {
-                if !executors.insert(backend.profile.target.backend_id.clone()) {
-                    return Err(at("duplicate_executor"));
-                }
-                for path in [&backend.ssh.config_file, &backend.ssh.known_hosts_file] {
-                    ml_exp_io::read_private(path, 1024 * 1024, true)
-                        .map_err(why!(at("slurm_ssh")))?;
+        for (stage, ssh_stage, maybe_path) in [
+            ("slurm_config", "slurm_ssh", &self.submission_config),
+            ("baremetal_config", "baremetal_ssh", &self.baremetal_config),
+        ] {
+            if let Some(path) = maybe_path {
+                let loaded =
+                    crate::backends::slurm::service::config::load(path).map_err(why!(at(stage)))?;
+                for backend in loaded.backends {
+                    if !executors.insert(backend.profile.target.backend_id.clone()) {
+                        return Err(at("duplicate_executor"));
+                    }
+                    for path in [&backend.ssh.config_file, &backend.ssh.known_hosts_file] {
+                        ml_exp_io::read_private(path, 1024 * 1024, true)
+                            .map_err(why!(at(ssh_stage)))?;
+                    }
+                    if let (Some(bin), Some(sha)) = (&backend.worker_binary, &backend.worker_sha256)
+                    {
+                        let mut file =
+                            std::fs::File::open(bin).map_err(why!(at("baremetal_worker")))?;
+                        let (actual, _) = ml_exp_io::artifacts::hash(&mut file)
+                            .map_err(why!(at("baremetal_worker")))?;
+                        if format!("sha256:{actual}") != *sha {
+                            return Err(at("baremetal_worker"));
+                        }
+                    }
                 }
             }
         }
@@ -256,7 +275,7 @@ impl Settings {
             crate::sources::Service::initialize(&reads).map_err(why!(at("source_archives")))?;
             stores.push("source_archives");
         }
-        if self.submission_config.is_some() {
+        if self.submission_config.is_some() || self.baremetal_config.is_some() {
             crate::backends::slurm::service::Service::initialize(&reads)
                 .map_err(why!(at("slurm_namespace")))?;
             stores.push("slurm");
@@ -350,5 +369,14 @@ mod tests {
         .unwrap()
         .into_backends()
         .unwrap();
+        let bm = crate::backends::slurm::service::config::Settings::from_slice(include_bytes!(
+            "../../../deploy/baremetal-ascend.example.json"
+        ))
+        .unwrap()
+        .into_backends()
+        .unwrap();
+        assert_eq!(bm.backends.len(), 1);
+        assert!(bm.backends[0].profile.kind.is_baremetal());
+        assert_eq!(bm.backends[0].device_model.as_deref(), Some("Ascend950DT"));
     }
 }

@@ -83,9 +83,19 @@ impl Service {
         if request.data_preparation.is_some() && !backend.script_preparation {
             return Err(Error::Configuration);
         }
+        let source_id = if runtime.prebuilt {
+            request
+                .code_source_id
+                .as_deref()
+                .ok_or(Error::Admission(native::Error(
+                    "prebuilt runtime requires code_source_id",
+                )))?
+        } else {
+            runtime.source_id.as_str()
+        };
         let source = self
             .sources
-            .read(project, &runtime.source_id)
+            .read(project, source_id)
             .map_err(why!(Error::Authority))?;
         let source_sha = canonical::protocol_identity(&source).map_err(why!(Error::Authority))?;
         let backend_sha = backend.fingerprint()?;
@@ -235,7 +245,7 @@ impl Service {
             if backend.fingerprint()? != backend_sha
                 || self
                     .sources
-                    .read(project, &runtime.source_id)
+                    .read(project, source_id)
                     .map_err(why!(Error::Authority))?
                     != source
             {

@@ -11,7 +11,7 @@ use std::{net::SocketAddr, path::PathBuf};
 )]
 struct Args {
     /// One private deployment file; initialization remains a separate command.
-    #[arg(long,conflicts_with_all=["bind","token_file","read_config","initialize_registry","initialize_project_lifecycle","initialize_source_archives","initialize_submissions","initialize_cloud_submissions","initialize_administration","project_lifecycle","source_archives","submission_config","cloud_config","tracking_config","administration"])]
+    #[arg(long,conflicts_with_all=["bind","token_file","read_config","initialize_registry","initialize_project_lifecycle","initialize_source_archives","initialize_submissions","initialize_cloud_submissions","initialize_administration","project_lifecycle","source_archives","submission_config","baremetal_config","cloud_config","tracking_config","administration"])]
     config: Option<PathBuf>,
     /// Validate local configuration and private dependencies without a listener,
     /// SDK process, store initialization or provider request.
@@ -62,6 +62,9 @@ struct Args {
     /// Trusted native Slurm profiles and published-image receipts, never client input.
     #[arg(long, requires_all = ["read_config", "source_archives"], conflicts_with = "initialize_registry")]
     submission_config: Option<PathBuf>,
+    /// Trusted bare-metal Docker+Ascend profiles and prebuilt runtime receipts.
+    #[arg(long, requires_all = ["read_config", "source_archives"], conflicts_with = "initialize_registry")]
+    baremetal_config: Option<PathBuf>,
     /// Independent approved PAI configuration; native HTTPS effects.
     #[arg(long,requires_all=["read_config","source_archives"],conflicts_with="initialize_registry")]
     cloud_config: Option<PathBuf>,
@@ -151,6 +154,7 @@ async fn main() -> std::process::ExitCode {
         args.token_file = Some(settings.token_file);
         args.read_config = Some(settings.read_config);
         args.submission_config = settings.submission_config;
+        args.baremetal_config = settings.baremetal_config;
         args.cloud_config = settings.cloud_config;
         args.tracking_config = settings.tracking_config;
         args.project_lifecycle = settings.project_lifecycle;
@@ -328,6 +332,7 @@ async fn main() -> std::process::ExitCode {
             let lifecycle = args.project_lifecycle;
             let archives = args.source_archives;
             let submission = args.submission_config.clone();
+            let baremetal = args.baremetal_config.clone();
             let cloud = args.cloud_config.clone();
             let administration = args.administration;
             let opened = tokio::task::spawn_blocking(move || {
@@ -336,6 +341,7 @@ async fn main() -> std::process::ExitCode {
                     lifecycle,
                     archives,
                     submission.as_deref(),
+                    baremetal.as_deref(),
                     cloud.as_deref(),
                     routing,
                 )
@@ -529,6 +535,7 @@ fn open_api(
     lifecycle: bool,
     source_archives: bool,
     submission_config: Option<&std::path::Path>,
+    baremetal_config: Option<&std::path::Path>,
     cloud_config: Option<&std::path::Path>,
     tracking: Option<ml_exp_core::tracking::RoutingSettings>,
 ) -> Result<
@@ -569,8 +576,16 @@ fn open_api(
             )?;
             api = api.with_cloud(std::sync::Arc::new(cloud))?;
         }
-        if let Some(path) = submission_config {
-            let config = ml_exp_server::backends::slurm::service::config::load(path)?;
+        let loaded_ssh = match (submission_config, baremetal_config) {
+            (Some(s), Some(b)) => Some(
+                ml_exp_server::backends::slurm::service::config::load(s)?
+                    .merge(ml_exp_server::backends::slurm::service::config::load(b)?)?,
+            ),
+            (Some(s), None) => Some(ml_exp_server::backends::slurm::service::config::load(s)?),
+            (None, Some(b)) => Some(ml_exp_server::backends::slurm::service::config::load(b)?),
+            (None, None) => None,
+        };
+        if let Some(config) = loaded_ssh {
             let submissions = std::sync::Arc::new(
                 ml_exp_server::backends::slurm::service::Service::open(
                     settings,
