@@ -1311,10 +1311,16 @@ impl Api {
                     }
                     let runtime = &prep["runtime"];
                     let rt_status = runtime["status"].as_str().unwrap_or("");
+                    let rt_phase = runtime["phase"]
+                        .as_str()
+                        .or_else(|| runtime["progress"]["phase"].as_str());
                     let build_error = &runtime["build_error"];
                     let err_code = build_error["code"].as_str();
-                    let err_phase = build_error["phase"].as_str();
-                    let started_at = build_error["started_at"].as_str().map(str::to_owned);
+                    let err_phase = build_error["phase"].as_str().or(rt_phase);
+                    let started_at = runtime["progress"]["started_at"]
+                        .as_str()
+                        .or_else(|| build_error["started_at"].as_str())
+                        .map(str::to_owned);
                     let (state, note) = if rt_status == "EXECUTING"
                         || matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"))
                     {

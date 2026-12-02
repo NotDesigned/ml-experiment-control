@@ -21,6 +21,7 @@ mod native_contract;
 pub mod objects;
 pub mod operations;
 mod preparation_http;
+pub use preparation_http::start_auto_submit_worker;
 pub mod projects;
 pub mod read_config;
 mod read_http;
@@ -236,6 +237,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         if let Some(cloud) = api.cloud() {
             enabled.extend([
                 "native-experiment-preparations.v1",
+                "native-preparation-auto-submit.v1",
                 "native-cloud-submissions.v1",
                 "native-submissions.v1",
                 "native-cancellation.v1",
@@ -1048,6 +1050,7 @@ mod schema_tests {
                 || path == "/api/debug/{identity}/delete"
                 || path.ends_with("/experiment-preparations")
                 || path.ends_with("/continue")
+                || path.ends_with("/auto-submit")
                 || path.ends_with("/publish")
                 || path.ends_with("/download-ticket")
                 || path.ends_with("/upload-ticket")

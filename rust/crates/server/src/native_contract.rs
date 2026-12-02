@@ -268,6 +268,12 @@ pub(crate) fn extend(document: &mut Value) {
         Some(confirmation.clone()),
     );
     insert(
+        "/api/projects/{project}/experiment-preparations/{identity}/auto-submit",
+        "post",
+        "Authorize server-side automatic completion and single idempotent scheduler submission once the runtime environment is READY",
+        Some(confirmation.clone()),
+    );
+    insert(
         "/api/projects/{project}/datasets/{executor}/{asset}/download-ticket",
         "post",
         "Obtain a short-lived direct object part URL; full verification belongs to the client; no ACK or deletion",

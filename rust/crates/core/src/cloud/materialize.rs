@@ -14,7 +14,7 @@ impl Request {
         self.runtime
             .validate()
             .map_err(|_| Error("materializer runtime"))?;
-        if !matches!(self.operation.as_str(), "build" | "get") {
+        if !matches!(self.operation.as_str(), "build" | "get" | "logs") {
             return Err(Error("materializer operation"));
         }
         Ok(())
