@@ -3412,9 +3412,9 @@ mod tests {
         let s = update_summary(&up);
         assert!(s.contains("up to date (v0.18.3"), "{s}");
 
-        let newer = json!({"version": "0.19.0", "current": "0.18.3", "up_to_date": false, "target": "x86_64-unknown-linux-musl", "installed": false});
+        let newer = json!({"version": "99.0.0", "current": "0.18.3", "up_to_date": false, "target": "x86_64-unknown-linux-musl", "installed": false});
         let s2 = update_summary(&newer);
-        assert!(s2.contains("Latest available release: v0.19.0"), "{s2}");
+        assert!(s2.contains("Latest available release: v99.0.0"), "{s2}");
     }
 
     #[test]
