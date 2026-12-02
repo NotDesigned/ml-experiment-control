@@ -14,6 +14,10 @@ struct Saved {
     runtime_identity: Option<String>,
     started: bool,
     submission: Option<Value>,
+    #[serde(default)]
+    auto_submit: bool,
+    #[serde(default)]
+    auto_submitted: bool,
 }
 impl Saved {
     fn frozen(&self) -> &str {
@@ -237,7 +241,7 @@ impl Service {
         };
         let mut value = json!({"project":saved.project,"preparation_id":id,"run_id":run.run_id,"attempt_id":if saved.submission.is_some(){Some("attempt-001")}else{None},"runtime":runtime,
             "status":if saved.submission.is_some(){"READY"}else if saved.started{"PREPARING"}else{"PREPARED"},"phase":if saved.submission.is_some(){"SUBMISSION_PREPARED"}else{"ENVIRONMENT_PREPARATION"},
-            "confirmation":format!("PREPARE {id}"),"submission":saved.submission,"training_authorized":false,"scheduler_submitted":false,
+            "confirmation":format!("PREPARE {id}"),"submission":saved.submission,"training_authorized":false,"scheduler_submitted":false,"auto_submit":saved.auto_submit,"auto_submitted":saved.auto_submitted,
             "frozen":{"executor":run.executor,"gpus":run.resources.gpus,"cpus":run.resources.cpus,"memory_gb":run.resources.memory_gb,"max_gpu_hours":saved.request.approval.max_gpu_hours}});
         if let Some(code) = &run.code_source_id {
             value["frozen"]["code_source_id"] = json!(code);
@@ -313,6 +317,8 @@ impl Service {
             runtime_identity: identity.map(str::to_owned),
             started: false,
             submission: None,
+            auto_submit: false,
+            auto_submitted: false,
         };
         write(&self.slots, &name(&id)?, &saved)?;
         self.setup_view(&saved)
@@ -530,5 +536,69 @@ impl Service {
             .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
             .map_err(io)?;
         self.setup_view(&saved)
+    }
+
+    /// Record explicit client authorization to automatically advance and execute
+    /// this preparation once its runtime environment and datasets become READY.
+    pub fn arm_auto_submit(
+        &self,
+        project: &str,
+        id: &str,
+        confirmation: &str,
+    ) -> cloud::Result<Value> {
+        if !self.enabled || confirmation != format!("AUTO_SUBMIT {id}") {
+            return Err(cloud::Error::configuration());
+        }
+        let _lock = self.lock("preparations.arm_auto_submit")?;
+        let mut saved = self.setup_load(project, id)?;
+        saved.auto_submit = true;
+        saved.auto_submitted = false;
+        self.slots
+            .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
+            .map_err(io)?;
+        self.setup_view(&saved)
+    }
+
+    /// Return `(project, preparation_id, existing_submission_id)` for all preparations
+    /// armed for server-side auto-submit that have not yet settled.
+    pub fn pending_auto_submit_preparations(&self) -> Vec<(String, String, Option<String>)> {
+        let Ok(entries) = self.slots.entry_names() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for slot in entries {
+            let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
+                continue;
+            };
+            let Ok(slot_name) = name(id) else {
+                continue;
+            };
+            let Ok(raw) = read(&self.slots, &slot_name) else {
+                continue;
+            };
+            let Ok(saved) = serde_json::from_value::<Saved>(raw) else {
+                continue;
+            };
+            if saved.auto_submit && !saved.auto_submitted {
+                let sub_id = saved
+                    .submission
+                    .as_ref()
+                    .and_then(|s| s.get("submission_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                out.push((saved.project, id.to_owned(), sub_id));
+            }
+        }
+        out
+    }
+
+    pub fn mark_auto_submitted(&self, project: &str, id: &str) -> cloud::Result<()> {
+        let _lock = self.lock("preparations.mark_auto_submitted")?;
+        let mut saved = self.setup_load(project, id)?;
+        saved.auto_submitted = true;
+        self.slots
+            .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
+            .map_err(io)?;
+        Ok(())
     }
 }

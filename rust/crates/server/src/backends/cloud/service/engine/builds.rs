@@ -253,9 +253,71 @@ impl Service {
             .active_builds
             .lock()
             .is_ok_and(|s| s.contains(&record.runtime_id));
-        let mut view = json!({"project":record.project,"runtime_id":record.runtime_id,"source_id":record.definition.source_id,"executor":record.definition.executor,
-        "status":if record.runtime.is_some()&&(!self.builds.as_ref().is_some_and(|s|s.slurm.contains_key(&record.definition.executor))||record.slurm_runtime.is_some()){"READY"}else if active{"EXECUTING"}else if record.started{"RECONCILE_REQUIRED"}else{"PREPARED"},"runtime":record.runtime,"slurm_runtime":record.slurm_runtime,"build_error":record.diagnostic,
-        "retry_safe":!record.started&&!active,"scheduler_submitted":false,"confirmation":format!("BUILD {}",record.runtime_id)});
+        let is_slurm = self
+            .builds
+            .as_ref()
+            .is_some_and(|s| s.slurm.contains_key(&record.definition.executor));
+        let ready = record.runtime.is_some() && (!is_slurm || record.slurm_runtime.is_some());
+        let in_progress_diag = record.diagnostic.as_ref().filter(|d| {
+            matches!(
+                d.get("code").and_then(Value::as_str),
+                Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
+            )
+        });
+        let oci_in_progress = in_progress_diag
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("OCI_TO_SIF_EXECUTING");
+        let status = if ready {
+            "READY"
+        } else if active || oci_in_progress {
+            "EXECUTING"
+        } else if record.started {
+            "RECONCILE_REQUIRED"
+        } else {
+            "PREPARED"
+        };
+        let phase = if ready {
+            "READY"
+        } else if is_slurm && record.runtime.is_some() {
+            "OCI_TO_SIF"
+        } else if active || record.started {
+            "DOCKER_BUILD"
+        } else {
+            "PREPARED"
+        };
+        let progress = if status == "EXECUTING" {
+            json!({
+                "phase": phase,
+                "state": "EXECUTING",
+                "started_at": in_progress_diag
+                    .and_then(|d| d.get("started_at"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            })
+        } else {
+            Value::Null
+        };
+        let build_error = if in_progress_diag.is_some() {
+            Value::Null
+        } else {
+            json!(record.diagnostic)
+        };
+        let mut view = json!({
+            "project": record.project,
+            "runtime_id": record.runtime_id,
+            "source_id": record.definition.source_id,
+            "executor": record.definition.executor,
+            "status": status,
+            "phase": phase,
+            "progress": progress,
+            "runtime": record.runtime,
+            "slurm_runtime": record.slurm_runtime,
+            "build_error": build_error,
+            "retry_safe": !record.started && !active,
+            "scheduler_submitted": false,
+            "confirmation": format!("BUILD {}", record.runtime_id)
+        });
         // An upgrade gave a stuck build a new identity. This one keeps its identity, and
         // nothing here can prove that a build left nothing behind, so a person must.
         if view["status"] == "RECONCILE_REQUIRED" && bootstraps(record) {
@@ -680,7 +742,112 @@ impl Service {
             return Err(cloud::Error::evidence());
         }
         let text = experiment_redact::redact_line(&value.to_string());
-        serde_json::from_str(&text).map_err(why!(cloud::Error::evidence()))
+        let mut doc: Value = serde_json::from_str(&text).map_err(why!(cloud::Error::evidence()))?;
+        let is_slurm = self
+            .builds
+            .as_ref()
+            .is_some_and(|s| s.slurm.contains_key(&record.definition.executor));
+        if is_slurm && record.runtime.is_some() {
+            if let Some(mat) = self.materialize_logs(&record) {
+                let mat_status = mat["status"].as_str().unwrap_or("IDLE");
+                let partial_bytes = mat["partial_bytes"].as_u64().unwrap_or(0);
+                let sif_bytes = mat["sif_bytes"].as_u64().unwrap_or(0);
+                let mut appended = Vec::new();
+                if mat_status != "NOT_STARTED" {
+                    appended.push(format!(
+                        "--- OCI -> SIF ({}) ---",
+                        record.definition.executor
+                    ));
+                    let size_note = if sif_bytes > 0 {
+                        format!(" sif={:.1} MB", sif_bytes as f64 / (1024.0 * 1024.0))
+                    } else if partial_bytes > 0 {
+                        format!(
+                            " partial_sif={:.1} MB",
+                            partial_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    appended.push(format!("[oci-to-sif] status={mat_status}{size_note}"));
+                    if let Some(mat_lines) = mat["lines"].as_array() {
+                        for line in mat_lines {
+                            if let Some(s) = line.as_str() {
+                                appended.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+                if !appended.is_empty() {
+                    if let Some(lines) = doc.get_mut("lines").and_then(Value::as_array_mut) {
+                        for line in appended {
+                            lines.push(json!(line));
+                        }
+                    }
+                }
+                if progress && record.slurm_runtime.is_none() && mat_status == "EXECUTING" {
+                    let msg = if partial_bytes > 0 {
+                        format!(
+                            "converting OCI -> SIF on {} ({:.1} MB written)",
+                            record.definition.executor,
+                            partial_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    } else {
+                        format!("converting OCI -> SIF on {}", record.definition.executor)
+                    };
+                    if let Some(prog) = doc.get_mut("progress").and_then(Value::as_object_mut) {
+                        prog.insert("phase".into(), json!("OCI_TO_SIF"));
+                        prog.insert("status".into(), json!("EXECUTING"));
+                        prog.insert("message".into(), json!(msg));
+                    }
+                }
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("oci_to_sif".into(), mat);
+                }
+            }
+        }
+        Ok(doc)
+    }
+
+    fn materialize_logs(&self, record: &Record) -> Option<Value> {
+        let settings = self
+            .builds
+            .as_ref()?
+            .slurm
+            .get(&record.definition.executor)?;
+        let runtime = record.runtime.clone()?;
+        let mut ssh = settings.connection().ok()?;
+        let request = ml_exp_core::cloud::materialize::Request {
+            operation: "logs".into(),
+            executor: record.definition.executor.clone(),
+            runtime,
+        };
+        request.validate().ok()?;
+        ssh.budget.timeout = Duration::from_secs(15);
+        let mut argv = ssh.argv();
+        let at = argv.iter().position(|s| s == "slurm-helper")?;
+        argv[at] = "image-materialize".into();
+        argv.remove(at + 1);
+        let environment = ssh.environment();
+        let bytes = encode(&request).ok()?;
+        let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
+            argv: &argv,
+            cwd: &ssh.local_cwd,
+            environment: ml_exp_io::process::Environment::Replace(&environment),
+            stdin: ml_exp_io::process::Input::Bytes(&bytes),
+            stdout: ml_exp_io::process::Capture::Memory { limit: 131072 },
+            stderr: ml_exp_io::process::Capture::Memory { limit: 16384 },
+            deadline: std::time::Instant::now() + ssh.budget.timeout,
+            termination_grace: ssh.budget.termination_grace,
+            drain_grace: ssh.budget.drain_grace,
+            cancelled: &AtomicBool::new(false),
+        })
+        .ok()?;
+        if result.exit_code != Some(0) || result.timed_out || !result.stdout.complete {
+            return None;
+        }
+        let redacted =
+            experiment_redact::redact_line(&String::from_utf8_lossy(&result.stdout.bytes));
+        serde_json::from_str(&redacted).ok()
     }
 }
 

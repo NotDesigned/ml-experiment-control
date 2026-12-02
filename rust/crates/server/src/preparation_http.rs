@@ -45,6 +45,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             "/api/projects/{project}/experiment-preparations/{identity}/continue",
             post(advance),
         )
+        .route(
+            "/api/projects/{project}/experiment-preparations/{identity}/auto-submit",
+            post(arm_auto_submit),
+        )
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 async fn discover(
@@ -200,4 +204,176 @@ async fn advance(
         }
     })
     .await
+}
+
+async fn arm_auto_submit(
+    State(state): State<Arc<AppState>>,
+    Path((project, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if api::no_parameters(query.as_deref()).is_err() {
+        return http_effect::failure(invalid());
+    }
+    let confirmation = format!("AUTO_SUBMIT {id}");
+    if ml_exp_core::json::mapping(&body).ok().map(Value::Object)
+        != Some(json!({"confirmation": confirmation}))
+    {
+        return http_effect::failure(invalid());
+    }
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        api.cloud_only()?
+            .arm_auto_submit(&project, &id, &confirmation)
+            .map_err(Into::into)
+    })
+    .await
+}
+
+/// Advance armed preparations whose images finished building/converting and
+/// execute their prepared Submission once through the idempotent `runs::apply`
+/// path (never bypassing the sealed cloud outbox or Slurm ledger).
+pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
+    let Some(cloud) = api.cloud() else {
+        return;
+    };
+    let pending = cloud.pending_auto_submit_preparations();
+    if pending.is_empty() {
+        return;
+    }
+    for (project, prep_id, existing_sub) in pending {
+        let Ok((now, transition)) = crate::projects::transition_context() else {
+            return;
+        };
+        let Ok(ts) =
+            time::OffsetDateTime::parse(&now, &time::format_description::well_known::Rfc3339)
+        else {
+            return;
+        };
+        let Ok(expires) = (ts + time::Duration::minutes(30))
+            .format(&time::format_description::well_known::Rfc3339)
+        else {
+            return;
+        };
+        let context = runs::Context {
+            now: &now,
+            expires: &expires,
+            transition_id: &transition,
+        };
+        let mut submission_id = existing_sub;
+        if submission_id.is_none() {
+            let Ok(view) = cloud.experiment_status(&project, &prep_id) else {
+                continue;
+            };
+            let runtime = &view["runtime"];
+            let rt_status = runtime["status"].as_str().unwrap_or("");
+            let rt_id = runtime["runtime_id"].as_str().unwrap_or("");
+            if rt_status == "RECONCILE_REQUIRED" {
+                if !runtime["build_error"].is_null() {
+                    // Build/conversion failed terminally; stop auto-submitting until user retries.
+                    let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                    continue;
+                }
+                if !rt_id.is_empty() {
+                    let _ = cloud.reconcile_runtime(&project, rt_id);
+                }
+                continue;
+            }
+            if rt_status == "EXECUTING" {
+                // If an OCI->SIF conversion is running on a Slurm gateway across an API
+                // restart (not in local active_builds), reconcile checks the gateway receipt.
+                if runtime["phase"] == "OCI_TO_SIF" && !rt_id.is_empty() {
+                    let _ = cloud.reconcile_runtime(&project, rt_id);
+                }
+                continue;
+            }
+            if !matches!(rt_status, "READY" | "EXISTING") {
+                continue;
+            }
+            let confirmation = format!("PREPARE {prep_id}");
+            let slurm = api.submissions();
+            let advanced = match cloud.experiment_continue(
+                &project,
+                &prep_id,
+                &confirmation,
+                external(&slurm).as_ref(),
+                context,
+            ) {
+                Ok(Continue::View(v)) => v,
+                Ok(Continue::SubmitElsewhere { run, approval }) => {
+                    if let Ok(slurm) = api.slurm_only() {
+                        let run_id = run.run_id.clone();
+                        match slurm
+                            .create_run(&project, *run, &now)
+                            .map_err(crate::submission_http::creation_failure)
+                            .and_then(|_| {
+                                slurm
+                                    .prepare(&project, &run_id, approval, context)
+                                    .map_err(Error::from)
+                            })
+                            .and_then(|sub| {
+                                cloud
+                                    .experiment_finish(&project, &prep_id, sub)
+                                    .map_err(Error::from)
+                            }) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            };
+            submission_id = advanced["submission"]["submission_id"]
+                .as_str()
+                .map(str::to_owned);
+        }
+        let Some(sub_id) = submission_id else {
+            continue;
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let Ok(sub_view) = api.submission(&sub_id, now_unix) else {
+            continue;
+        };
+        match sub_view["status"].as_str() {
+            Some("PREPARED") => {
+                let Ok(owner) = api.action_owner(&sub_id) else {
+                    continue;
+                };
+                let op = runs::Operation::Execute {
+                    confirmation: format!("EXECUTE {sub_id}"),
+                    reason: "auto-submitted by server when image became READY".into(),
+                };
+                if runs::apply(owner, &sub_id, op, context).is_ok() {
+                    let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                }
+            }
+            Some("EXECUTING") => {
+                // In flight on another request; wait for it to settle.
+            }
+            Some(_) => {
+                // Already VERIFIED / BLOCKED / settled.
+                let _ = cloud.mark_auto_submitted(&project, &prep_id);
+            }
+            None => {}
+        }
+    }
+}
+
+pub fn start_auto_submit_worker(
+    api: Arc<crate::api::Api>,
+) -> std::io::Result<crate::background::Worker> {
+    crate::background::Worker::spawn("native-auto-submit", move |stop| {
+        while !stop.requested() {
+            drive_auto_submit_once(&api);
+            for _ in 0..10 {
+                if !stop.pause() {
+                    return;
+                }
+            }
+        }
+    })
 }

@@ -71,6 +71,9 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
         return Err(invalid());
     }
     let root = Directory::open(&config.root, false)?;
+    if request.operation == "logs" {
+        return read_logs(&root, &request.runtime.runtime_id);
+    }
     let _lock = root
         .lock(
             OsStr::new(".materializer.lock"),
@@ -200,27 +203,46 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
             .to_owned(),
         format!("docker://{}", request.runtime.image),
     ]);
+    let log_path = directory.path().join("materialize.log");
+    std::fs::write(&log_path, b"")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut stdout_file = std::fs::OpenOptions::new().append(true).open(&log_path)?;
+    let mut stderr_file = std::fs::OpenOptions::new().append(true).open(&log_path)?;
     let result = process::execute(process::Request {
         argv: &argv,
         cwd: &directory.path(),
         environment: Environment::Replace(&environment),
         stdin: Input::Null,
-        stdout: Capture::Memory { limit: 65536 },
-        stderr: Capture::Memory { limit: 65536 },
+        stdout: Capture::File {
+            file: &mut stdout_file,
+            limit: 2 * 1024 * 1024,
+        },
+        stderr: Capture::File {
+            file: &mut stderr_file,
+            limit: 2 * 1024 * 1024,
+        },
         deadline: Instant::now() + Duration::from_secs(config.timeout_seconds),
         termination_grace: Duration::from_secs(3),
         drain_grace: Duration::from_secs(3),
         cancelled: &AtomicBool::new(false),
     })?;
+    drop(stdout_file);
+    drop(stderr_file);
     if result.exit_code != Some(0)
         || result.timed_out
         || result.cancelled
         || result.failure.is_some()
     {
-        return Err(std::io::Error::other(format!(
-            "OCI_TO_SIF_FAILED {}",
-            result.diagnostic()
-        )));
+        let log_tail = tail_log_lines(&log_path, 4096, 20).join(" | ");
+        return Err(std::io::Error::other(if log_tail.is_empty() {
+            format!("OCI_TO_SIF_FAILED {}", result.diagnostic())
+        } else {
+            format!("OCI_TO_SIF_FAILED {} {}", result.diagnostic(), log_tail)
+        }));
     }
     let file = directory.open_regular_read(OsStr::new("image.partial.sif"))?;
     let (sha, _) = ml_exp_io::artifacts::hash(&mut &file)?;
@@ -258,6 +280,84 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
     let receipt = Receipt { request, runtime };
     directory.publish_new(OsStr::new("receipt.json"), &serde_json::to_vec(&receipt)?)?;
     Ok(serde_json::json!({"runtime":receipt.runtime}))
+}
+
+fn tail_log_lines(path: &std::path::Path, max_bytes: usize, max_lines: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(max_bytes as u64);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .lines()
+        .skip(usize::from(start > 0))
+        .map(|line| experiment_redact::redact_line(line.trim_end_matches('\r')))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.len() > max_lines {
+        lines.drain(..lines.len() - max_lines);
+    }
+    lines
+}
+
+fn read_logs(root: &Directory, runtime_id: &str) -> std::io::Result<serde_json::Value> {
+    let lock_held = root
+        .lock(
+            OsStr::new(".materializer.lock"),
+            LockOptions {
+                create: false,
+                ..Default::default()
+            },
+        )
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+    let name = OsStr::new(runtime_id);
+    if !root.entry_exists(name)? {
+        return Ok(serde_json::json!({
+            "runtime_id": runtime_id,
+            "status": "NOT_STARTED",
+            "ready": false,
+            "lock_held": lock_held,
+            "partial_bytes": 0,
+            "lines": [],
+        }));
+    }
+    let directory = root.child(name, false)?;
+    let ready = directory.entry_exists(OsStr::new("receipt.json"))?;
+    let partial_bytes = std::fs::metadata(directory.path().join("image.partial.sif"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let sif_bytes = std::fs::metadata(directory.path().join("image.sif"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let lines = tail_log_lines(&directory.path().join("materialize.log"), 65536, 200);
+    let status = if ready {
+        "READY"
+    } else if lock_held {
+        "EXECUTING"
+    } else {
+        "IDLE"
+    };
+    Ok(serde_json::json!({
+        "runtime_id": runtime_id,
+        "status": status,
+        "ready": ready,
+        "lock_held": lock_held,
+        "partial_bytes": partial_bytes,
+        "sif_bytes": sif_bytes,
+        "lines": lines,
+    }))
 }
 
 #[cfg(test)]
@@ -374,6 +474,33 @@ mod tests {
         assert!(
             !std::path::Path::new(&used).exists(),
             "per-runtime scratch dir must be cleaned up after build"
+        );
+
+        // Verify lock-free `logs` operation returns redacted Apptainer output & status.
+        fs::write(
+            &binary,
+            b"#!/bin/sh\necho 'INFO: Copying blob sha256:abc'\necho 'INFO: Creating SIF file...' >&2\nprintf 'native fake SIF' > \"$3\"\n",
+        )
+        .unwrap();
+        let before = run(config(1), request("logs", "6")).unwrap();
+        assert_eq!(before["status"], "NOT_STARTED");
+        assert_eq!(before["ready"], false);
+        run(config(1), request("build", "6")).unwrap();
+        let after = run(config(1), request("logs", "6")).unwrap();
+        assert_eq!(after["status"], "READY");
+        assert_eq!(after["ready"], true);
+        let lines = after["lines"].as_array().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.as_str().is_some_and(|s| s.contains("Copying blob"))),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.as_str().is_some_and(|s| s.contains("Creating SIF file"))),
+            "{lines:?}"
         );
     }
 }

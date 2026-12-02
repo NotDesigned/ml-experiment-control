@@ -1701,9 +1701,17 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let prep_status = get(preparation, "status").as_str().unwrap_or("");
     let prep_runtime = object(get(preparation, "runtime"));
     let rt_status = get(prep_runtime, "status").as_str().unwrap_or("");
+    let rt_progress = object(get(prep_runtime, "progress"));
+    let rt_phase = get(prep_runtime, "phase")
+        .as_str()
+        .or_else(|| get(rt_progress, "phase").as_str())
+        .unwrap_or("");
     let rt_error = object(get(prep_runtime, "build_error"));
     let rt_err_code = get(rt_error, "code").as_str().unwrap_or("");
-    let rt_err_phase = get(rt_error, "phase").as_str().unwrap_or("");
+    let rt_err_phase = get(rt_error, "phase")
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rt_phase);
     let mut prep_detail: Option<String> = None;
     let mut image_error_line: Option<String> = None;
 
@@ -1721,8 +1729,9 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         } else {
             "building image on DSW"
         };
-        let elapsed_suffix = get(rt_error, "started_at")
+        let elapsed_suffix = get(rt_progress, "started_at")
             .as_str()
+            .or_else(|| get(rt_error, "started_at").as_str())
             .and_then(|s| {
                 time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
             })

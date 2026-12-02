@@ -1361,8 +1361,13 @@ fn building(view: &Value) -> Option<&str> {
 }
 fn stage(view: &Value) -> &'static str {
     if building(view).is_some() {
-        let err = &view["runtime"]["build_error"];
-        if err["phase"] == "OCI_TO_SIF" || err["code"] == "OCI_TO_SIF_EXECUTING" {
+        let rt = &view["runtime"];
+        let err = &rt["build_error"];
+        if rt["phase"] == "OCI_TO_SIF"
+            || rt["progress"]["phase"] == "OCI_TO_SIF"
+            || err["phase"] == "OCI_TO_SIF"
+            || err["code"] == "OCI_TO_SIF_EXECUTING"
+        {
             "converting OCI -> SIF on Slurm gateway"
         } else {
             "building the image"
@@ -2571,7 +2576,8 @@ fn run_with_archive(
         let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
         preparations::prepare(client, &spec.project, &request, &state, health)?;
     }
-    let id = prepared(client, spec, &plan, health, &mut hooks)?;
+    let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
+    let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
@@ -3199,11 +3205,25 @@ fn publish(
 /// Repeat the same safe continue until a Submission exists. A failure that happens
 /// here stops here rather than being retried: continue would start it again. Only what
 /// an earlier command left is started over, once, by the next continue.
+fn arm_auto_submit(client: &Client, project: &str, preparation_id: &str, health: &Value) -> bool {
+    if !health["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "native-preparation-auto-submit.v1"))
+    {
+        return false;
+    }
+    let path =
+        format!("/api/projects/{project}/experiment-preparations/{preparation_id}/auto-submit");
+    let body = json!({"confirmation": format!("AUTO_SUBMIT {preparation_id}")});
+    client.post(&path, &body).is_ok()
+}
+
 fn prepared(
     client: &Client,
     spec: &Spec,
     plan: &Plan,
     health: &Value,
+    auto_submit_armed: bool,
     hooks: &mut Hooks<'_>,
 ) -> Result<String, Error> {
     let id = &plan.preparation_id;
@@ -3216,6 +3236,7 @@ fn prepared(
     let mut builder_idle = false;
     let mut tick = 0;
     let mut first_view = true;
+    let mut announced_auto_submit = false;
     loop {
         if tick % ADVANCE_EVERY == 0 {
             match preparations::advance(client, &spec.project, id, &confirmation) {
@@ -3237,6 +3258,12 @@ fn prepared(
                         last = now;
                     }
                     runtime = building(&view).map(str::to_owned);
+                    if auto_submit_armed && !announced_auto_submit && runtime.is_some() {
+                        announced_auto_submit = true;
+                        (hooks.progress)(
+                            "server auto-submit armed: job will enter scheduler automatically when image is READY (safe to detach)",
+                        );
+                    }
                 }
                 Err(Error::Transport) if lost_replies < 3 => lost_replies += 1,
                 Err(error) => return Err(error),
