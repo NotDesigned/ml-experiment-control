@@ -1820,6 +1820,65 @@ pub fn run(
 }
 
 /// Submit multiple seeds from a single local directory scan/pack (`--seeds 0,1,2`).
+/// Validate configuration, Dockerfile, executor limits, datasets and live backend
+/// capacity without uploading source, creating a preparation, or submitting a job.
+pub fn preflight(client: &Client, base_spec: &Spec) -> Result<Value, Error> {
+    let _health = client.health()?;
+    let spec = resolve_dynamic_spec(client, base_spec)?;
+    let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
+    let base = base_image(&dockerfile)?;
+    let executors = client.get("/api/executors")?;
+    let rows = executors["executors"].as_array().ok_or(Error::Response)?;
+    let chosen = choose(&spec, rows)?;
+    let chosen_id = chosen["executor_id"]
+        .as_str()
+        .ok_or(Error::Response)?
+        .to_owned();
+    let (gpus, cpus, memory_gb) = resources(&spec, &chosen_id, &chosen["limits"])?;
+    if gpus == 0 && chosen["kind"] == "slurm" {
+        return Err(Error::Submit(format!(
+            "{chosen_id} requires --gpus >= 1; Slurm executors do not run CPU-only jobs"
+        )));
+    }
+    let allocation = if chosen["kind"] == "slurm" {
+        if spec.extra.contains_key("scheduling") && !spec.allocation_from_config {
+            return Err(Error::Submit(format!(
+                "{chosen_id} is a Slurm executor, which has no allocation or priority choice"
+            )));
+        }
+        None
+    } else {
+        spec.extra
+            .get("scheduling")
+            .and_then(|s| s.get("allocation"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| chosen["default_allocation"].as_str().map(str::to_owned))
+    };
+    let backend = client.get(&format!("/api/backends/{chosen_id}")).ok();
+    let data_rows: Vec<Value> = spec
+        .data
+        .iter()
+        .map(|(name, asset_id)| json!({"name": name, "asset_id": asset_id}))
+        .collect();
+    Ok(json!({
+        "preflight": "OK",
+        "project": spec.project,
+        "run_id": spec.run_id.unwrap_or_else(|| "<auto>".into()),
+        "executor": chosen_id,
+        "kind": chosen["kind"],
+        "gpus": gpus,
+        "cpus": cpus,
+        "memory_gb": memory_gb,
+        "walltime_seconds": spec.walltime_seconds,
+        "allocation": allocation,
+        "dockerfile": spec.dockerfile,
+        "base_image": base,
+        "data": data_rows,
+        "backend": backend,
+    }))
+}
+
 pub fn run_seeds(
     client: &Client,
     base_spec: &Spec,

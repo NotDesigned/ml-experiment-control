@@ -23,6 +23,7 @@ pub mod submissions;
 pub mod submit;
 pub mod transport;
 pub mod update;
+pub mod wait;
 pub mod wandb_rebuild;
 pub mod watch;
 

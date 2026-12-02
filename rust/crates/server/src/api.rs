@@ -894,7 +894,14 @@ impl Api {
                         complete,
                     }),
                 )?;
-                self.native_view(value, kind, &query.project, &query.run, None, now_unix)?
+                let mut view =
+                    self.native_view(value, kind, &query.project, &query.run, None, now_unix)?;
+                if let Some(shape) = run_shape_summary(&snapshot) {
+                    if let Some(obj) = view.as_object_mut() {
+                        obj.insert("shape".into(), shape);
+                    }
+                }
+                view
             }
             View::Attempts => read_model::run_attempts(&snapshot)?,
             View::Show { attempt } => self.native_view(
@@ -1605,6 +1612,58 @@ pub fn journal_binding_matches(snapshot: &Snapshot, binding: Option<&Value>) -> 
     same(runtime, ml.get("runtime_id"))
         && same(backend, ml.get("backend"))
         && same(&Value::Array(inputs), ml.get("inputs"))
+}
+
+fn run_shape_summary(snapshot: &crate::experiments::Snapshot) -> Option<Value> {
+    let run_meta = &snapshot.run.metadata;
+    let requested_gpus = run_meta.get("resources").and_then(|r| r["gpus"].as_u64())?;
+    let min_gpus = run_meta
+        .get("native_cloud")
+        .and_then(|nc| nc["min_gpus"].as_u64())
+        .or_else(|| {
+            run_meta
+                .get("native_creation")
+                .and_then(|nc| nc["min_gpus"].as_u64())
+        });
+    let mut current_gpus = requested_gpus;
+    let mut allocation = run_meta
+        .get("native_cloud")
+        .and_then(|nc| nc["scheduling"]["allocation"].as_str())
+        .map(str::to_owned);
+    let mut history = Vec::new();
+    let mut prev_gpus = requested_gpus;
+    for attempt in &snapshot.attempts {
+        let a_meta = &attempt.manifest.metadata;
+        let a_gpus = a_meta
+            .get("resources")
+            .and_then(|r| r["gpus"].as_u64())
+            .unwrap_or(prev_gpus);
+        if a_gpus != prev_gpus {
+            history.push(serde_json::json!({
+                "attempt_id": attempt.attempt_id,
+                "from_gpus": prev_gpus,
+                "to_gpus": a_gpus,
+            }));
+        }
+        prev_gpus = a_gpus;
+        if snapshot.current_attempt_id.as_deref() == Some(attempt.attempt_id.as_str()) {
+            current_gpus = a_gpus;
+            if let Some(alloc) = a_meta
+                .get("native_cloud")
+                .and_then(|nc| nc["scheduling"]["allocation"].as_str())
+            {
+                allocation = Some(alloc.to_owned());
+            }
+        }
+    }
+    Some(serde_json::json!({
+        "gpus": current_gpus,
+        "requested_gpus": requested_gpus,
+        "min_gpus": min_gpus,
+        "allocation": allocation,
+        "stepped_down": current_gpus < requested_gpus,
+        "history": history,
+    }))
 }
 
 impl Api {
