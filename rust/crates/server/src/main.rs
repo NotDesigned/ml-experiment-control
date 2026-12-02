@@ -425,7 +425,7 @@ async fn main() -> std::process::ExitCode {
     let _auto_submit = reads
         .as_ref()
         .filter(|api| api.cloud().is_some())
-        .and_then(|api| ml_exp_server::start_auto_submit_worker(Arc::clone(api)).ok());
+        .and_then(|api| ml_exp_server::start_auto_submit_worker(std::sync::Arc::clone(api)).ok());
     let publisher = match tracking.filter(|runtime| runtime.routing().enabled) {
         Some(runtime) => match ml_exp_server::tracking::Publisher::start(
             reads
