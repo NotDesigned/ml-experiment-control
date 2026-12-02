@@ -1098,18 +1098,30 @@ pub fn logs_summary_structured(
                 let low = k.to_ascii_lowercase();
                 let rank = if preferred_metrics.iter().any(|p| p == k) {
                     0
-                } else if matches!(low.as_str(), "val/loss" | "val/bpb" | "val/ppl") {
+                } else if matches!(
+                    low.as_str(),
+                    "eval/val_loss"
+                        | "val/loss"
+                        | "eval/loss"
+                        | "eval/val_bpb"
+                        | "val/bpb"
+                        | "eval/bpb"
+                        | "eval/val_ppl"
+                        | "val/ppl"
+                        | "eval/ppl"
+                ) {
                     1
-                } else if low.ends_with("_mean")
-                    || low.ends_with("_avg")
-                    || low == "eval/acc"
-                    || low == "eval/f1"
+                } else if low.ends_with("_acc_mean")
+                    || low.ends_with("_acc_avg")
+                    || matches!(low.as_str(), "eval/acc" | "eval/f1" | "val/acc" | "val/f1")
                 {
                     2
-                } else if low.starts_with("val/") {
+                } else if low.ends_with("_mean") || low.ends_with("_avg") {
                     3
-                } else {
+                } else if low.starts_with("val/") {
                     4
+                } else {
+                    5
                 };
                 (rank, k, v)
             })
@@ -3325,6 +3337,39 @@ mod tests {
             summary.contains("Recent(avg 3): tok/s=98800.0000"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn logs_summary_prioritizes_eval_val_loss_and_acc_mean_over_submetrics() {
+        let mut records = vec![
+            json!({"step": 1500, "name": "val/loss", "value": 3.7225}),
+            json!({"step": 1908, "name": "eval/val_loss", "value": 3.6410}),
+            json!({"step": 1908, "name": "eval/passkey_acc_mean", "value": 0.9125}),
+            json!({"step": 1908, "name": "eval/mq_niah_acc_mean", "value": 0.2274}),
+        ];
+        for i in 0..12 {
+            records.push(json!({
+                "step": 1908,
+                "name": format!("eval/aaa_subtask_{i:02}_len1024"),
+                "value": 0.5
+            }));
+        }
+        let metrics = json!({"records": records});
+        let logs = json!({"stdout": [], "stderr": []});
+        let summary = logs_summary(&logs, Some(&metrics), None, &[]);
+        assert!(
+            summary.contains("eval/val_loss=3.6410 (@s=1908)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("eval/passkey_acc_mean=0.9125 (@s=1908)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("eval/mq_niah_acc_mean=0.2274 (@s=1908)"),
+            "{summary}"
+        );
+        assert!(summary.contains("val/loss=3.7225 (@s=1500)"), "{summary}");
     }
 
     #[test]
