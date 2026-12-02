@@ -2576,7 +2576,7 @@ fn run_with_archive(
         let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
         preparations::prepare(client, &spec.project, &request, &state, health)?;
     }
-    let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id);
+    let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
     remember(
         state_directory,
@@ -3205,7 +3205,13 @@ fn publish(
 /// Repeat the same safe continue until a Submission exists. A failure that happens
 /// here stops here rather than being retried: continue would start it again. Only what
 /// an earlier command left is started over, once, by the next continue.
-fn arm_auto_submit(client: &Client, project: &str, preparation_id: &str) -> bool {
+fn arm_auto_submit(client: &Client, project: &str, preparation_id: &str, health: &Value) -> bool {
+    if !health["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "native-preparation-auto-submit.v1"))
+    {
+        return false;
+    }
     let path =
         format!("/api/projects/{project}/experiment-preparations/{preparation_id}/auto-submit");
     let body = json!({"confirmation": format!("AUTO_SUBMIT {preparation_id}")});
