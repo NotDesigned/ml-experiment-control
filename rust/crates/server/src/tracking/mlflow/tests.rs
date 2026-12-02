@@ -638,7 +638,7 @@ fn the_tracking_file_reads_both_destinations_and_stays_backward_compatible() {
     let bad_rt = Runtime::open(bad_cfg).unwrap();
     assert!(matches!(
         bad_rt.client.create_experiment("bearer-fail"),
-        Err(rest::Error::AuthFailed)
+        Err(Error::AuthFailed)
     ));
 }
 
