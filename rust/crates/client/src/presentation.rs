@@ -3356,7 +3356,7 @@ mod tests {
         }
         let metrics = json!({"records": records});
         let logs = json!({"stdout": [], "stderr": []});
-        let summary = logs_summary(&logs, Some(&metrics), None, &[]);
+        let summary = logs_summary("demo-run", &logs, Some(&metrics));
         assert!(
             summary.contains("eval/val_loss=3.6410 (@s=1908)"),
             "{summary}"
