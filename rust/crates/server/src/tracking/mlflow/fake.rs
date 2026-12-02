@@ -55,15 +55,21 @@ pub struct Server {
 
 impl Server {
     pub fn start(username: &str, password: &str) -> Self {
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+        );
+        Self::start_with_auth(expected)
+    }
+    pub fn start_bearer(token: &str) -> Self {
+        Self::start_with_auth(format!("Bearer {token}"))
+    }
+    fn start_with_auth(expected: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let data = Arc::new(Mutex::new(Data::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let expected = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
-        );
         let (shared, stopping) = (data.clone(), stop.clone());
         let thread = thread::spawn(move || {
             while !stopping.load(Ordering::Relaxed) {

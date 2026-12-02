@@ -2504,8 +2504,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 .map(|l| l.project)
                         });
                     let health = client.health()?;
-                    let mut cached_lists: std::collections::BTreeMap<String, Vec<String>> =
-                        std::collections::BTreeMap::new();
+                    let mut cached_lists: std::collections::BTreeMap<
+                        (String, String),
+                        Vec<String>,
+                    > = std::collections::BTreeMap::new();
                     let mut resolved: Vec<(String, String)> = Vec::new();
                     for raw in &runs_pos {
                         let (inline_p, r_pat) = if let Some((p, r)) = raw.split_once('/') {
@@ -2521,13 +2523,30 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             .to_owned();
                         ml_exp_core::identity::validate_id(&proj)?;
                         if r_pat.contains('*') || r_pat.contains('?') {
-                            let names = match cached_lists.get(&proj) {
+                            let literal_prefix = r_pat
+                                .split(['*', '?'])
+                                .next()
+                                .filter(|p| {
+                                    !p.is_empty()
+                                        && p.len() <= 128
+                                        && p.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric()
+                                                || matches!(b, b'.' | b'_' | b'-')
+                                        })
+                                })
+                                .unwrap_or("");
+                            let cache_key = (proj.clone(), literal_prefix.to_owned());
+                            let names = match cached_lists.get(&cache_key) {
                                 Some(list) => list.clone(),
                                 None => {
-                                    let path = format!(
+                                    let mut path = format!(
                                         "/api/runs/{}?limit=200",
                                         observation::segment(&proj)?
                                     );
+                                    if !literal_prefix.is_empty() {
+                                        path.push_str("&prefix=");
+                                        path.push_str(literal_prefix);
+                                    }
                                     let list_val = client.get(&path)?;
                                     let ids: Vec<String> = list_val["runs"]
                                         .as_array()
@@ -2545,7 +2564,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 .collect()
                                         })
                                         .unwrap_or_default();
-                                    cached_lists.insert(proj.clone(), ids.clone());
+                                    cached_lists.insert(cache_key, ids.clone());
                                     ids
                                 }
                             };

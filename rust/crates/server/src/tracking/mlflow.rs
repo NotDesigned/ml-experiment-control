@@ -104,6 +104,8 @@ pub struct Config {
     #[serde(default)]
     pub password_file: Option<PathBuf>,
     #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub experiment_prefix: Option<String>,
@@ -122,10 +124,11 @@ impl Config {
         let printable = |text: &str, limit: usize| {
             !text.is_empty() && text.chars().count() <= limit && !text.chars().any(char::is_control)
         };
-        match (&config.username, &config.password_file) {
-            (None, None) => {}
-            (Some(username), Some(path))
+        match (&config.username, &config.password_file, &config.token_file) {
+            (None, None, None) => {}
+            (Some(username), Some(path), None)
                 if printable(username, 256) && !username.contains(':') && path.is_absolute() => {}
+            (None, None, Some(path)) if path.is_absolute() => {}
             _ => return Err(Error::Configuration),
         }
         if config
@@ -160,7 +163,9 @@ impl Config {
             None => return Err(Error::Configuration),
         };
         if !matches!(url.scheme(), "https" | "http")
-            || url.scheme() == "http" && self.username.is_some() && !loopback
+            || url.scheme() == "http"
+                && (self.username.is_some() || self.token_file.is_some())
+                && !loopback
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -170,24 +175,28 @@ impl Config {
         }
         Ok(url.as_str().trim_end_matches('/').to_owned())
     }
-    fn password(&self) -> Result<Option<String>> {
-        let Some(path) = &self.password_file else {
-            return Ok(None);
-        };
-        let bytes = ml_exp_io::read_private(path, 4096, true).map_err(why!(
-            Error::Configuration,
-            "MLflow password file unreadable"
-        ))?;
-        let password = std::str::from_utf8(&bytes)
-            .map_err(why!(
-                Error::Configuration,
-                "MLflow password encoding invalid"
-            ))?
+    fn read_secret(path: &std::path::Path, label: &'static str) -> Result<String> {
+        let bytes = ml_exp_io::read_private(path, 4096, true).map_err(|_| Error::Configuration)?;
+        let secret = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Configuration)?
             .trim_end_matches(['\r', '\n']);
-        if password.is_empty() || password.chars().any(char::is_control) {
+        if secret.is_empty() || secret.chars().any(char::is_control) {
+            let _ = label;
             return Err(Error::Configuration);
         }
-        Ok(Some(password.to_owned()))
+        Ok(secret.to_owned())
+    }
+    fn password(&self) -> Result<Option<String>> {
+        self.password_file
+            .as_deref()
+            .map(|p| Self::read_secret(p, "MLflow password"))
+            .transpose()
+    }
+    fn token(&self) -> Result<Option<String>> {
+        self.token_file
+            .as_deref()
+            .map(|p| Self::read_secret(p, "MLflow token"))
+            .transpose()
     }
     /// A CA certificate is public, so it may be readable by anyone.
     fn ca(&self) -> Result<Option<Vec<u8>>> {
@@ -208,6 +217,7 @@ impl Config {
     /// Local validation only: no MLflow request.
     pub fn check_references(&self) -> Result<()> {
         self.password()?;
+        self.token()?;
         if let Some(pem) = self.ca()? {
             reqwest::Certificate::from_pem(&pem).map_err(why!(Error::Configuration))?;
         }
@@ -230,8 +240,11 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(config: Config) -> Result<Self> {
         let base = config.base()?;
-        let auth = match (&config.username, config.password()?) {
-            (Some(username), Some(password)) => Some((username.clone(), password)),
+        let auth = match (&config.username, config.password()?, config.token()?) {
+            (Some(username), Some(password), None) => {
+                Some(rest::Auth::Basic(username.clone(), password))
+            }
+            (None, None, Some(token)) => Some(rest::Auth::Bearer(token)),
             _ => None,
         };
         let client = rest::Client::new(
