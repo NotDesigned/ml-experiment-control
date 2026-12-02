@@ -2573,7 +2573,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else {
                         const MAX_MULTI_STATUS: usize = 30;
-                        const MAX_STATUS_CONCURRENCY: usize = 8;
+                        const MAX_STATUS_CONCURRENCY: usize = 4;
                         if resolved.len() > MAX_MULTI_STATUS {
                             eprintln!(
                                 "note: showing first {MAX_MULTI_STATUS} of {} matched Runs",
@@ -3548,7 +3548,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     .map(String::as_str)
                                     .filter(|col| {
                                         !runs.iter().any(|r| {
-                                            r.pointer(&format!("/metrics/{col}"))
+                                            r.get("metrics")
+                                                .and_then(|m| m.get(col))
                                                 .is_some_and(|v| !v.is_null())
                                         })
                                     })
