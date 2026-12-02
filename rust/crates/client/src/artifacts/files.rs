@@ -174,3 +174,115 @@ pub fn download(
         "local_file_verified":true,"reused_existing_file":reused,"archive_skipped":state.bundle.skipped,"acknowledgement_sent":false,"scheduler_mutation_performed":false}),
     )
 }
+
+/// Read a single file from a verified result archive into memory (bounded by `max_bytes`).
+/// Never writes local files and never sends a release/delete acknowledgement.
+pub fn cat(
+    client: &Client,
+    action: &str,
+    requested_path: &str,
+    max_bytes: usize,
+    health: &Value,
+) -> Result<Value, Error> {
+    use std::io::{Seek, SeekFrom};
+    validate_action_id(action).map_err(|_| invalid())?;
+    let trimmed = requested_path.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err(Error::Submit(format!(
+            "invalid relative path for cat: {requested_path}"
+        )));
+    }
+    let value = observe(client, action, false, health)?;
+    let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
+    if !state.available().map_err(|_| invalid())? {
+        return Err(Error::Submit(
+            "results are not archived on the server yet; wait for completion or run \
+             `ml-exp results <RUN> --collect` first (live PAI CPFS is not mounted on the API host)"
+                .into(),
+        ));
+    }
+    let receipt = &state.bundle.archive;
+    let candidate_without_outputs = trimmed.strip_prefix("outputs/").unwrap_or(trimmed);
+    let candidate_with_outputs = format!("outputs/{candidate_without_outputs}");
+    let record = receipt
+        .files
+        .iter()
+        .find(|f| f.path == trimmed)
+        .or_else(|| {
+            receipt
+                .files
+                .iter()
+                .find(|f| f.path == candidate_without_outputs || f.path == candidate_with_outputs)
+        })
+        .ok_or_else(|| {
+            let sample: Vec<&str> = receipt
+                .files
+                .iter()
+                .take(12)
+                .map(|f| f.path.as_str())
+                .collect();
+            let suffix = if receipt.files.len() > sample.len() {
+                format!(" (+{} more)", receipt.files.len() - sample.len())
+            } else {
+                String::new()
+            };
+            Error::Submit(format!(
+                "file '{requested_path}' not found in verified archive. Available: {}{suffix}",
+                if sample.is_empty() {
+                    "(empty archive)".into()
+                } else {
+                    sample.join(", ")
+                }
+            ))
+        })?;
+    let mut temp = tempfile::tempfile().map_err(|_| invalid())?;
+    if value["download"]["kind"] == "oss-parts" {
+        let count = receipt.bytes.div_ceil(multipart::PART_BYTES);
+        if count == 0
+            || count > multipart::MAX_PARTS
+            || value["download"]["part_bytes"] != multipart::PART_BYTES
+            || value["download"]["part_count"] != count
+        {
+            return Err(Error::Response);
+        }
+        let mut parts = Parts {
+            client,
+            action,
+            bytes: receipt.bytes,
+            count,
+            number: 0,
+            remaining: 0,
+            response: None,
+        };
+        ml_exp_io::artifacts::copy_result_file(&mut parts, receipt, &record.path, &mut temp)
+            .map_err(|_| invalid())?;
+    } else {
+        let mut response = client.artifact_reader(&DownloadPlan {
+            path: format!("/api/submissions/{action}/artifacts/{}", receipt.sha256),
+            bytes: receipt.bytes,
+        })?;
+        ml_exp_io::artifacts::copy_result_file(&mut response, receipt, &record.path, &mut temp)
+            .map_err(|_| invalid())?;
+    }
+    temp.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
+    let limit = max_bytes.max(1);
+    let mut buf = Vec::with_capacity((record.bytes as usize).min(limit));
+    temp.take(limit as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| invalid())?;
+    let truncated = record.bytes > buf.len() as u64;
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    Ok(json!({
+        "submission_id": action,
+        "source": "verified_result_archive",
+        "path": record.path,
+        "bytes": record.bytes,
+        "returned_bytes": buf.len(),
+        "truncated": truncated,
+        "content": content,
+    }))
+}

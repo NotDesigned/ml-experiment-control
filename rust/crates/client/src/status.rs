@@ -638,6 +638,9 @@ impl Flow {
             }
             value["identity"] = identity;
         }
+        if self.run.get("shape").is_some_and(Value::is_object) {
+            value["shape"] = self.run["shape"].clone();
+        }
         if self.details {
             value["evidence"] = Value::Object(self.evidence);
         }

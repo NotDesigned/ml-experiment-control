@@ -114,6 +114,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Follow build and job status until completion (default submits and returns once dispatched).
         #[arg(long, short = 'w')]
         wait: bool,
+        /// Validate config, Dockerfile, executor limits and backend capacity without uploading or submitting.
+        #[arg(long, alias = "dry-run")]
+        preflight: bool,
         /// Ask interactive confirmation before submitting.
         #[arg(long)]
         confirm: bool,
@@ -229,6 +232,43 @@ Repeating the same command finds the same job and sends nothing new."
         /// Publish results an ended job could not upload, with a zero-GPU job.
         #[arg(long, conflicts_with_all = ["output", "purge_server"])]
         collect: bool,
+    },
+    /// Wait until one or more Runs reach a condition (`running`, `terminal`, or `step>=N`).
+    Wait {
+        /// Run(s) to wait on (`RUN`, `A,B`, or `PROJECT/RUN`).
+        #[arg(required = true, value_delimiter = ',')]
+        runs: Vec<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Condition to wait for: `running`, `terminal`, or `step>=N`.
+        #[arg(long, default_value = "terminal")]
+        until: String,
+        /// Return as soon as ANY Run satisfies `--until` (default waits for all).
+        #[arg(long)]
+        any: bool,
+        /// Maximum seconds to wait (`0` waits indefinitely).
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        /// Polling interval in seconds (minimum 2).
+        #[arg(long, default_value_t = 10)]
+        interval: u64,
+        /// Tail log lines printed on early failure (`0` disables).
+        #[arg(long, default_value_t = 40)]
+        tail: i64,
+    },
+    /// Print a single file (or list files) from a Run's verified result archive without unpacking.
+    Cat {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        /// Relative file path inside results (omit to list available files).
+        path: Option<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum bytes to print (`262144` = 256 KiB by default).
+        #[arg(long, default_value_t = 262_144)]
+        max_bytes: usize,
     },
     /// Cancel one or more explicitly named Runs (`ml-exp cancel <RUN>...`).
     Cancel {
@@ -1261,6 +1301,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Logs { .. }
                 | Command::Metrics { .. }
                 | Command::Results { .. }
+                | Command::Wait { .. }
+                | Command::Cat { .. }
                 | Command::Retry { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
@@ -1752,6 +1794,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     dockerfile,
                     file,
                     wait,
+                    preflight,
                     confirm: ask_confirm,
                     yes: _,
                     detach: _,
@@ -1844,32 +1887,41 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     ml_exp_core::identity::validate_id(&spec.project)?;
                     ml_exp_core::identity::validate_id(&spec.executor)?;
-                    let auto_yes = !ask_confirm;
-                    let value = if !seeds.is_empty() {
-                        ml_exp_client::submit::run_seeds(
-                            &client,
-                            &spec,
-                            &seeds,
-                            &submissions_directory(&config),
-                            hooks(
-                                &mut |summary| confirm(summary, auto_yes),
-                                &mut printed,
-                                wait,
-                            ),
-                        )?
+                    if preflight {
+                        let val = ml_exp_client::submit::preflight(&client, &spec)?;
+                        if args.json {
+                            Output::Json(val)
+                        } else {
+                            Output::Text(presentation::preflight_summary(&val))
+                        }
                     } else {
-                        ml_exp_client::submit::run(
-                            &client,
-                            &spec,
-                            &submissions_directory(&config),
-                            hooks(
-                                &mut |summary| confirm(summary, auto_yes),
-                                &mut printed,
-                                wait,
-                            ),
-                        )?
-                    };
-                    report(value, args.json)?
+                        let auto_yes = !ask_confirm;
+                        let value = if !seeds.is_empty() {
+                            ml_exp_client::submit::run_seeds(
+                                &client,
+                                &spec,
+                                &seeds,
+                                &submissions_directory(&config),
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    wait,
+                                ),
+                            )?
+                        } else {
+                            ml_exp_client::submit::run(
+                                &client,
+                                &spec,
+                                &submissions_directory(&config),
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    wait,
+                                ),
+                            )?
+                        };
+                        report(value, args.json)?
+                    }
                 }
                 Command::Metrics {
                     runs_pos,
@@ -2020,6 +2072,136 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         Output::Json(val)
                     } else {
                         Output::Text(presentation::results(&latest.project, &latest.run_id, &val))
+                    }
+                }
+                Command::Wait {
+                    runs,
+                    project,
+                    until,
+                    any,
+                    timeout,
+                    interval,
+                    tail,
+                } => {
+                    let cond = ml_exp_client::wait::WaitUntil::parse(&until)?;
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let health = client.health()?;
+                    let mut targets = Vec::with_capacity(runs.len());
+                    for raw in runs {
+                        let (inline_proj, run_id) =
+                            ml_exp_client::submit::split_project_run(project.as_deref(), &raw)?;
+                        let proj = inline_proj
+                            .or(project.as_deref())
+                            .or(default_proj)
+                            .ok_or(
+                                "specify --project (or set project in ml-exp.toml / ml-exp config)",
+                            )?
+                            .to_owned();
+                        ml_exp_core::identity::validate_id(&proj)?;
+                        ml_exp_core::identity::validate_id(run_id)?;
+                        targets.push(ml_exp_client::wait::WaitTarget {
+                            project: proj,
+                            run_id: run_id.to_owned(),
+                            attempt: None,
+                        });
+                    }
+                    let opts = ml_exp_client::wait::Options {
+                        until: cond,
+                        any,
+                        timeout: std::time::Duration::from_secs(timeout),
+                        interval: std::time::Duration::from_secs(interval),
+                        tail_lines: tail,
+                    };
+                    let res = ml_exp_client::wait::run(&client, &health, &targets, &opts, |msg| {
+                        eprintln!("{msg}");
+                    })?;
+                    if !res.exit_ok {
+                        if args.json {
+                            println!("{}", serde_json::to_string_pretty(&res.value)?);
+                        } else {
+                            eprintln!("{}", presentation::wait_summary(&res.value));
+                        }
+                        return Err(format!(
+                            "wait ended with {}",
+                            res.value["status"].as_str().unwrap_or("FAILED")
+                        )
+                        .into());
+                    }
+                    if args.json {
+                        Output::Json(res.value)
+                    } else {
+                        Output::Text(presentation::wait_summary(&res.value))
+                    }
+                }
+                Command::Cat {
+                    run,
+                    path,
+                    project,
+                    max_bytes,
+                } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let health = client.health()?;
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &run,
+                    )?;
+                    let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                    let submission =
+                        latest
+                            .submission_id
+                            .ok_or(ml_exp_client::Error::Observation(
+                                "this Run is still being prepared, so it has no results yet",
+                            ))?;
+                    match path {
+                        None => {
+                            let listed = artifacts::files(&client, &submission, &health)?;
+                            if args.json {
+                                Output::Json(listed)
+                            } else {
+                                let mut lines =
+                                    vec![format!("Files in {}/{}:", latest.project, latest.run_id)];
+                                if let Some(files) = listed["files"].as_array() {
+                                    for f in files {
+                                        lines.push(format!(
+                                            "  {} ({} bytes)",
+                                            f["path"].as_str().unwrap_or("-"),
+                                            f["bytes"].as_u64().unwrap_or(0)
+                                        ));
+                                    }
+                                }
+                                Output::Text(lines.join("\n"))
+                            }
+                        }
+                        Some(rel_path) => {
+                            let val = artifacts::cat_file(
+                                &client,
+                                &submission,
+                                &rel_path,
+                                max_bytes,
+                                &health,
+                            )?;
+                            if args.json {
+                                Output::Json(val)
+                            } else {
+                                if val["truncated"] == true {
+                                    eprintln!(
+                                        "note: truncated to {} of {} bytes (pass --max-bytes to read more)",
+                                        val["returned_bytes"], val["bytes"]
+                                    );
+                                }
+                                Output::Text(val["content"].as_str().unwrap_or_default().to_owned())
+                            }
+                        }
                     }
                 }
                 Command::Cancel {
