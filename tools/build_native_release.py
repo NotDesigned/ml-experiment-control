@@ -29,11 +29,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def static_worker(path):
-    """Require an x86_64 ELF worker with no dynamic-loader dependency."""
+def static_worker(path, machine=62):
+    """Require a static Linux ELF worker (default x86_64=62; aarch64=183) with no PT_INTERP."""
     with path.open("rb") as stream:
         header = stream.read(64)
-        if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != 62:
+        if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 18)[0] != machine:
             return False
         offset = struct.unpack_from("<Q", header, 32)[0]
         size, count = struct.unpack_from("<HH", header, 54)
@@ -110,8 +110,9 @@ def build(binary_dir, output, version, client_dir=None):
         raise ValueError("all native client platform artifacts are required")
     def client_name(target):
         return f"ml-exp-{target}" + (".exe" if "windows" in target else "")
+    optional_arm64_worker = "ml-exp-worker-rs-aarch64-unknown-linux-musl"
     required = {client_name(target) for target in REQUIRED_CLIENT_TARGETS}
-    known = required | {client_name(target) for target in OPTIONAL_CLIENT_TARGETS}
+    known = required | {client_name(target) for target in OPTIONAL_CLIENT_TARGETS} | {optional_arm64_worker}
     present = {p.name for p in client_dir.iterdir()}
     if not required <= present <= known:
         raise ValueError("client platform artifacts are incomplete or unexpected")
@@ -126,6 +127,15 @@ def build(binary_dir, output, version, client_dir=None):
         (output / name).chmod(0o755)
         assets.append({"name": name, "target": target, "executable": "ml-exp",
                        "bytes": path.stat().st_size, "sha256": digest(path)})
+    if optional_arm64_worker in present:
+        path = client_dir / optional_arm64_worker
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 128 * 1024**2 or not static_worker(path, machine=183):
+            raise ValueError("invalid static aarch64 worker executable")
+        shutil.copyfile(path, output / optional_arm64_worker)
+        (output / optional_arm64_worker).chmod(0o755)
+        assets.append({"name": optional_arm64_worker, "target": "aarch64-unknown-linux-musl",
+                       "executable": "ml-exp-worker-rs", "bytes": path.stat().st_size,
+                       "sha256": digest(path)})
     manifest = {"schema_version": 1, "version": version, "assets": assets}
     (output / "native-release.json").write_text(json.dumps(manifest, indent=2) + "\n")
     shutil.copyfile(ROOT / "rust/install.sh", output / "install-native.sh")

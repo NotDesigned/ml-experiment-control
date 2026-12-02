@@ -137,14 +137,21 @@ pub fn documents(
     // Validate arbitrary project schemas without inventing scientific metrics.
     crate::metrics::MetricSchema::from_value(&request.metrics_schema.to_value())
         .map_err(|_| Error("metric schema"))?;
+    let campaign = request
+        .group
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", request.run_id));
     let mut run = json!({"schema_version":1,"project":project,"run_id":request.run_id,"created_at":now,
-        "source_id":runtime.source_id,"image_id":runtime.image,"config_path":"request.json","seed":request.seed,"campaign":format!("run-{}",request.run_id),
+        "source_id":runtime.source_id,"image_id":runtime.image,"config_path":"request.json","seed":request.seed,"campaign":campaign,
         "parameters":request.parameters,"backend":{"kind":"cloud","executor":request.executor},"resources":request.resources,
         "container":{"runtime_id":runtime.runtime_id},"command":request.command,"inputs":[],"assets":[],"native_cloud":{"walltime_seconds":request.walltime_seconds},
         "evaluation":{"protocol":protocol,"protocol_id":protocol_id,"metrics_schema":request.metrics_schema},"tracking_route":authority.tracking_route,
         "native_creation":{"format":"native-cloud-run.v1","request_sha256":request.identity(project).map_err(|_|Error("Run request hash"))?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,"backend_config_sha256":authority.profile_sha256,
             "runtime_sha256":digest(&json!(runtime))?}});
+    if let Some(group) = &request.group {
+        run["group"] = json!(group);
+    }
     if !datasets.is_empty() {
         run["native_datasets"] = json!(datasets);
     }

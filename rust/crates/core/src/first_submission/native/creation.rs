@@ -103,6 +103,10 @@ pub struct Request {
     /// Run works from the image and its identity is what it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_source_id: Option<String>,
+    /// Lightweight experiment batch / research campaign label within a Project.
+    /// Mapped to W&B `group`, MLflow tag `ml_expd.group`, and filterable via `?group=`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 impl Request {
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
@@ -114,6 +118,9 @@ impl Request {
     }
     pub fn validate(&self, project: &str) -> Result<()> {
         crate::environment::validate(&self.env).map_err(|_| Error("Run environment"))?;
+        if let Some(group) = &self.group {
+            identity::validate_id(group).map_err(|_| Error("Run group"))?;
+        }
         if let Some(code) = &self.code_source_id {
             crate::sources::validate_source_id(code).map_err(|_| Error("code source"))?;
             // A preparation job may run before any Attempt exists, so it has no
@@ -396,9 +403,13 @@ pub fn plan(
         (None, None) => {}
         _ => return Err(Error("checkpoint evidence")),
     }
+    let campaign = request
+        .group
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", request.run_id));
     let mut run = json!({"schema_version":1,"project":project,"run_id":request.run_id,
         "created_at":now,"source_id":effective_source_id,"image_id":runtime.image_id,
-        "config_path":"request.json","seed":request.seed,"campaign":format!("run-{}",request.run_id),
+        "config_path":"request.json","seed":request.seed,"campaign":campaign,
         "parameters":request.parameters,"backend":spec.backend,"storage":spec.storage,
         "resources":spec.resources,"execution":spec.execution,"command":spec.command,
         "container":{"runtime_id":runtime.runtime_id},"inputs":[],"assets":[],
@@ -407,6 +418,9 @@ pub fn plan(
         "native_creation":{"format":"native-run-creation.v1","request_sha256":request.identity(project)?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,
             "backend_config_sha256":authority.backend_config_sha256}});
+    if let Some(group) = &request.group {
+        run["group"] = json!(group);
+    }
     if let Some(checkpoint) = authority.checkpoint {
         run["resume_from"] = json!(request.resume_from);
         run["native_checkpoint"] = checkpoint.clone();

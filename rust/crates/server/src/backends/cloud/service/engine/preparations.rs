@@ -246,6 +246,9 @@ impl Service {
         if let Some(code) = &run.code_source_id {
             value["frozen"]["code_source_id"] = json!(code);
         }
+        if let Some(group) = &run.group {
+            value["frozen"]["group"] = json!(group);
+        }
         // What this preparation will run as, including one saved before it had a choice.
         if let Some(backend) = self.backends.get(&run.executor) {
             value["frozen"]["allocation"] = json!(

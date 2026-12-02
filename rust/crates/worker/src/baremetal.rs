@@ -424,7 +424,7 @@ fn classify_container(
         "created" => ("PENDING".into(), "00:00:00".into(), "0:0".into(), false),
         "running" | "restarting" | "paused" => ("RUNNING".into(), elapsed, "0:0".into(), false),
         "exited" | "dead" | "removing" => {
-            let (raw_state, exit_str) = if record.cancel_requested && code != 0 {
+            let (raw_state, exit_str) = if record.cancel_requested {
                 ("CANCELLED".into(), format!("{code}:0"))
             } else if inspected.oom_killed {
                 ("OUT_OF_MEMORY".into(), format!("{code}:0"))
@@ -865,6 +865,7 @@ pub fn observe_squeue(
 }
 
 /// Stops the Docker container for `job_id`, marks cancel intent, and releases its NPU lease.
+/// Falls back to `docker kill` if `docker stop -t 5` fails, times out, or leaves the container running.
 pub fn cancel(cfg: &DriverConfig, job_id: &str, cancelled: &AtomicBool) -> io::Result<()> {
     cfg.validate()?;
     let (dir, _lock) = lock_state(cfg, false)?;
@@ -878,12 +879,47 @@ pub fn cancel(cfg: &DriverConfig, job_id: &str, cancelled: &AtomicBool) -> io::R
 
     let _ = run_tool(
         &cfg.docker_program,
-        &["stop".into(), "-t".into(), "10".into(), container_name],
+        &[
+            "stop".into(),
+            "-t".into(),
+            "5".into(),
+            container_name.clone(),
+        ],
         &cfg.state_root,
-        Duration::from_secs(20),
+        Duration::from_secs(10),
         cancelled,
     );
-    let _ = observe_record(cfg, &dir, &mut state, job_id, cancelled)?;
+
+    let still_active =
+        |status: &str| matches!(status, "running" | "restarting" | "paused" | "created");
+    if let Ok(Some(inspected)) = inspect_container(cfg, &container_name, cancelled) {
+        if still_active(inspected.status.as_str()) {
+            let _ = run_tool(
+                &cfg.docker_program,
+                &["kill".into(), container_name.clone()],
+                &cfg.state_root,
+                Duration::from_secs(10),
+                cancelled,
+            );
+            for _ in 0..10 {
+                match inspect_container(cfg, &container_name, cancelled) {
+                    Ok(Some(after)) if still_active(after.status.as_str()) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    if let Some(observed) = observe_record(cfg, &dir, &mut state, job_id, cancelled)? {
+        if !observed.terminal {
+            return Err(io::Error::other(format!(
+                "container {container_name} is still {} after docker stop + kill",
+                observed.raw_state
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1157,5 +1193,130 @@ esac
         let cap_after = capacity(&cfg, &cancel_flag).unwrap();
         assert_eq!(cap_after["resources"]["gpus"]["unallocated"], 1);
         assert_eq!(cap_after["ascend"]["free_npu_ids"], serde_json::json!([0]));
+    }
+
+    #[test]
+    fn cancel_falls_back_to_docker_kill_when_stop_fails_to_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let docker_db = tmp.path().join("docker_db");
+        std::fs::create_dir_all(&docker_db).unwrap();
+        let image_sha = format!("sha256:{}", "b".repeat(64));
+
+        // Fake docker where `stop` fails (exit 1) and leaves container running,
+        // while `kill` terminates it (exit code 137).
+        let docker = write_script(
+            tmp.path(),
+            "fake-docker-stubborn",
+            &format!(
+                r#"#!/bin/sh
+db="{db}"
+cmd="$1"
+shift
+case "$cmd" in
+  image)
+    printf '%s|\n' "{img}"
+    ;;
+  run)
+    name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name="$2"; shift 2 ;;
+        --label)
+          kv="$2"
+          k="${{kv%%=*}}"
+          v="${{kv#*=}}"
+          case "$k" in
+            org.ml-expd.job_id) jid="$v" ;;
+            org.ml-expd.job_name) jname="$v" ;;
+            org.ml-expd.comment) jcomment="$v" ;;
+            org.ml-expd.partition) jpart="$v" ;;
+          esac
+          shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf 'running|0|false|2026-04-17T00:00:00Z|0001-01-01T00:00:00Z|%s|%s|%s|%s\n' "$jid" "$jname" "$jcomment" "$jpart" > "$db/$name.state"
+    printf 'cid-%s\n' "$name"
+    ;;
+  inspect)
+    for arg in "$@"; do last="$arg"; done
+    if [ -f "$db/$last.state" ]; then
+      cat "$db/$last.state"
+    else
+      exit 1
+    fi
+    ;;
+  stop)
+    # Simulate stubborn container that ignores SIGTERM / stop failure.
+    exit 1
+    ;;
+  kill)
+    for arg in "$@"; do last="$arg"; done
+    printf 'killed\n' > "$db/$last.killed"
+    if [ -f "$db/$last.state" ]; then
+      sed -i 's/^running|0|/exited|137|/' "$db/$last.state"
+    fi
+    ;;
+esac
+"#,
+                db = docker_db.display(),
+                img = image_sha
+            ),
+        );
+        let npu_smi = write_script(tmp.path(), "fake-npu-smi", &fake_npu_smi_body(false));
+        let cfg = DriverConfig {
+            state_root,
+            node_name: "hidevlab-bj".into(),
+            partition: "ascend950dt".into(),
+            docker_program: docker,
+            npu_smi_program: npu_smi,
+            allowed_npu_ids: Some(vec![0]),
+            hbm_busy_threshold_mb: 16_384,
+            privileged: true,
+            network_mode: "host".into(),
+            ipc_mode: "host".into(),
+            shm_size: None,
+            enforce_resource_limits: false,
+            host_binds: vec![],
+            extra_env: BTreeMap::new(),
+        };
+        initialize(&cfg).unwrap();
+        let cancel_flag = AtomicBool::new(false);
+        let plan = LaunchPlan {
+            format: ml_exp_core::baremetal::LAUNCH_FORMAT.into(),
+            job_name: "r2--attempt-001".into(),
+            submission_marker: "ml-exp-sub-00000000000000000000000000000009".into(),
+            image: "mindspeed-mm:v26.2.0".into(),
+            image_id: image_sha.clone(),
+            npus: 1,
+            cpus: 8,
+            memory_gb: Some(32),
+            walltime_seconds: 600,
+            mount_root: "/mnt/share/ml-exp".into(),
+            run_dir: "/mnt/share/ml-exp/runs/demo/r2".into(),
+            attempt_dir: "/mnt/share/ml-exp/runs/demo/r2/attempts/attempt-001".into(),
+            attempt_sha256: image_sha.clone(),
+            worker_path: "/mnt/share/ml-exp/delivered/bin/workers/aaa".into(),
+            worker_sha256: Some(image_sha),
+            workdir: "/mnt/share/ml-exp/delivered/code/source.0/code".into(),
+            dataset_roots: vec![],
+            command: vec!["/bin/true".into()],
+        };
+        let encoded = plan.encode().unwrap();
+        let job_id = submit(
+            &cfg,
+            "r2--attempt-001",
+            "ml-exp-sub-00000000000000000000000000000009",
+            encoded.as_bytes(),
+            &cancel_flag,
+        )
+        .unwrap();
+        cancel(&cfg, &job_id, &cancel_flag).unwrap();
+        assert!(docker_db.join("ml-expd-job-100001.killed").exists());
+        let sacct_after = observe_sacct(&cfg, &job_id, &cancel_flag).unwrap();
+        assert!(sacct_after.contains("|CANCELLED|"), "{sacct_after}");
+        let cap_after = capacity(&cfg, &cancel_flag).unwrap();
+        assert_eq!(cap_after["resources"]["gpus"]["unallocated"], 1);
     }
 }

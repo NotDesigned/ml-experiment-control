@@ -96,18 +96,36 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Uncertain))?;
-        if let CallOutcome::Receipt { reply, .. } = outcome {
-            let next = state
-                .observed(&request, &reply)
-                .map_err(why!(Error::Uncertain))?;
-            self.slots
-                .replace_regular(
-                    OsStr::new(&name),
-                    &serde_json::to_vec(&next).map_err(why!(Error::Uncertain))?,
-                )
-                .map_err(why!(Error::Uncertain))?;
+        let mut delivery_uncertain: Option<String> = None;
+        match outcome {
+            CallOutcome::Receipt { reply, .. } => {
+                let next = state
+                    .observed(&request, &reply)
+                    .map_err(why!(Error::Uncertain))?;
+                self.slots
+                    .replace_regular(
+                        OsStr::new(&name),
+                        &serde_json::to_vec(&next).map_err(why!(Error::Uncertain))?,
+                    )
+                    .map_err(why!(Error::Uncertain))?;
+            }
+            CallOutcome::Uncertain { reason, .. } => {
+                let reason_text = format!("{reason:?}");
+                eprintln!(
+                    "slurm-cancel: delivery uncertain for {action} (job {}): {reason_text}",
+                    state.job_id
+                );
+                delivery_uncertain = Some(reason_text);
+            }
         }
         // An uncertain response retains REQUESTED; never invent CANCELLED.
-        self.get(action, now)
+        let mut response = self.get(action, now)?;
+        if let Some(reason_text) = delivery_uncertain {
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("delivery_uncertain".into(), serde_json::json!(true));
+                obj.insert("delivery_reason".into(), serde_json::json!(reason_text));
+            }
+        }
+        Ok(response)
     }
 }

@@ -138,6 +138,7 @@ fn frozen_binding(run: &Value, raw_sha256: &str, route: Value) -> Result<Value> 
         "native_datasets",
         "local_execution",
         "code_source_id",
+        "group",
     ]
     .iter()
     .filter_map(|k| original.get(*k).map(|v| ((*k).into(), v.clone())))

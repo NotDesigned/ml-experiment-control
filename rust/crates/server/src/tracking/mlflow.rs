@@ -576,9 +576,13 @@ pub(crate) fn publish_ended(
                         "runtime_id",
                         "image_id",
                         "backend",
+                        "group",
                     ] {
                         if let Some(value) = binding["config"]["ml_expd"][key].as_str() {
                             tags.push((format!("ml_expd.{key}"), value.to_owned()));
+                            if key == "group" {
+                                tags.push(("group".to_owned(), value.to_owned()));
+                            }
                         }
                     }
                     runtime.client.create_run(

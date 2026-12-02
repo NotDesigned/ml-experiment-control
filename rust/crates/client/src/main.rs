@@ -108,6 +108,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Apply a reusable `[profiles.<NAME>]` task template from `ml-exp.toml`.
         #[arg(long)]
         profile: Option<String>,
+        /// Lightweight experiment batch / campaign label within the Project (also reads `ML_EXP_GROUP`).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
         /// Single seed (0 unless given).
         #[arg(long, conflicts_with = "seeds")]
         seed: Option<i64>,
@@ -145,12 +148,46 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Show active Runs across ALL Projects with per-executor GPU/NPU usage summary.
+    #[command(visible_alias = "active")]
+    Ps {
+        /// Restrict to a single Project (default: all active Projects).
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by experiment group/campaign (ignores `ML_EXP_GROUP` unless explicitly passed).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
+        #[arg(long)]
+        executor: Option<String>,
+        /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image`).
+        #[arg(long)]
+        state: Option<String>,
+        /// Include terminal Runs across all Projects as well (up to `--limit`).
+        #[arg(long)]
+        all: bool,
+        /// Maximum Runs to show (1..500).
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+    },
     /// List recent Runs in the Project with state, GPUs, north-star metrics and queue note.
     #[command(visible_alias = "ls")]
     List {
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
+        /// List Runs across ALL active Projects (`ml-exp ps` view).
+        #[arg(long, short = 'A')]
+        all_projects: bool,
+        /// Filter by experiment group/campaign (defaults to `ML_EXP_GROUP` env var if set).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Show Runs from all groups even when `ML_EXP_GROUP` is set.
+        #[arg(long)]
+        all_groups: bool,
+        /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
+        #[arg(long)]
+        executor: Option<String>,
         /// Maximum Runs to show (1..500).
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
@@ -174,6 +211,15 @@ Repeating the same command finds the same job and sends nothing new."
         runs_pos: Vec<String>,
         #[command(flatten)]
         target: Target,
+        /// Show active Runs across ALL Projects (shorthand for `ml-exp ps`).
+        #[arg(long, short = 'A', conflicts_with_all = ["details", "watch"])]
+        all_projects: bool,
+        /// Filter listed Runs by experiment group/campaign (defaults to `ML_EXP_GROUP` env var if set).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Show Runs from all groups even when `ML_EXP_GROUP` is set.
+        #[arg(long)]
+        all_groups: bool,
         /// Show full multi-layer protocol diagnostics.
         #[arg(long, short = 'v', visible_alias = "verbose")]
         details: bool,
@@ -1374,12 +1420,25 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
         Command::Status {
             runs_pos,
             mut target,
+            all_projects,
+            group,
+            all_groups,
             details,
             verbose_json,
             all,
             watch,
             seconds,
         } => {
+            if all_projects {
+                return Ok(Command::Ps {
+                    project: target.project,
+                    group: if all_groups { None } else { group },
+                    executor: None,
+                    state: None,
+                    all,
+                    limit: if all { 100 } else { 50 },
+                });
+            }
             let is_multi_or_glob = runs_pos.len() > 1
                 || runs_pos
                     .first()
@@ -1388,6 +1447,9 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 return Ok(Command::Status {
                     runs_pos,
                     target,
+                    all_projects: false,
+                    group,
+                    all_groups,
                     details,
                     verbose_json,
                     all,
@@ -1400,6 +1462,10 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             if all || (unnamed(&target) && !watch && !details) {
                 return Ok(Command::List {
                     project: target.project,
+                    all_projects: false,
+                    group,
+                    all_groups,
+                    executor: None,
                     limit: if all { 50 } else { 10 },
                     state: None,
                     active: false,
@@ -1505,6 +1571,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         && matches!(
             args.command,
             Command::Submit { .. }
+                | Command::Ps { .. }
                 | Command::List { .. }
                 | Command::Status { .. }
                 | Command::Logs { .. }
@@ -2001,6 +2068,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     torchrun,
                     launcher,
                     profile,
+                    group,
                     seed,
                     seeds,
                     run,
@@ -2225,6 +2293,13 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .or(def_qtimeout)
                                         .or(queue_timeout)
                                         .or(repo_cfg.fallback_timeout_seconds),
+                                    group: item
+                                        .group
+                                        .clone()
+                                        .or_else(|| defs.group.clone())
+                                        .or_else(|| group.clone())
+                                        .or_else(env_group)
+                                        .or(repo_cfg.group),
                                 },
                                 file_bytes.as_deref(),
                                 settings.project.as_deref(),
@@ -2440,6 +2515,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 min_gpus: min_gpus.or(repo_cfg.min_gpus),
                                 fallback_timeout_seconds: queue_timeout
                                     .or(repo_cfg.fallback_timeout_seconds),
+                                group: group.or_else(env_group).or(repo_cfg.group),
                             },
                             file_bytes.as_deref(),
                             settings.project.as_deref(),
@@ -3112,10 +3188,48 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             Output::Json(serde_json::json!({ "cancelled": cancelled_vals }))
                         }
                     } else {
-                        Output::Text(format!(
-                            "Cancel requested for: {}. `ml-exp status` shows when stopped.",
-                            cancelled_names.join(", ")
-                        ))
+                        let mut verified: Vec<String> = Vec::new();
+                        let mut pending: Vec<String> = Vec::new();
+                        let mut uncertain: Vec<String> = Vec::new();
+                        for (name, val) in cancelled_names.iter().zip(cancelled_vals.iter()) {
+                            let is_uncertain = val["delivery_uncertain"] == true;
+                            let is_verified = val["cancellation"]["termination_verified"] == true
+                                || val["cloud_observation"]["termination_verified"] == true;
+                            if is_uncertain {
+                                let reason = val["delivery_reason"]
+                                    .as_str()
+                                    .unwrap_or("backend unreachable or timeout");
+                                uncertain.push(format!("{name} ({reason})"));
+                            } else if is_verified {
+                                verified.push(name.clone());
+                            } else {
+                                pending.push(name.clone());
+                            }
+                        }
+                        let mut lines = Vec::new();
+                        if !verified.is_empty() {
+                            lines.push(format!(
+                                "Cancelled (termination verified): {}.",
+                                verified.join(", ")
+                            ));
+                        }
+                        if !pending.is_empty() {
+                            lines.push(format!(
+                                "Cancel requested for: {}. `ml-exp status` shows when stopped.",
+                                pending.join(", ")
+                            ));
+                        }
+                        if !uncertain.is_empty() {
+                            lines.push(format!(
+                                "WARNING: cancel delivery UNCERTAIN (remote job/container may STILL BE RUNNING): {}. Re-run `ml-exp cancel` once the backend is reachable.",
+                                uncertain.join(", ")
+                            ));
+                            write_stdout_line(&lines.join("\n"))?;
+                            return Err(Box::new(Reported(
+                                "cancel could not be confirmed on remote backend".into(),
+                            )));
+                        }
+                        Output::Text(lines.join("\n"))
                     }
                 }
                 Command::Purge {
@@ -3489,105 +3603,174 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                Command::Ps {
+                    project,
+                    group,
+                    executor,
+                    state,
+                    all,
+                    limit,
+                } => {
+                    if !(1..=500).contains(&limit) {
+                        return Err("ps --limit must be 1..500".into());
+                    }
+                    let health = client.health()?;
+                    let value = fetch_active_runs(
+                        &client,
+                        &health,
+                        limit,
+                        state.as_deref(),
+                        all,
+                        project.as_deref(),
+                        group.as_deref(),
+                        executor.as_deref(),
+                    )?;
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        Output::Text(presentation::active_runs(&value))
+                    }
+                }
                 Command::List {
                     project,
+                    all_projects,
+                    group,
+                    all_groups,
+                    executor,
                     limit,
                     state,
                     active,
                     metric,
                     all,
                 } => {
-                    let repo_cfg =
-                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-                            .unwrap_or_default();
-                    let project = project
-                        .or(repo_cfg.project)
-                        .or_else(|| settings.project.clone())
-                        .or_else(|| {
-                            ml_exp_client::submit::latest(&submissions_directory(&config))
-                                .ok()
-                                .map(|l| l.project)
-                        })
-                        .ok_or(
-                            "pass --project, set `project` in ml-exp.toml, or save one with `ml-exp config set --project P`",
-                        )?;
-                    ml_exp_core::identity::validate_id(&project)?;
                     let limit = if all && limit == 20 { 100 } else { limit };
                     if !(1..=500).contains(&limit) {
                         return Err("list --limit must be 1..500".into());
                     }
-                    client.health()?;
-                    let mut path = format!(
-                        "/api/runs/{}?limit={limit}",
-                        observation::segment(&project)?
-                    );
-                    let effective_state = if active {
-                        Some("running,starting,queued,building,preparing_image")
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let effective_group = if all_groups {
+                        None
                     } else {
-                        state.as_deref()
+                        group.or_else(env_group).or(repo_cfg.group.clone())
                     };
-                    if let Some(st) = effective_state {
-                        let cleaned: Vec<&str> = st
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if cleaned.is_empty()
-                            || cleaned
-                                .iter()
-                                .any(|s| !s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))
-                        {
-                            return Err("invalid --state filter".into());
-                        }
-                        path.push_str(&format!("&state={}", cleaned.join(",")));
+                    if let Some(ref g) = effective_group {
+                        ml_exp_core::identity::validate_id(g)?;
                     }
-                    let explicit_cols = !metric.is_empty();
-                    let wanted_metrics = if metric.is_empty() {
-                        repo_cfg.metrics
-                    } else {
-                        metric
-                    };
-                    let mut requested_cols: Vec<String> = Vec::new();
-                    for m in &wanted_metrics {
-                        let trimmed = m.trim();
-                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("step") {
-                            let mapped = match trimmed.to_ascii_lowercase().as_str() {
-                                "tok/s" | "tps" | "tok_s" => "perf/tokens_per_sec",
-                                _ => trimmed,
-                            };
-                            requested_cols.push(mapped.to_owned());
-                            let enc: String =
-                                url::form_urlencoded::byte_serialize(mapped.as_bytes()).collect();
-                            path.push_str(&format!("&metric={enc}"));
-                        }
+                    if let Some(ref ex) = executor {
+                        ml_exp_core::identity::validate_id(ex)?;
                     }
-                    let value = client.get(&path)?;
-                    if args.json {
-                        Output::Json(value)
+                    if all_projects {
+                        let health = client.health()?;
+                        let value = fetch_active_runs(
+                            &client,
+                            &health,
+                            limit,
+                            state.as_deref(),
+                            !active && state.is_none(),
+                            project.as_deref(),
+                            effective_group.as_deref(),
+                            executor.as_deref(),
+                        )?;
+                        if args.json {
+                            Output::Json(value)
+                        } else {
+                            Output::Text(presentation::active_runs(&value))
+                        }
                     } else {
-                        let hide_unsubmitted = state.is_none() && !active && !all;
-                        if explicit_cols && !requested_cols.is_empty() {
-                            if let Some(runs) = value["runs"].as_array() {
-                                let empty_cols: Vec<&str> = requested_cols
-                                    .iter()
-                                    .map(String::as_str)
-                                    .filter(|col| {
-                                        !runs.iter().any(|r| {
-                                            r.get("metrics")
-                                                .and_then(|m| m.get(col))
-                                                .is_some_and(|v| !v.is_null())
-                                        })
-                                    })
-                                    .collect();
-                                if !empty_cols.is_empty() && !runs.is_empty() {
-                                    eprintln!(
-                                        "note: no values found for column(s) {} (common keys: val/loss, val/bpb, train/loss, perf/tokens_per_sec)",
-                                        empty_cols.join(", ")
-                                    );
-                                }
+                        let project = project
+                            .or(repo_cfg.project)
+                            .or_else(|| settings.project.clone())
+                            .or_else(|| {
+                                ml_exp_client::submit::latest(&submissions_directory(&config))
+                                    .ok()
+                                    .map(|l| l.project)
+                            })
+                            .ok_or(
+                                "pass --project, set `project` in ml-exp.toml, or save one with `ml-exp config set --project P`",
+                            )?;
+                        ml_exp_core::identity::validate_id(&project)?;
+                        client.health()?;
+                        let mut path = format!(
+                            "/api/runs/{}?limit={limit}",
+                            observation::segment(&project)?
+                        );
+                        let effective_state = if active {
+                            Some("running,starting,queued,building,preparing_image")
+                        } else {
+                            state.as_deref()
+                        };
+                        if let Some(st) = effective_state {
+                            let cleaned: Vec<&str> = st
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if cleaned.is_empty()
+                                || cleaned.iter().any(|s| {
+                                    !s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+                                })
+                            {
+                                return Err("invalid --state filter".into());
+                            }
+                            path.push_str(&format!("&state={}", cleaned.join(",")));
+                        }
+                        if let Some(ref g) = effective_group {
+                            path.push_str(&format!("&group={}", observation::segment(g)?));
+                        }
+                        if let Some(ref ex) = executor {
+                            path.push_str(&format!("&executor={}", observation::segment(ex)?));
+                        }
+                        let explicit_cols = !metric.is_empty();
+                        let wanted_metrics = if metric.is_empty() {
+                            repo_cfg.metrics
+                        } else {
+                            metric
+                        };
+                        let mut requested_cols: Vec<String> = Vec::new();
+                        for m in &wanted_metrics {
+                            let trimmed = m.trim();
+                            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("step") {
+                                let mapped = match trimmed.to_ascii_lowercase().as_str() {
+                                    "tok/s" | "tps" | "tok_s" => "perf/tokens_per_sec",
+                                    _ => trimmed,
+                                };
+                                requested_cols.push(mapped.to_owned());
+                                let enc: String =
+                                    url::form_urlencoded::byte_serialize(mapped.as_bytes())
+                                        .collect();
+                                path.push_str(&format!("&metric={enc}"));
                             }
                         }
-                        Output::Text(presentation::run_list_filtered(&value, hide_unsubmitted))
+                        let value = client.get(&path)?;
+                        if args.json {
+                            Output::Json(value)
+                        } else {
+                            let hide_unsubmitted = state.is_none() && !active && !all;
+                            if explicit_cols && !requested_cols.is_empty() {
+                                if let Some(runs) = value["runs"].as_array() {
+                                    let empty_cols: Vec<&str> = requested_cols
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|col| {
+                                            !runs.iter().any(|r| {
+                                                r.get("metrics")
+                                                    .and_then(|m| m.get(col))
+                                                    .is_some_and(|v| !v.is_null())
+                                            })
+                                        })
+                                        .collect();
+                                    if !empty_cols.is_empty() && !runs.is_empty() {
+                                        eprintln!(
+                                            "note: no values found for column(s) {} (common keys: val/loss, val/bpb, train/loss, perf/tokens_per_sec)",
+                                            empty_cols.join(", ")
+                                        );
+                                    }
+                                }
+                            }
+                            Output::Text(presentation::run_list_filtered(&value, hide_unsubmitted))
+                        }
                     }
                 }
                 Command::Backend { executor, refresh } => {
@@ -4188,9 +4371,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 if args.json {
                                     Output::Json(value)
                                 } else {
-                                    Output::Text(presentation::logs_with_options(
-                                        &value, &stream, !raw,
-                                    ))
+                                    let rendered =
+                                        presentation::logs_with_options(&value, &stream, !raw);
+                                    if rendered.is_empty() {
+                                        let hint = presentation::empty_logs_hint(
+                                            &value,
+                                            &stream,
+                                            grep.as_deref(),
+                                        );
+                                        Output::Text(hint)
+                                    } else {
+                                        Output::Text(rendered)
+                                    }
                                 }
                             }
                         }
@@ -4254,6 +4446,175 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+/// Read optional default experiment group from `ML_EXP_GROUP` environment variable.
+fn env_group() -> Option<String> {
+    std::env::var("ML_EXP_GROUP")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Query cross-project active (or filtered) Runs via `/api/active-runs`, falling back
+/// to `/api/projects` + per-project `/api/runs/{project}` against older servers.
+#[allow(clippy::too_many_arguments)]
+fn fetch_active_runs(
+    client: &Client,
+    health: &serde_json::Value,
+    limit: usize,
+    state: Option<&str>,
+    all_states: bool,
+    project: Option<&str>,
+    group: Option<&str>,
+    executor: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if let Some(p) = project {
+        ml_exp_core::identity::validate_id(p)?;
+    }
+    if let Some(g) = group {
+        ml_exp_core::identity::validate_id(g)?;
+    }
+    if let Some(e) = executor {
+        ml_exp_core::identity::validate_id(e)?;
+    }
+    let cleaned_state = if let Some(st) = state {
+        let parts: Vec<&str> = st
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|s| !s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))
+        {
+            return Err("invalid --state filter".into());
+        }
+        Some(parts.join(","))
+    } else {
+        None
+    };
+
+    let has_native_active = health["capabilities"].as_array().is_some_and(|caps| {
+        caps.iter()
+            .any(|c| c.as_str() == Some("native-active-runs.v1"))
+    });
+    if has_native_active {
+        let mut path = format!("/api/active-runs?limit={limit}");
+        if all_states && cleaned_state.is_none() {
+            path.push_str("&state=all");
+        } else if let Some(ref st) = cleaned_state {
+            path.push_str(&format!("&state={st}"));
+        }
+        if let Some(p) = project {
+            path.push_str(&format!("&project={}", observation::segment(p)?));
+        }
+        if let Some(g) = group {
+            path.push_str(&format!("&group={}", observation::segment(g)?));
+        }
+        if let Some(e) = executor {
+            path.push_str(&format!("&executor={}", observation::segment(e)?));
+        }
+        return Ok(client.get(&path)?);
+    }
+
+    // Fallback for servers before v0.21.0: enumerate projects and query each one.
+    let project_list: Vec<String> = if let Some(p) = project {
+        vec![p.to_owned()]
+    } else {
+        client
+            .get("/api/projects")?
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.get("project")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let effective_state = if all_states && cleaned_state.is_none() {
+        None
+    } else {
+        Some(
+            cleaned_state
+                .as_deref()
+                .unwrap_or("running,starting,queued,building,preparing_image"),
+        )
+    };
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let projects_scanned = project_list.len();
+    for proj in &project_list {
+        let mut path = format!("/api/runs/{}?limit={limit}", observation::segment(proj)?);
+        if let Some(st) = effective_state {
+            path.push_str(&format!("&state={st}"));
+        }
+        if let Ok(doc) = client.get(&path) {
+            if let Some(arr) = doc["runs"].as_array() {
+                for r in arr {
+                    if let Some(g) = group {
+                        if r["group"].as_str() != Some(g) {
+                            continue;
+                        }
+                    }
+                    if let Some(e) = executor {
+                        if r["executor"].as_str() != Some(e) {
+                            continue;
+                        }
+                    }
+                    rows.push(r.clone());
+                }
+            }
+        }
+    }
+    let total_matched = rows.len();
+    let mut by_executor: std::collections::BTreeMap<
+        String,
+        (u64, u64, std::collections::BTreeMap<String, u64>),
+    > = std::collections::BTreeMap::new();
+    let mut total_gpus: u64 = 0;
+    for r in &rows {
+        let exec = r["executor"].as_str().unwrap_or("unknown").to_owned();
+        let gpus = r["gpus"].as_u64().unwrap_or(0);
+        let alloc = r["allocation"].as_str().unwrap_or("default").to_owned();
+        total_gpus = total_gpus.saturating_add(gpus);
+        let e = by_executor
+            .entry(exec)
+            .or_insert_with(|| (0, 0, std::collections::BTreeMap::new()));
+        e.0 += 1;
+        e.1 = e.1.saturating_add(gpus);
+        if gpus > 0 {
+            *e.2.entry(alloc).or_insert(0) += gpus;
+        }
+    }
+    let by_executor_json: serde_json::Map<String, serde_json::Value> = by_executor
+        .into_iter()
+        .map(|(k, (runs_n, gpus_n, allocs))| {
+            (
+                k,
+                serde_json::json!({"runs": runs_n, "gpus": gpus_n, "by_allocation": allocs}),
+            )
+        })
+        .collect();
+    rows.truncate(limit);
+    Ok(serde_json::json!({
+        "runs": rows,
+        "total_matched": total_matched,
+        "projects_scanned": projects_scanned,
+        "group": group,
+        "executor": executor,
+        "project": project,
+        "summary": {
+            "total_runs": total_matched,
+            "total_gpus": total_gpus,
+            "by_executor": by_executor_json,
+        },
+    }))
+}
+
 /// Write one line to stdout without panicking when downstream pipes close early (`| head`, `| grep`).
 fn write_stdout_line(text: &str) -> std::io::Result<()> {
     use std::io::Write;
