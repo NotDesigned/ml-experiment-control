@@ -88,8 +88,14 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         retry_on_preempt: Option<u32>,
         /// Resume weights/state (deep copy) from an existing Run (`RUN` or `RUN:CHECKPOINT`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "fork_state")]
         resume_from: Option<String>,
+        /// Fork an existing Run's latest `state/` as `$RESUME_STATE_DIR` without requiring a registered checkpoint (`RUN` or `RUN:ATTEMPT`).
+        #[arg(long, conflicts_with = "resume_from")]
+        fork_state: Option<String>,
+        /// Submit a matrix of Runs serially from a TOML or JSON spec file and print one summary table.
+        #[arg(long, conflicts_with = "seeds")]
+        batch: Option<PathBuf>,
         /// Mount an existing Run's `state/` zero-copy (`RUN` or `ALIAS=RUN`, sets `MOUNTED_RUNS_JSON` & `./mounted_runs/ALIAS`).
         #[arg(long = "mount-run", visible_alias = "mount-state")]
         mount_runs: Vec<String>,
@@ -362,9 +368,15 @@ Repeating the same command finds the same job and sends nothing new."
         /// Override walltime, e.g. 2h or 6h (creates an idempotent continuation Run inheriting state/).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
-        /// Override PAI allocation (`guaranteed`, `allow_idle`, `idle_only`).
-        #[arg(long, value_parser = ["guaranteed", "allow_idle", "idle_only"])]
+        /// Override PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
         allocation: Option<String>,
+        /// Override minimum acceptable GPU floor for elastic step-down.
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Override queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
         /// Override automatic preemption retry count (`0..=20`).
         #[arg(long)]
         retry_on_preempt: Option<u32>,
@@ -381,6 +393,62 @@ Repeating the same command finds the same job and sends nothing new."
         yes: bool,
         #[arg(long, hide = true)]
         detach: bool,
+    },
+    /// Gracefully cancel an active Run, wait until stopped, and continue with a new GPU/time/allocation shape inheriting `state/`.
+    Rescale {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// New GPU count for the continuation Run.
+        #[arg(long)]
+        gpus: Option<u32>,
+        /// New minimum GPU floor for elastic step-down.
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
+        /// New CPU count.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// New memory in GB.
+        #[arg(long)]
+        memory: Option<u32>,
+        /// New walltime, e.g. `4h` or `12h`.
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        time: Option<u64>,
+        /// New PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        allocation: Option<String>,
+        /// New automatic preemption retry count (`0..=20`).
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Explicit checkpoint ID to resume from.
+        #[arg(long)]
+        checkpoint: Option<String>,
+        /// Explicit Run name for the continuation Run.
+        #[arg(long)]
+        new_run: Option<String>,
+        /// Maximum time to wait for the active Run to stop after cancel (e.g. `5m`, `300`).
+        #[arg(long, default_value = "5m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+        /// Follow the new continuation Run until completion (async return by default).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before cancelling and rescaling.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+    },
+    /// List or pull lightweight small files (JSON/logs/summaries) from a Run's collected outputs & `state/` (including `CANCELLED` Runs).
+    State {
+        #[command(subcommand)]
+        command: StateCmd,
     },
     /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query).
     Backend {
@@ -454,6 +522,49 @@ Repeating the same command finds the same job and sends nothing new."
     #[command(hide = true)]
     Version,
 }
+#[derive(Subcommand)]
+enum StateCmd {
+    /// List small collected files (outputs + lightweight `state/` JSON/logs) for `<RUN>`, triggering zero-GPU collection if needed.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Explicitly request/re-check zero-GPU collection even if not yet collected.
+        #[arg(long)]
+        collect: bool,
+        /// Return immediately after requesting collection instead of waiting for the archive.
+        #[arg(long)]
+        no_wait: bool,
+        /// Maximum time to wait for zero-GPU collection to finish (e.g. `3m`, `180`).
+        #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+    },
+    /// Pull one lightweight file from `<RUN>`'s verified archive to stdout or `-o <PATH>`.
+    #[command(visible_alias = "get")]
+    Pull {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        /// Relative path inside the Run's archive (see `ml-exp state ls <RUN>`).
+        path: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Save to a local file instead of printing to stdout.
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Maximum bytes to print when streaming to stdout (default 65536).
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        /// Trigger zero-GPU collection and wait if the Run's archive is not yet published.
+        #[arg(long)]
+        collect: bool,
+        /// Maximum time to wait when collection is triggered (e.g. `3m`, `180`).
+        #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+    },
+}
+
 #[derive(Subcommand)]
 enum Data {
     /// Inspect an existing PAI data copy with one read-only, zero-GPU diagnostic.
@@ -1389,6 +1500,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Cat { .. }
                 | Command::Reconcile { .. }
                 | Command::Retry { .. }
+                | Command::Rescale { .. }
+                | Command::State { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
                 | Command::Backend { .. }
@@ -1871,6 +1984,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     keep_state,
                     retry_on_preempt,
                     resume_from,
+                    fork_state,
+                    batch,
                     mount_runs,
                     torchrun,
                     launcher,
@@ -1887,14 +2002,6 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     detach: _,
                     command,
                 } => {
-                    if let Some(ref l) = launcher {
-                        if !l.eq_ignore_ascii_case("torchrun") {
-                            return Err(format!(
-                                "unsupported --launcher '{l}' (supported: torchrun)"
-                            )
-                            .into());
-                        }
-                    }
                     let (directory, resolved_run) = match (dir, target, run) {
                         (Some(d), Some(t), None) => (d, Some(t)),
                         (Some(_), Some(_), Some(_)) => {
@@ -1912,130 +2019,444 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         (None, None, r) => (PathBuf::from("."), r),
                     };
-                    let (inline_proj, run_id) = match resolved_run.as_deref() {
-                        Some(raw) => {
-                            let (ip, rn) =
-                                ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
-                            (ip.map(str::to_owned), Some(rn.to_owned()))
-                        }
-                        None => (None, None),
-                    };
                     let raw_repo_cfg =
                         ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
-                    let profiled_cfg = match profile.as_deref() {
-                        Some(name) => raw_repo_cfg.with_profile(name)?,
-                        None => raw_repo_cfg,
-                    };
-                    let target_executor = executor
-                        .as_deref()
-                        .or(profiled_cfg.executor.as_deref())
-                        .or(settings.executor.as_deref());
-                    let repo_cfg = profiled_cfg.for_executor(target_executor);
-                    let allocation_from_config =
-                        allocation.is_none() && repo_cfg.allocation.is_some();
-                    let mut merged_env: Vec<(String, String)> =
-                        repo_cfg.effective_env().into_iter().collect();
-                    for (k, v) in env {
-                        merged_env.retain(|(ek, _)| ek != &k);
-                        merged_env.push((k, v));
-                    }
-                    let mut merged_data = repo_cfg.data.clone();
-                    for (name, val) in data {
-                        merged_data.retain(|(dn, _)| dn != &name);
-                        merged_data.push((name, val));
-                    }
-                    let effective_command = if command.is_empty() {
-                        repo_cfg.command.clone()
-                    } else if !repo_cfg.command.is_empty()
-                        && command.first().is_some_and(|first| first.starts_with('-'))
-                    {
-                        let mut combined = repo_cfg.command.clone();
-                        combined.extend(command);
-                        combined
-                    } else {
-                        command
-                    };
-                    let effective_torchrun = torchrun
-                        || launcher
-                            .as_deref()
-                            .is_some_and(|l| l.eq_ignore_ascii_case("torchrun"))
-                        || repo_cfg.torchrun == Some(true);
-                    let file = file
+                    let file_bytes = file
                         .map(|path| {
                             std::fs::read(&path).map_err(|_| {
                                 format!("cannot read the experiment file {}", path.display())
                             })
                         })
                         .transpose()?;
-                    let spec = ml_exp_client::submit::spec(
-                        ml_exp_client::submit::Options {
-                            project: inline_proj.or(project).or(repo_cfg.project),
-                            executor: executor.or(repo_cfg.executor),
-                            directory,
-                            dockerfile: dockerfile.or(repo_cfg.dockerfile),
-                            command: effective_command,
-                            gpus: gpus.or(repo_cfg.gpus),
-                            cpus: cpus.or(repo_cfg.cpus),
-                            memory_gb: memory.or(repo_cfg.memory),
-                            walltime_seconds: time.or(repo_cfg.walltime_seconds),
-                            seed,
-                            run_id,
-                            data: merged_data,
-                            env: merged_env,
-                            allocation: allocation.or(repo_cfg.allocation),
-                            allocation_from_config,
-                            tracking: tracking.or(repo_cfg.tracking),
-                            mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
-                            wandb_project: wandb_project.or(repo_cfg.wandb_project),
-                            keep_state: keep_state || repo_cfg.keep_state == Some(true),
-                            retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
-                            resume_from,
-                            mount_runs,
-                            torchrun: effective_torchrun,
-                            min_gpus: min_gpus.or(repo_cfg.min_gpus),
-                            fallback_timeout_seconds: queue_timeout
-                                .or(repo_cfg.fallback_timeout_seconds),
-                        },
-                        file.as_deref(),
-                        settings.project.as_deref(),
-                        settings.executor.as_deref(),
-                    )?;
-                    ml_exp_core::identity::validate_id(&spec.project)?;
-                    ml_exp_core::identity::validate_id(&spec.executor)?;
-                    if preflight {
-                        let val = ml_exp_client::submit::preflight(&client, &spec)?;
+                    if let Some(batch_path) = batch {
+                        let raw_text = std::fs::read_to_string(&batch_path).map_err(|_| {
+                            format!("cannot read batch spec {}", batch_path.display())
+                        })?;
+                        let batch_spec = ml_exp_client::batch_submit::BatchSpec::parse(&raw_text)?;
+                        let defs = &batch_spec.defaults;
+                        let parse_opt_time = |raw: Option<&str>| -> Result<Option<u64>, String> {
+                            raw.map(ml_exp_client::submit::parse_time).transpose()
+                        };
+                        let parse_opt_tracking = |raw: Option<&str>| -> Result<
+                            Option<ml_exp_client::submit::Tracking>,
+                            String,
+                        > {
+                            raw.map(ml_exp_client::submit::parse_tracking).transpose()
+                        };
+                        let def_time = parse_opt_time(defs.time.as_deref())?;
+                        let def_qtimeout = parse_opt_time(defs.queue_timeout.as_deref())?;
+                        let def_tracking = parse_opt_tracking(defs.tracking.as_deref())?;
+
+                        // Validate all specs up front before submitting any Run.
+                        let mut specs = Vec::with_capacity(batch_spec.runs.len());
+                        for item in &batch_spec.runs {
+                            let eff_profile = item
+                                .profile
+                                .as_deref()
+                                .or(defs.profile.as_deref())
+                                .or(profile.as_deref());
+                            let profiled = match eff_profile {
+                                Some(name) => raw_repo_cfg.with_profile(name)?,
+                                None => raw_repo_cfg.clone(),
+                            };
+                            let eff_exec_opt = item
+                                .executor
+                                .clone()
+                                .or_else(|| defs.executor.clone())
+                                .or_else(|| executor.clone());
+                            let target_exec = eff_exec_opt
+                                .as_deref()
+                                .or(profiled.executor.as_deref())
+                                .or(settings.executor.as_deref());
+                            let repo_cfg = profiled.for_executor(target_exec);
+                            let (inline_proj, bare_run) = ml_exp_client::submit::split_project_run(
+                                item.project
+                                    .as_deref()
+                                    .or(defs.project.as_deref())
+                                    .or(project.as_deref()),
+                                &item.name,
+                            )?;
+                            let eff_alloc = item
+                                .allocation
+                                .clone()
+                                .or_else(|| defs.allocation.clone())
+                                .or_else(|| allocation.clone());
+                            let allocation_from_config =
+                                eff_alloc.is_none() && repo_cfg.allocation.is_some();
+
+                            let mut merged_env: Vec<(String, String)> =
+                                repo_cfg.effective_env().into_iter().collect();
+                            for (k, v) in &defs.env {
+                                merged_env.retain(|(ek, _)| ek != k);
+                                merged_env.push((k.clone(), v.clone()));
+                            }
+                            for (k, v) in &env {
+                                merged_env.retain(|(ek, _)| ek != k);
+                                merged_env.push((k.clone(), v.clone()));
+                            }
+                            for (k, v) in &item.env {
+                                merged_env.retain(|(ek, _)| ek != k);
+                                merged_env.push((k.clone(), v.clone()));
+                            }
+
+                            let mut merged_data = repo_cfg.data.clone();
+                            for (n, v) in
+                                defs.data.iter().chain(data.iter()).chain(item.data.iter())
+                            {
+                                merged_data.retain(|(dn, _)| dn != n);
+                                merged_data.push((n.clone(), v.clone()));
+                            }
+
+                            let mut eff_cmd = if !item.command.is_empty() {
+                                item.command.clone()
+                            } else if !defs.command.is_empty() {
+                                defs.command.clone()
+                            } else if !command.is_empty() {
+                                command.clone()
+                            } else {
+                                repo_cfg.command.clone()
+                            };
+                            eff_cmd.extend(item.args.clone());
+
+                            let item_launcher = item
+                                .launcher
+                                .as_deref()
+                                .or(defs.launcher.as_deref())
+                                .or(launcher.as_deref());
+                            let eff_torchrun = match item_launcher {
+                                Some(l) if l.eq_ignore_ascii_case("torchrun") => true,
+                                Some(l)
+                                    if l.eq_ignore_ascii_case("direct")
+                                        || l.eq_ignore_ascii_case("none") =>
+                                {
+                                    false
+                                }
+                                _ => item
+                                    .torchrun
+                                    .or(defs.torchrun)
+                                    .unwrap_or(torchrun || repo_cfg.torchrun == Some(true)),
+                            };
+                            let eff_resume = item
+                                .fork_state
+                                .as_ref()
+                                .map(|s| format!("state:{s}"))
+                                .or_else(|| item.resume_from.clone())
+                                .or_else(|| fork_state.as_ref().map(|s| format!("state:{s}")))
+                                .or_else(|| resume_from.clone());
+                            let item_time = parse_opt_time(item.time.as_deref())?;
+                            let item_qtimeout = parse_opt_time(item.queue_timeout.as_deref())?;
+                            let spec = ml_exp_client::submit::spec(
+                                ml_exp_client::submit::Options {
+                                    project: inline_proj
+                                        .map(str::to_owned)
+                                        .or_else(|| item.project.clone())
+                                        .or_else(|| defs.project.clone())
+                                        .or_else(|| project.clone())
+                                        .or(repo_cfg.project),
+                                    executor: eff_exec_opt.or(repo_cfg.executor),
+                                    directory: directory.clone(),
+                                    dockerfile: item
+                                        .dockerfile
+                                        .clone()
+                                        .or_else(|| defs.dockerfile.clone())
+                                        .or_else(|| dockerfile.clone())
+                                        .or(repo_cfg.dockerfile),
+                                    command: eff_cmd,
+                                    gpus: item.gpus.or(defs.gpus).or(gpus).or(repo_cfg.gpus),
+                                    cpus: item.cpus.or(defs.cpus).or(cpus).or(repo_cfg.cpus),
+                                    memory_gb: item
+                                        .memory
+                                        .or(defs.memory)
+                                        .or(memory)
+                                        .or(repo_cfg.memory),
+                                    walltime_seconds: item_time
+                                        .or(def_time)
+                                        .or(time)
+                                        .or(repo_cfg.walltime_seconds),
+                                    seed: item.seed.or(seed),
+                                    run_id: Some(bare_run.to_owned()),
+                                    data: merged_data,
+                                    env: merged_env,
+                                    allocation: eff_alloc.or(repo_cfg.allocation),
+                                    allocation_from_config,
+                                    tracking: tracking.or(def_tracking).or(repo_cfg.tracking),
+                                    mlflow_experiment: mlflow_experiment
+                                        .clone()
+                                        .or_else(|| defs.mlflow_experiment.clone())
+                                        .or(repo_cfg.mlflow_experiment),
+                                    wandb_project: wandb_project
+                                        .clone()
+                                        .or_else(|| defs.wandb_project.clone())
+                                        .or(repo_cfg.wandb_project),
+                                    keep_state: item
+                                        .keep_state
+                                        .or(defs.keep_state)
+                                        .unwrap_or(keep_state || repo_cfg.keep_state == Some(true)),
+                                    retry_on_preempt: item
+                                        .retry_on_preempt
+                                        .or(defs.retry_on_preempt)
+                                        .or(retry_on_preempt)
+                                        .or(repo_cfg.retry_on_preempt),
+                                    resume_from: eff_resume,
+                                    mount_runs: mount_runs.clone(),
+                                    torchrun: eff_torchrun,
+                                    min_gpus: item
+                                        .min_gpus
+                                        .or(defs.min_gpus)
+                                        .or(min_gpus)
+                                        .or(repo_cfg.min_gpus),
+                                    fallback_timeout_seconds: item_qtimeout
+                                        .or(def_qtimeout)
+                                        .or(queue_timeout)
+                                        .or(repo_cfg.fallback_timeout_seconds),
+                                },
+                                file_bytes.as_deref(),
+                                settings.project.as_deref(),
+                                settings.executor.as_deref(),
+                            )?;
+                            ml_exp_core::identity::validate_id(&spec.project)?;
+                            ml_exp_core::identity::validate_id(&spec.executor)?;
+                            specs.push(spec);
+                        }
+                        let state_dir = submissions_directory(&config);
+                        let mut rows_json = Vec::with_capacity(specs.len());
+                        let mut rows_text = Vec::with_capacity(specs.len());
+                        let mut had_error = false;
+                        for spec in &specs {
+                            let rname = spec.run_id.as_deref().unwrap_or("-");
+                            let outcome = if preflight {
+                                ml_exp_client::submit::preflight(&client, spec)
+                            } else {
+                                ml_exp_client::submit::run(
+                                    &client,
+                                    spec,
+                                    &state_dir,
+                                    hooks(&mut |_| Ok(true), &mut printed, wait),
+                                )
+                            };
+                            match outcome {
+                                Ok(val) => {
+                                    let st = if preflight {
+                                        if val["ok"] == true {
+                                            "PREFLIGHT_OK"
+                                        } else {
+                                            "PREFLIGHT_ERR"
+                                        }
+                                    } else {
+                                        val["job_state"]
+                                            .as_str()
+                                            .or_else(|| val["status"].as_str())
+                                            .unwrap_or("SUBMITTED")
+                                    };
+                                    let sub = val["submission_id"].as_str().unwrap_or("-");
+                                    rows_text.push((
+                                        rname.to_owned(),
+                                        st.to_owned(),
+                                        spec.executor.clone(),
+                                        format!("{}g", spec.gpus),
+                                        sub.to_owned(),
+                                    ));
+                                    rows_json.push(val);
+                                }
+                                Err(err) => {
+                                    had_error = true;
+                                    rows_text.push((
+                                        rname.to_owned(),
+                                        "ERROR".into(),
+                                        spec.executor.clone(),
+                                        format!("{}g", spec.gpus),
+                                        err.to_string(),
+                                    ));
+                                    rows_json.push(serde_json::json!({
+                                        "run_id": rname,
+                                        "executor": spec.executor,
+                                        "gpus": spec.gpus,
+                                        "status": "ERROR",
+                                        "error": err.to_string(),
+                                    }));
+                                }
+                            }
+                        }
                         if args.json {
-                            Output::Json(val)
+                            let doc = serde_json::json!({
+                                "batch_count": rows_json.len(),
+                                "ok": !had_error,
+                                "runs": rows_json,
+                            });
+                            if had_error {
+                                println!("{}", serde_json::to_string_pretty(&doc)?);
+                                return Err(Box::new(Reported(
+                                    "one or more batch Runs failed to submit".into(),
+                                )));
+                            }
+                            Output::Json(doc)
                         } else {
-                            Output::Text(presentation::preflight_summary(&val))
+                            let mut w = [3usize, 5, 8, 4];
+                            for (r, s, e, g, _) in &rows_text {
+                                w[0] = w[0].max(r.len());
+                                w[1] = w[1].max(s.len());
+                                w[2] = w[2].max(e.len());
+                                w[3] = w[3].max(g.len());
+                            }
+                            let mut out = vec![format!(
+                                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  SUBMISSION",
+                                "RUN",
+                                "STATE",
+                                "EXECUTOR",
+                                "GPUS",
+                                w0 = w[0],
+                                w1 = w[1],
+                                w2 = w[2],
+                                w3 = w[3]
+                            )];
+                            for (r, s, e, g, sub) in &rows_text {
+                                out.push(format!(
+                                    "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {sub}",
+                                    r,
+                                    s,
+                                    e,
+                                    g,
+                                    w0 = w[0],
+                                    w1 = w[1],
+                                    w2 = w[2],
+                                    w3 = w[3]
+                                ));
+                            }
+                            let rendered = out.join("\n");
+                            if had_error {
+                                println!("{rendered}");
+                                return Err(Box::new(Reported(
+                                    "one or more batch Runs failed to submit".into(),
+                                )));
+                            }
+                            Output::Text(rendered)
                         }
                     } else {
-                        let auto_yes = !ask_confirm;
-                        let value = if !seeds.is_empty() {
-                            ml_exp_client::submit::run_seeds(
-                                &client,
-                                &spec,
-                                &seeds,
-                                &submissions_directory(&config),
-                                hooks(
-                                    &mut |summary| confirm(summary, auto_yes),
-                                    &mut printed,
-                                    wait,
-                                ),
-                            )?
-                        } else {
-                            ml_exp_client::submit::run(
-                                &client,
-                                &spec,
-                                &submissions_directory(&config),
-                                hooks(
-                                    &mut |summary| confirm(summary, auto_yes),
-                                    &mut printed,
-                                    wait,
-                                ),
-                            )?
+                        let (inline_proj, run_id) = match resolved_run.as_deref() {
+                            Some(raw) => {
+                                let (ip, rn) = ml_exp_client::submit::split_project_run(
+                                    project.as_deref(),
+                                    raw,
+                                )?;
+                                (ip.map(str::to_owned), Some(rn.to_owned()))
+                            }
+                            None => (None, None),
                         };
-                        report(value, args.json)?
+                        let profiled_cfg = match profile.as_deref() {
+                            Some(name) => raw_repo_cfg.with_profile(name)?,
+                            None => raw_repo_cfg,
+                        };
+                        let target_executor = executor
+                            .as_deref()
+                            .or(profiled_cfg.executor.as_deref())
+                            .or(settings.executor.as_deref());
+                        let repo_cfg = profiled_cfg.for_executor(target_executor);
+                        let allocation_from_config =
+                            allocation.is_none() && repo_cfg.allocation.is_some();
+                        let mut merged_env: Vec<(String, String)> =
+                            repo_cfg.effective_env().into_iter().collect();
+                        for (k, v) in env {
+                            merged_env.retain(|(ek, _)| ek != &k);
+                            merged_env.push((k, v));
+                        }
+                        let mut merged_data = repo_cfg.data.clone();
+                        for (name, val) in data {
+                            merged_data.retain(|(dn, _)| dn != &name);
+                            merged_data.push((name, val));
+                        }
+                        let effective_command = if command.is_empty() {
+                            repo_cfg.command.clone()
+                        } else if !repo_cfg.command.is_empty()
+                            && command.first().is_some_and(|first| first.starts_with('-'))
+                        {
+                            let mut combined = repo_cfg.command.clone();
+                            combined.extend(command);
+                            combined
+                        } else {
+                            command
+                        };
+                        let effective_torchrun = match launcher.as_deref() {
+                            Some(l) if l.eq_ignore_ascii_case("torchrun") => true,
+                            Some(l)
+                                if l.eq_ignore_ascii_case("direct")
+                                    || l.eq_ignore_ascii_case("none") =>
+                            {
+                                false
+                            }
+                            _ => torchrun || repo_cfg.torchrun == Some(true),
+                        };
+                        let effective_resume =
+                            fork_state.map(|s| format!("state:{s}")).or(resume_from);
+                        let spec = ml_exp_client::submit::spec(
+                            ml_exp_client::submit::Options {
+                                project: inline_proj.or(project).or(repo_cfg.project),
+                                executor: executor.or(repo_cfg.executor),
+                                directory,
+                                dockerfile: dockerfile.or(repo_cfg.dockerfile),
+                                command: effective_command,
+                                gpus: gpus.or(repo_cfg.gpus),
+                                cpus: cpus.or(repo_cfg.cpus),
+                                memory_gb: memory.or(repo_cfg.memory),
+                                walltime_seconds: time.or(repo_cfg.walltime_seconds),
+                                seed,
+                                run_id,
+                                data: merged_data,
+                                env: merged_env,
+                                allocation: allocation.or(repo_cfg.allocation),
+                                allocation_from_config,
+                                tracking: tracking.or(repo_cfg.tracking),
+                                mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
+                                wandb_project: wandb_project.or(repo_cfg.wandb_project),
+                                keep_state: keep_state || repo_cfg.keep_state == Some(true),
+                                retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
+                                resume_from: effective_resume,
+                                mount_runs,
+                                torchrun: effective_torchrun,
+                                min_gpus: min_gpus.or(repo_cfg.min_gpus),
+                                fallback_timeout_seconds: queue_timeout
+                                    .or(repo_cfg.fallback_timeout_seconds),
+                            },
+                            file_bytes.as_deref(),
+                            settings.project.as_deref(),
+                            settings.executor.as_deref(),
+                        )?;
+                        ml_exp_core::identity::validate_id(&spec.project)?;
+                        ml_exp_core::identity::validate_id(&spec.executor)?;
+                        if preflight {
+                            let val = ml_exp_client::submit::preflight(&client, &spec)?;
+                            if args.json {
+                                Output::Json(val)
+                            } else {
+                                Output::Text(presentation::preflight_summary(&val))
+                            }
+                        } else {
+                            let auto_yes = !ask_confirm;
+                            let value = if !seeds.is_empty() {
+                                ml_exp_client::submit::run_seeds(
+                                    &client,
+                                    &spec,
+                                    &seeds,
+                                    &submissions_directory(&config),
+                                    hooks(
+                                        &mut |summary| confirm(summary, auto_yes),
+                                        &mut printed,
+                                        wait,
+                                    ),
+                                )?
+                            } else {
+                                ml_exp_client::submit::run(
+                                    &client,
+                                    &spec,
+                                    &submissions_directory(&config),
+                                    hooks(
+                                        &mut |summary| confirm(summary, auto_yes),
+                                        &mut printed,
+                                        wait,
+                                    ),
+                                )?
+                            };
+                            report(value, args.json)?
+                        }
                     }
                 }
                 Command::Status {
@@ -2684,6 +3105,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     memory,
                     time,
                     allocation,
+                    min_gpus,
+                    queue_timeout,
                     retry_on_preempt,
                     new_run,
                     wait,
@@ -2706,6 +3129,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         walltime_seconds: time,
                         allocation,
                         retry_on_preempt,
+                        min_gpus,
+                        fallback_timeout_seconds: queue_timeout,
                         checkpoint: checkpoint.clone(),
                     };
                     let state_dir = submissions_directory(&config);
@@ -2745,6 +3170,245 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         )?
                     };
                     report(value, args.json)?
+                }
+                Command::Rescale {
+                    run_pos,
+                    run,
+                    project,
+                    gpus,
+                    min_gpus,
+                    queue_timeout,
+                    cpus,
+                    memory,
+                    time,
+                    allocation,
+                    retry_on_preempt,
+                    checkpoint,
+                    new_run,
+                    timeout,
+                    wait,
+                    confirm: ask_confirm,
+                    yes: _,
+                } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run to rescale: `ml-exp rescale <RUN> --gpus N`")?;
+                    let overrides = ml_exp_client::submit::RetryOverrides {
+                        new_run_id: new_run,
+                        gpus,
+                        cpus,
+                        memory_gb: memory,
+                        walltime_seconds: time,
+                        allocation,
+                        retry_on_preempt,
+                        min_gpus,
+                        fallback_timeout_seconds: queue_timeout,
+                        checkpoint,
+                    };
+                    if !overrides.has_shape_changes() {
+                        return Err(
+                            "specify at least one new resource/time/allocation override (e.g. `--gpus 4`, `--time 6h`, `--allocation guaranteed`)"
+                                .into(),
+                        );
+                    }
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
+                    let auto_yes = !ask_confirm;
+                    let value = ml_exp_client::submit::rescale(
+                        &client,
+                        &state_dir,
+                        &chosen_dir,
+                        overrides,
+                        std::time::Duration::from_secs(timeout),
+                        hooks(
+                            &mut |summary| confirm(summary, auto_yes),
+                            &mut printed,
+                            wait,
+                        ),
+                    )?;
+                    report(value, args.json)?
+                }
+                Command::State { command } => {
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let health = client.health()?;
+                    let ensure_files = |submission: &str,
+                                        force_collect: bool,
+                                        wait_ready: bool,
+                                        timeout_secs: u64|
+                     -> Result<
+                        Option<serde_json::Value>,
+                        ml_exp_client::Error,
+                    > {
+                        if !force_collect {
+                            if let Ok(listed) = artifacts::files(&client, submission, &health) {
+                                return Ok(Some(listed));
+                            }
+                        }
+                        let _ = artifacts::observe(&client, submission, true, &health)?;
+                        if !wait_ready {
+                            return Ok(None);
+                        }
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(timeout_secs);
+                        loop {
+                            if let Ok(listed) = artifacts::files(&client, submission, &health) {
+                                return Ok(Some(listed));
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                return Ok(None);
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                        }
+                    };
+                    match command {
+                        StateCmd::Ls {
+                            run,
+                            project,
+                            collect,
+                            no_wait,
+                            timeout,
+                        } => {
+                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                                &client,
+                                &state_dir,
+                                project.as_deref(),
+                                default_proj,
+                                &run,
+                            )?;
+                            let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                            let submission =
+                                latest
+                                    .submission_id
+                                    .ok_or(ml_exp_client::Error::Observation(
+                                        "this Run has no submission yet",
+                                    ))?;
+                            match ensure_files(&submission, collect, !no_wait, timeout)? {
+                                Some(listed) => {
+                                    if args.json {
+                                        Output::Json(listed)
+                                    } else {
+                                        let mut lines = vec![format!(
+                                            "Collected files in {}/{}:",
+                                            latest.project, latest.run_id
+                                        )];
+                                        if let Some(files) = listed["files"].as_array() {
+                                            for f in files {
+                                                lines.push(format!(
+                                                    "  {:<48} {:>10} B",
+                                                    f["path"].as_str().unwrap_or("-"),
+                                                    f["bytes"].as_u64().unwrap_or(0)
+                                                ));
+                                            }
+                                            if files.is_empty() {
+                                                lines.push("  (no files)".into());
+                                            }
+                                        }
+                                        Output::Text(lines.join("\n"))
+                                    }
+                                }
+                                None => {
+                                    let pending = serde_json::json!({
+                                        "project": latest.project,
+                                        "run_id": latest.run_id,
+                                        "submission_id": submission,
+                                        "status": "COLLECTING",
+                                    });
+                                    if args.json {
+                                        Output::Json(pending)
+                                    } else {
+                                        Output::Text(format!(
+                                            "{}/{}: zero-GPU collection in progress; re-run `ml-exp state ls {}` shortly.",
+                                            latest.project, latest.run_id, latest.run_id
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        StateCmd::Pull {
+                            run,
+                            path,
+                            project,
+                            output,
+                            max_bytes,
+                            collect,
+                            timeout,
+                        } => {
+                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                                &client,
+                                &state_dir,
+                                project.as_deref(),
+                                default_proj,
+                                &run,
+                            )?;
+                            let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                            let submission =
+                                latest
+                                    .submission_id
+                                    .ok_or(ml_exp_client::Error::Observation(
+                                        "this Run has no submission yet",
+                                    ))?;
+                            if collect {
+                                let _ = ensure_files(&submission, true, true, timeout)?;
+                            }
+                            if let Some(dest) = output {
+                                let val = artifacts::download_file(
+                                    &client,
+                                    &submission,
+                                    &path,
+                                    &dest,
+                                    &health,
+                                )?;
+                                if args.json {
+                                    Output::Json(val)
+                                } else {
+                                    Output::Text(format!(
+                                        "Pulled {}/{} -> {}",
+                                        latest.run_id,
+                                        path,
+                                        dest.display()
+                                    ))
+                                }
+                            } else {
+                                let val = artifacts::cat_file(
+                                    &client,
+                                    &submission,
+                                    &path,
+                                    max_bytes,
+                                    &health,
+                                )?;
+                                if args.json {
+                                    Output::Json(val)
+                                } else {
+                                    if val["truncated"] == true {
+                                        eprintln!(
+                                            "note: truncated to {} of {} bytes (pass -o FILE or --max-bytes to read more)",
+                                            val["returned_bytes"], val["bytes"]
+                                        );
+                                    }
+                                    Output::Text(
+                                        val["content"].as_str().unwrap_or_default().to_owned(),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 Command::List {
                     project,

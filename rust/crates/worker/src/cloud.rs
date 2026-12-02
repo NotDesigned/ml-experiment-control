@@ -406,11 +406,17 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
 /// Best-effort collection of small structured/text summaries written to `STATE_DIR`
 /// (`*.json`, `*.yaml`, `*.yml`, `*.jsonl`, `*.csv`, `*.tsv`, `*.txt`, `*.md`) into
 /// `OUTPUT_DIR` before artifact archiving, skipping multi-GB checkpoints (`.pt`, `.bin`, etc.).
-fn collect_lightweight_results(package: &Package) {
-    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub fn collect_lightweight_results(package: &Package) {
     let state_dir = package.config.attempt_root.join("state");
     let out_dir = package.config.output_path();
+    collect_lightweight_state_dir(&state_dir, &out_dir);
+}
+
+/// Copy small structured/text summaries (`<= 16 MiB` each, `<= 64 MiB` total) from
+/// `state_dir` into `out_dir`, skipping multi-GB model weights and symlinks.
+pub fn collect_lightweight_state_dir(state_dir: &std::path::Path, out_dir: &std::path::Path) {
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     if !state_dir.is_dir() || !out_dir.is_dir() {
         return;
     }
@@ -486,7 +492,7 @@ fn collect_lightweight_results(package: &Package) {
         }
     }
     let mut total = 0u64;
-    walk(&state_dir, &state_dir, &out_dir, &mut total, 0);
+    walk(state_dir, state_dir, out_dir, &mut total, 0);
 }
 
 /// Copies that could not be made stay on backend storage, and the purge waits for them.

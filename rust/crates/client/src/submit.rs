@@ -277,7 +277,24 @@ pub fn spec(
                 "--resume-from requires RUN or RUN:CHECKPOINT".into(),
             ));
         }
-        if let Some((r, c)) = trimmed.split_once(':') {
+        if let Some(fork_target) = trimmed.strip_prefix("state:") {
+            let (r, maybe_att) = match fork_target.split_once(':') {
+                Some((run_part, att_part)) => (run_part.trim(), Some(att_part.trim())),
+                None => (fork_target.trim(), None),
+            };
+            identity::validate_id(r)
+                .map_err(|_| Error::Submit("--fork-state RUN is invalid".into()))?;
+            if let Some(att) = maybe_att {
+                identity::validate_attempt(att)
+                    .map_err(|_| Error::Submit("--fork-state ATTEMPT is invalid".into()))?;
+                extra.insert(
+                    "resume_state_from".into(),
+                    json!({"run_id": r, "attempt_id": att}),
+                );
+            } else {
+                extra.insert("_unresolved_fork_state".into(), json!(r));
+            }
+        } else if let Some((r, c)) = trimmed.split_once(':') {
             identity::validate_id(r)
                 .map_err(|_| Error::Submit("--resume-from RUN is invalid".into()))?;
             if c.is_empty() {
@@ -1729,6 +1746,7 @@ pub fn report(value: &Value) -> String {
 fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
     if !spec.data.iter().any(|(_, v)| v.starts_with('@'))
         && !spec.extra.contains_key("_unresolved_resume_run")
+        && !spec.extra.contains_key("_unresolved_fork_state")
         && !spec.extra.contains_key("_unresolved_mount_runs")
     {
         return Ok(spec.clone());
@@ -1788,6 +1806,21 @@ fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
                 );
             }
         }
+        next.extra.insert(
+            "resume_state_from".into(),
+            json!({"run_id": src_run, "attempt_id": src_att}),
+        );
+    }
+    if let Some(fork_val) = next.extra.remove("_unresolved_fork_state") {
+        let src_run = fork_val.as_str().ok_or(Error::Response)?;
+        let run_doc = client.get(&format!(
+            "/api/runs/{}/{}",
+            observation::segment(&spec.project)?,
+            observation::segment(src_run)?
+        ))?;
+        let src_att = run_doc["current_attempt_id"].as_str().ok_or_else(|| {
+            Error::Submit(format!("Run {src_run} has no Attempt to fork state from"))
+        })?;
         next.extra.insert(
             "resume_state_from".into(),
             json!({"run_id": src_run, "attempt_id": src_att}),
@@ -2385,6 +2418,8 @@ pub struct RetryOverrides {
     pub walltime_seconds: Option<u64>,
     pub allocation: Option<String>,
     pub retry_on_preempt: Option<u32>,
+    pub min_gpus: Option<u32>,
+    pub fallback_timeout_seconds: Option<u64>,
     pub checkpoint: Option<String>,
 }
 
@@ -2397,6 +2432,8 @@ impl RetryOverrides {
             || self.walltime_seconds.is_some()
             || self.allocation.is_some()
             || self.retry_on_preempt.is_some()
+            || self.min_gpus.is_some()
+            || self.fallback_timeout_seconds.is_some()
     }
 }
 
@@ -2430,6 +2467,8 @@ pub fn continue_with_overrides(
         "walltime_seconds": overrides.walltime_seconds,
         "allocation": overrides.allocation,
         "retry_on_preempt": overrides.retry_on_preempt,
+        "min_gpus": overrides.min_gpus,
+        "fallback_timeout_seconds": overrides.fallback_timeout_seconds,
         "checkpoint_id": overrides.checkpoint,
     });
     let created = client.post(
@@ -2496,6 +2535,101 @@ pub fn continue_with_overrides(
         &mut hooks,
     );
     Ok(retried(&final_rec, &id, &watched, false))
+}
+
+/// Gracefully cancel an active Run (if still running/queued), wait until it reaches a
+/// terminal state, and automatically dispatch a continuation Run with updated shape/walltime
+/// inheriting `STATE_DIR` -> `$RESUME_STATE_DIR`.
+pub fn rescale(
+    client: &Client,
+    state_directory: &Path,
+    chosen_directory: &Path,
+    overrides: RetryOverrides,
+    cancel_timeout: Duration,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let health = client.health()?;
+    let latest_rec = latest(chosen_directory)?;
+    let parent = sent(&latest_rec)?.to_owned();
+    let current = show(client, &parent, &health)?;
+    let current = observe(client, &parent, current, &health)?;
+    let mut current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
+
+    let mut cancelled_active = false;
+    if !over(&current) {
+        let state_label = job_state(&current).unwrap_or("ACTIVE");
+        let question = format!(
+            "Rescale {} (currently {state_label}): cancel active job, wait for stop, and dispatch continuation",
+            latest_rec.run_id
+        );
+        if !(hooks.confirm)(&question)? {
+            return Err(Error::Observation("not rescaled; nothing was changed"));
+        }
+        (hooks.progress)(&format!(
+            "Cancelling {} ({state_label}) before rescaling...",
+            latest_rec.run_id
+        ));
+        let cancel_plan = submissions::plan(submissions::Command::Cancel {
+            submission: &parent,
+            confirmation: &format!("CANCEL {parent}"),
+        })?;
+        submissions::execute(client, &cancel_plan, &health)?;
+        cancelled_active = true;
+
+        let deadline = Instant::now() + cancel_timeout;
+        let poll_interval = Duration::from_secs(3);
+        loop {
+            let shown = show(client, &parent, &health)?;
+            let observed = observe(client, &parent, shown, &health)?;
+            current = refreshed(client, &parent, observed.clone(), &health).unwrap_or(observed);
+            if over(&current) {
+                (hooks.progress)(&format!(
+                    "{} stopped ({}); dispatching continuation...",
+                    latest_rec.run_id,
+                    job_state(&current).unwrap_or("TERMINAL")
+                ));
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Submit(format!(
+                    "timed out waiting for {} to stop after cancel (last state: {}); \
+                     re-run `ml-exp retry {}` once it reaches CANCELLED",
+                    latest_rec.run_id,
+                    job_state(&current).unwrap_or("unknown"),
+                    latest_rec.run_id
+                )));
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
+    // If user already confirmed the rescale cancel step, don't prompt a second time.
+    let mut result = if cancelled_active {
+        let mut auto_confirm = |_: &str| Ok(true);
+        let continue_hooks = Hooks {
+            confirm: &mut auto_confirm,
+            progress: hooks.progress,
+            poll: hooks.poll,
+            deadline: hooks.deadline,
+            silence: hooks.silence,
+            follow: hooks.follow,
+            follow_poll: hooks.follow_poll,
+        };
+        continue_with_overrides(
+            client,
+            state_directory,
+            chosen_directory,
+            overrides,
+            continue_hooks,
+        )?
+    } else {
+        continue_with_overrides(client, state_directory, chosen_directory, overrides, hooks)?
+    };
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("rescaled_from".into(), json!(latest_rec.run_id));
+        obj.insert("cancelled_active".into(), json!(cancelled_active));
+    }
+    Ok(result)
 }
 
 fn retried(latest: &Latest, id: &str, current: &Value, existing: bool) -> Value {

@@ -107,14 +107,26 @@ fn send(
     ))
 }
 pub fn publish(package: &Package) -> Result<()> {
+    publish_inner(package, false)
+}
+
+/// Publish outputs and lightweight `state/` summaries from a zero-GPU `--sync`
+/// collector even when training was `CANCELLED` or preempted before writing a finish receipt.
+pub fn publish_for_sync(package: &Package) -> Result<()> {
+    publish_inner(package, true)
+}
+
+fn publish_inner(package: &Package, allow_unfinished: bool) -> Result<()> {
     if !package.result_upload {
         return Ok(());
     }
     package.validate().map_err(|_| Error::Configuration)?;
     let observed = managed::sample(&package.config)?;
-    if observed.phase != ml_exp_core::managed::evidence::Phase::Finished
-        || observed.receipt.is_none()
-    {
+    let finished_ok = observed.phase == ml_exp_core::managed::evidence::Phase::Finished
+        && observed.receipt.is_some();
+    let started_ok =
+        allow_unfinished && observed.phase == ml_exp_core::managed::evidence::Phase::Started;
+    if !finished_ok && !started_ok {
         return Err(Error::Binding);
     }
     let attempt = Directory::open(&package.config.attempt_root, false)

@@ -343,6 +343,12 @@ pub fn plan(
     if request.torchrun {
         protocol["torchrun"] = json!(true);
     }
+    if let Some(ref src) = request.resume_state_from {
+        protocol["resume_state_from"] = json!(src);
+    }
+    if !request.mount_runs.is_empty() {
+        protocol["mount_runs"] = json!(request.mount_runs);
+    }
     match (&request.resume_from, authority.checkpoint) {
         (Some(reference), Some(value)) => {
             crate::checkpoints::selected(
@@ -403,6 +409,12 @@ pub fn plan(
     );
     if request.torchrun {
         run["native_creation"]["torchrun"] = json!(true);
+    }
+    if let Some(ref src) = request.resume_state_from {
+        run["native_creation"]["resume_state_from"] = json!(src);
+    }
+    if !request.mount_runs.is_empty() {
+        run["native_creation"]["mount_runs"] = json!(request.mount_runs);
     }
     if let Some(min_g) = request.min_gpus {
         run["native_creation"]["min_gpus"] = json!(min_g);

@@ -83,11 +83,16 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     && ml_exp_worker::cloud_checkpoints::archive(&package, &cancelled)?
                     && ml_exp_worker::cloud_checkpoints::report_synced(&package)?
                 {
+                    ml_exp_worker::cloud::collect_lightweight_results(&package);
+                    if let Err(err) = ml_exp_worker::cloud_artifacts::publish_for_sync(&package) {
+                        eprintln!("ML_EXPD_RESULTS=DEFERRED; retained on backend storage: {err}");
+                    }
                     eprintln!("ML_EXPD_SYNC=UNFINISHED_WORKER_DELIVERED");
                     return Ok(observed);
                 }
                 return Err(ml_exp_worker::managed::Error::Uncertain);
             }
+            ml_exp_worker::cloud::collect_lightweight_results(&package);
             ml_exp_worker::cloud_artifacts::publish(&package)?;
             return ml_exp_worker::managed::sample(&package.config);
         }

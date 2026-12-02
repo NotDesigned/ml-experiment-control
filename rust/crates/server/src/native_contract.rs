@@ -490,6 +490,8 @@ pub(crate) fn extend(document: &mut Value) {
                 "walltime_seconds":{"type":["integer","null"],"minimum":1},
                 "allocation":{"type":["string","null"],"enum":["auto","guaranteed","allow_idle","idle_only",null]},
                 "retry_on_preempt":{"type":["integer","null"],"minimum":0,"maximum":20},
+                "min_gpus":{"type":["integer","null"],"minimum":1},
+                "fallback_timeout_seconds":{"type":["integer","null"],"minimum":15,"maximum":86400},
                 "checkpoint_id":{"type":["string","null"]}
             }),
         )),

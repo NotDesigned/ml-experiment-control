@@ -18,6 +18,10 @@ pub struct ContinueRequest {
     #[serde(default)]
     pub retry_on_preempt: Option<u32>,
     #[serde(default)]
+    pub min_gpus: Option<u32>,
+    #[serde(default)]
+    pub fallback_timeout_seconds: Option<u64>,
+    #[serde(default)]
     pub checkpoint_id: Option<String>,
 }
 
@@ -95,6 +99,20 @@ impl Service {
         }
         if let Some(rop) = overrides.retry_on_preempt {
             req.retry_on_preempt = rop;
+        }
+        if let Some(mg) = overrides.min_gpus {
+            if mg == 0 || mg >= req.resources.gpus {
+                return Err(cloud::Error::configuration());
+            }
+            req.min_gpus = Some(mg);
+        } else if req.min_gpus.is_some_and(|mg| mg >= req.resources.gpus) {
+            req.min_gpus = None;
+        }
+        if let Some(ft) = overrides.fallback_timeout_seconds {
+            if !(15..=86400).contains(&ft) {
+                return Err(cloud::Error::configuration());
+            }
+            req.fallback_timeout_seconds = Some(ft);
         }
 
         let ckpt_id = match overrides.checkpoint_id.clone() {
