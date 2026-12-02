@@ -1,6 +1,8 @@
 use clap::Parser;
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 #[cfg(unix)]
+mod baremetal_cli;
+#[cfg(unix)]
 mod cli;
 #[cfg(unix)]
 mod cloud_cli;
@@ -61,6 +63,11 @@ fn main() -> ExitCode {
     {
         let mut arguments = std::env::args_os();
         let binary = arguments.next().expect("binary argv");
+        let rest: Vec<std::ffi::OsString> = arguments.collect();
+        if let Some(code) = baremetal_cli::maybe_dispatch(&rest) {
+            return code;
+        }
+        let mut arguments = rest.into_iter();
         match arguments
             .next()
             .as_deref()

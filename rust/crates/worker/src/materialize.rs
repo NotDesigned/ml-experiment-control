@@ -250,6 +250,8 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
             )]),
             runtime_environment: vec!["CUDA_VISIBLE_DEVICES".into(), "LD_LIBRARY_PATH".into()],
         },
+        prebuilt: false,
+        name: None,
     };
     runtime.worker.validate().map_err(|_| invalid())?;
     ml_exp_io::directory::seal_regular(&file, false)?;

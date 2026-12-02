@@ -94,6 +94,12 @@ pub struct Backend {
     pub data_helper_config: Option<String>,
     pub script_preparation: bool,
     pub delivery: Option<ml_exp_core::slurm::delivery::Settings>,
+    pub worker_binary: Option<std::path::PathBuf>,
+    pub worker_sha256: Option<String>,
+    pub platform: Option<String>,
+    pub accelerator: Option<String>,
+    pub device_model: Option<String>,
+    pub default_runtime: Option<String>,
 }
 pub use crate::runs::Context;
 pub struct Service {
@@ -164,10 +170,43 @@ impl Backend {
                 .runtimes
                 .iter()
                 .any(|(id, runtime)| id != &runtime.runtime_id)
+            || self.worker_binary.is_some() != self.worker_sha256.is_some()
+            || self
+                .worker_binary
+                .as_ref()
+                .is_some_and(|p| !ml_exp_core::managed::absolute(p))
+            || self
+                .worker_sha256
+                .as_deref()
+                .is_some_and(|sha| !helper::valid_digest(sha))
+            || self
+                .default_runtime
+                .as_deref()
+                .is_some_and(|id| !self.runtimes.contains_key(id))
         {
             return Err(Error::Configuration);
         }
         Ok(())
+    }
+    /// Open and hash-verify this backend's per-architecture worker binary (e.g. `aarch64`),
+    /// when configured. Returns `Ok(None)` if this backend delegates to the shared worker store.
+    pub(super) fn worker_file(&self, sha256: &str) -> Result<Option<(u64, std::fs::File)>> {
+        let (Some(path), Some(expected)) = (&self.worker_binary, &self.worker_sha256) else {
+            return Ok(None);
+        };
+        if expected != sha256 {
+            return Ok(None);
+        }
+        let mut file = std::fs::File::open(path).map_err(why!(Error::WorkerUnavailable))?;
+        let (actual, length) =
+            ml_exp_io::artifacts::hash(&mut file).map_err(why!(Error::WorkerUnavailable))?;
+        if format!("sha256:{actual}") != sha256 {
+            return Err(Error::WorkerUnavailable);
+        }
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(why!(Error::WorkerUnavailable))?;
+        Ok(Some((length, file)))
     }
     fn fingerprint(&self) -> Result<String> {
         let ssh = &self.ssh;

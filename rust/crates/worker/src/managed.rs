@@ -539,6 +539,12 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         }
     }
     environment.extend(held.runtime(config)?);
+    if !Path::new(&manifest.argv[0]).is_absolute() && !environment.contains_key("PATH") {
+        environment.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+    }
     if !ml_exp_core::managed::environment(&environment) {
         return Err(Error::Configuration);
     }

@@ -37,7 +37,7 @@ Repeating the same command finds the same job and sends nothing new."
     Submit {
         /// Run name (`my-run`) or source directory (`.` when omitted).
         target: Option<String>,
-        #[arg(long)]
+        #[arg(long, visible_alias = "npus")]
         gpus: Option<u32>,
         /// Minimum acceptable GPUs for automatic queue/fragmentation fallback (`1..gpus`).
         #[arg(long)]
@@ -120,6 +120,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
         #[arg(long)]
         dockerfile: Option<String>,
+        /// Prebuilt runtime alias or `runtime.<hash>` for bare-metal executors (no Dockerfile needed).
+        #[arg(long)]
+        runtime: Option<String>,
         /// Optional experiment JSON file; CLI options win.
         #[arg(long)]
         file: Option<PathBuf>,
@@ -360,7 +363,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         checkpoint: Option<String>,
         /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
-        #[arg(long)]
+        #[arg(long, visible_alias = "npus")]
         gpus: Option<u32>,
         /// Override CPU count when continuing with new resources.
         #[arg(long)]
@@ -2002,6 +2005,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     seeds,
                     run,
                     dockerfile,
+                    runtime,
                     file,
                     wait,
                     preflight,
@@ -2172,6 +2176,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .or_else(|| defs.dockerfile.clone())
                                         .or_else(|| dockerfile.clone())
                                         .or(repo_cfg.dockerfile),
+                                    runtime: runtime.clone().or(repo_cfg.runtime),
                                     command: eff_cmd,
                                     gpus: item.gpus.or(defs.gpus).or(gpus).or(repo_cfg.gpus),
                                     cpus: item.cpus.or(defs.cpus).or(cpus).or(repo_cfg.cpus),
@@ -2412,6 +2417,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 executor: executor.or(repo_cfg.executor),
                                 directory,
                                 dockerfile: dockerfile.or(repo_cfg.dockerfile),
+                                runtime: runtime.or(repo_cfg.runtime),
                                 command: effective_command,
                                 gpus: gpus.or(repo_cfg.gpus),
                                 cpus: cpus.or(repo_cfg.cpus),

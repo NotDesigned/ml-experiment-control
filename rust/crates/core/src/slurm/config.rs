@@ -87,7 +87,7 @@ pub struct Gres {
 pub fn parse_gres(value: &str) -> Result<Gres, Error> {
     let parts: Vec<_> = value.split(':').collect();
     if parts.len() != 3
-        || parts[0] != "gpu"
+        || !matches!(parts[0], "gpu" | "npu")
         || parts[1].is_empty()
         || !parts[1]
             .bytes()
@@ -160,14 +160,21 @@ pub fn path_within(path: &str, root: &str) -> bool {
 }
 
 impl SlurmConfig {
+    pub fn is_baremetal(&self) -> bool {
+        self.kind == "baremetal"
+    }
     pub fn validate(
         &self,
         resources: &Resources,
         storage: &Storage,
         image_id: &str,
     ) -> Result<(), Error> {
-        if self.kind != "slurm" {
+        let baremetal = self.is_baremetal();
+        if self.kind != "slurm" && !baremetal {
             return Err(Error::Configuration("kind"));
+        }
+        if !baremetal && self.gres.starts_with("npu:") {
+            return Err(Error::Configuration("gres"));
         }
         for (name, value) in [
             ("ssh_alias", &self.ssh_alias),
@@ -191,31 +198,43 @@ impl SlurmConfig {
             return Err(Error::Configuration("image_id"));
         }
         if let Some(image) = &self.oci_image {
-            let Some((repository, digest)) = image.split_once('@') else {
-                return Err(Error::Configuration("oci_image"));
-            };
-            if repository.is_empty()
-                || !repository.as_bytes()[0].is_ascii_alphanumeric()
-                || !repository
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._:/-".contains(&c))
-                || digest != image_id
-                || !digest[7..]
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            {
-                return Err(Error::Configuration("oci_image"));
+            if baremetal {
+                if !crate::baremetal::valid_docker_image_ref(image) {
+                    return Err(Error::Configuration("oci_image"));
+                }
+            } else {
+                let Some((repository, digest)) = image.split_once('@') else {
+                    return Err(Error::Configuration("oci_image"));
+                };
+                if repository.is_empty()
+                    || !repository.as_bytes()[0].is_ascii_alphanumeric()
+                    || !repository
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._:/-".contains(&c))
+                    || digest != image_id
+                    || !digest[7..]
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    return Err(Error::Configuration("oci_image"));
+                }
             }
+        } else if baremetal {
+            return Err(Error::Configuration("oci_image"));
         }
         for (name, path) in [
             ("run_dir", &storage.run_dir),
             ("project_data_root", &storage.project_data_root),
             ("source_dir", &self.source_dir),
-            ("sif_path", &self.sif_path),
         ] {
             if !path_within(path, &self.mount_root) {
                 return Err(Error::Configuration(name));
             }
+        }
+        if (!baremetal || !self.sif_path.is_empty())
+            && !path_within(&self.sif_path, &self.mount_root)
+        {
+            return Err(Error::Configuration("sif_path"));
         }
         for (name, path) in [
             ("apptainer_cache_dir", &self.apptainer_cache_dir),

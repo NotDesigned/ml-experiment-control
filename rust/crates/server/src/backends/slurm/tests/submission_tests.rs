@@ -84,8 +84,11 @@ impl Fixture {
             sif_path: format!("{mount}/images/train.sif"),
             sif_sha256: helper::sha256_bytes(b"synthetic materialized SIF"),
             oci_image: format!("registry.invalid/demo@{image}"),
+            prebuilt: false,
+            name: None,
         };
         let profile = Profile {
+            kind: ml_exp_core::first_submission::native::BackendKind::Slurm,
             target: target(),
             ssh_alias: "fake-gateway".into(),
             partition: "h100".into(),
@@ -183,6 +186,12 @@ impl Fixture {
                 data_helper_config: None,
                 script_preparation: false,
                 delivery: None,
+                worker_binary: None,
+                worker_sha256: None,
+                platform: None,
+                accelerator: None,
+                device_model: None,
+                default_runtime: None,
             }],
             enabled,
         )
@@ -2132,6 +2141,12 @@ impl Delivering {
                 delivery: Some(ml_exp_core::slurm::delivery::Settings {
                     root: self.root.clone(),
                 }),
+                worker_binary: None,
+                worker_sha256: None,
+                platform: None,
+                accelerator: None,
+                device_model: None,
+                default_runtime: None,
             }],
             true,
         )
@@ -2444,6 +2459,12 @@ fn without_a_delivery_root_or_a_worker_store_code_stays_in_the_image() {
             delivery: Some(ml_exp_core::slurm::delivery::Settings {
                 root: d.root.clone(),
             }),
+            worker_binary: None,
+            worker_sha256: None,
+            platform: None,
+            accelerator: None,
+            device_model: None,
+            default_runtime: None,
         }],
         true,
     )

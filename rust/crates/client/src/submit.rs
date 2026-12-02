@@ -28,6 +28,7 @@ pub struct Spec {
     pub executor: String,
     pub directory: PathBuf,
     pub dockerfile: String,
+    pub runtime: Option<String>,
     pub command: Vec<String>,
     pub gpus: u32,
     pub cpus: Option<u32>,
@@ -60,6 +61,7 @@ pub struct Options {
     pub executor: Option<String>,
     pub directory: PathBuf,
     pub dockerfile: Option<String>,
+    pub runtime: Option<String>,
     pub command: Vec<String>,
     pub gpus: Option<u32>,
     pub cpus: Option<u32>,
@@ -413,6 +415,7 @@ pub fn spec(
             .or(file.runtime.dockerfile)
             .map(|path| path.trim_start_matches("./").to_owned())
             .unwrap_or_else(|| "Dockerfile".into()),
+        runtime: options.runtime,
         command,
         gpus: resolved_gpus,
         cpus: options.cpus.or(file.run.resources.cpus),
@@ -446,6 +449,8 @@ pub struct Plan {
     pub max_gpu_hours: f64,
     /// `None` where the executor has no such choice.
     pub allocation: Option<String>,
+    /// Prebuilt runtime ID on a bare-metal executor (`None` when building from Dockerfile).
+    pub prebuilt_runtime_id: Option<String>,
 }
 
 pub struct Hooks<'a> {
@@ -854,6 +859,100 @@ pub struct Identity {
     pub preparation_id: String,
     pub run_id: String,
     pub base_image: String,
+    pub prebuilt_runtime_id: Option<String>,
+}
+/// Select an operator-registered prebuilt runtime on a bare-metal executor, if applicable.
+pub fn select_prebuilt_runtime(
+    spec: &Spec,
+    executor: &Value,
+) -> Result<Option<(String, String)>, Error> {
+    let prebuilt = executor
+        .pointer("/capabilities/prebuilt_runtimes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if let Some(wanted) = spec.runtime.as_deref() {
+        let found = prebuilt.iter().find(|rt| {
+            rt["name"].as_str() == Some(wanted)
+                || rt["runtime_id"].as_str() == Some(wanted)
+                || rt["image"].as_str() == Some(wanted)
+        });
+        let Some(rt) = found else {
+            let names: Vec<&str> = prebuilt
+                .iter()
+                .filter_map(|r| r["name"].as_str().or_else(|| r["runtime_id"].as_str()))
+                .collect();
+            let hint = if names.is_empty() {
+                "this executor has no prebuilt runtimes".to_owned()
+            } else {
+                format!("available runtimes: {}", names.join(", "))
+            };
+            return Err(Error::Submit(format!(
+                "unknown runtime '{wanted}' on {} ({hint})",
+                executor["executor_id"].as_str().unwrap_or(&spec.executor)
+            )));
+        };
+        let id = rt["runtime_id"].as_str().ok_or(Error::Response)?.to_owned();
+        let image = rt["image"].as_str().ok_or(Error::Response)?.to_owned();
+        return Ok(Some((id, image)));
+    }
+    if executor["kind"] == "baremetal" && !prebuilt.is_empty() {
+        let picked = prebuilt
+            .iter()
+            .find(|rt| rt["default"] == true)
+            .or_else(|| (prebuilt.len() == 1).then(|| &prebuilt[0]));
+        if let Some(rt) = picked {
+            let id = rt["runtime_id"].as_str().ok_or(Error::Response)?.to_owned();
+            let image = rt["image"].as_str().ok_or(Error::Response)?.to_owned();
+            return Ok(Some((id, image)));
+        }
+    }
+    Ok(None)
+}
+pub fn identify_prebuilt(
+    spec: &Spec,
+    content_sha256: &str,
+    runtime_id: &str,
+    image: &str,
+    directory_name: &str,
+) -> Result<Identity, Error> {
+    let identity = canonical::digest(&json!([
+        "ml-exp-submit-prebuilt.v1",
+        spec.project,
+        spec.executor,
+        directory_name,
+        content_sha256,
+        runtime_id,
+        image,
+        spec.command,
+        spec.gpus,
+        spec.cpus,
+        spec.memory_gb,
+        spec.walltime_seconds,
+        spec.seed,
+        spec.run_id,
+        spec.data,
+        spec.env,
+        spec.extra,
+        spec.max_gpu_hours.map(|hours| hours.to_string()),
+        spec.reason,
+    ]))
+    .map_err(|_| Error::Response)?;
+    let request_id = identity[..32].to_owned();
+    let run_id = match &spec.run_id {
+        Some(run) => run.clone(),
+        None => format!("{}-{}", slug(directory_name), &identity[..8]),
+    };
+    identity::validate_id(&run_id)
+        .map_err(|_| Error::Submit(format!("{run_id} is not a valid Run name")))?;
+    let preparation_id = preparation::id(&spec.project, &request_id).map_err(Error::Observation)?;
+    Ok(Identity {
+        request_id,
+        preparation_id,
+        run_id,
+        base_image: image.to_owned(),
+        prebuilt_runtime_id: Some(runtime_id.to_owned()),
+    })
 }
 pub fn identify(
     spec: &Spec,
@@ -901,6 +1000,7 @@ pub fn identify(
         preparation_id,
         run_id,
         base_image,
+        prebuilt_runtime_id: None,
     })
 }
 /// What it will run on and spend, which depends on the executor as it is today.
@@ -910,9 +1010,9 @@ pub fn resolve(spec: &Spec, identity: Identity, executor: &Value) -> Result<Plan
         .ok_or(Error::Response)?
         .to_owned();
     let (gpus, cpus, memory_gb) = resources(spec, &chosen, &executor["limits"])?;
-    if gpus == 0 && executor["kind"] == "slurm" {
+    if gpus == 0 && matches!(executor["kind"].as_str(), Some("slurm" | "baremetal")) {
         return Err(Error::Submit(format!(
-            "{chosen} is a Slurm executor, which needs at least one GPU; use --gpus 1 or a \
+            "{chosen} requires at least one accelerator; use --gpus 1 (or --npus 1) or a \
              CPU executor from `ml-exp backend`"
         )));
     }
@@ -937,6 +1037,7 @@ pub fn resolve(spec: &Spec, identity: Identity, executor: &Value) -> Result<Plan
             .max_gpu_hours
             .unwrap_or((f64::from(gpus) * spec.walltime_seconds as f64 / 36.0).ceil() / 100.0),
         allocation,
+        prebuilt_runtime_id: identity.prebuilt_runtime_id,
     })
 }
 /// What this new job will ask for. The default is decided here, and `request` freezes
@@ -963,7 +1064,7 @@ fn allocation(
                 .unwrap_or(Allocation::for_new_run(gpus).name())
                 .to_owned(),
         )),
-        Some("slurm") if scheduling.is_some() => {
+        Some("slurm" | "baremetal") if scheduling.is_some() => {
             let only_alloc = scheduling
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
@@ -974,13 +1075,19 @@ fn allocation(
                 } else {
                     ""
                 };
+                let kind_label = if executor["kind"] == "baremetal" {
+                    "baremetal"
+                } else {
+                    "Slurm"
+                };
                 eprintln!(
-                    "note: ignoring PAI-only --allocation '{alloc_name}'{src} on Slurm executor {chosen}"
+                    "note: ignoring PAI-only --allocation '{alloc_name}'{src} on {kind_label} executor {chosen}"
                 );
                 Ok(None)
             } else {
                 Err(Error::Submit(format!(
-                    "{chosen} is a Slurm executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen})"
+                    "{chosen} is a {} executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen})",
+                    executor["kind"].as_str().unwrap_or("Slurm")
                 )))
             }
         }
@@ -1011,6 +1118,7 @@ fn frozen(identity: Identity, view: &Value) -> Result<Plan, Error> {
         memory_gb: number("memory_gb")?,
         max_gpu_hours: frozen["max_gpu_hours"].as_f64().ok_or(Error::Response)?,
         allocation: frozen["allocation"].as_str().map(str::to_owned),
+        prebuilt_runtime_id: identity.prebuilt_runtime_id,
     })
 }
 pub fn plan(
@@ -1141,14 +1249,20 @@ fn request(
     {
         run["scheduling"]["allocation"] = json!(name);
     }
-    let request: preparation::Request = serde_json::from_value(json!({
-        "request_id": plan.request_id,
-        "runtime": {
+    let runtime_field = if let Some(runtime_id) = &plan.prebuilt_runtime_id {
+        run["runtime_id"] = json!(runtime_id);
+        Value::Null
+    } else {
+        json!({
             "source_id": source_id,
             "executor": plan.executor,
             "base_image": plan.base_image,
             "dockerfile": spec.dockerfile,
-        },
+        })
+    };
+    let request: preparation::Request = serde_json::from_value(json!({
+        "request_id": plan.request_id,
+        "runtime": runtime_field,
         "run": run,
         "approval": {
             "max_gpu_hours": plan.max_gpu_hours,
@@ -1937,12 +2051,27 @@ pub fn run(
 ) -> Result<Value, Error> {
     let health = client.health()?;
     let resolved = resolve_dynamic_spec(client, spec)?;
-    let dockerfile = read_dockerfile(&resolved.directory, &resolved.dockerfile)?;
+    let prebuilt = match client.get("/api/executors") {
+        Ok(executors) => match executors["executors"]
+            .as_array()
+            .and_then(|rows| choose(&resolved, rows).ok())
+        {
+            Some(chosen) => select_prebuilt_runtime(&resolved, chosen)?,
+            None => None,
+        },
+        Err(_) => None,
+    };
+    let dockerfile = if prebuilt.is_some() {
+        None
+    } else {
+        Some(read_dockerfile(&resolved.directory, &resolved.dockerfile)?)
+    };
     let archive = sources::pack_directory(&resolved.directory)?;
     run_with_archive(
         client,
         &resolved,
         dockerfile,
+        prebuilt,
         archive,
         &health,
         state_directory,
@@ -1964,8 +2093,6 @@ pub fn preflight_with_seeds(
 ) -> Result<Value, Error> {
     let _health = client.health()?;
     let spec = resolve_dynamic_spec(client, base_spec)?;
-    let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
-    let base = base_image(&dockerfile)?;
     let executors = client.get("/api/executors")?;
     let rows = executors["executors"].as_array().ok_or(Error::Response)?;
     let chosen = choose(&spec, rows)?;
@@ -1973,13 +2100,21 @@ pub fn preflight_with_seeds(
         .as_str()
         .ok_or(Error::Response)?
         .to_owned();
+    let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
+    let (base, prebuilt_runtime_id) = match prebuilt {
+        Some((rt_id, image)) => (image, Some(rt_id)),
+        None => {
+            let dockerfile = read_dockerfile(&spec.directory, &spec.dockerfile)?;
+            (base_image(&dockerfile)?, None)
+        }
+    };
     let (gpus, cpus, memory_gb) = resources(&spec, &chosen_id, &chosen["limits"])?;
-    if gpus == 0 && chosen["kind"] == "slurm" {
+    if gpus == 0 && matches!(chosen["kind"].as_str(), Some("slurm" | "baremetal")) {
         return Err(Error::Submit(format!(
-            "{chosen_id} requires --gpus >= 1; Slurm executors do not run CPU-only jobs"
+            "{chosen_id} requires --gpus >= 1 (or --npus >= 1); this executor does not run CPU-only jobs"
         )));
     }
-    let allocation = if chosen["kind"] == "slurm" {
+    let allocation = if matches!(chosen["kind"].as_str(), Some("slurm" | "baremetal")) {
         if let Some(sched) = spec.extra.get("scheduling") {
             let only_alloc = sched
                 .as_object()
@@ -1987,11 +2122,13 @@ pub fn preflight_with_seeds(
             if only_alloc {
                 let alloc_name = sched["allocation"].as_str().unwrap_or("allocation");
                 eprintln!(
-                    "note: ignoring PAI-only --allocation '{alloc_name}' on Slurm executor {chosen_id}"
+                    "note: ignoring PAI-only --allocation '{alloc_name}' on {} executor {chosen_id}",
+                    chosen["kind"].as_str().unwrap_or("Slurm")
                 );
             } else {
                 return Err(Error::Submit(format!(
-                    "{chosen_id} is a Slurm executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen_id})"
+                    "{chosen_id} is a {} executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen_id})",
+                    chosen["kind"].as_str().unwrap_or("Slurm")
                 )));
             }
         }
@@ -2095,7 +2232,8 @@ pub fn preflight_with_seeds(
         "allocation": allocation,
         "torchrun": is_torchrun,
         "resolved_command": resolved_command,
-        "dockerfile": spec.dockerfile,
+        "dockerfile": if prebuilt_runtime_id.is_some() { Value::Null } else { json!(spec.dockerfile) },
+        "runtime_id": prebuilt_runtime_id,
         "base_image": base,
         "data": data_rows,
         "warnings": warnings,
@@ -2129,7 +2267,24 @@ pub fn run_seeds(
     }
     let health = client.health()?;
     let resolved_base = resolve_dynamic_spec(client, base_spec)?;
-    let dockerfile = read_dockerfile(&resolved_base.directory, &resolved_base.dockerfile)?;
+    let prebuilt = match client.get("/api/executors") {
+        Ok(executors) => match executors["executors"]
+            .as_array()
+            .and_then(|rows| choose(&resolved_base, rows).ok())
+        {
+            Some(chosen) => select_prebuilt_runtime(&resolved_base, chosen)?,
+            None => None,
+        },
+        Err(_) => None,
+    };
+    let dockerfile = if prebuilt.is_some() {
+        None
+    } else {
+        Some(read_dockerfile(
+            &resolved_base.directory,
+            &resolved_base.dockerfile,
+        )?)
+    };
     let first_archive = sources::pack_directory(&resolved_base.directory)?;
     let mut results = Vec::with_capacity(seeds.len());
 
@@ -2157,6 +2312,7 @@ pub fn run_seeds(
             client,
             &s,
             dockerfile.clone(),
+            prebuilt.clone(),
             archive,
             &health,
             state_directory,
@@ -2176,16 +2332,18 @@ pub fn run_seeds(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_archive(
     client: &Client,
     spec: &Spec,
-    dockerfile: String,
+    dockerfile: Option<String>,
+    prebuilt: Option<(String, String)>,
     archive: sources::PreparedArchive,
     health: &Value,
     state_directory: &Path,
     mut hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
-    if !archive.paths.iter().any(|path| *path == spec.dockerfile) {
+    if prebuilt.is_none() && !archive.paths.iter().any(|path| *path == spec.dockerfile) {
         return Err(Error::Submit(format!(
             "{} is not among the files to upload; it must be inside the directory, \
              and not ignored by .gitignore",
@@ -2198,7 +2356,13 @@ fn run_with_archive(
         .ok()
         .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    let identity = identify(spec, &archive.content_sha256, &dockerfile, &name)?;
+    let identity = match (&prebuilt, &dockerfile) {
+        (Some((runtime_id, image)), _) => {
+            identify_prebuilt(spec, &archive.content_sha256, runtime_id, image, &name)?
+        }
+        (None, Some(df)) => identify(spec, &archive.content_sha256, df, &name)?,
+        (None, None) => return Err(Error::Response),
+    };
     ml_exp_io::create_private_dir(state_directory).map_err(|_| Error::Config)?;
     // The identity leaves the server out, and this state file belongs to one server.
     let server = canonical::digest(&json!(client.base_url())).map_err(|_| Error::Response)?;
@@ -2297,15 +2461,25 @@ fn run_with_archive(
                     plan.executor
                 )));
             }
-            let delivery = deliver(
-                client,
-                spec,
-                &plan,
-                &dockerfile,
-                &archive,
-                executor,
-                !new_project,
-            )?;
+            let delivery = if plan.prebuilt_runtime_id.is_some() {
+                Delivery {
+                    environment: None,
+                    line: format!(
+                        "prebuilt image; {} code files delivered directly",
+                        archive.paths.len()
+                    ),
+                }
+            } else {
+                deliver(
+                    client,
+                    spec,
+                    &plan,
+                    dockerfile.as_deref().unwrap_or_default(),
+                    &archive,
+                    executor,
+                    !new_project,
+                )?
+            };
             (plan, delivery)
         }
     };
@@ -2342,18 +2516,30 @@ fn run_with_archive(
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
         let _ = std::fs::remove_file(&state);
-        let (source_id, code_source_id) = match delivery.environment {
-            Some(environment) => {
-                let what = "uploading code";
-                let code = publish(client, spec, archive, what, health, hooks.progress)?;
-                let what = "uploading what the Dockerfile uses";
-                let source = publish(client, spec, environment, what, health, hooks.progress)?;
-                (source, Some(code))
-            }
-            None => {
-                let what = "uploading source";
-                let source = publish(client, spec, archive, what, health, hooks.progress)?;
-                (source, None)
+        let (source_id, code_source_id) = if plan.prebuilt_runtime_id.is_some() {
+            let code = publish(
+                client,
+                spec,
+                archive,
+                "uploading code",
+                health,
+                hooks.progress,
+            )?;
+            (code.clone(), Some(code))
+        } else {
+            match delivery.environment {
+                Some(environment) => {
+                    let what = "uploading code";
+                    let code = publish(client, spec, archive, what, health, hooks.progress)?;
+                    let what = "uploading what the Dockerfile uses";
+                    let source = publish(client, spec, environment, what, health, hooks.progress)?;
+                    (source, Some(code))
+                }
+                None => {
+                    let what = "uploading source";
+                    let source = publish(client, spec, archive, what, health, hooks.progress)?;
+                    (source, None)
+                }
             }
         };
         let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
@@ -3918,5 +4104,54 @@ mod tests {
         };
         assert_ne!(named("exp").request_id, named("exp2").request_id);
         assert!(named("exp").run_id.starts_with("exp-"));
+    }
+
+    #[test]
+    fn baremetal_executor_selects_prebuilt_runtime_without_dockerfile() {
+        let rt_id = format!("runtime.{}", "e".repeat(64));
+        let executor = json!({
+            "executor_id": "ascend-950dt",
+            "kind": "baremetal",
+            "limits": {"gpus": 8, "cpus": 192, "memory_gb": 2048, "walltime_seconds": 86400},
+            "capabilities": {
+                "prebuilt_runtimes": [{
+                    "runtime_id": rt_id,
+                    "name": "mindspeed-mm",
+                    "image": "swr.cn-south-1.myhuaweicloud.com/ascendhub/mindspeed-mm:v26.2.0",
+                    "default": true
+                }]
+            }
+        });
+        let mut s = spec();
+        s.executor = "ascend-950dt".into();
+        let (picked_id, picked_img) = select_prebuilt_runtime(&s, &executor)
+            .unwrap()
+            .expect("default prebuilt runtime");
+        assert_eq!(picked_id, rt_id);
+        assert!(picked_img.contains("mindspeed-mm"));
+
+        // Explicit --runtime alias match works too.
+        s.runtime = Some("mindspeed-mm".into());
+        assert_eq!(
+            select_prebuilt_runtime(&s, &executor).unwrap().unwrap().0,
+            rt_id
+        );
+
+        // Unknown --runtime alias fails with available runtimes hint.
+        s.runtime = Some("nonexistent".into());
+        let err = select_prebuilt_runtime(&s, &executor)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mindspeed-mm"), "{err}");
+
+        // Preparation request sets runtime=null and run.runtime_id + code_source_id.
+        s.runtime = Some("mindspeed-mm".into());
+        let id = identify_prebuilt(&s, &"a".repeat(64), &picked_id, &picked_img, "demo").unwrap();
+        let plan = resolve(&s, id, &executor).unwrap();
+        let code_src = format!("source.{}", "b".repeat(64));
+        let req = request(&s, &plan, &code_src, Some(&code_src)).unwrap();
+        assert!(req.runtime.is_none());
+        assert_eq!(req.run["runtime_id"], rt_id);
+        assert_eq!(req.run["code_source_id"], code_src);
     }
 }

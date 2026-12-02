@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name="ml-exp-worker-rs slurm-helper",about="Scoped native Slurm metadata helper; explicit initialization is separate from RPC",group(ArgGroup::new("mode").required(true).args(["stdio","artifact_stream","initialize"]).multiple(false)))]
+#[command(name="ml-exp-worker-rs slurm-helper",about="Scoped native Slurm/baremetal metadata helper; explicit initialization is separate from RPC",group(ArgGroup::new("mode").required(true).args(["stdio","artifact_stream","initialize","capacity"]).multiple(false)))]
 struct Args {
     #[arg(long)]
     config: PathBuf,
@@ -26,6 +26,8 @@ struct Args {
     artifact_stream: bool,
     #[arg(long)]
     initialize: bool,
+    #[arg(long)]
+    capacity: bool,
 }
 // Deliberately no Debug: environment can contain operator credentials. This
 // document is never deserialized from a request frame and never printed.
@@ -45,6 +47,8 @@ struct Config {
     scheduler: Option<SchedulerTools>,
     #[serde(default)]
     data_preparer: Option<PathBuf>,
+    #[serde(default)]
+    baremetal: Option<ml_exp_worker::baremetal::DriverConfig>,
 }
 impl Config {
     fn load(path: &std::path::Path) -> io::Result<Self> {
@@ -59,7 +63,20 @@ impl Config {
         }
         Ok(value)
     }
-    fn helper(self) -> (HelperConfig, Duration) {
+    fn helper(
+        mut self,
+        config_path: &std::path::Path,
+    ) -> (
+        HelperConfig,
+        Duration,
+        Option<ml_exp_worker::baremetal::DriverConfig>,
+    ) {
+        if self.baremetal.is_some() {
+            self.environment.insert(
+                ml_exp_worker::baremetal::ENV_CONFIG_PATH.into(),
+                config_path.display().to_string(),
+            );
+        }
         (
             HelperConfig {
                 root: self.root,
@@ -73,6 +90,7 @@ impl Config {
                 data_preparer: self.data_preparer,
             },
             Duration::from_secs(self.stdio_timeout_seconds),
+            self.baremetal,
         )
     }
 }
@@ -84,13 +102,27 @@ fn cancelled() -> io::Result<Arc<AtomicBool>> {
     Ok(flag)
 }
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, timeout) = Config::load(&args.config)?.helper();
+    let (config, timeout, baremetal) = Config::load(&args.config)?.helper(&args.config);
     config.validate()?;
+    if let Some(driver) = &baremetal {
+        driver.validate()?;
+    }
     if args.initialize {
         Helper::initialize(config)?;
+        if let Some(driver) = &baremetal {
+            ml_exp_worker::baremetal::initialize(driver)?;
+        }
         return Ok(());
     }
     let cancelled = cancelled()?;
+    if args.capacity {
+        let driver = baremetal
+            .as_ref()
+            .ok_or_else(|| io::Error::other("capacity requires baremetal driver configuration"))?;
+        let doc = ml_exp_worker::baremetal::capacity(driver, &cancelled)?;
+        println!("{}", serde_json::to_string(&doc)?);
+        return Ok(());
+    }
     let frame = framing::read_frame(
         std::io::stdin(),
         helper::MAX_METADATA_BYTES,
@@ -98,6 +130,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         &cancelled,
     )?;
     let request = helper::decode_request(&frame)?;
+    let helper_root = config.root.clone();
     let helper = Helper::open(config)?;
     if args.artifact_stream {
         let (reply, file) = helper.artifact_download(&request, &cancelled)?;
@@ -121,7 +154,24 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
-    let reply = helper.handle(&request, &cancelled)?;
+    let reply = if request.operation() == helper::OperationTag::Submit {
+        if let Some(driver) = &baremetal {
+            if let Err(code) = ml_exp_worker::baremetal::preflight_submit(
+                driver,
+                &helper_root,
+                &request,
+                &cancelled,
+            ) {
+                helper::Reply::for_request(&request, helper::ReplyOutcome::Rejected { code })?
+            } else {
+                helper.handle(&request, &cancelled)?
+            }
+        } else {
+            helper.handle(&request, &cancelled)?
+        }
+    } else {
+        helper.handle(&request, &cancelled)?
+    };
     let frame = helper::encode_reply(&reply)?;
     framing::write_frame(
         std::io::stdout(),

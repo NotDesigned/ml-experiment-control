@@ -335,33 +335,43 @@ impl Request {
                 return Err(Error::Content);
             }
             super::staging::admit(&self.intent, manifest.as_bytes())?;
-            // Require the generated long-form identity directives in pinned
-            // bytes, but do not pretend this is a complete sbatch parser. The
-            // executor must also force these fields on the sbatch CLI, whose
-            // flags outrank environment values and short script aliases.
-            let name = format!("#SBATCH --job-name={}", self.intent.scheduler_name);
-            let marker = format!(
-                "#SBATCH --comment={}",
-                submission_marker(&self.intent.submission_token).map_err(|_| Error::Identity)?
-            );
-            let directives: Vec<_> = script
-                .lines()
-                .take_while(|line| line.is_empty() || line.starts_with('#'))
-                .collect();
-            if directives
-                .iter()
-                .filter(|line| line.starts_with("#SBATCH --job-name"))
-                .copied()
-                .collect::<Vec<_>>()
-                != [name.as_str()]
-                || directives
+            let expected_marker =
+                submission_marker(&self.intent.submission_token).map_err(|_| Error::Identity)?;
+            if script.trim_start().starts_with('{') {
+                let plan = crate::baremetal::LaunchPlan::decode(script.as_bytes())
+                    .map_err(|_| Error::Content)?;
+                if plan.job_name != self.intent.scheduler_name
+                    || plan.submission_marker != expected_marker
+                    || plan.attempt_sha256 != self.intent.manifest_sha256
+                {
+                    return Err(Error::Content);
+                }
+            } else {
+                // Require the generated long-form identity directives in pinned
+                // bytes, but do not pretend this is a complete sbatch parser. The
+                // executor must also force these fields on the sbatch CLI, whose
+                // flags outrank environment values and short script aliases.
+                let name = format!("#SBATCH --job-name={}", self.intent.scheduler_name);
+                let marker = format!("#SBATCH --comment={expected_marker}");
+                let directives: Vec<_> = script
+                    .lines()
+                    .take_while(|line| line.is_empty() || line.starts_with('#'))
+                    .collect();
+                if directives
                     .iter()
-                    .filter(|line| line.starts_with("#SBATCH --comment"))
+                    .filter(|line| line.starts_with("#SBATCH --job-name"))
                     .copied()
                     .collect::<Vec<_>>()
-                    != [marker.as_str()]
-            {
-                return Err(Error::Content);
+                    != [name.as_str()]
+                    || directives
+                        .iter()
+                        .filter(|line| line.starts_with("#SBATCH --comment"))
+                        .copied()
+                        .collect::<Vec<_>>()
+                        != [marker.as_str()]
+                {
+                    return Err(Error::Content);
+                }
             }
         }
         if serde_json::to_vec(self).map_err(|_| Error::Metadata)?.len() > MAX_METADATA_BYTES {

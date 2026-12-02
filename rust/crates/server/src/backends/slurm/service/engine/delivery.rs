@@ -26,7 +26,12 @@ impl Service {
     /// worker. None when either is missing, and then the Run works from its image.
     pub(super) fn delivery_offer(&self, backend: &Backend) -> Option<(Settings, String)> {
         let settings = backend.delivery.clone()?;
-        let worker = self.runtime_builder.as_ref()?.current_worker()?;
+        let worker = if let (Some(_), Some(sha)) = (&backend.worker_binary, &backend.worker_sha256)
+        {
+            sha.clone()
+        } else {
+            self.runtime_builder.as_ref()?.current_worker()?
+        };
         Some((settings, worker))
     }
     /// Whether a Run on this executor may name a code source to deliver.
@@ -119,11 +124,15 @@ impl Service {
         if self.worker_state(backend, frozen, helper, cancelled)? == delivery::PRESENT {
             return Ok(());
         }
-        let builder = self
-            .runtime_builder
-            .as_ref()
-            .ok_or(Error::WorkerUnavailable)?;
-        let (length, file) = builder.worker_file(&frozen.worker_sha256)?;
+        let (length, file) = if let Some(pair) = backend.worker_file(&frozen.worker_sha256)? {
+            pair
+        } else {
+            let builder = self
+                .runtime_builder
+                .as_ref()
+                .ok_or(Error::WorkerUnavailable)?;
+            builder.worker_file(&frozen.worker_sha256)?
+        };
         let tail = delivery::place_worker(frozen).map_err(why!(Error::Configuration))?;
         let answer = self.gateway(
             backend,

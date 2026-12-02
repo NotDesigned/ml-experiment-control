@@ -1,0 +1,50 @@
+{
+  "root": "/mnt/share/ml-exp/helper-state",
+  "shared_run_root": "/mnt/share/ml-exp/runs",
+  "target": {
+    "backend_id": "ascend-950dt",
+    "profile_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "storage_scope": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "sbatch_program": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+  "environment": {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  },
+  "lock_timeout_seconds": 15,
+  "execution_timeout_seconds": 120,
+  "stdio_timeout_seconds": 25,
+  "scheduler": {
+    "sacct_program": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+    "squeue_program": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+    "scancel_program": "/mnt/share/ml-exp/bin/ml-exp-worker-rs",
+    "partition": "ascend950dt"
+  },
+  "baremetal": {
+    "state_root": "/mnt/share/ml-exp/baremetal-state",
+    "node_name": "hidevlab-bj",
+    "partition": "ascend950dt",
+    "docker_program": "/usr/bin/docker",
+    "npu_smi_program": "/usr/local/bin/npu-smi",
+    "allowed_npu_ids": [0, 1, 2, 3, 4, 5, 6, 7],
+    "hbm_busy_threshold_mb": 16384,
+    "privileged": true,
+    "network_mode": "host",
+    "ipc_mode": "host",
+    "shm_size": null,
+    "enforce_resource_limits": false,
+    "host_binds": [
+      "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro",
+      "/usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro",
+      "/usr/local/dcmi:/usr/local/dcmi:ro",
+      "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro",
+      "/usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro",
+      "/etc/hccn.conf:/etc/hccn.conf:ro",
+      "/etc/ascend_install.info:/etc/ascend_install.info:ro",
+      "/usr/bin/urma_admin:/usr/bin/urma_admin:ro",
+      "/mnt/weight:/mnt/weight:ro"
+    ],
+    "extra_env": {
+      "HCCL_WHITELIST_DISABLE": "1"
+    }
+  }
+}

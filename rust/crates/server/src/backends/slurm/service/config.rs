@@ -4,7 +4,11 @@ use super::{Backend, Error};
 use crate::backends::slurm::{Budget, Ssh, SshConfig};
 use ml_exp_core::first_submission::native::{Profile, Runtime};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +36,21 @@ pub struct Definition {
     /// run the worker in their image and code stays in the image.
     #[serde(default)]
     pub delivery: Option<ml_exp_core::slurm::delivery::Settings>,
+    /// Optional per-backend worker binary (e.g. `aarch64-unknown-linux-musl` for
+    /// ARM64 Ascend bare-metal hosts) and its pinned `sha256:<64hex>` digest.
+    #[serde(default)]
+    pub worker_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub worker_sha256: Option<String>,
+    /// Optional metadata advertised in `GET /api/executors`.
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub accelerator: Option<String>,
+    #[serde(default)]
+    pub device_model: Option<String>,
+    #[serde(default)]
+    pub default_runtime: Option<String>,
 }
 impl Settings {
     pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
@@ -84,6 +103,12 @@ impl Settings {
                     data_helper_config: definition.data_helper_config,
                     script_preparation: definition.script_preparation,
                     delivery: definition.delivery,
+                    worker_binary: definition.worker_binary,
+                    worker_sha256: definition.worker_sha256,
+                    platform: definition.platform,
+                    accelerator: definition.accelerator,
+                    device_model: definition.device_model,
+                    default_runtime: definition.default_runtime,
                 };
                 backend.validate()?;
                 Ok(backend)
@@ -102,6 +127,27 @@ pub struct Loaded {
     pub creation: bool,
     pub backends: Vec<Backend>,
     pub polling: ml_exp_core::polling::Policy,
+}
+impl Loaded {
+    pub fn merge(mut self, other: Loaded) -> Result<Loaded, Error> {
+        let mut ids: std::collections::BTreeSet<String> = self
+            .backends
+            .iter()
+            .map(|b| b.profile.target.backend_id.clone())
+            .collect();
+        for b in other.backends {
+            if !ids.insert(b.profile.target.backend_id.clone()) {
+                return Err(Error::Configuration);
+            }
+            self.backends.push(b);
+        }
+        self.enabled = self.enabled || other.enabled;
+        self.creation = self.creation || other.creation;
+        if !self.polling.enabled && other.polling.enabled {
+            self.polling = other.polling;
+        }
+        Ok(self)
+    }
 }
 pub fn load(path: &Path) -> Result<Loaded, Error> {
     let bytes =

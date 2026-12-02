@@ -15,6 +15,7 @@ pub struct RepoConfig {
     pub project: Option<String>,
     pub executor: Option<String>,
     pub dockerfile: Option<String>,
+    pub runtime: Option<String>,
     pub wandb_project: Option<String>,
     pub mlflow_experiment: Option<String>,
     pub tracking: Option<submit::Tracking>,
@@ -53,6 +54,9 @@ impl RepoConfig {
         }
         if ov.dockerfile.is_some() {
             self.dockerfile = ov.dockerfile.clone();
+        }
+        if ov.runtime.is_some() {
+            self.runtime = ov.runtime.clone();
         }
         if ov.wandb_project.is_some() {
             self.wandb_project = ov.wandb_project.clone();
@@ -442,6 +446,10 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.dockerfile = Some(
                 parse_string(rhs).ok_or_else(|| parse_err(line, "dockerfile must be string"))?,
             );
+        }
+        "runtime" => {
+            cfg.runtime =
+                Some(parse_string(rhs).ok_or_else(|| parse_err(line, "runtime must be string"))?);
         }
         "wandb_project" => {
             cfg.wandb_project = Some(

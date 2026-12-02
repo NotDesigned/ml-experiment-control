@@ -142,7 +142,14 @@ pub fn plan_with_inputs(
             sha256: helper::sha256_bytes(&bytes)[7..].into(),
         }),
         output_directory: Some(PathBuf::from(output)),
-        runtime_environment: runtime.runtime_environment.clone(),
+        runtime_environment: runtime
+            .runtime_environment
+            .iter()
+            .filter(|key| {
+                managed::is_device_isolation_key(key) || !manifest.environment.contains_key(*key)
+            })
+            .cloned()
+            .collect(),
         // Frozen Attempt encoding sorts nested mapping keys. Normalize this
         // newly introduced Value before hashing the typed configuration too,
         // so API authorship and helper re-reading derive identical bytes.
