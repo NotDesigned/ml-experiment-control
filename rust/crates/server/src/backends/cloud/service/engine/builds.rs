@@ -481,7 +481,13 @@ impl Service {
             }
         }
         record.started = true;
-        record.diagnostic = Some(json!({"code":"BUILD_EXECUTING","retry_safe":false}));
+        let started_at = now_rfc3339();
+        record.diagnostic = Some(json!({
+            "code": "BUILD_EXECUTING",
+            "phase": "BUILDING_ON_DSW",
+            "started_at": started_at,
+            "retry_safe": false,
+        }));
         self.slots
             .replace_regular(OsStr::new(&name(id)?), &encode(&record)?)
             .map_err(io)?;
@@ -548,6 +554,7 @@ impl Service {
                                 current.diagnostic = Some(json!({
                                     "code": "OCI_TO_SIF_EXECUTING",
                                     "phase": "OCI_TO_SIF",
+                                    "started_at": now_rfc3339(),
                                     "retry_safe": false,
                                     "scheduler_submitted": false,
                                 }));
@@ -604,6 +611,7 @@ impl Service {
         record.diagnostic = Some(json!({
             "code": "OCI_TO_SIF_EXECUTING",
             "phase": "OCI_TO_SIF",
+            "started_at": now_rfc3339(),
             "retry_safe": false,
             "scheduler_submitted": false,
         }));
@@ -777,12 +785,60 @@ impl Service {
             || !result.stdout.complete
             || result.stdout.truncated
         {
+            let raw_stderr = String::from_utf8_lossy(&result.stderr.bytes);
+            let redacted_stderr = experiment_redact::redact_line(raw_stderr.trim());
+            let stderr_tail: String = if redacted_stderr.chars().count() > 400 {
+                redacted_stderr
+                    .chars()
+                    .rev()
+                    .take(400)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect()
+            } else {
+                redacted_stderr.clone()
+            };
+            if !build && redacted_stderr.contains("OCI_TO_SIF_IN_PROGRESS") {
+                let _lock = self.lock("builds.materialize_runtime#in_progress")?;
+                let mut current = self.build_record(project, id)?;
+                if current.slurm_runtime.is_none() {
+                    let existing_started = current
+                        .diagnostic
+                        .as_ref()
+                        .and_then(|d| d.get("started_at"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(now_rfc3339);
+                    current.diagnostic = Some(json!({
+                        "code": "OCI_TO_SIF_EXECUTING",
+                        "phase": "OCI_TO_SIF",
+                        "started_at": existing_started,
+                        "retry_safe": false,
+                        "scheduler_submitted": false,
+                    }));
+                    self.slots
+                        .replace_regular(OsStr::new(&name(id)?), &encode(&current)?)
+                        .map_err(io)?;
+                    let mut view = self.build_view(&current);
+                    view["status"] = json!("EXECUTING");
+                    return Ok(view);
+                }
+                return Ok(self.build_view(&current));
+            }
             let _lock = self.lock("builds.materialize_runtime#1")?;
             let mut current = self.build_record(project, id)?;
             if current.slurm_runtime.is_none() {
-                current.diagnostic = Some(json!({"code":"OCI_TO_SIF_UNCONFIRMED",
-                    "phase":"OCI_TO_SIF","scheduler_submitted":false,
-                    "process":result.diagnostic()}));
+                let mut diag = json!({
+                    "code": "OCI_TO_SIF_UNCONFIRMED",
+                    "phase": "OCI_TO_SIF",
+                    "scheduler_submitted": false,
+                    "process": result.diagnostic(),
+                });
+                if !stderr_tail.is_empty() {
+                    diag["stderr"] = json!(stderr_tail);
+                }
+                current.diagnostic = Some(diag);
                 self.slots
                     .replace_regular(OsStr::new(&name(id)?), &encode(&current)?)
                     .map_err(io)?;
@@ -832,4 +888,10 @@ impl Service {
             .map_err(io)?;
         Ok(self.build_view(&current))
     }
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }

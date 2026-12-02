@@ -1240,17 +1240,106 @@ impl Api {
                 &'a RunRef,
             ),
             Deferred(i64, u128, &'a RunRef),
+            PendingPrep(i64, String, Box<Value>),
         }
         impl Candidate<'_> {
             fn sort_key(&self) -> (i64, &str) {
                 match self {
                     Self::Cached(boxed, r) => (boxed.0.created_unix, r.run_id.as_str()),
                     Self::Deferred(ts, _, r) => (*ts, r.run_id.as_str()),
+                    Self::PendingPrep(ts, run_id, _) => (*ts, run_id.as_str()),
                 }
             }
         }
 
+        let materialized_run_ids: std::collections::HashSet<&str> =
+            references.iter().map(|r| r.run_id.as_str()).collect();
         let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(references.len());
+        if let Some(cloud) = &self.cloud {
+            if let Ok(preps) = cloud.pending_preparations(project) {
+                let mut seen_prep_runs = std::collections::HashSet::new();
+                for (mtime_unix, prep) in preps {
+                    let Some(run_id) = prep["run_id"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if materialized_run_ids.contains(run_id.as_str())
+                        || !seen_prep_runs.insert(run_id.clone())
+                    {
+                        continue;
+                    }
+                    let runtime = &prep["runtime"];
+                    let rt_status = runtime["status"].as_str().unwrap_or("");
+                    let build_error = &runtime["build_error"];
+                    let err_code = build_error["code"].as_str();
+                    let err_phase = build_error["phase"].as_str();
+                    let started_at = build_error["started_at"].as_str().map(str::to_owned);
+                    let (state, note) = if rt_status == "EXECUTING"
+                        || matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"))
+                    {
+                        let desc = if err_phase == Some("OCI_TO_SIF")
+                            || err_code == Some("OCI_TO_SIF_EXECUTING")
+                        {
+                            "converting OCI -> SIF".to_owned()
+                        } else {
+                            "building image on DSW".to_owned()
+                        };
+                        ("PREPARING_IMAGE".to_owned(), desc)
+                    } else if rt_status == "RECONCILE_REQUIRED"
+                        && err_code.is_some()
+                        && !matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"))
+                    {
+                        let detail = build_error["stderr"]
+                            .as_str()
+                            .or_else(|| build_error["details"]["reason"].as_str())
+                            .or(err_code)
+                            .unwrap_or("image error");
+                        let prefix = if err_phase == Some("OCI_TO_SIF") {
+                            "OCI -> SIF failed"
+                        } else {
+                            "image build failed"
+                        };
+                        ("FAILED".to_owned(), format!("{prefix}: {detail}"))
+                    } else if prep["phase"] == "DATA_PREPARATION" {
+                        (
+                            "PREPARING_IMAGE".to_owned(),
+                            "materializing dataset".to_owned(),
+                        )
+                    } else {
+                        (
+                            "PREPARING_IMAGE".to_owned(),
+                            "preparing environment".to_owned(),
+                        )
+                    };
+                    if states.is_some_and(|wanted| !wanted.contains(&state.to_ascii_lowercase())) {
+                        continue;
+                    }
+                    let start_ts = parse_ts(started_at.as_deref()).unwrap_or(mtime_unix);
+                    let elapsed_seconds = if state == "PREPARING_IMAGE" && start_ts > 0 {
+                        let now_i = now_unix as i64;
+                        (now_i >= start_ts).then_some((now_i - start_ts) as u64)
+                    } else {
+                        None
+                    };
+                    let sort_ts = mtime_unix.max(start_ts);
+                    let row = experiment_redact::redact_json(serde_json::json!({
+                        "project": project,
+                        "run_id": run_id,
+                        "attempt_id": Value::Null,
+                        "state": state,
+                        "executor": prep["frozen"]["executor"],
+                        "gpus": prep["frozen"]["gpus"],
+                        "allocation": prep["frozen"]["allocation"],
+                        "step": Value::Null,
+                        "latest_metric": Value::Null,
+                        "metrics": {},
+                        "created_at": started_at,
+                        "elapsed_seconds": elapsed_seconds,
+                        "queue_reason": note,
+                    }));
+                    candidates.push(Candidate::PendingPrep(sort_ts, run_id, Box::new(row)));
+                }
+            }
+        }
         for reference in references {
             let (fp, fallback_ts) = self.store.run_list_fingerprint(reference).unwrap_or((0, 0));
             let cached = self
@@ -1296,6 +1385,11 @@ impl Api {
         let mut row_bytes = 2;
         for candidate in candidates.into_iter().take(limit) {
             let (mut row_meta, reference, snapshot_opt) = match candidate {
+                Candidate::PendingPrep(_, _, row) => {
+                    row_bytes = read_model::array_size(row_bytes, &row)?;
+                    rows.push(*row);
+                    continue;
+                }
                 Candidate::Cached(boxed, r) => (boxed.0, r, boxed.1),
                 Candidate::Deferred(_, fp, r) => match hydrate_run(r, fp, true) {
                     Some((row, snap)) => (row, r, snap),

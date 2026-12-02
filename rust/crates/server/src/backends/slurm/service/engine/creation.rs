@@ -110,7 +110,7 @@ impl Service {
             .iter()
             .find(|run| run.reference.run_id == request.run_id);
         // A repeat keeps what the Run froze, even after an upgrade changed the worker.
-        let (route, offer) = if let Some(existing) = existing {
+        let (route, offer, project_cache) = if let Some(existing) = existing {
             if existing.reference.root_index != 0
                 || existing.reference.relative_components != [request.run_id.clone()]
             {
@@ -130,6 +130,7 @@ impl Service {
                         frozen.worker_sha256,
                     )
                 }),
+                manifest["native_creation"].get("project_cache").cloned(),
             )
         } else {
             (
@@ -140,6 +141,7 @@ impl Service {
                     project,
                 )),
                 self.delivery_offer(backend),
+                Some(json!(true)),
             )
         };
         if let Some(code) = &request.code_source_id {
@@ -155,7 +157,7 @@ impl Service {
                 }
             })?;
         }
-        let documents = creation::plan(
+        let mut documents = creation::plan(
             project,
             &request,
             &backend.profile,
@@ -182,6 +184,10 @@ impl Service {
             },
             now,
         )?;
+        if let Some(pc) = project_cache {
+            documents.run["native_creation"]["project_cache"] = pc.clone();
+            documents.attempt["native_creation"]["project_cache"] = pc;
+        }
         if let Some(existing) = existing {
             if existing.reference.root_index != 0
                 || existing.reference.relative_components != [request.run_id.clone()]

@@ -74,6 +74,7 @@ enum Pending {
 }
 enum Phase {
     Preparation,
+    DiscoverPreparation(Box<ml_exp_core::diagnostic::HttpFailure>),
     InitialProgress(String),
     Run,
     Attempts,
@@ -94,6 +95,7 @@ struct Flow {
     collection: Value,
     collection_error: Option<Value>,
     progress_enabled: bool,
+    preparations_enabled: bool,
     details: bool,
     saved: bool,
 }
@@ -138,6 +140,7 @@ fn identity_step(
                 collection: json!({}),
                 collection_error: None,
                 progress_enabled: capability(&health, "execution-progress.v1"),
+                preparations_enabled: capability(&health, "native-experiment-preparations.v1"),
                 details,
                 saved,
             }
@@ -196,6 +199,21 @@ impl Flow {
         }
         self.reference_evidence()
     }
+    fn record_preparation(&mut self, value: Value) {
+        let mut prep = json!({
+            "status": value["status"],
+            "phase": value["phase"],
+            "error_code": value["error_code"],
+        });
+        if let Some(runtime) = value.get("runtime").filter(|v| !v.is_null()) {
+            prep["runtime"] = runtime.clone();
+        }
+        if let Some(frozen) = value.get("frozen").filter(|v| !v.is_null()) {
+            prep["frozen"] = frozen.clone();
+        }
+        self.preparation = prep;
+        self.evidence.insert("preparation".into(), value);
+    }
     fn preparation(&mut self, value: Value) -> Result<(), Error> {
         checked(
             &value,
@@ -208,8 +226,7 @@ impl Flow {
                 "Preparation identity differs from the saved experiment",
             ));
         }
-        self.preparation = json!({"status":value["status"],"phase":value["phase"],"error_code":value["error_code"]});
-        self.evidence.insert("preparation".into(), value);
+        self.record_preparation(value);
         Ok(())
     }
     fn reference_evidence(mut self) -> Result<Step, Error> {
@@ -269,6 +286,23 @@ impl Flow {
                 self.preparation(response?)?;
                 (*self).reference_evidence()
             }
+            Phase::DiscoverPreparation(original_error) => match response {
+                Ok(value)
+                    if value.is_object()
+                        && value["preparation_id"].is_string()
+                        && checked(
+                            &value,
+                            &self.reference.project,
+                            &self.reference.run_id,
+                            None,
+                        )
+                        .is_ok() =>
+                {
+                    self.record_preparation(value);
+                    (*self).after_attempts()
+                }
+                _ => Err(Error::Http(original_error)),
+            },
             Phase::InitialProgress(id) => {
                 match response {
                     Ok(value) => self.progress(&id, value)?,
@@ -295,6 +329,14 @@ impl Flow {
                             && (self.before_submission()
                                 || self.evidence.contains_key("preparation")
                                     && !truth(&self.reference.saved["submission"])) => {}
+                    Err(Error::Http(error))
+                        if error.status == 404
+                            && self.preparations_enabled
+                            && !self.evidence.contains_key("preparation") =>
+                    {
+                        let path = format!("{}/preparation", self.endpoint()?);
+                        return (*self).request(Phase::DiscoverPreparation(error), path);
+                    }
                     Err(error) => return Err(error),
                 }
                 if truth(&self.run) {

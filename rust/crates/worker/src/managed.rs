@@ -542,6 +542,13 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
     if !ml_exp_core::managed::environment(&environment) {
         return Err(Error::Configuration);
     }
+    if let Some(cache_dir) = environment.get("PROJECT_CACHE_DIR") {
+        let cache_path = std::path::Path::new(cache_dir);
+        if !ml_exp_core::managed::absolute(cache_path) {
+            return Err(Error::Configuration);
+        }
+        std::fs::create_dir_all(cache_path).map_err(crate::managed::storage_failure!())?;
+    }
     if let Some(document) = &config.checkpoint_restore {
         let (_, manifest) = ml_exp_core::checkpoints::validate_document(document, None, None)
             .map_err(|_| Error::Binding)?;
