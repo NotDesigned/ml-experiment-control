@@ -4122,10 +4122,21 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     saved.as_ref(),
                                     target.selection(),
                                     read::View::Metrics {
-                                        max_points: 500,
+                                        max_points: 5000,
                                         names: None,
                                     },
                                 )
+                                .or_else(|_| {
+                                    read::observe(
+                                        &client,
+                                        saved.as_ref(),
+                                        target.selection(),
+                                        read::View::Metrics {
+                                            max_points: 1000,
+                                            names: None,
+                                        },
+                                    )
+                                })
                                 .ok();
                                 let run_label = target
                                     .run
