@@ -416,12 +416,44 @@ fn discover(http: &reqwest::blocking::Client) -> Result<String, Error> {
         let complete = page.len() < 100;
         releases.extend(page);
         if complete {
-            return distribution::latest_native(&releases).map_err(Error::Observation);
+            if releases.len() < 1000 {
+                if let Some(latest_obj) = fetch_latest_rest_release(http) {
+                    releases.push(latest_obj);
+                }
+            }
+            let from_rest = distribution::latest_native(&releases).map_err(Error::Observation)?;
+            if let Ok(from_web) = discover_web(http) {
+                if is_newer(&from_web, &from_rest) {
+                    return Ok(from_web);
+                }
+            }
+            return Ok(from_rest);
         }
     }
     Err(Error::Observation(
         "native release listing exceeds discovery limit; select --version explicitly",
     ))
+}
+
+fn fetch_latest_rest_release(http: &reqwest::blocking::Client) -> Option<serde_json::Value> {
+    let response = http
+        .get("https://api.github.com/repos/NotDesigned/ml-experiment-control/releases/latest")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("ml-exp/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response.take(256 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 // Public website discovery remains usable when the unauthenticated REST quota
