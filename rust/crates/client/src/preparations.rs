@@ -24,6 +24,39 @@ pub fn load(project: &str, path: &Path) -> Result<Request, Error> {
     request.validate(project).map_err(|_| invalid())?;
     Ok(request)
 }
+fn is_transient_busy(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Http(f)
+            if (f.status == 503
+                && matches!(
+                    f.error_code.as_str(),
+                    "RUN_CREATION_BUSY" | "CLOUD_RUN_BUSY"
+                ))
+                || (f.status == 429
+                    && matches!(
+                        f.error_code.as_str(),
+                        "LOCAL_OPERATION_BUSY" | "READ_BUSY"
+                    ))
+    )
+}
+
+fn post_with_busy_retry(client: &Client, path: &str, body: &Value) -> Result<Value, Error> {
+    let mut attempt = 0u32;
+    loop {
+        match client.post(path, body) {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_busy(&err) && attempt < 4 => {
+                let backoff_secs = 1u64 << attempt;
+                attempt += 1;
+                eprintln!("note: server busy on {path} (retry {attempt}/4 in {backoff_secs}s)");
+                std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub fn prepare(
     client: &Client,
     project: &str,
@@ -61,7 +94,8 @@ pub fn prepare(
         )
         .map_err(|_| invalid())?;
     }
-    let value = client.post(
+    let value = post_with_busy_retry(
+        client,
         &format!("/api/projects/{project}/experiment-preparations"),
         &json!(request),
     )?;
@@ -93,7 +127,8 @@ pub fn advance(
     {
         return Err(invalid());
     }
-    let value = client.post(
+    let value = post_with_busy_retry(
+        client,
         &format!("/api/projects/{project}/experiment-preparations/{id}/continue"),
         &json!({"confirmation":confirmation}),
     )?;

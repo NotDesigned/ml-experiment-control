@@ -515,6 +515,15 @@ fn sent(latest: &Latest) -> Result<&str, Error> {
     })
 }
 
+/// `0` (unlimited), `90`, `90s`, `30m`, `2h` or `1d`.
+pub fn parse_timeout(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed == "0" || trimmed == "0s" {
+        return Ok(0);
+    }
+    parse_time(trimmed)
+}
+
 /// `90`, `90s`, `10m`, `2h` or `1d`.
 pub fn parse_time(value: &str) -> Result<u64, String> {
     let (number, unit) = match value.char_indices().last() {
@@ -750,7 +759,7 @@ pub fn resources(spec: &Spec, executor: &str, limits: &Value) -> Result<(u32, u3
     };
     let exceeded = |what: &str, wanted: u64, max: u64| {
         Error::Submit(format!(
-            "{what} {wanted} exceeds {max} on {executor}; `ml-exp backend` lists each executor's limits"
+            "{what} {wanted} exceeds {max} on {executor} (hint: lower {what} to <= {max} or check `ml-exp backend {executor}`)"
         ))
     };
     if let Some(max) = limit("gpus").filter(|max| u64::from(spec.gpus) > *max) {
@@ -913,14 +922,20 @@ fn allocation(
             let only_alloc = scheduling
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
-            if spec.allocation_from_config && only_alloc {
+            if only_alloc {
+                let alloc_name = asked.unwrap_or("allocation");
+                let src = if spec.allocation_from_config {
+                    " from ml-exp.toml"
+                } else {
+                    ""
+                };
                 eprintln!(
-                    "note: ignoring PAI-only 'allocation' from ml-exp.toml on Slurm executor {chosen}"
+                    "note: ignoring PAI-only --allocation '{alloc_name}'{src} on Slurm executor {chosen}"
                 );
                 Ok(None)
             } else {
                 Err(Error::Submit(format!(
-                    "{chosen} is a Slurm executor, which has no allocation or priority choice"
+                    "{chosen} is a Slurm executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen})"
                 )))
             }
         }
@@ -1059,7 +1074,12 @@ fn request(
     }
     if let Value::Object(run) = &mut run {
         run.extend(spec.extra.clone());
-        if plan.allocation.is_none() && spec.allocation_from_config {
+        let only_alloc = run
+            .get("scheduling")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
+        if plan.allocation.is_none() && only_alloc && (plan.gpus > 0 || spec.allocation_from_config)
+        {
             run.remove("scheduling");
         }
     }
@@ -1841,10 +1861,20 @@ pub fn preflight(client: &Client, base_spec: &Spec) -> Result<Value, Error> {
         )));
     }
     let allocation = if chosen["kind"] == "slurm" {
-        if spec.extra.contains_key("scheduling") && !spec.allocation_from_config {
-            return Err(Error::Submit(format!(
-                "{chosen_id} is a Slurm executor, which has no allocation or priority choice"
-            )));
+        if let Some(sched) = spec.extra.get("scheduling") {
+            let only_alloc = sched
+                .as_object()
+                .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
+            if only_alloc {
+                let alloc_name = sched["allocation"].as_str().unwrap_or("allocation");
+                eprintln!(
+                    "note: ignoring PAI-only --allocation '{alloc_name}' on Slurm executor {chosen_id}"
+                );
+            } else {
+                return Err(Error::Submit(format!(
+                    "{chosen_id} is a Slurm executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen_id})"
+                )));
+            }
         }
         None
     } else {
@@ -2891,16 +2921,27 @@ mod tests {
         assert_eq!(plan.allocation, None);
         assert!(!frozen_run(&spec, &plan).contains_key("scheduling"));
         assert!(!summary(&spec, &plan, 1, "built").contains("allocation"));
-        assert!(matches!(
-            on(&choosing("guaranteed"), &row("slurm-h100", "slurm")),
-            Err(Error::Submit(_))
-        ));
-        // When `allocation` came only from `ml-exp.toml`, Slurm ignores it gracefully and strips `scheduling`.
+        // Both CLI `--allocation` and `ml-exp.toml` `allocation` are gracefully ignored on Slurm.
+        let cli_alloc = choosing("guaranteed");
+        let plan_cli = on(&cli_alloc, &row("slurm-h100", "slurm")).unwrap();
+        assert_eq!(plan_cli.allocation, None);
+        assert!(!frozen_run(&cli_alloc, &plan_cli).contains_key("scheduling"));
+
         let mut from_cfg = choosing("auto");
         from_cfg.allocation_from_config = true;
         let plan_cfg = on(&from_cfg, &row("slurm-h100", "slurm")).unwrap();
         assert_eq!(plan_cfg.allocation, None);
         assert!(!frozen_run(&from_cfg, &plan_cfg).contains_key("scheduling"));
+
+        // Non-allocation PAI scheduling fields (e.g. priority) are still refused on Slurm.
+        let mut with_prio = spec;
+        with_prio
+            .extra
+            .insert("scheduling".into(), json!({"priority": 7}));
+        assert!(matches!(
+            on(&with_prio, &row("slurm-h100", "slurm")),
+            Err(Error::Submit(_))
+        ));
     }
     #[test]
     fn a_saved_preparation_is_shown_as_it_was_frozen() {

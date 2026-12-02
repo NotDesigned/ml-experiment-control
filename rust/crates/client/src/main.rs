@@ -247,8 +247,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Return as soon as ANY Run satisfies `--until` (default waits for all).
         #[arg(long)]
         any: bool,
-        /// Maximum seconds to wait (`0` waits indefinitely).
-        #[arg(long, default_value_t = 1800)]
+        /// Maximum time to wait, e.g. `30m`, `2h`, `1800` (`0` waits indefinitely).
+        #[arg(long, default_value = "30m", value_parser = ml_exp_client::submit::parse_timeout)]
         timeout: u64,
         /// Polling interval in seconds (minimum 2).
         #[arg(long, default_value_t = 10)]
@@ -298,6 +298,16 @@ Repeating the same command finds the same job and sends nothing new."
         /// Allow purging an unfinished/preempted Attempt whose unarchived state may be lost.
         #[arg(long)]
         unfinished: bool,
+    },
+    /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger.
+    Reconcile {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Retry or continue `<RUN>` (supports `--gpus` / `--time` / `--allocation` overrides).
     Retry {
@@ -1303,6 +1313,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Results { .. }
                 | Command::Wait { .. }
                 | Command::Cat { .. }
+                | Command::Reconcile { .. }
                 | Command::Retry { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
@@ -2202,6 +2213,55 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 Output::Text(val["content"].as_str().unwrap_or_default().to_owned())
                             }
                         }
+                    }
+                }
+                Command::Reconcile {
+                    run_pos,
+                    run,
+                    project,
+                } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let health = client.health()?;
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run to reconcile: `ml-exp reconcile <RUN>`")?;
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
+                    let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                    let submission =
+                        latest
+                            .submission_id
+                            .ok_or(ml_exp_client::Error::Observation(
+                                "this Run has no submission to reconcile yet",
+                            ))?;
+                    let plan = submissions::plan(submissions::Command::Reconcile {
+                        submission: &submission,
+                    })?;
+                    let val = submissions::execute(&client, &plan, &health)?;
+                    if args.json {
+                        Output::Json(val)
+                    } else {
+                        let st = val["status"].as_str().unwrap_or("UNKNOWN");
+                        let err = val["execution"]["error"]
+                            .as_str()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default();
+                        Output::Text(format!(
+                            "Reconciled {}/{} ({submission}): {st}{err}",
+                            latest.project, latest.run_id
+                        ))
                     }
                 }
                 Command::Cancel {

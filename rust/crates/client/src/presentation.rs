@@ -1246,10 +1246,6 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             }
         }
     }
-    if let Some(err_line) = image_error_line {
-        lines.push(err_line);
-    }
-
     let is_queued = matches!(
         state.as_str(),
         "BUILDING" | "PREPARING_IMAGE" | "QUEUED" | "PENDING" | "STARTING"
@@ -1259,6 +1255,41 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         state.as_str(),
         "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
     );
+
+    if let Some(timing) = value.get("timing").filter(|v| v.is_object()) {
+        let queued = timing.get("queued_seconds").and_then(Value::as_u64);
+        let running = timing.get("running_seconds").and_then(Value::as_u64);
+        let remaining = timing.get("remaining_seconds").and_then(Value::as_u64);
+        let limit = timing.get("walltime_seconds").and_then(Value::as_u64);
+        let mut t_parts = Vec::new();
+        if let Some(r) = running {
+            let verb = if is_terminal { "ran" } else { "running" };
+            if let Some(q) = queued.filter(|&q| q > 0) {
+                t_parts.push(format!(
+                    "{verb} {} (queued {})",
+                    format_duration_short(Some(r)),
+                    format_duration_short(Some(q))
+                ));
+            } else {
+                t_parts.push(format!("{verb} {}", format_duration_short(Some(r))));
+            }
+        } else if let Some(q) = queued {
+            t_parts.push(format!("queued {}", format_duration_short(Some(q))));
+        }
+        if let Some(rem) = remaining {
+            t_parts.push(format!("{} left", format_duration_short(Some(rem))));
+        } else if !is_terminal {
+            if let Some(lim) = limit {
+                t_parts.push(format!("limit {}", format_duration_short(Some(lim))));
+            }
+        }
+        if !t_parts.is_empty() {
+            lines.push(format!("Timing: {}", t_parts.join(" · ")));
+        }
+    }
+    if let Some(err_line) = image_error_line {
+        lines.push(err_line);
+    }
 
     if is_queued {
         let q_lines = queue_lines(
@@ -1459,7 +1490,7 @@ pub fn backend_summary(value: &Value) -> String {
                             .get("free_gpus")
                             .and_then(Value::as_u64)
                             .unwrap_or_else(|| cap.saturating_sub(running));
-                        format!("Self Guaranteed: {free} free / {cap} cap ({running} running")
+                        format!("Self Guaranteed: {running} / {cap} running ({free} free")
                     } else {
                         format!("Self Guaranteed: {running} running")
                     };
@@ -2056,7 +2087,7 @@ mod tests {
             "observed_at": "2026-12-02T03:00:00Z"
         }));
         assert!(
-            rendered.contains("Self Guaranteed: 0 free / 3 cap (3 running, self-quota blocked)"),
+            rendered.contains("Self Guaranteed: 3 / 3 running (0 free, self-quota blocked)"),
             "{rendered}"
         );
         assert!(
@@ -2169,6 +2200,23 @@ mod tests {
         assert!(
             rendered.contains("Shape: 1 GPU (stepped down from 2 GPUs · min 1 · allow_idle)"),
             "{rendered}"
+        );
+
+        let with_timing = json!({
+            "project": "demo",
+            "run_id": "run-timing",
+            "scheduler": {"state": "RUNNING", "backend": "pai-h200"},
+            "timing": {
+                "queued_seconds": 240,
+                "running_seconds": 4320,
+                "remaining_seconds": 10080,
+                "walltime_seconds": 14400
+            }
+        });
+        let t_rendered = concise_status_for(&with_timing, false).unwrap();
+        assert!(
+            t_rendered.contains("Timing: running 1h12m (queued 4m00s) · 2h48m left"),
+            "{t_rendered}"
         );
     }
 }

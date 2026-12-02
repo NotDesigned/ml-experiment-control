@@ -4,7 +4,16 @@ use super::*;
 impl Service {
     pub(super) fn lock(&self) -> Result<FileLock> {
         self.directory
-            .lock(OsStr::new(LOCK), LockOptions::default())
+            .lock(
+                OsStr::new(LOCK),
+                LockOptions {
+                    wait: ml_exp_io::directory::Wait::Until {
+                        deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                        cancelled: None,
+                    },
+                    ..Default::default()
+                },
+            )
             .map_err(why_lock!(Error::Busy, Error::Authority))
     }
     pub(super) fn slot_name(project: &str, run: &str, attempt: &str) -> Result<String> {
