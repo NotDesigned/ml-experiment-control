@@ -30,6 +30,12 @@ pub struct Definition {
     pub result_job: domain::exchange::ResultJobLimits,
     #[serde(default)]
     pub allocation: Allocation,
+    /// Optional PAI RAM UserId for attributing self guaranteed GPU usage in `backend`.
+    #[serde(default)]
+    pub self_user_id: Option<String>,
+    /// Optional per-user guaranteed GPU cap on this PAI quota (used for `backend` and `--allocation auto`).
+    #[serde(default)]
+    pub self_guaranteed_gpu_cap: Option<u64>,
     #[serde(default = "timeout")]
     pub timeout_seconds: u32,
 }

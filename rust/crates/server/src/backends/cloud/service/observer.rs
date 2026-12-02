@@ -22,6 +22,9 @@ impl Polled for Polling {
         if let Ok(fallbacks) = self.0.pending_gpu_fallbacks() {
             found.extend(fallbacks);
         }
+        if let Ok(alloc_fallbacks) = self.0.pending_alloc_fallbacks() {
+            found.extend(alloc_fallbacks);
+        }
         if let Ok((now, _)) = crate::projects::transition_context() {
             let _ = self.0.debug_expire(&now);
         }
@@ -38,6 +41,9 @@ impl Polled for Polling {
             .and_then(|(now, _)| {
                 let value = self.0.refresh(action, &now, stop).map_err(why!(()))?;
                 let _ = self.0.maybe_auto_retry_preempted(action, &now, stop);
+                let _ = self
+                    .0
+                    .maybe_fallback_self_quota_allocation(action, &now, stop);
                 let _ = self.0.maybe_fallback_queued_gpus(action, &now, stop);
                 Ok(value)
             });

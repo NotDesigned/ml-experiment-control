@@ -334,6 +334,48 @@ impl Store {
         self.snapshot_selected(reference, None, false)
     }
 
+    /// Cheap stat-only fingerprint `(mtime_hash, fallback_mtime_secs)` for list caching.
+    /// Changes whenever `run.json`, `status.json`, or `attempts/` is modified (e.g. a retry).
+    pub fn run_list_fingerprint(&self, reference: &RunRef) -> Option<(u128, i64)> {
+        let anchor = self.project_anchor(&reference.project).ok()?;
+        let directory = anchor.run_directory(reference).ok()?;
+        let base = directory.path();
+        let mtime_ns = |path: &std::path::Path| -> (u128, i64) {
+            std::fs::symlink_metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_nanos(), d.as_secs() as i64))
+                .unwrap_or((0, 0))
+        };
+        let (d_ns, d_sec) = mtime_ns(&base);
+        let (r_ns, r_sec) = mtime_ns(&base.join("run.json"));
+        let (s_ns, _) = mtime_ns(&base.join("status.json"));
+        let (a_ns, _) = mtime_ns(&base.join("attempts"));
+        let fp = d_ns
+            .wrapping_mul(31)
+            .wrapping_add(r_ns)
+            .wrapping_mul(31)
+            .wrapping_add(s_ns)
+            .wrapping_mul(31)
+            .wrapping_add(a_ns);
+        Some((fp, if r_sec > 0 { r_sec } else { d_sec }))
+    }
+
+    /// Read only `created_at` from `run.json` without scanning Attempts or locking.
+    pub fn run_created_at(&self, reference: &RunRef) -> Option<String> {
+        let anchor = self.project_anchor(&reference.project).ok()?;
+        let directory = anchor.run_directory(reference).ok()?;
+        let bytes = directory
+            .read_regular(OsStr::new("run.json"), 256 * 1024)
+            .ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
     /// Read one exact Attempt only. Malformed siblings, Run mirrors
     /// or a different current Attempt cannot supply its payload or identity.
     pub fn snapshot_attempt(

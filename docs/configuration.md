@@ -83,7 +83,7 @@ wandb_project = "r-gdn"            # Independent W&B project name (defaults to `
 mlflow_experiment = "r-gdn/main"   # Optional MLflow experiment override
 executor = "pai-h200"
 dockerfile = "Docker/Dockerfile.pai"
-allocation = "allow_idle"          # guaranteed | allow_idle | idle_only
+allocation = "auto"                # auto | guaranteed | allow_idle | idle_only (PAI; ignored with a note on Slurm)
 retry_on_preempt = 5               # 0..20 automatic server-side retries on idle preemption
 keep_state = false                 # true exempts Runs from automatic CPFS state/ TTL purge
 torchrun = false                   # true wraps command in `torch.distributed.run --nproc_per_node=$GPUS`
@@ -104,7 +104,17 @@ PYTHONUNBUFFERED = "1"
 
 [data]
 fineweb = "@fineweb-edu"
+
+# Optional per-executor overrides (`[executors.<name>]`, `[executors.<name>.env]`, `[executors.<name>.data]`)
+[executors.pai-h200]
+allocation = "auto"                # uses guaranteed when self-quota has headroom, auto-falls back to allow_idle
+
+[executors.wyd-h200]
+gpus = 8
+time = "12h"
 ```
+
+When targeting a Slurm executor, any PAI-only `allocation` inherited from top-level `ml-exp.toml` is ignored with a one-line `note:` on `stderr` rather than aborting submission (explicit CLI `--allocation` on Slurm is still rejected).
 
 `ml-exp check` validates the authenticated connection and returns the
 server's version, capabilities and source limits. `ml-exp backend` lists executors.

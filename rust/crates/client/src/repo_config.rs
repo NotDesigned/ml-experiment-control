@@ -33,9 +33,84 @@ pub struct RepoConfig {
     pub metrics: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub data: Vec<(String, String)>,
+    /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
+    /// `[tool.ml-exp.executors.<name>]` in `pyproject.toml`).
+    pub executors: BTreeMap<String, RepoConfig>,
 }
 
 impl RepoConfig {
+    /// Merge `[executors.<chosen>]` overrides on top of top-level defaults.
+    pub fn for_executor(&self, executor: Option<&str>) -> Self {
+        let mut merged = self.clone();
+        let Some(name) = executor else {
+            return merged;
+        };
+        let Some(ov) = self.executors.get(name) else {
+            return merged;
+        };
+        if ov.project.is_some() {
+            merged.project = ov.project.clone();
+        }
+        if ov.dockerfile.is_some() {
+            merged.dockerfile = ov.dockerfile.clone();
+        }
+        if ov.wandb_project.is_some() {
+            merged.wandb_project = ov.wandb_project.clone();
+        }
+        if ov.mlflow_experiment.is_some() {
+            merged.mlflow_experiment = ov.mlflow_experiment.clone();
+        }
+        if ov.tracking.is_some() {
+            merged.tracking = ov.tracking;
+        }
+        if ov.allocation.is_some() {
+            merged.allocation = ov.allocation.clone();
+        }
+        if ov.retry_on_preempt.is_some() {
+            merged.retry_on_preempt = ov.retry_on_preempt;
+        }
+        if ov.keep_state.is_some() {
+            merged.keep_state = ov.keep_state;
+        }
+        if ov.torchrun.is_some() {
+            merged.torchrun = ov.torchrun;
+        }
+        if ov.auto_update.is_some() {
+            merged.auto_update = ov.auto_update;
+        }
+        if ov.gpus.is_some() {
+            merged.gpus = ov.gpus;
+        }
+        if ov.cpus.is_some() {
+            merged.cpus = ov.cpus;
+        }
+        if ov.memory.is_some() {
+            merged.memory = ov.memory;
+        }
+        if ov.walltime_seconds.is_some() {
+            merged.walltime_seconds = ov.walltime_seconds;
+        }
+        if ov.min_gpus.is_some() {
+            merged.min_gpus = ov.min_gpus;
+        }
+        if ov.fallback_timeout_seconds.is_some() {
+            merged.fallback_timeout_seconds = ov.fallback_timeout_seconds;
+        }
+        if !ov.path_prepend.is_empty() {
+            merged.path_prepend = ov.path_prepend.clone();
+        }
+        if !ov.metrics.is_empty() {
+            merged.metrics = ov.metrics.clone();
+        }
+        for (k, v) in &ov.env {
+            merged.env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.data {
+            merged.data.retain(|(existing, _)| existing != k);
+            merged.data.push((k.clone(), v.clone()));
+        }
+        merged
+    }
     /// Discover `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`) walking upward from `start`.
     pub fn discover(start: &Path) -> Result<Self, Error> {
         let base = if start.is_absolute() {
@@ -100,12 +175,44 @@ fn read_bounded(path: &Path) -> Result<String, Error> {
         .map_err(|e| Error::Submit(format!("cannot read {}: {e}", path.display())))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Section {
     Root,
     Env,
     Data,
+    ExecutorRoot(String),
+    ExecutorEnv(String),
+    ExecutorData(String),
     Ignored,
+}
+
+fn parse_executor_section(rest: &str) -> Section {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Section::Ignored;
+    }
+    if let Some(exec) = trimmed.strip_suffix(".env") {
+        let name = unquote_key(exec.trim());
+        return if name.is_empty() {
+            Section::Ignored
+        } else {
+            Section::ExecutorEnv(name)
+        };
+    }
+    if let Some(exec) = trimmed.strip_suffix(".data") {
+        let name = unquote_key(exec.trim());
+        return if name.is_empty() {
+            Section::Ignored
+        } else {
+            Section::ExecutorData(name)
+        };
+    }
+    let name = unquote_key(trimmed);
+    if name.is_empty() || name.contains('.') {
+        Section::Ignored
+    } else {
+        Section::ExecutorRoot(name)
+    }
 }
 
 fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Error> {
@@ -144,14 +251,37 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                         found_tool = true;
                         Section::Data
                     }
-                    _ => Section::Ignored,
+                    other => {
+                        if let Some(rest) = other
+                            .strip_prefix("tool.ml-exp.executors.")
+                            .or_else(|| other.strip_prefix("tool.ml_exp.executors."))
+                        {
+                            let s = parse_executor_section(rest);
+                            if s != Section::Ignored {
+                                found_tool = true;
+                            }
+                            s
+                        } else {
+                            Section::Ignored
+                        }
+                    }
                 }
             } else {
                 match norm.as_str() {
                     "ml-exp" | "ml_exp" => Section::Root,
                     "env" | "ml-exp.env" | "ml_exp.env" => Section::Env,
                     "data" | "ml-exp.data" | "ml_exp.data" => Section::Data,
-                    _ => Section::Ignored,
+                    other => {
+                        if let Some(rest) = other
+                            .strip_prefix("executors.")
+                            .or_else(|| other.strip_prefix("ml-exp.executors."))
+                            .or_else(|| other.strip_prefix("ml_exp.executors."))
+                        {
+                            parse_executor_section(rest)
+                        } else {
+                            Section::Ignored
+                        }
+                    }
                 }
             };
             continue;
@@ -176,7 +306,7 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                 rhs.push_str(piece);
             }
         }
-        match section {
+        match &section {
             Section::Env => {
                 let val = parse_scalar_as_string(&rhs)
                     .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
@@ -191,6 +321,28 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                 cfg.data.push(parsed);
             }
             Section::Root => apply_root_key(&mut cfg, &key, &rhs, lineno + 1)?,
+            Section::ExecutorRoot(name) => {
+                let entry = cfg.executors.entry(name.clone()).or_default();
+                apply_root_key(entry, &key, &rhs, lineno + 1)?;
+            }
+            Section::ExecutorEnv(name) => {
+                let val = parse_scalar_as_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
+                cfg.executors
+                    .entry(name.clone())
+                    .or_default()
+                    .env
+                    .insert(key, val);
+            }
+            Section::ExecutorData(name) => {
+                let val = parse_string(&rhs)
+                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
+                let parsed = submit::parse_data(&format!("{key}={val}"))
+                    .map_err(|e| parse_err(lineno + 1, &e))?;
+                let entry = cfg.executors.entry(name.clone()).or_default();
+                entry.data.retain(|(n, _)| n != &parsed.0);
+                entry.data.push(parsed);
+            }
             Section::Ignored => {}
         }
     }
@@ -231,10 +383,13 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "allocation" => {
             let s =
                 parse_string(rhs).ok_or_else(|| parse_err(line, "allocation must be string"))?;
-            if !matches!(s.as_str(), "guaranteed" | "allow_idle" | "idle_only") {
+            if !matches!(
+                s.as_str(),
+                "auto" | "guaranteed" | "allow_idle" | "idle_only"
+            ) {
                 return Err(parse_err(
                     line,
-                    "allocation must be guaranteed, allow_idle, or idle_only",
+                    "allocation must be auto, guaranteed, allow_idle, or idle_only",
                 ));
             }
             cfg.allocation = Some(s);
@@ -531,6 +686,39 @@ eval_benchmarks = "@eval_v2"
         assert_eq!(
             cfg.data,
             vec![("eval_benchmarks".to_owned(), "@eval_v2".to_owned())]
+        );
+
+        let multi = r#"
+project = "demo"
+executor = "pai-h200"
+allocation = "auto"
+gpus = 2
+time = "2h"
+
+[executors.pai-h200]
+allocation = "guaranteed"
+gpus = 1
+
+[executors.wyd-h200]
+gpus = 4
+time = "6h"
+dockerfile = "Docker/Dockerfile.slurm"
+
+[executors.wyd-h200.env]
+NCCL_DEBUG = "INFO"
+"#;
+        let parsed = RepoConfig::parse_ml_exp_toml(multi).unwrap();
+        let pai = parsed.for_executor(Some("pai-h200"));
+        assert_eq!(pai.allocation.as_deref(), Some("guaranteed"));
+        assert_eq!(pai.gpus, Some(1));
+        assert_eq!(pai.walltime_seconds, Some(7200));
+        let slurm = parsed.for_executor(Some("wyd-h200"));
+        assert_eq!(slurm.gpus, Some(4));
+        assert_eq!(slurm.walltime_seconds, Some(21600));
+        assert_eq!(slurm.dockerfile.as_deref(), Some("Docker/Dockerfile.slurm"));
+        assert_eq!(
+            slurm.env.get("NCCL_DEBUG").map(String::as_str),
+            Some("INFO")
         );
 
         let pyproj = r#"

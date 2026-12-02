@@ -183,6 +183,27 @@ impl Service {
         run: &str,
         attempt: Option<&str>,
     ) -> cloud::Result<Option<Value>> {
+        self.run_list_meta_inner(project, run, attempt, true)
+    }
+
+    /// Lightweight variant that skips SQLite `actions.observe` (useful when scanning
+    /// hundreds of terminal runs to filter by state).
+    pub fn run_list_meta_fast(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+    ) -> cloud::Result<Option<Value>> {
+        self.run_list_meta_inner(project, run, attempt, false)
+    }
+
+    fn run_list_meta_inner(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+        include_action: bool,
+    ) -> cloud::Result<Option<Value>> {
         let selected = match attempt {
             Some(a) => a.to_owned(),
             None => match self.current_attempt(project, run) {
@@ -196,10 +217,14 @@ impl Service {
         }
         let prepared: Prepared = serde_json::from_value(read(&self.slots, &slot)?)
             .map_err(why!(cloud::Error::evidence()))?;
-        let action_id = prepared.plan["action_id"]
-            .as_str()
-            .ok_or_else(cloud::Error::evidence)?;
-        let action_doc = self.actions.observe(action_id).ok();
+        let action_doc = if include_action {
+            let action_id = prepared.plan["action_id"]
+                .as_str()
+                .ok_or_else(cloud::Error::evidence)?;
+            self.actions.observe(action_id).ok()
+        } else {
+            None
+        };
         let created_at = prepared
             .plan
             .get("created_at")

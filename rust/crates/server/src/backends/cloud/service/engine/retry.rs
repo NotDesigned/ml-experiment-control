@@ -11,14 +11,15 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
-        self.retry_with_resources(action, request, None, now, cancelled)
+        self.retry_with_overrides(action, request, None, None, now, cancelled)
     }
 
-    fn retry_with_resources(
+    fn retry_with_overrides(
         &self,
         action: &str,
         request: common::Request,
         fallback_resources: Option<ml_exp_core::slurm::Resources>,
+        fallback_allocation: Option<ml_exp_core::cloud::pai::Allocation>,
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
@@ -139,6 +140,7 @@ impl Service {
                     .ok_or_else(cloud::Error::evidence)?,
                 created_at: now.into(),
                 fallback_resources,
+                fallback_allocation,
             };
             let attempt = retry::plan(&manifest, receipt, &checkpoint)
                 .map_err(why!(cloud::Error::evidence()))?;
@@ -528,7 +530,7 @@ impl Service {
                     max_gpu_hours: prepared.approval.max_gpu_hours,
                     reason: format!("automatic queue fallback {cur_gpus} -> {next_gpus} GPUs"),
                 };
-                self.retry_with_resources(action, req, Some(scaled), now, cancelled)?;
+                self.retry_with_overrides(action, req, Some(scaled), None, now, cancelled)?;
             }
             if self.current_attempt(&b.project, &b.run_id)? != next {
                 return Ok(false);
@@ -560,6 +562,173 @@ impl Service {
                     &next_action,
                     &format!("EXECUTE {next_action}"),
                     "auto-fallback on queued GPUs",
+                    now,
+                    &exec_tx,
+                    cancelled,
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Actions of CANCELLED Attempts that were cancelled by `--allocation auto` fallback
+    /// (after `CheckSelfQuotaFailed`) and still need their `allow_idle` Attempt dispatched.
+    pub fn pending_alloc_fallbacks(&self) -> cloud::Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        if !self.enabled || !self.creation {
+            return Ok(out);
+        }
+        for name in self.slots.entry_names().map_err(io)? {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".alloc-fallback.json") else {
+                continue;
+            };
+            let slot_file = format!("{stem}.json");
+            let Ok(prepared) = read(&self.slots, &slot_file).and_then(|v| {
+                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
+            }) else {
+                continue;
+            };
+            let b = &prepared.execution.binding;
+            if self.current_attempt(&b.project, &b.run_id).ok().as_deref()
+                != Some(b.attempt_id.as_str())
+            {
+                continue;
+            }
+            if let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) {
+                if state["observation"]["state"].as_str() == Some("CANCELLED") {
+                    if let Some(action) = prepared.plan["action_id"].as_str() {
+                        out.insert(action.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Monitor a QUEUED `guaranteed` Attempt on a Run configured with `--allocation auto`:
+    /// if PAI reports `CheckSelfQuotaFailed` / `GuaranteedCheckSelfFail`, automatically cancel
+    /// and dispatch the next Attempt as `allow_idle`.
+    pub fn maybe_fallback_self_quota_allocation(
+        &self,
+        action: &str,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<bool> {
+        if !self.enabled || !self.creation {
+            return Ok(false);
+        }
+        let prepared = self.load(action)?;
+        if prepared.execution.allocation != ml_exp_core::cloud::pai::Allocation::Guaranteed {
+            return Ok(false);
+        }
+        let b = &prepared.execution.binding;
+        let root = self.authority(&b.project, &b.run_id)?;
+        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+            return Ok(false);
+        }
+        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
+        let manifest = read(&run_dir, "manifest.json")?;
+        if manifest["native_cloud"]["scheduling"]["allocation"].as_str() != Some("auto") {
+            return Ok(false);
+        }
+        let slot_stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
+        let marker_name = format!("{slot_stem}.alloc-fallback.json");
+        let has_marker = self
+            .slots
+            .entry_exists(OsStr::new(&marker_name))
+            .map_err(io)?;
+        let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
+            return Ok(false);
+        };
+        let obs_state = state["observation"]["state"].as_str().unwrap_or("");
+
+        // Phase 1: QUEUED with CheckSelfQuotaFailed -> write marker & cancel.
+        if obs_state == "QUEUED" && !has_marker {
+            let q = &state["observation"]["queue"];
+            let queue_blob = format!(
+                "{} {} {} {}",
+                q["reason_code"].as_str().unwrap_or(""),
+                q["reason"].as_str().unwrap_or(""),
+                q["code"].as_str().unwrap_or(""),
+                q["sub_status"].as_str().unwrap_or(""),
+            )
+            .to_ascii_lowercase();
+            if queue_blob.contains("checkselfquotafailed")
+                || queue_blob.contains("guaranteedcheckselffail")
+            {
+                let marker = json!({
+                    "project": b.project,
+                    "run_id": b.run_id,
+                    "attempt_id": b.attempt_id,
+                    "from_allocation": "guaranteed",
+                    "next_allocation": "allow_idle",
+                    "triggered_at": now,
+                });
+                self.slots
+                    .replace_regular(OsStr::new(&marker_name), &encode(&marker)?)
+                    .map_err(io)?;
+                let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+            }
+            return Ok(false);
+        }
+
+        // Phase 2: Cancelled by Phase 1 -> author & dispatch allow_idle Attempt.
+        if obs_state == "CANCELLED" && has_marker {
+            let next = common::next(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
+            if self.current_attempt(&b.project, &b.run_id)? == b.attempt_id {
+                let req = common::Request {
+                    confirmation: String::new(),
+                    resume_from: None,
+                    restart_from: Some(common::StartFrom {
+                        run_id: b.run_id.clone(),
+                        attempt_id: b.attempt_id.clone(),
+                    }),
+                    max_gpu_hours: prepared.approval.max_gpu_hours,
+                    reason: "automatic allocation fallback guaranteed -> allow_idle (CheckSelfQuotaFailed)".into(),
+                };
+                self.retry_with_overrides(
+                    action,
+                    req,
+                    None,
+                    Some(ml_exp_core::cloud::pai::Allocation::AllowIdle),
+                    now,
+                    cancelled,
+                )?;
+            }
+            if self.current_attempt(&b.project, &b.run_id)? != next {
+                return Ok(false);
+            }
+            let parsed_now =
+                time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+                    .map_err(why!(cloud::Error::configuration()))?;
+            let expires = (parsed_now + std::time::Duration::from_secs(1800))
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(why!(cloud::Error::configuration()))?;
+            let (_, transition) =
+                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
+            let prep_view = self.prepare(
+                &b.project,
+                &b.run_id,
+                prepared.approval.clone(),
+                now,
+                &expires,
+                &transition,
+            )?;
+            let next_action = prep_view["submission_id"]
+                .as_str()
+                .ok_or_else(cloud::Error::evidence)?
+                .to_owned();
+            if prep_view["status"] == "PREPARED" {
+                let (_, exec_tx) =
+                    projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
+                self.execute(
+                    &next_action,
+                    &format!("EXECUTE {next_action}"),
+                    "auto-fallback guaranteed -> allow_idle",
                     now,
                     &exec_tx,
                     cancelled,

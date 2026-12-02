@@ -37,7 +37,7 @@ pub(crate) fn extend(document: &mut Value) {
     document["components"]["securitySchemes"]["datasetCapability"] = json!({"type":"http","scheme":"bearer","description":"Exact Project/executor/asset and download-or-READY capability; never the API token"});
     let scheduling = object(
         &[],
-        json!({"allocation":{"type":"string","enum":["guaranteed","allow_idle","idle_only"],"default":"guaranteed"},"priority":{"type":"integer","minimum":1,"maximum":9,"default":5}}),
+        json!({"allocation":{"type":"string","enum":["auto","guaranteed","allow_idle","idle_only"],"default":"guaranteed"},"priority":{"type":"integer","minimum":1,"maximum":9,"default":5}}),
     );
     let mut run=document["paths"]["/api/projects/{project}/runs"]["post"]["requestBody"]["content"]["application/json"]["schema"].clone();
     run["properties"]["scheduling"] = scheduling;
@@ -488,7 +488,7 @@ pub(crate) fn extend(document: &mut Value) {
                 "cpus":{"type":["integer","null"],"minimum":1},
                 "memory_gb":{"type":["integer","null"],"minimum":1},
                 "walltime_seconds":{"type":["integer","null"],"minimum":1},
-                "allocation":{"type":["string","null"],"enum":["guaranteed","allow_idle","idle_only",null]},
+                "allocation":{"type":["string","null"],"enum":["auto","guaranteed","allow_idle","idle_only",null]},
                 "retry_on_preempt":{"type":["integer","null"],"minimum":0,"maximum":20},
                 "checkpoint_id":{"type":["string","null"]}
             }),

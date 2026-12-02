@@ -19,6 +19,18 @@ impl<T: Transport> Adapter<T> {
         let p = self.profile.pai();
         self.call(p.quota_workloads(), cancelled)
     }
+    pub fn pai_quota_workloads_status(
+        &self,
+        status: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
+        let p = self.profile.pai();
+        self.call(p.quota_workloads_by_status(status), cancelled)
+    }
+    pub fn pai_quota_nodes(&self, cancelled: &AtomicBool) -> Result<Value> {
+        let p = self.profile.pai();
+        self.call(p.quota_nodes(), cancelled)
+    }
     pub fn pai_diagnostic_logs(
         &self,
         job: &Job,

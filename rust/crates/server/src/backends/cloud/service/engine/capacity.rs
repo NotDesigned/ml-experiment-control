@@ -20,10 +20,45 @@ impl Service {
     pub fn catalogue(&self) -> cloud::Result<Vec<Value>> {
         self.backends.iter().map(|(id,backend)|{
             let p=backend.adapter.profile.pai();
-            let (kind,limits,allocation)=("pai-dlc",json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),json!(["guaranteed","allow_idle","idle_only"]));
+            let (kind,limits,allocation)=("pai-dlc",json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),json!(["auto","guaranteed","allow_idle","idle_only"]));
             Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
                 "capabilities":{"code_delivery":self.code_delivery(id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true},"live_availability_checked":false}))
         }).collect()
+    }
+    fn tracked_active_job_ids(&self, executor: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        let Ok(names) = self.slots.entry_names() else {
+            return ids;
+        };
+        for name in names {
+            if ids.len() >= 64 {
+                break;
+            }
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !super::super::observer::preparation_slot(name) {
+                continue;
+            }
+            let Ok(prepared) = read(&self.slots, name).and_then(|v| {
+                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
+            }) else {
+                continue;
+            };
+            if prepared.execution.backend_id != executor {
+                continue;
+            }
+            let Ok(Some(status)) = self.outbox.optional_status(&prepared.execution.job) else {
+                continue;
+            };
+            let state = status["observation"]["state"].as_str().unwrap_or("");
+            if matches!(state, "RUNNING" | "STARTING" | "QUEUED") {
+                if let Some(jid) = status["handle"]["job_id"].as_str() {
+                    ids.push(jid.to_owned());
+                }
+            }
+        }
+        ids
     }
     pub fn capacity(&self, executor: &str, refresh: bool, now: &str) -> cloud::Result<Value> {
         let backend = self
@@ -61,20 +96,37 @@ impl Service {
             ));
         }
         let cancelled = AtomicBool::new(false);
+        let tracked = self.tracked_active_job_ids(executor);
         let data = backend.adapter.pai_quota(&cancelled).and_then(|row| {
             let mut view = ml_exp_core::cloud::pai::quota_view(backend.adapter.profile.pai(), &row)
                 .map_err(why!(cloud::Error::evidence()))?;
             let free_gpus = view["resources"]["gpus"]["unallocated"]
                 .as_u64()
                 .unwrap_or(0);
-            if let Ok(workloads) = backend.adapter.pai_quota_workloads(&cancelled) {
-                let summary = ml_exp_core::cloud::pai::quota_queue_summary(&workloads, free_gpus);
-                if !summary.is_null() {
-                    if let Some(q_cnt) = summary["queued_workloads"].as_u64() {
-                        view["pending_queue_entries"] = json!(q_cnt);
-                    }
-                    view["queue_summary"] = summary;
+            let dequeued = backend
+                .adapter
+                .pai_quota_workloads_status("Dequeued", &cancelled)
+                .ok();
+            let enqueued = backend
+                .adapter
+                .pai_quota_workloads_status("Enqueued", &cancelled)
+                .ok()
+                .or_else(|| backend.adapter.pai_quota_workloads(&cancelled).ok());
+            let nodes = backend.adapter.pai_quota_nodes(&cancelled).ok();
+            let summary = ml_exp_core::cloud::pai::quota_capacity_summary(
+                dequeued.as_ref(),
+                enqueued.as_ref(),
+                nodes.as_ref(),
+                free_gpus,
+                backend.definition.self_user_id.as_deref(),
+                backend.definition.self_guaranteed_gpu_cap,
+                &tracked,
+            );
+            if !summary.is_null() {
+                if let Some(q_cnt) = summary["queued_workloads"].as_u64() {
+                    view["pending_queue_entries"] = json!(q_cnt);
                 }
+                view["queue_summary"] = summary;
             }
             Ok(view)
         });
