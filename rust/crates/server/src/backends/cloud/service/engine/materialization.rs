@@ -26,6 +26,9 @@ impl Service {
                 .filter(|s| s.archive_verified)
                 .ok_or_else(missing)?
         };
+        if current.state.ready.is_some() {
+            return Ok(Self::data_view(current));
+        }
         // The delivery lock is held, so only READY can arrive before the re-read below.
         let superseding = match current
             .copy_request_id

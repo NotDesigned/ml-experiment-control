@@ -129,4 +129,69 @@ impl Service {
         }
         self.materialize_pai(project, executor, asset, request_id, runtime_id)
     }
+    /// Coalescing entry point used by `experiment_continue`: concurrent Runs that
+    /// reference the same unmaterialized immutable `asset.<hash>` share any active
+    /// in-flight copy job instead of colliding with `DATA_COPY_IDENTITY_CONFLICT`,
+    /// and once READY return immediately without touching the copy-job state machine.
+    pub(super) fn ensure_dataset_materialized(
+        self: &Arc<Self>,
+        project: &str,
+        executor: &str,
+        asset: &str,
+        fallback_request_id: &str,
+        runtime_id: Option<&str>,
+    ) -> cloud::Result<Value> {
+        let _effect = self
+            .slots
+            .lock(
+                OsStr::new(&format!(
+                    "{}.delivery.lock",
+                    Self::data_name(project, executor, asset)?
+                )),
+                LockOptions {
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(why_lock!(cloud::Error::evidence()))?;
+        ml_exp_core::submission::validate_submission_token(fallback_request_id)
+            .map_err(why!(cloud::Error::configuration()))?;
+        if !self.enabled {
+            return Err(cloud::Error::configuration());
+        }
+        self.backends
+            .get(executor)
+            .ok_or_else(cloud::Error::configuration)?;
+        let saved = self
+            .data_saved(project, executor, asset)?
+            .filter(|s| s.archive_verified)
+            .ok_or_else(missing)?;
+        if saved.state.ready.is_some() {
+            return Ok(Self::data_view(saved));
+        }
+        let (chosen_req, chosen_runtime) = match saved.copy_request_id.as_deref() {
+            Some(existing_req)
+                if !saved
+                    .copy_status
+                    .as_ref()
+                    .is_some_and(data_copies::allows_new_request) =>
+            {
+                (
+                    existing_req.to_owned(),
+                    saved.copy_runtime.as_ref().map(|r| r.runtime_id.clone()),
+                )
+            }
+            _ => (
+                fallback_request_id.to_owned(),
+                runtime_id.map(str::to_owned),
+            ),
+        };
+        self.materialize_pai(
+            project,
+            executor,
+            asset,
+            &chosen_req,
+            chosen_runtime.as_deref(),
+        )
+    }
 }

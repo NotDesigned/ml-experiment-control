@@ -234,3 +234,15 @@ fn maintenance_selects_the_same_relative_paths_on_every_backend() {
         );
     }
 }
+
+#[test]
+fn slurm_project_cache_matches_cloud_layout_when_enabled() {
+    let spec = spec();
+    let doc = json!({"native_creation": {"project_cache": true}});
+    let package =
+        slurm_managed::plan_for_document(&scope(&spec), &spec, &runtime(), &doc, &[]).unwrap();
+    assert_eq!(
+        package.manifest.environment["PROJECT_CACHE_DIR"],
+        format!("{}/project-cache/demo", spec.backend.mount_root)
+    );
+}

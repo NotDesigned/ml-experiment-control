@@ -52,7 +52,7 @@ Pass datasets to `ml-exp submit` via `--data eval=@eval-v1` (or `[data]` in `ml-
 - `DATASETS_JSON` maps each logical name (`"eval"`) to its verified read-only directory on backend storage; and
 - `./data/<name>` (`./data/eval`) is automatically symlinked in the Run's working directory so training code can read relative paths (`data/eval/...`) without platform-specific wrapper scripts.
 
-For multi-gigabyte datasets downloaded or tokenized directly on remote compute nodes (such as FineWeb `.bin` shards), write them under `$PROJECT_CACHE_DIR` (`<run_root>/<project>/_shared_cache`), which persists across Runs and is never removed by per-Attempt `state/` purges.
+For multi-gigabyte datasets downloaded or tokenized directly on remote compute nodes (such as FineWeb `.bin` shards), write them under `$PROJECT_CACHE_DIR` (`<mount_root>/project-cache/<project>` on both PAI CPFS and Slurm shared storage), which persists across Runs and is never removed by per-Attempt `state/` purges. Concurrent `ml-exp submit` calls referencing the same unmaterialized `--data` asset automatically coalesce onto one copy job, and once `READY` every subsequent Run mounts the verified tree read-only without re-running copy jobs.
 
 The native client creates a deterministic plain tar in a temporary local file,
 then sends 16 MiB parts, holding about one part in memory on the direct path. It needs

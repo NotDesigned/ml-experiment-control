@@ -1125,37 +1125,109 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
 
     let raw_sched = get(scheduler, "state").as_str().unwrap_or("");
     let prep_status = get(preparation, "status").as_str().unwrap_or("");
-    let state = if !raw_sched.is_empty() && raw_sched != "NOT_OBSERVED" && raw_sched != "UNKNOWN" {
+    let prep_runtime = object(get(preparation, "runtime"));
+    let rt_status = get(prep_runtime, "status").as_str().unwrap_or("");
+    let rt_error = object(get(prep_runtime, "build_error"));
+    let rt_err_code = get(rt_error, "code").as_str().unwrap_or("");
+    let rt_err_phase = get(rt_error, "phase").as_str().unwrap_or("");
+    let mut prep_detail: Option<String> = None;
+    let mut image_error_line: Option<String> = None;
+
+    let state = if !raw_sched.is_empty()
+        && raw_sched != "NOT_OBSERVED"
+        && raw_sched != "NOT_SUBMITTED"
+        && raw_sched != "UNKNOWN"
+    {
         raw_sched.to_owned()
+    } else if rt_status == "EXECUTING"
+        || matches!(rt_err_code, "OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
+    {
+        let phase_label = if rt_err_phase == "OCI_TO_SIF" || rt_err_code == "OCI_TO_SIF_EXECUTING" {
+            "converting OCI -> SIF"
+        } else {
+            "building image on DSW"
+        };
+        let elapsed_suffix = get(rt_error, "started_at")
+            .as_str()
+            .and_then(|s| {
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .and_then(|start| {
+                let diff = (time::OffsetDateTime::now_utc() - start).whole_seconds();
+                (diff >= 0).then_some(format_duration_short(Some(diff as u64)))
+            })
+            .filter(|d| d != "-")
+            .map(|d| format!(", {d} elapsed"))
+            .unwrap_or_default();
+        prep_detail = Some(format!("{phase_label}{elapsed_suffix}"));
+        "PREPARING_IMAGE".into()
+    } else if rt_status == "RECONCILE_REQUIRED"
+        && !rt_err_code.is_empty()
+        && !matches!(rt_err_code, "OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
+    {
+        let reason = get(rt_error, "stderr")
+            .as_str()
+            .or_else(|| get(object(get(rt_error, "details")), "reason").as_str())
+            .unwrap_or("");
+        let phase_label = if rt_err_phase == "OCI_TO_SIF" {
+            "OCI -> SIF failed"
+        } else {
+            "image build failed"
+        };
+        prep_detail = Some(phase_label.to_owned());
+        if reason.is_empty() {
+            image_error_line = Some(format!("Image Error: {rt_err_code}"));
+        } else {
+            image_error_line = Some(format!(
+                "Image Error: {rt_err_code} — {}",
+                truncate_cell(reason, 240)
+            ));
+        }
+        "FAILED".into()
     } else if matches!(
         prep_status,
-        "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
+        "PREPARED" | "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
     ) || get(value, "preparation_id").is_string()
     {
-        "BUILDING".into()
+        "PREPARING_IMAGE".into()
     } else if !raw_sched.is_empty() {
         raw_sched.to_owned()
     } else {
         show(first(&[get(progress, "phase"), get(value, "status")]))
     };
 
-    let backend = text(get(scheduler, "backend"), "");
+    let backend = {
+        let sched_backend = text(get(scheduler, "backend"), "");
+        if !sched_backend.is_empty() && sched_backend != "not observed" {
+            sched_backend
+        } else {
+            text(get(object(get(preparation, "frozen")), "executor"), "")
+        }
+    };
     let job_id = text(get(scheduler, "job_id"), "");
     let mut state_line = format!("State: {state}");
-    match (
-        !backend.is_empty() && backend != "not observed",
-        !job_id.is_empty() && job_id != "not observed",
-    ) {
-        (true, true) => state_line.push_str(&format!(" ({backend}, job {job_id})")),
-        (true, false) => state_line.push_str(&format!(" ({backend})")),
-        _ => {}
+    let mut state_meta = Vec::new();
+    if !backend.is_empty() && backend != "not observed" {
+        state_meta.push(backend);
+    }
+    if !job_id.is_empty() && job_id != "not observed" {
+        state_meta.push(format!("job {job_id}"));
+    }
+    if let Some(detail) = prep_detail {
+        state_meta.push(detail);
+    }
+    if !state_meta.is_empty() {
+        state_line.push_str(&format!(" ({})", state_meta.join(" · ")));
     }
 
     let mut lines = vec![heading(value, named), state_line];
+    if let Some(err_line) = image_error_line {
+        lines.push(err_line);
+    }
 
     let is_queued = matches!(
         state.as_str(),
-        "BUILDING" | "QUEUED" | "PENDING" | "STARTING"
+        "BUILDING" | "PREPARING_IMAGE" | "QUEUED" | "PENDING" | "STARTING"
     );
     let is_running = state == "RUNNING";
     let is_terminal = matches!(
@@ -1356,23 +1428,25 @@ pub fn backend_summary(value: &Value) -> String {
                         .get("self_quota_blocked")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let mut self_line =
-                        if let Some(cap) = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64) {
-                            let free = sq
-                                .get("free_gpus")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_else(|| cap.saturating_sub(running));
-                            format!("Self Guaranteed: {free} free / {cap} cap ({running} running")
-                        } else {
-                            format!("Self Guaranteed: {running} running")
-                        };
+                    let cap_opt = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64);
+                    let mut self_line = if let Some(cap) = cap_opt {
+                        let free = sq
+                            .get("free_gpus")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| cap.saturating_sub(running));
+                        format!("Self Guaranteed: {free} free / {cap} cap ({running} running")
+                    } else {
+                        format!("Self Guaranteed: {running} running")
+                    };
                     if idle_running > 0 {
                         self_line.push_str(&format!(", +{idle_running} allow_idle"));
                     }
                     if blocked {
                         self_line.push_str(", self-quota blocked");
                     }
-                    self_line.push(')');
+                    if cap_opt.is_some() {
+                        self_line.push(')');
+                    }
                     lines.push(self_line);
                 }
                 let label = if queue_summary_val.get("self_quota").is_some() {
@@ -1906,6 +1980,81 @@ mod tests {
         assert!(
             rendered.contains("Free Nodes: node0(Ready 1/8g)"),
             "{rendered}"
+        );
+
+        let no_cap_rendered = backend_summary(&json!({
+            "executor_id": "pai-h200",
+            "status": "OBSERVED",
+            "data": {
+                "source": "pai-quota",
+                "resources": {"gpus": {"total": 64, "allocated": 62, "unallocated": 2}},
+                "queue_summary": {
+                    "self_quota": {
+                        "guaranteed_running_gpus": 6,
+                        "idle_running_gpus": 0,
+                        "self_quota_blocked": false
+                    }
+                }
+            }
+        }));
+        assert!(
+            no_cap_rendered.contains("Self Guaranteed: 6 running\n"),
+            "{no_cap_rendered}"
+        );
+    }
+
+    #[test]
+    fn concise_status_renders_preparing_image_for_oci_to_sif_and_failure() {
+        let converting = json!({
+            "project": "demo",
+            "run_id": "run-sif",
+            "scheduler": {"state": "NOT_SUBMITTED"},
+            "preparation": {
+                "status": "PREPARING",
+                "phase": "ENVIRONMENT_PREPARATION",
+                "frozen": {"executor": "wyd-h200"},
+                "runtime": {
+                    "status": "EXECUTING",
+                    "build_error": {
+                        "code": "OCI_TO_SIF_EXECUTING",
+                        "phase": "OCI_TO_SIF",
+                        "started_at": "2026-12-02T00:00:00Z"
+                    }
+                }
+            }
+        });
+        let rendered = concise_status_for(&converting, false).unwrap();
+        assert!(
+            rendered.contains("State: PREPARING_IMAGE (wyd-h200 · converting OCI -> SIF"),
+            "{rendered}"
+        );
+
+        let failed = json!({
+            "project": "demo",
+            "run_id": "run-sif",
+            "scheduler": {"state": "NOT_SUBMITTED"},
+            "preparation": {
+                "status": "PREPARING",
+                "phase": "ENVIRONMENT_PREPARATION",
+                "frozen": {"executor": "wyd-h200"},
+                "runtime": {
+                    "status": "RECONCILE_REQUIRED",
+                    "build_error": {
+                        "code": "OCI_TO_SIF_UNCONFIRMED",
+                        "phase": "OCI_TO_SIF",
+                        "stderr": "disk full in /tmp"
+                    }
+                }
+            }
+        });
+        let failed_rendered = concise_status_for(&failed, false).unwrap();
+        assert!(
+            failed_rendered.contains("State: FAILED (wyd-h200 · OCI -> SIF failed)"),
+            "{failed_rendered}"
+        );
+        assert!(
+            failed_rendered.contains("Image Error: OCI_TO_SIF_UNCONFIRMED — disk full in /tmp"),
+            "{failed_rendered}"
         );
     }
 }

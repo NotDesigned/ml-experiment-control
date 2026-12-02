@@ -346,6 +346,36 @@ impl Service {
         }
         Ok(found)
     }
+    /// List in-flight or unsubmitted `.setup.json` preparations for `project` so
+    /// `ml-exp list` and `ml-exp list --active` can surface `PREPARING_IMAGE` Runs
+    /// before scheduler submission.
+    pub fn pending_preparations(&self, project: &str) -> cloud::Result<Vec<(i64, Value)>> {
+        ml_exp_core::identity::validate_id(project).map_err(why!(cloud::Error::configuration()))?;
+        self.project_hash(project)?;
+        let slots_dir = self.slots.path();
+        let mut results = Vec::new();
+        for slot in self.slots.entry_names().map_err(io)? {
+            let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
+                continue;
+            };
+            let Ok(saved) = self.setup_load(project, id) else {
+                continue;
+            };
+            if saved.submission.is_some() {
+                continue;
+            }
+            let mtime = std::fs::metadata(slots_dir.join(&slot))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if let Ok(view) = self.setup_view(&saved) {
+                results.push((mtime, view));
+            }
+        }
+        Ok(results)
+    }
     pub fn experiment_continue(
         self: &Arc<Self>,
         project: &str,
@@ -406,12 +436,27 @@ impl Service {
         if saved.request.runtime.is_some() {
             let runtime = self.runtime_status(project, &run.runtime_id)?;
             if runtime["status"] != "READY" {
+                let needs_slurm_sif = !runtime["runtime"].is_null()
+                    && runtime["slurm_runtime"].is_null()
+                    && self
+                        .builds
+                        .as_ref()
+                        .is_some_and(|s| s.slurm.contains_key(&run.executor));
                 if runtime["retry_safe"] == true {
                     self.execute_runtime(
                         project,
                         &run.runtime_id,
                         &format!("BUILD {}", run.runtime_id),
                     )?;
+                } else if needs_slurm_sif && runtime["status"] != "EXECUTING" {
+                    // DSW image is already built; check fast `get` first, and if SIF is not
+                    // ready yet, launch async OCI -> SIF conversion instead of blocking/503.
+                    if self
+                        .materialize_runtime(project, &run.runtime_id, false)
+                        .is_err()
+                    {
+                        self.start_materialize_runtime(project, &run.runtime_id)?;
+                    }
                 } else {
                     self.reconcile_runtime(project, &run.runtime_id)?;
                 }
@@ -427,20 +472,18 @@ impl Service {
         let backend = &self.backends[&run.executor];
         if backend.collector.is_some() {
             for input in &run.data {
-                if let Some(data_saved) = self
+                if self
                     .data_saved(project, &run.executor, &input.asset_id)?
-                    .filter(|s| s.state.ready.is_none())
+                    .is_some_and(|s| s.state.ready.is_none())
                 {
-                    let request_id = data_saved.copy_request_id.unwrap_or(
-                        canonical::digest(&json!([id, &input.asset_id]))
-                            .map_err(why!(cloud::Error::evidence()))?[..32]
-                            .to_owned(),
-                    );
-                    let data = self.publish_dataset(
+                    let fallback_request_id = canonical::digest(&json!([id, &input.asset_id]))
+                        .map_err(why!(cloud::Error::evidence()))?[..32]
+                        .to_owned();
+                    let data = self.ensure_dataset_materialized(
                         project,
                         &run.executor,
                         &input.asset_id,
-                        &request_id,
+                        &fallback_request_id,
                         Some(run.runtime_id.as_str()),
                     )?;
                     if data["ready"].is_null() {

@@ -1111,7 +1111,13 @@ fn stopped(view: &Value, builder_idle: bool) -> Option<String> {
         runtime["status"].as_str(),
         Some("PREPARED" | "RECONCILE_REQUIRED")
     );
-    if idle && !error.is_null() && error["code"] != "BUILD_EXECUTING" {
+    if idle
+        && !error.is_null()
+        && !matches!(
+            error["code"].as_str(),
+            Some("BUILD_EXECUTING" | "OCI_TO_SIF_EXECUTING")
+        )
+    {
         let id = runtime["runtime_id"].as_str().unwrap_or("RUNTIME");
         let project = view["project"].as_str().unwrap_or("PROJECT");
         let logs = format!("`ml-exp env logs {id} --project {project}`");
@@ -1137,8 +1143,10 @@ fn stopped(view: &Value, builder_idle: bool) -> Option<String> {
                 )
             });
         }
-        let reason = cause["details"]["reason"]
+        let reason = cause["stderr"]
             .as_str()
+            .filter(|s| !s.is_empty())
+            .or(cause["details"]["reason"].as_str())
             .or(cause["details"]["error_class"].as_str())
             .map(|reason| format!(" ({reason})"))
             .unwrap_or_default();
@@ -1174,7 +1182,12 @@ fn building(view: &Value) -> Option<&str> {
 }
 fn stage(view: &Value) -> &'static str {
     if building(view).is_some() {
-        "building the image"
+        let err = &view["runtime"]["build_error"];
+        if err["phase"] == "OCI_TO_SIF" || err["code"] == "OCI_TO_SIF_EXECUTING" {
+            "converting OCI -> SIF on Slurm gateway"
+        } else {
+            "building the image"
+        }
     } else if view["phase"] == "DATA_PREPARATION" {
         "preparing data"
     } else {
