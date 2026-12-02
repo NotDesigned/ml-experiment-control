@@ -2,6 +2,7 @@
 //! and HTTP transport are separate boundaries. No mutation replay.
 
 pub mod batch;
+pub mod batch_submit;
 pub mod config;
 pub mod credentials;
 pub mod datasets;
