@@ -3,11 +3,21 @@
 use super::*;
 use ml_exp_core::slurm::staging as domain;
 const MARKER: &str = ".native-staging.json";
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StorageBinding {
     path: PathBuf,
     identity: (u64, u64),
+}
+impl PartialEq for StorageBinding {
+    /// Network/cluster filesystems (e.g. Lustre/GPFS/NFS) assign an ephemeral
+    /// Linux `st_dev` (`identity.0`) that can change across node reboots or
+    /// remounts while the directory's `(path, st_ino)` remains identical.
+    /// Comparing `(path, st_ino)` still rejects any replaced or foreign directory
+    /// while preventing false `RECONCILE_REQUIRED` lockouts after remounts.
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.identity.1 == other.identity.1
+    }
 }
 pub(super) fn open_root(config: &HelperConfig) -> Result<Option<Directory>> {
     config
@@ -224,5 +234,34 @@ impl Helper {
             return Err(Error::Bootstrap);
         }
         Ok((plan, directories))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StorageBinding;
+    use std::path::PathBuf;
+
+    #[test]
+    fn storage_binding_tolerates_cluster_fs_dev_remount_but_rejects_new_inode_or_path() {
+        let before = StorageBinding {
+            path: PathBuf::from("/datapool/runs"),
+            identity: (60, 14710768897),
+        };
+        let after_remount = StorageBinding {
+            path: PathBuf::from("/datapool/runs"),
+            identity: (63, 14710768897),
+        };
+        let replaced_dir = StorageBinding {
+            path: PathBuf::from("/datapool/runs"),
+            identity: (63, 99999999999),
+        };
+        let other_path = StorageBinding {
+            path: PathBuf::from("/datapool/other"),
+            identity: (60, 14710768897),
+        };
+        assert_eq!(before, after_remount);
+        assert_ne!(before, replaced_dir);
+        assert_ne!(before, other_path);
     }
 }

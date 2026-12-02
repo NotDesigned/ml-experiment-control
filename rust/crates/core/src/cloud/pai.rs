@@ -109,6 +109,24 @@ pub fn quota_view(profile: &Profile, quota: &Value) -> Result<Value> {
     )
 }
 
+/// Extract per-user / role GPU cap from PAI `CheckSelfQuotaFailed` messages such as
+/// `Current Limit is CPU: 200 limited by Role PAI.AlgoDeveloper.GPU: 8 limited by Role PAI.AlgoDeveloper.`
+fn extract_role_gpu_cap(reason_lower: &str) -> Option<u64> {
+    let mut rest = reason_lower;
+    while let Some(idx) = rest.find("gpu:") {
+        let after = rest[idx + 4..].trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            let tail = after[digits.len()..].trim_start();
+            if tail.starts_with("limited by") && n > 0 {
+                return Some(n);
+            }
+        }
+        rest = &rest[idx + 4..];
+    }
+    None
+}
+
 fn parse_u64_field(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -185,6 +203,7 @@ pub fn quota_capacity_summary(
     let mut max_position: u64 = 0;
     let mut self_queued = 0u64;
     let mut self_quota_blocked = false;
+    let mut inferred_role_gpu_cap: Option<u64> = None;
     let mut seen_queued_ids = std::collections::BTreeSet::new();
 
     for row in enqueued_rows.iter().chain(dequeued_rows.iter()) {
@@ -220,6 +239,11 @@ pub fn quota_capacity_summary(
                 || reason_blob.contains("guaranteedcheckselffail")
             {
                 self_quota_blocked = true;
+                if let Some(parsed_cap) = extract_role_gpu_cap(&reason_blob) {
+                    inferred_role_gpu_cap = Some(
+                        inferred_role_gpu_cap.map_or(parsed_cap, |cur: u64| cur.min(parsed_cap)),
+                    );
+                }
             }
         }
         if let Some(g) = gpus.filter(|g| *g > 0) {
@@ -320,11 +344,12 @@ pub fn quota_capacity_summary(
         }
     }
 
-    let inferred_self_cap = if self_quota_blocked && self_guaranteed_running_gpus > 0 {
-        Some(self_guaranteed_running_gpus)
-    } else {
-        None
-    };
+    let inferred_self_cap =
+        inferred_role_gpu_cap.or(if self_quota_blocked && self_guaranteed_running_gpus > 0 {
+            Some(self_guaranteed_running_gpus)
+        } else {
+            None
+        });
     let effective_self_cap = configured_self_cap.or(inferred_self_cap);
     let self_quota = if inferred_user_id.is_some() || effective_self_cap.is_some() {
         let self_free =

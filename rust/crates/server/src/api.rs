@@ -901,6 +901,13 @@ impl Api {
                         obj.insert("shape".into(), shape);
                     }
                 }
+                if let Some(timing) =
+                    self.run_timing_summary(&snapshot, kind, &query.project, &query.run, now_unix)
+                {
+                    if let Some(obj) = view.as_object_mut() {
+                        obj.insert("timing".into(), timing);
+                    }
+                }
                 view
             }
             View::Attempts => read_model::run_attempts(&snapshot)?,
@@ -1664,6 +1671,127 @@ fn run_shape_summary(snapshot: &crate::experiments::Snapshot) -> Option<Value> {
         "stepped_down": current_gpus < requested_gpus,
         "history": history,
     }))
+}
+
+impl Api {
+    fn run_timing_summary(
+        &self,
+        snapshot: &crate::experiments::Snapshot,
+        kind: RunKind,
+        project: &str,
+        run_id: &str,
+        now_unix: f64,
+    ) -> Option<Value> {
+        let parse_rfc3339 = |raw: Option<&str>| -> Option<i64> {
+            let s = raw?;
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(|dt| dt.unix_timestamp())
+        };
+        let run_meta = &snapshot.run.metadata;
+        let attempt_id = snapshot.current_attempt_id.as_deref();
+        let mut created_at = run_meta
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut started_at: Option<String> = None;
+        let mut finished_at: Option<String> = None;
+        let mut state = read_model::run_summary(snapshot, now_unix)
+            .ok()
+            .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "UNKNOWN".into());
+
+        if kind == RunKind::Cloud {
+            if let Some(cloud) = &self.cloud {
+                if let Ok(Some(meta)) = cloud.run_list_meta(project, run_id, attempt_id) {
+                    if let Some(st) = meta["state"].as_str() {
+                        state = st.to_uppercase();
+                    }
+                    if created_at.is_none() {
+                        created_at = meta["created_at"].as_str().map(str::to_owned);
+                    }
+                    started_at = meta["started_at"].as_str().map(str::to_owned);
+                    finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                }
+            }
+        } else if let Some(slurm) = &self.submissions {
+            if let Ok(Some(meta)) = slurm.run_list_meta(project, run_id, attempt_id) {
+                if let Some(st) = meta["state"].as_str() {
+                    state = st.to_uppercase();
+                }
+                if created_at.is_none() {
+                    created_at = meta["created_at"].as_str().map(str::to_owned);
+                }
+                started_at = meta["started_at"].as_str().map(str::to_owned);
+                finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+            }
+        }
+
+        let walltime_seconds = run_meta
+            .get("walltime_seconds")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                run_meta
+                    .get("resources")
+                    .and_then(|r| r["walltime_seconds"].as_u64())
+            })
+            .or_else(|| {
+                run_meta
+                    .get("backend")
+                    .and_then(|b| b["time"].as_str())
+                    .and_then(|t| ml_exp_core::slurm::walltime_seconds(t).ok())
+            });
+
+        if created_at.is_none() && started_at.is_none() && walltime_seconds.is_none() {
+            return None;
+        }
+
+        let now_i = now_unix as i64;
+        let created_ts = parse_rfc3339(created_at.as_deref());
+        let started_ts = parse_rfc3339(started_at.as_deref());
+        let finished_ts = parse_rfc3339(finished_at.as_deref());
+        let is_running = state == "RUNNING";
+        let is_queued = matches!(
+            state.as_str(),
+            "QUEUED" | "PENDING" | "STARTING" | "BUILDING" | "PREPARING_IMAGE"
+        );
+        let is_terminal = matches!(
+            state.as_str(),
+            "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
+        );
+
+        let queued_seconds = match (created_ts, started_ts) {
+            (Some(c), Some(s)) if !is_queued => (s >= c).then_some((s - c) as u64),
+            (Some(c), _) if is_queued => (now_i >= c).then_some((now_i - c) as u64),
+            _ => None,
+        };
+        let running_seconds = if is_running {
+            started_ts
+                .or(created_ts)
+                .and_then(|s| (now_i >= s).then_some((now_i - s) as u64))
+        } else if is_terminal {
+            match (started_ts.or(created_ts), finished_ts) {
+                (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let remaining_seconds = match (is_running, walltime_seconds, running_seconds) {
+            (true, Some(limit), Some(ran)) => Some(limit.saturating_sub(ran)),
+            _ => None,
+        };
+
+        Some(serde_json::json!({
+            "created_at": created_at,
+            "started_at": started_at,
+            "finished_at": if is_terminal { finished_at } else { None },
+            "walltime_seconds": walltime_seconds,
+            "queued_seconds": queued_seconds,
+            "running_seconds": running_seconds,
+            "remaining_seconds": remaining_seconds,
+        }))
+    }
 }
 
 impl Api {
