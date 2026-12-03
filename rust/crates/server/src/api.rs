@@ -1643,6 +1643,26 @@ impl Api {
             } else {
                 Value::Null
             };
+            if matches!(row_meta.state.as_str(), "STARTING" | "QUEUED")
+                && (!step.is_null() || !latest_metric.is_null())
+            {
+                row_meta.state = "RUNNING".into();
+                let stale_pre_run = row_meta.note.as_deref().is_none_or(|n| {
+                    matches!(
+                        n.trim().to_ascii_lowercase().as_str(),
+                        "" | "envpreparing"
+                            | "creating"
+                            | "queuing"
+                            | "queued"
+                            | "initializing"
+                            | "pending"
+                            | "starting"
+                    )
+                });
+                if stale_pre_run {
+                    row_meta.note = Some("Running (metrics live)".into());
+                }
+            }
             let mut selected_metrics = serde_json::Map::new();
             if !metric_columns.is_empty() {
                 if let Ok(records) = self.live_metrics(&snapshot, row_meta.attempt_id.as_deref()) {
