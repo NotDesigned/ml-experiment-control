@@ -394,6 +394,47 @@ impl Store {
         ml_exp_io::directory::seal_regular(&file, false)?;
         Ok(())
     }
+
+    /// Withdraw an unarchived intermediate checkpoint whose local files were removed by
+    /// training's rolling retention (`keep_checkpoints`) before OSS upload completed.
+    /// Refuses unless a strictly newer step is already registered for the same Attempt,
+    /// ensuring the latest checkpoint can never be silently withdrawn.
+    pub fn withdraw_vanished(&self, context: &Context, id: &str, now: &str) -> Result<bool> {
+        checkpoints::validate_checkpoint_id(id).map_err(why!(Error::Document))?;
+        let _guard = self.lock()?;
+        let all = self.read_locked(context, None)?;
+        let Some(target) = all
+            .iter()
+            .find(|doc| doc["checkpoint_id"].as_str() == Some(id))
+        else {
+            return Ok(false);
+        };
+        if self.archived_locked(context, target)?.is_some() {
+            return Ok(false);
+        }
+        let target_step = target["step"].as_u64().ok_or(Error::Document)?;
+        let has_newer = all
+            .iter()
+            .any(|doc| doc["step"].as_u64().is_some_and(|s| s > target_step));
+        if !has_newer {
+            return Ok(false);
+        }
+        let directory = self
+            .attempt_directory(context, false)?
+            .ok_or(Error::Document)?;
+        let name = format!("withdrawn.{id}.json");
+        let value = serde_json::json!({
+            "checkpoint_id": id,
+            "status": "VANISHED_BEFORE_ARCHIVE",
+            "withdrawn_at": now,
+        });
+        if !directory.entry_exists(OsStr::new(&name))? {
+            directory.publish_new(OsStr::new(&name), &Self::encode(&value)?)?;
+        }
+        let file = directory.open_regular_read(OsStr::new(&name))?;
+        ml_exp_io::directory::seal_regular(&file, false)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -571,5 +612,50 @@ mod tests {
         fs::write(&path, b"{}").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         assert!(matches!(store.list(&context), Err(Error::Document)));
+    }
+
+    #[test]
+    fn withdraw_vanished_allows_older_unarchived_only_when_newer_step_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let context = context();
+        let older = store
+            .register(
+                &context,
+                &ready(1000, "step-1000", 7),
+                "2026-10-28T00:00:00Z",
+            )
+            .unwrap();
+        let older_id = older["checkpoint_id"].as_str().unwrap();
+        // Cannot withdraw when it is the latest step.
+        assert!(
+            !store
+                .withdraw_vanished(&context, older_id, "2026-10-28T00:01:00Z")
+                .unwrap()
+        );
+        // Register a newer step: now the older unarchived step can be withdrawn.
+        let newer = store
+            .register(
+                &context,
+                &ready(2000, "step-2000", 7),
+                "2026-10-28T00:02:00Z",
+            )
+            .unwrap();
+        let newer_id = newer["checkpoint_id"].as_str().unwrap();
+        assert!(
+            store
+                .withdraw_vanished(&context, older_id, "2026-10-28T00:03:00Z")
+                .unwrap()
+        );
+        // Latest step still cannot be withdrawn.
+        assert!(
+            !store
+                .withdraw_vanished(&context, newer_id, "2026-10-28T00:04:00Z")
+                .unwrap()
+        );
+        let listed = store.list_archived(&context).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0["checkpoint_id"], newer_id);
     }
 }

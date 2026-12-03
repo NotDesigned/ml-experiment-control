@@ -92,10 +92,29 @@ thread_local! {
     static FILES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn verify_file(root: &Directory, record: &FileRecord) -> Result<()> {
+fn staging_root(root: &Directory, generation: &str) -> Option<Directory> {
+    root.child(OsStr::new(checkpoints::STAGING_DIRECTORY), false)
+        .ok()?
+        .child(OsStr::new(generation), false)
+        .ok()
+}
+
+/// Open a file for verification. For flexible (non-legacy) layouts, prefer a staged
+/// snapshot under `.checkpoint-staging/<generation>/<path>` when present so mutable
+/// companion files (such as `latest.txt` or `metrics.jsonl`) stay immutable across
+/// verification and upload without blocking training writes.
+fn open_flexible_file(root: &Directory, staging: Option<&Directory>, path: &str) -> Result<File> {
+    if let Some(staged) = staging {
+        if let Ok(file) = open_file(staged, path) {
+            return Ok(file);
+        }
+    }
+    open_file(root, path)
+}
+
+fn verify_open_file(mut file: File, record: &FileRecord) -> Result<()> {
     #[cfg(test)]
     FILES_HASHED.with(|count| count.set(count.get() + 1));
-    let mut file = open_file(root, &record.path)?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(Error::UnsafeTree);
@@ -127,6 +146,11 @@ fn verify_file(root: &Directory, record: &FileRecord) -> Result<()> {
     Ok(())
 }
 
+fn verify_file(root: &Directory, record: &FileRecord) -> Result<()> {
+    let file = open_file(root, &record.path)?;
+    verify_open_file(file, record)
+}
+
 fn seal_directories(directory: &Directory, depth: usize, budget: &mut usize) -> Result<()> {
     if depth > 256 {
         return Err(Error::UnsafeTree);
@@ -144,7 +168,7 @@ fn seal_directories(directory: &Directory, depth: usize, budget: &mut usize) -> 
     Ok(())
 }
 
-/// A restored generation was already sealed by the original registration.
+/// A restored generation was already sealed by the original registration (or restore).
 /// Checking those permissions again catches accidental writable replacements.
 pub fn verify_sealed(root: &Directory, manifest: &Manifest) -> Result<Verified> {
     for record in &manifest.files {
@@ -153,9 +177,23 @@ pub fn verify_sealed(root: &Directory, manifest: &Manifest) -> Result<Verified> 
     verify(root, manifest, false)
 }
 
-/// Verify that exactly the manifest's generation files exist and are stable.
-/// If seal is true, files and the generation directory become read-only.
+/// Verify that the manifest's files exist and match their declared size and SHA256.
+/// For legacy `checkpoints/<generation>/...` manifests, requires an exact generation
+/// tree and optionally seals files and directories read-only. For flexible `$STATE_DIR`
+/// relative manifests (e.g. `work/train/checkpoints/step_1000.pt` plus sibling metadata),
+/// verifies each listed file without mutating training directories or permissions in place.
 pub fn verify(root: &Directory, manifest: &Manifest, seal: bool) -> Result<Verified> {
+    if !manifest.is_legacy() {
+        let staged = staging_root(root, &manifest.generation);
+        for record in &manifest.files {
+            let file = open_flexible_file(root, staged.as_ref(), &record.path)?;
+            verify_open_file(file, record)?;
+        }
+        return Ok(Verified {
+            manifest: manifest.clone(),
+            generation: manifest.generation.clone(),
+        });
+    }
     let generation = generation_directory(root, &manifest.generation)?;
     let mut found = BTreeSet::new();
     walk(

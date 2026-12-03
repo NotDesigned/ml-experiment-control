@@ -97,7 +97,14 @@ impl Plan {
             Selection::Checkpoint { checkpoint } => {
                 let plan = checkpoints::restore_plan(checkpoint, None)
                     .map_err(|_| "maintenance checkpoint")?;
-                vec![format!("state/checkpoints/{}", plan.generation)]
+                if plan.is_legacy() {
+                    vec![format!("state/checkpoints/{}", plan.generation)]
+                } else {
+                    plan.files
+                        .iter()
+                        .map(|file| format!("state/{}", file.path))
+                        .collect()
+                }
             }
         })
     }

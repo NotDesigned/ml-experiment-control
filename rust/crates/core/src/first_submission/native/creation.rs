@@ -89,6 +89,11 @@ pub struct Request {
     /// Keep backend `state/` from automatic purge until an explicit `purge-state` request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_state: bool,
+    /// Optional `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`)
+    /// watched by the worker's background sidecar thread to hash, register, and archive
+    /// checkpoints to OSS off the training thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_glob: Option<String>,
     /// Maximum automatic same-Run retries when the scheduler preempts/evicts an Attempt (`0..=20`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retry_on_preempt: u32,
@@ -122,6 +127,10 @@ impl Request {
         crate::environment::validate(&self.env).map_err(|_| Error("Run environment"))?;
         if let Some(group) = &self.group {
             identity::validate_id(group).map_err(|_| Error("Run group"))?;
+        }
+        if let Some(glob) = &self.checkpoint_glob {
+            crate::checkpoints::validate_glob(glob)
+                .map_err(|_| Error("checkpoint_glob must be a safe $STATE_DIR-relative pattern"))?;
         }
         if let Some(code) = &self.code_source_id {
             crate::sources::validate_source_id(code).map_err(|_| Error("code source"))?;

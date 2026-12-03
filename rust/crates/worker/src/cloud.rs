@@ -256,6 +256,9 @@ pub fn run(
     prepare(package, runtime)?;
     let original = managed::inspect(&package.config)?;
     if original.phase == managed::Phase::Finished {
+        if package.checkpoint_archive {
+            crate::checkpoint_scanner::scan_final(package);
+        }
         let _ = crate::cloud_exchange::drain(package, cancelled);
         if package.result_upload {
             report_deferred(crate::cloud_artifacts::publish(package));
@@ -288,7 +291,7 @@ pub fn run(
         // Registered checkpoints go to the object store beside training, never in its way.
         let archiver = package.checkpoint_archive.then(|| {
             scope.spawn(move || {
-                crate::cloud_checkpoints::beside_training(package, stop_ref, cancelled)
+                crate::cloud_checkpoints::beside_training(package, stop_ref, cancelled, wake_ref)
             })
         });
         // STARTED cannot run again, so it has no use for code and `managed::run` says so.
@@ -322,10 +325,26 @@ pub fn run(
         }
         result
     });
+    // Final off-thread scan after training exits (whether normally or via SIGTERM)
+    // so the latest checkpoint written right before exit is registered and flushed.
+    let should_flush_checkpoints =
+        package.checkpoint_archive && !matches!(result, Err(managed::Error::Cancelled));
+    if should_flush_checkpoints {
+        crate::checkpoint_scanner::scan_final(package);
+    }
+    // Use an uncancelled flush flag when training ran and checkpoint archiving is active,
+    // so a preemption SIGTERM uses the container grace window to register and upload the
+    // final checkpoint to OSS instead of aborting immediately.
+    let flush_cancel = AtomicBool::new(false);
+    let drain_cancel = if should_flush_checkpoints {
+        &flush_cancel
+    } else {
+        cancelled
+    };
     // Upload failure never rewrites the training exit status or relaunches it.
     // A later CPU-only sync drains this same durable stream on shared storage.
     let delivered = if result.is_ok() {
-        crate::cloud_exchange::drain(package, cancelled).unwrap_or(false)
+        crate::cloud_exchange::drain(package, drain_cancel).unwrap_or(false)
     } else {
         crate::cloud_exchange::Https::new()
             .and_then(|transport| crate::cloud_exchange::once(package, &transport))
@@ -338,10 +357,10 @@ pub fn run(
         collect_lightweight_results(package);
         report_deferred(crate::cloud_artifacts::publish(package));
     }
-    // At the latest when the Attempt ends: whatever the training's outcome, every
-    // checkpoint it registered is copied before the job exits, unless it is cancelled.
-    if package.checkpoint_archive {
-        report_archive(crate::cloud_checkpoints::archive(package, cancelled));
+    // At the latest when the Attempt ends: whatever the training's outcome, block until
+    // the latest registered checkpoint finishes uploading to OSS and becomes VERIFIED.
+    if should_flush_checkpoints {
+        report_archive(crate::cloud_checkpoints::archive(package, &flush_cancel));
     }
     result
 }

@@ -16,6 +16,9 @@ pub const MANIFEST_LIMIT: usize = 256 * 1024;
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_GENERATION_BYTES: usize = 128;
+pub const MAX_GLOB_BYTES: usize = 256;
+pub const STAGING_DIRECTORY: &str = ".checkpoint-staging";
+pub const REGISTER_QUEUE_DIRECTORY: &str = ".checkpoint-register-queue";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -47,6 +50,19 @@ pub struct Manifest {
     pub files: Vec<FileRecord>,
     pub generation: String,
 }
+impl Manifest {
+    /// Whether this manifest uses the legacy `checkpoints/<generation>/...` directory layout.
+    pub fn is_legacy(&self) -> bool {
+        is_legacy_layout(&self.files)
+    }
+}
+
+/// True when every file uses the legacy `checkpoints/<generation>/...` directory layout.
+pub fn is_legacy_layout(files: &[FileRecord]) -> bool {
+    files
+        .iter()
+        .all(|file| file.path.starts_with("checkpoints/"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +83,21 @@ pub struct RestorePlan {
     pub generation: String,
     pub state_root: String,
     pub files: Vec<FileRecord>,
+}
+impl RestorePlan {
+    pub fn is_legacy(&self) -> bool {
+        is_legacy_layout(&self.files)
+    }
+    /// The `RESUME_DIR` exposed to training for this checkpoint under `state_root`.
+    /// Legacy `checkpoints/<gen>/...` manifests point directly at `<state_root>/checkpoints/<gen>`;
+    /// flexible `$STATE_DIR`-relative manifests point at `<state_root>` so relative paths match `$STATE_DIR`.
+    pub fn resume_dir(&self, state_root: &str) -> String {
+        if self.is_legacy() {
+            format!("{state_root}/checkpoints/{}", self.generation)
+        } else {
+            state_root.to_owned()
+        }
+    }
 }
 
 /// An explicit choice in the same Project; neither "latest" nor a free path.
@@ -189,21 +220,52 @@ fn generation(value: &str) -> bool {
         })
 }
 
-fn checkpoint_path(value: &str) -> Result<(&str, &str)> {
-    if value.is_empty() || value.len() > MAX_PATH_BYTES || value.contains(['\\', '\0']) {
-        return Err(Error::Manifest);
-    }
-    let parts: Vec<_> = value.split('/').collect();
-    if parts.len() < 3
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || *part == "." || *part == ".." || part.starts_with('.'))
-        || parts[0] != "checkpoints"
-        || !generation(parts[1])
+/// Validate a `$STATE_DIR`-relative glob pattern for automatic checkpoint discovery.
+pub fn validate_glob(pattern: &str) -> Result<()> {
+    if pattern.is_empty()
+        || pattern.len() > MAX_GLOB_BYTES
+        || pattern.contains(['\\', '\0'])
+        || pattern.bytes().any(|b| b.is_ascii_control())
+        || pattern.starts_with('/')
+        || pattern.ends_with('/')
+        || pattern == "checkpoint.ready.json"
     {
         return Err(Error::Manifest);
     }
-    Ok((parts[1], value))
+    for part in pattern.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+            return Err(Error::Manifest);
+        }
+    }
+    Ok(())
+}
+
+/// Validate a safe `$STATE_DIR`-relative file path. Returns `Some(generation)` if it is
+/// under the legacy `checkpoints/<generation>/...` directory convention, or `None` for
+/// arbitrary safe `$STATE_DIR`-relative paths (such as `work/train/checkpoints/step_1000.pt`).
+pub fn safe_relative_path(value: &str) -> Result<Option<&str>> {
+    if value.is_empty()
+        || value.len() > MAX_PATH_BYTES
+        || value.contains(['\\', '\0'])
+        || value == "checkpoint.ready.json"
+    {
+        return Err(Error::Manifest);
+    }
+    let parts: Vec<_> = value.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == ".." || part.starts_with('.'))
+    {
+        return Err(Error::Manifest);
+    }
+    if parts[0] == "checkpoints" {
+        if parts.len() < 3 || !generation(parts[1]) {
+            return Err(Error::Manifest);
+        }
+        Ok(Some(parts[1]))
+    } else {
+        Ok(None)
+    }
 }
 
 fn bounded_manifest(value: &Value) -> Result<()> {
@@ -231,11 +293,21 @@ pub fn manifest(value: &Value) -> Result<Manifest> {
     }
     let mut files = Vec::with_capacity(rows.len());
     let mut seen = BTreeSet::new();
-    let mut generations = BTreeSet::new();
+    let mut legacy_generations = BTreeSet::new();
+    let mut saw_legacy = false;
+    let mut saw_flexible = false;
     for row in rows {
         let fields = exact_keys(row, &["path", "bytes", "sha256"])?;
         let path = string(fields, "path", MAX_PATH_BYTES)?;
-        let (generation, _) = checkpoint_path(path)?;
+        match safe_relative_path(path)? {
+            Some(gen_name) => {
+                saw_legacy = true;
+                legacy_generations.insert(gen_name.to_owned());
+            }
+            None => {
+                saw_flexible = true;
+            }
+        }
         let bytes = fields
             .get("bytes")
             .and_then(Value::as_u64)
@@ -245,21 +317,30 @@ pub fn manifest(value: &Value) -> Result<Manifest> {
         if !sha256(sha) || !seen.insert(path.to_owned()) {
             return Err(Error::Manifest);
         }
-        generations.insert(generation.to_owned());
         files.push(FileRecord {
             path: path.to_owned(),
             bytes,
             sha256: sha.to_owned(),
         });
     }
-    if generations.len() != 1 {
+    let generation = if saw_legacy && !saw_flexible {
+        if legacy_generations.len() != 1 {
+            return Err(Error::Manifest);
+        }
+        legacy_generations
+            .into_iter()
+            .next()
+            .ok_or(Error::Manifest)?
+    } else if saw_flexible && !saw_legacy {
+        format!("step-{step}")
+    } else {
         return Err(Error::Manifest);
-    }
+    };
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(Manifest {
         step,
         files,
-        generation: generations.into_iter().next().ok_or(Error::Manifest)?,
+        generation,
     })
 }
 
@@ -606,5 +687,60 @@ mod tests {
         other.run_id = "../foreign".into();
         assert!(other.validate().is_err());
         assert!(serde_json::from_value::<Reference>(json!({"run_id":"trial","attempt_id":"attempt-001","checkpoint_id":reference.checkpoint_id,"path":"/other"})).is_err());
+    }
+
+    #[test]
+    fn flexible_state_dir_paths_and_glob_validation() {
+        let context = context(&context_value()).unwrap();
+        let flex = json!({
+            "step": 10000,
+            "files": [
+                {"path": "work/train/checkpoints/step_0010000.pt", "bytes": 128, "sha256": "a".repeat(64)},
+                {"path": "work/train/checkpoints/latest.txt", "bytes": 16, "sha256": "b".repeat(64)},
+                {"path": "work/train/config.yaml", "bytes": 42, "sha256": "c".repeat(64)},
+                {"path": "work/train/metrics.jsonl", "bytes": 64, "sha256": "d".repeat(64)}
+            ]
+        });
+        let m = manifest(&flex).unwrap();
+        assert!(!m.is_legacy());
+        assert_eq!(m.generation, "step-10000");
+        assert_eq!(m.files.len(), 4);
+        let doc = document(&context, &flex).unwrap();
+        let plan = restore_plan(&doc, None).unwrap();
+        assert!(!plan.is_legacy());
+        assert_eq!(plan.resume_dir("/r/.restore/abc"), "/r/.restore/abc");
+
+        // Unsafe paths and mixing legacy checkpoints/<gen> with flexible paths fail closed.
+        for bad_path in [
+            "/abs/step.pt",
+            "../escape.pt",
+            "work/.hidden/step.pt",
+            "checkpoint.ready.json",
+            "work//step.pt",
+        ] {
+            let bad = json!({"step": 1, "files": [{"path": bad_path, "bytes": 1, "sha256": "a".repeat(64)}]});
+            assert_eq!(manifest(&bad), Err(Error::Manifest), "{bad_path}");
+        }
+        let mixed = json!({
+            "step": 1,
+            "files": [
+                {"path": "checkpoints/s1/m.pt", "bytes": 1, "sha256": "a".repeat(64)},
+                {"path": "work/config.yaml", "bytes": 1, "sha256": "b".repeat(64)}
+            ]
+        });
+        assert_eq!(manifest(&mixed), Err(Error::Manifest));
+
+        validate_glob("work/train/checkpoints/step_*.pt").unwrap();
+        validate_glob("**/step_*.pt").unwrap();
+        for bad_glob in [
+            "",
+            "/abs/*.pt",
+            "../x/*.pt",
+            ".restore/*.pt",
+            "a//b.pt",
+            "checkpoint.ready.json",
+        ] {
+            assert!(validate_glob(bad_glob).is_err(), "{bad_glob}");
+        }
     }
 }
