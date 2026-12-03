@@ -84,6 +84,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
         #[arg(long)]
         keep_state: bool,
+        /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
+        #[arg(long)]
+        checkpoint_glob: Option<String>,
         /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
         #[arg(long)]
         retry_on_preempt: Option<u32>,
@@ -2069,6 +2072,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     mlflow_experiment,
                     wandb_project,
                     keep_state,
+                    checkpoint_glob,
                     retry_on_preempt,
                     resume_from,
                     fork_state,
@@ -2285,6 +2289,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .keep_state
                                         .or(defs.keep_state)
                                         .unwrap_or(keep_state || repo_cfg.keep_state == Some(true)),
+                                    checkpoint_glob: item
+                                        .checkpoint_glob
+                                        .clone()
+                                        .or_else(|| defs.checkpoint_glob.clone())
+                                        .or_else(|| checkpoint_glob.clone())
+                                        .or(repo_cfg.checkpoint_glob),
                                     retry_on_preempt: item
                                         .retry_on_preempt
                                         .or(defs.retry_on_preempt)
@@ -2517,6 +2527,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
                                 wandb_project: wandb_project.or(repo_cfg.wandb_project),
                                 keep_state: keep_state || repo_cfg.keep_state == Some(true),
+                                checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
                                 retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                                 resume_from: effective_resume,
                                 mount_runs,

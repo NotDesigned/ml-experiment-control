@@ -79,6 +79,7 @@ pub struct Options {
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
     pub keep_state: bool,
+    pub checkpoint_glob: Option<String>,
     pub retry_on_preempt: Option<u32>,
     pub resume_from: Option<String>,
     pub mount_runs: Vec<String>,
@@ -262,6 +263,17 @@ pub fn spec(
     }
     if options.keep_state {
         extra.insert("keep_state".into(), json!(true));
+    }
+    if let Some(glob) = options.checkpoint_glob {
+        let trimmed = glob.trim();
+        if !trimmed.is_empty() {
+            ml_exp_core::checkpoints::validate_glob(trimmed).map_err(|_| {
+                Error::Submit(
+                    "--checkpoint-glob must be a safe $STATE_DIR-relative pattern (e.g. work/train/checkpoints/step_*.pt)".into(),
+                )
+            })?;
+            extra.insert("checkpoint_glob".into(), json!(trimmed));
+        }
     }
     if let Some(retries) = options.retry_on_preempt {
         if retries > 20 {

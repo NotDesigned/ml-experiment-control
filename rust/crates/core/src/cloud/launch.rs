@@ -35,6 +35,11 @@ pub struct Package {
     /// object store, and a restore reads its own delivered copy of the generation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint_archive: bool,
+    /// Optional `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`)
+    /// watched by the worker's background sidecar thread to hash, register, and archive
+    /// checkpoints off the training thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_glob: Option<String>,
 }
 /// Pure storage plan. The mount itself must already exist; no provider or local
 /// filesystem operation is permitted by this value alone.
@@ -106,10 +111,7 @@ impl Package {
                 plan.state_root.clone()
             };
             self.manifest.environment.extend([
-                (
-                    "RESUME_DIR".into(),
-                    format!("{state_root}/checkpoints/{}", plan.generation),
-                ),
+                ("RESUME_DIR".into(), plan.resume_dir(&state_root)),
                 ("RESUME_CHECKPOINT_ID".into(), plan.checkpoint_id),
                 ("RESUME_STEP".into(), plan.step.to_string()),
             ]);
@@ -193,6 +195,9 @@ impl Package {
             {
                 return Err(Error("checkpoint context scope"));
             }
+        }
+        if let Some(glob) = &self.checkpoint_glob {
+            crate::checkpoints::validate_glob(glob).map_err(|_| Error("checkpoint glob"))?;
         }
         if let Some(code) = &self.code_source_id {
             let workdir = self.config.attempt_root.join(CODE);
@@ -363,6 +368,7 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
         result_upload: false,
         code_source_id: None,
         checkpoint_archive: false,
+        checkpoint_glob: None,
     };
     package.validate()?;
     Ok(package)

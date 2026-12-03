@@ -182,6 +182,9 @@ pub fn documents(
     if request.keep_state {
         run["native_cloud"]["keep_state"] = json!(true);
     }
+    if let Some(glob) = &request.checkpoint_glob {
+        run["native_cloud"]["checkpoint_glob"] = json!(glob);
+    }
     if request.retry_on_preempt > 0 {
         run["native_cloud"]["retry_on_preempt"] = json!(request.retry_on_preempt);
     }
@@ -391,6 +394,15 @@ pub fn execution(
         .map(|value| value.as_bool().ok_or(Error("frozen checkpoint archive")))
         .transpose()?
         .unwrap_or(false);
+    package.checkpoint_glob = run["native_cloud"]
+        .get("checkpoint_glob")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(Error("frozen checkpoint glob"))
+        })
+        .transpose()?;
     let datasets = match run.get("native_datasets") {
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error("frozen cloud datasets"))?,

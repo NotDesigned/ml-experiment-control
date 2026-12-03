@@ -189,7 +189,7 @@ pub fn resume_state_root(
     let own = restore_root(attempt_root, &plan.checkpoint_id)?;
     let own = own.to_str().ok_or(Error::Identity)?;
     for root in [plan.state_root.as_str(), own] {
-        if resume_dir == format!("{root}/checkpoints/{}", plan.generation) {
+        if resume_dir == plan.resume_dir(root) {
             return Ok(root.to_owned());
         }
     }
@@ -275,13 +275,18 @@ pub enum Operation {
     /// a packet built from storage as it is now and every registered checkpoint has a
     /// verified copy. The server keeps it only once the training job has ended.
     Synced,
+    /// An older intermediate checkpoint whose local files were removed by training's
+    /// rolling retention (`keep_checkpoints`) before its OSS copy finished. Accepted
+    /// only when a strictly newer step is already registered for this Attempt.
+    WithdrawVanished { checkpoint_id: String },
 }
 impl Operation {
     pub fn checkpoint_id(&self) -> Option<&str> {
         match self {
             Self::Document { checkpoint_id }
             | Self::Upload { checkpoint_id, .. }
-            | Self::Complete { checkpoint_id, .. } => Some(checkpoint_id),
+            | Self::Complete { checkpoint_id, .. }
+            | Self::WithdrawVanished { checkpoint_id } => Some(checkpoint_id),
             Self::List | Self::Download { .. } | Self::Synced => None,
         }
     }

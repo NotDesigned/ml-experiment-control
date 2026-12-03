@@ -40,6 +40,8 @@ use std::{
 const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
 /// Between two looks for newly registered checkpoints while training runs.
 const PASS_SECONDS: u64 = 60;
+/// Between two sidecar scans of `$STATE_DIR` for `checkpoint_glob` / async queue.
+const SCAN_SECONDS: u64 = 5;
 const PARTIAL_SUFFIX: &str = ".ml-exp-partial";
 
 fn client() -> Result<reqwest::blocking::Client> {
@@ -150,11 +152,54 @@ fn parent(root: &Directory, path: &str, create: bool) -> Result<(Directory, Stri
     Ok((directory, name))
 }
 
-fn open_file(root: &Directory, path: &str) -> Result<File> {
-    let (directory, name) = parent(root, path, false)?;
-    directory
-        .open_regular_read(OsStr::new(&name))
-        .map_err(crate::managed::storage_failure!())
+fn open_optional_file(root: &Directory, path: &str) -> Result<Option<File>> {
+    let mut parts: Vec<_> = path.split('/').collect();
+    let name = parts.pop().ok_or(Error::Binding)?;
+    let mut directory = root.clone();
+    for part in parts {
+        match directory.child(OsStr::new(part), false) {
+            Ok(child) => directory = child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::storage(concat!(file!(), ":", line!()), &err)),
+        }
+    }
+    match directory.open_regular_read(OsStr::new(name)) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::storage(concat!(file!(), ":", line!()), &err)),
+    }
+}
+
+/// Open one file of a checkpoint for OSS upload. Legacy `checkpoints/<gen>/...` files
+/// must remain sealed; flexible `$STATE_DIR` files check `.checkpoint-staging/<gen>/`
+/// first (for frozen companion metadata) and otherwise read `$STATE_DIR/<path>` directly.
+fn open_for_upload(
+    state_root: &Directory,
+    manifest: &checkpoints::Manifest,
+    path: &str,
+) -> Result<Option<File>> {
+    if manifest.is_legacy() {
+        let Some(file) = open_optional_file(state_root, path)? else {
+            return Ok(None);
+        };
+        ml_exp_io::directory::require_sealed(&file).map_err(crate::managed::storage_failure!())?;
+        return Ok(Some(file));
+    }
+    if let Ok(staging) = state_root
+        .child(OsStr::new(checkpoints::STAGING_DIRECTORY), false)
+        .and_then(|d| d.child(OsStr::new(&manifest.generation), false))
+    {
+        if let Ok(Some(file)) = open_optional_file(&staging, path) {
+            return Ok(Some(file));
+        }
+    }
+    open_optional_file(state_root, path)
+}
+
+enum UploadOutcome {
+    Archived(String),
+    Cancelled,
+    Vanished(String),
 }
 
 /// Exactly the registered size and SHA256.
@@ -250,7 +295,7 @@ fn upload(
     checkpoint_id: &str,
     rate: u64,
     cancelled: &AtomicBool,
-) -> Result<bool> {
+) -> Result<UploadOutcome> {
     let context = package
         .checkpoint_context
         .as_ref()
@@ -265,6 +310,7 @@ fn upload(
     let (_, manifest) =
         checkpoints::validate_document(&document, Some(context), Some(checkpoint_id))
             .map_err(|_| Error::Binding)?;
+    let generation = manifest.generation.clone();
     let parts = archive::parts(&manifest.files).map_err(|_| Error::Binding)?;
     let mut buffer = vec![0u8; PART_BYTES as usize];
     let mut open: Option<(usize, File)> = None;
@@ -276,7 +322,7 @@ fn upload(
     let mut hashes: Vec<Sha256> = manifest.files.iter().map(|_| Sha256::new()).collect();
     while start < parts.len() as u64 {
         if cancelled.load(Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(UploadOutcome::Cancelled);
         }
         let reply = send(
             http,
@@ -287,7 +333,7 @@ fn upload(
             },
         )?;
         if reply["archived"] == true {
-            return Ok(true);
+            return Ok(UploadOutcome::Archived(generation));
         }
         let tickets = reply["tickets"].as_array().ok_or(Error::Binding)?;
         if reply["parts"] != parts.len() as u64 || tickets.is_empty() {
@@ -307,9 +353,9 @@ fn upload(
             }
             let uri = object_url(ticket)?;
             if open.as_ref().is_none_or(|(file, _)| *file != part.file) {
-                let file = open_file(state_root, &record.path)?;
-                ml_exp_io::directory::require_sealed(&file)
-                    .map_err(crate::managed::storage_failure!())?;
+                let Some(file) = open_for_upload(state_root, &manifest, &record.path)? else {
+                    return Ok(UploadOutcome::Vanished(generation));
+                };
                 if file
                     .metadata()
                     .map_err(crate::managed::storage_failure!())?
@@ -366,12 +412,16 @@ fn upload(
             file_sha256,
         },
     )?;
-    Ok(done["archived"] == true)
+    if done["archived"] == true {
+        Ok(UploadOutcome::Archived(generation))
+    } else {
+        Ok(UploadOutcome::Cancelled)
+    }
 }
 
 /// One pass over this Attempt's registered checkpoints, newest first. True when every
-/// one has a verified copy. `given_up` keeps the ones whose files are not all here, so
-/// a later pass in the same process does not read them again.
+/// remaining one has a verified copy. `given_up` keeps the ones whose files are not all
+/// here, so a later pass in the same process does not read them again.
 fn pass(
     package: &Package,
     cancelled: &AtomicBool,
@@ -386,9 +436,13 @@ fn pass(
     let http = client()?;
     let listed = send(&http, package, Operation::List)?;
     let rate = listed["max_bytes_per_second"].as_u64().unwrap_or(0);
-    let mut pending = listed["checkpoints"]
-        .as_array()
-        .ok_or(Error::Binding)?
+    let rows = listed["checkpoints"].as_array().ok_or(Error::Binding)?;
+    let highest_step = rows
+        .iter()
+        .filter_map(|row| row["step"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut pending = rows
         .iter()
         .filter(|row| row["archived"] != true)
         .map(|row| {
@@ -405,8 +459,8 @@ fn pass(
         return Ok(true);
     }
     pending.sort();
-    let state_root = Directory::open(Path::new(&context.state_root), false)
-        .map_err(crate::managed::storage_failure!())?;
+    let state_path = Path::new(&context.state_root);
+    let state_root = Directory::open(state_path, false).map_err(crate::managed::storage_failure!())?;
     let mut complete = true;
     for (step, id) in pending.into_iter().rev() {
         if cancelled.load(Ordering::Relaxed) {
@@ -417,8 +471,42 @@ fn pass(
             continue;
         }
         match upload(&http, package, &state_root, &id, rate, cancelled) {
-            Ok(true) => eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=VERIFIED step={step} {id}"),
-            Ok(false) => complete = false,
+            Ok(UploadOutcome::Archived(generation)) => {
+                crate::checkpoint_scanner::cleanup_staging(state_path, &generation);
+                eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=VERIFIED step={step} {id}");
+            }
+            Ok(UploadOutcome::Cancelled) => complete = false,
+            Ok(UploadOutcome::Vanished(generation)) => {
+                crate::checkpoint_scanner::cleanup_staging(state_path, &generation);
+                if step < highest_step {
+                    match send(
+                        &http,
+                        package,
+                        Operation::WithdrawVanished {
+                            checkpoint_id: id.clone(),
+                        },
+                    ) {
+                        Ok(_) => {
+                            eprintln!(
+                                "ML_EXPD_CHECKPOINT_ARCHIVE=SKIPPED_VANISHED step={step} {id}"
+                            );
+                        }
+                        Err(error) => {
+                            complete = false;
+                            given_up.insert(id.clone());
+                            eprintln!(
+                                "ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED step={step} {id}: {error}"
+                            );
+                        }
+                    }
+                } else {
+                    complete = false;
+                    given_up.insert(id.clone());
+                    eprintln!(
+                        "ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED step={step} {id}: latest checkpoint files missing"
+                    );
+                }
+            }
             Err(error) => {
                 complete = false;
                 if matches!(error, Error::Storage { .. } | Error::Binding) {
@@ -442,19 +530,51 @@ pub fn archive(package: &Package, cancelled: &AtomicBool) -> Result<bool> {
     pass(package, cancelled, &mut BTreeSet::new())
 }
 
-/// The copy beside training: a pass a minute until `stop`. A pass under way when
-/// training ends is finished, so the last one after training has little left to do.
-pub fn beside_training(package: &Package, stop: &AtomicBool, cancelled: &AtomicBool) {
+/// The copy beside training: watches `checkpoint_glob` and `.checkpoint-register-queue/`
+/// off the training thread every few seconds, wakes the metadata sender when a new
+/// checkpoint is ready, and uploads pending checkpoints to OSS.
+pub fn beside_training(
+    package: &Package,
+    stop: &AtomicBool,
+    cancelled: &AtomicBool,
+    wake: &(std::sync::Mutex<()>, std::sync::Condvar),
+) {
     let mut given_up = BTreeSet::new();
+    let mut scanner = crate::checkpoint_scanner::Scanner::default();
+    let state_dir = package
+        .checkpoint_context
+        .as_ref()
+        .map(|ctx| Path::new(&ctx.state_root));
+    let mut seconds_since_pass = PASS_SECONDS;
     while !stop.load(Ordering::Relaxed) && !cancelled.load(Ordering::Relaxed) {
-        if let Err(error) = pass(package, cancelled, &mut given_up) {
-            eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED {error}");
+        if let Some(dir) = state_dir {
+            if scanner.poll(dir, package.checkpoint_glob.as_deref(), false) {
+                if let Ok(_guard) = wake.0.lock() {
+                    wake.1.notify_all();
+                }
+                // Give the exchange sender a short window to register the new checkpoint
+                // before kicking off the OSS upload pass immediately.
+                for _ in 0..12 {
+                    if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                seconds_since_pass = PASS_SECONDS;
+            }
         }
-        for _ in 0..PASS_SECONDS {
+        if seconds_since_pass >= PASS_SECONDS {
+            if let Err(error) = pass(package, cancelled, &mut given_up) {
+                eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED {error}");
+            }
+            seconds_since_pass = 0;
+        }
+        for _ in 0..SCAN_SECONDS {
             if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(Duration::from_secs(1));
+            seconds_since_pass = seconds_since_pass.saturating_add(1);
         }
     }
 }
@@ -571,11 +691,12 @@ fn copy_local(
     directory: &Directory,
     name: &str,
     record: &FileRecord,
+    require_original_sealed: bool,
 ) -> Result<bool> {
     let Ok(mut source) = from.open_regular_read(OsStr::new(leaf)) else {
         return Ok(false);
     };
-    if ml_exp_io::directory::require_sealed(&source).is_err() {
+    if require_original_sealed && ml_exp_io::directory::require_sealed(&source).is_err() {
         return Ok(false);
     }
     let partial = format!("{name}{PARTIAL_SUFFIX}");
@@ -665,7 +786,11 @@ pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
         eprintln!("ML_EXPD_CHECKPOINT_RESTORE=READY {}", plan.checkpoint_id);
         return Ok(());
     }
+    target
+        .source_mode(false)
+        .map_err(crate::managed::storage_failure!())?;
     let original = Directory::open(Path::new(&source.state_root), false).ok();
+    let legacy = manifest.is_legacy();
     let parts = archive::parts(&manifest.files).map_err(|_| Error::Binding)?;
     let mut http = None;
     let (mut linked, mut copied, mut downloaded) = (0, 0, 0);
@@ -697,36 +822,41 @@ pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
                 .remove_staged_regular(OsStr::new(&name))
                 .map_err(crate::managed::storage_failure!())?;
         }
-        // The original's sealed file, if it is still there with its registered bytes:
-        // a hard link where the filesystem allows one, else a verified local copy.
+        // The original's file, if it is still there with its registered bytes:
+        // for legacy sealed checkpoints a hard link where allowed, else a verified local copy.
         if let Some(original) = &original {
             if let Ok((from, leaf)) = parent(original, &record.path, false) {
-                match directory.link_regular_from(&from, OsStr::new(&leaf), OsStr::new(&name)) {
-                    Ok(()) => {
-                        let mut file = directory
-                            .open_regular_read(OsStr::new(&name))
-                            .map_err(crate::managed::storage_failure!())?;
-                        if ml_exp_io::directory::require_sealed(&file).is_ok()
-                            && holds(&mut file, record)?
-                        {
-                            linked += 1;
-                            continue;
+                if legacy {
+                    match directory.link_regular_from(&from, OsStr::new(&leaf), OsStr::new(&name)) {
+                        Ok(()) => {
+                            let mut file = directory
+                                .open_regular_read(OsStr::new(&name))
+                                .map_err(crate::managed::storage_failure!())?;
+                            if ml_exp_io::directory::require_sealed(&file).is_ok()
+                                && holds(&mut file, record)?
+                            {
+                                linked += 1;
+                                continue;
+                            }
+                            directory
+                                .remove_staged_regular(OsStr::new(&name))
+                                .map_err(crate::managed::storage_failure!())?;
                         }
-                        directory
-                            .remove_staged_regular(OsStr::new(&name))
-                            .map_err(crate::managed::storage_failure!())?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        eprintln!(
-                            "ML_EXPD_CHECKPOINT_RESTORE=LINK_FAILED errno={:?}; copying on backend storage",
-                            error.raw_os_error()
-                        );
-                        if copy_local(&from, &leaf, &directory, &name, record)? {
-                            copied += 1;
-                            continue;
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            eprintln!(
+                                "ML_EXPD_CHECKPOINT_RESTORE=LINK_FAILED errno={:?}; copying on backend storage",
+                                error.raw_os_error()
+                            );
+                            if copy_local(&from, &leaf, &directory, &name, record, true)? {
+                                copied += 1;
+                                continue;
+                            }
                         }
                     }
+                } else if copy_local(&from, &leaf, &directory, &name, record, false)? {
+                    copied += 1;
+                    continue;
                 }
             }
         }
@@ -741,11 +871,15 @@ pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
         download(http, package, &directory, &name, record, &own, cancelled)?;
         downloaded += 1;
     }
-    let generation = target
-        .child(OsStr::new("checkpoints"), false)
-        .and_then(|d| d.child(OsStr::new(&plan.generation), false))
-        .map_err(crate::managed::storage_failure!())?;
-    seal_tree(&generation, 0)?;
+    if legacy {
+        let generation = target
+            .child(OsStr::new("checkpoints"), false)
+            .and_then(|d| d.child(OsStr::new(&plan.generation), false))
+            .map_err(crate::managed::storage_failure!())?;
+        seal_tree(&generation, 0)?;
+    } else {
+        seal_tree(&target, 0)?;
+    }
     eprintln!(
         "ML_EXPD_CHECKPOINT_RESTORE=DELIVERED {} linked={linked} copied={copied} downloaded={downloaded}",
         plan.checkpoint_id
@@ -857,5 +991,79 @@ mod tests {
             original.to_str().unwrap()
         );
         restore(&in_place, &AtomicBool::new(false)).unwrap();
+    }
+
+    #[test]
+    fn flexible_checkpoint_restore_copies_and_seals_relative_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = temp.path().join("runs");
+        let original_state = root.join("demo/train/attempt-001/state");
+        std::fs::create_dir_all(original_state.join("work/train/checkpoints")).unwrap();
+        std::fs::create_dir_all(root.join("demo/train/attempt-002/state")).unwrap();
+        let pt_bytes = b"model-weights-1000".to_vec();
+        let cfg_bytes = b"lr: 3e-4\n".to_vec();
+        std::fs::write(
+            original_state.join("work/train/checkpoints/step_0001000.pt"),
+            &pt_bytes,
+        )
+        .unwrap();
+        std::fs::write(original_state.join("work/train/config.yaml"), &cfg_bytes).unwrap();
+        let ready = json!({
+            "step": 1000,
+            "files": [
+                {"path": "work/train/checkpoints/step_0001000.pt", "bytes": pt_bytes.len(), "sha256": format!("{:x}", Sha256::digest(&pt_bytes))},
+                {"path": "work/train/config.yaml", "bytes": cfg_bytes.len(), "sha256": format!("{:x}", Sha256::digest(&cfg_bytes))}
+            ]
+        });
+        let document = checkpoints::register(
+            &checkpoints::document(&context(&root, "attempt-001"), &ready).unwrap(),
+            "2026-11-08T00:00:00Z",
+        )
+        .unwrap();
+        let mut package = ml_exp_core::cloud::launch::compile(ml_exp_core::cloud::launch::Input {
+            root: root.to_str().unwrap(),
+            project: "demo",
+            run: "train",
+            attempt: "attempt-002",
+            workdir: temp.path().to_str().unwrap(),
+            argv: &["/bin/true".into()],
+            timeout_seconds: 60,
+            worker_sha256: &format!("sha256:{}", "a".repeat(64)),
+            storage: ml_exp_core::cloud::launch::StorageLayout {
+                mount: temp.path().into(),
+                runs: root.clone(),
+                datasets: temp.path().join("datasets"),
+            },
+            channel: ml_exp_core::cloud::exchange::Channel {
+                url: "https://127.0.0.1:1/api/worker-exchange/demo/train/attempt-002".into(),
+                token: "b".repeat(64),
+            },
+        })
+        .unwrap();
+        package.checkpoint_context = Some(context(&root, "attempt-002"));
+        package.checkpoint_archive = true;
+        package
+            .attach(
+                temp.path().join("datasets").to_str().unwrap(),
+                Vec::new(),
+                Some(document.clone()),
+            )
+            .unwrap();
+        let hex = &document["checkpoint_id"].as_str().unwrap()["checkpoint.".len()..];
+        let own = root.join(format!("demo/train/attempt-002/state/.restore/{hex}"));
+        assert_eq!(package.manifest.environment["RESUME_DIR"], own.to_str().unwrap());
+        restore(&package, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            std::fs::read(own.join("work/train/checkpoints/step_0001000.pt")).unwrap(),
+            pt_bytes
+        );
+        assert_eq!(
+            std::fs::read(own.join("work/train/config.yaml")).unwrap(),
+            cfg_bytes
+        );
+        let (_, manifest) = checkpoints::validate_document(&document, None, None).unwrap();
+        ml_exp_io::checkpoints::verify_sealed(&Directory::open(&own, false).unwrap(), &manifest)
+            .unwrap();
     }
 }

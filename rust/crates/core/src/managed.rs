@@ -304,10 +304,7 @@ pub fn execution_environment(
         )
         .map_err(|_| AdmissionError::Binding)?;
         for (key, expected) in [
-            (
-                "RESUME_DIR",
-                format!("{state_root}/checkpoints/{}", plan.generation),
-            ),
+            ("RESUME_DIR", plan.resume_dir(&state_root)),
             ("RESUME_CHECKPOINT_ID", plan.checkpoint_id),
             ("RESUME_STEP", plan.step.to_string()),
         ] {

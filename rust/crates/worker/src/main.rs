@@ -3,6 +3,8 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 #[cfg(unix)]
 mod baremetal_cli;
 #[cfg(unix)]
+mod checkpoint_register_cli;
+#[cfg(unix)]
 mod cli;
 #[cfg(unix)]
 mod cloud_cli;
@@ -92,6 +94,11 @@ fn main() -> ExitCode {
             }
             Some("cloud-launch") => {
                 return cloud_cli::main_from(std::iter::once(binary).chain(arguments));
+            }
+            Some("checkpoint-register") => {
+                return checkpoint_register_cli::main_from(
+                    std::iter::once(binary).chain(arguments),
+                );
             }
             Some("data-import") => {
                 return import_cli::main_from(std::iter::once(binary).chain(arguments));

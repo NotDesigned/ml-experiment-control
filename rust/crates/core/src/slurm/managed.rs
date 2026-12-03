@@ -114,10 +114,7 @@ pub fn plan_with_inputs(
         let plan =
             crate::checkpoints::restore_plan(value, None).map_err(|_| helper::Error::Metadata)?;
         manifest.environment.extend([
-            (
-                "RESUME_DIR".into(),
-                format!("{}/checkpoints/{}", plan.state_root, plan.generation),
-            ),
+            ("RESUME_DIR".into(), plan.resume_dir(&plan.state_root)),
             ("RESUME_CHECKPOINT_ID".into(), plan.checkpoint_id),
             ("RESUME_STEP".into(), plan.step.to_string()),
         ]);

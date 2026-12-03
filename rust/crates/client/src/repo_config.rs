@@ -23,6 +23,7 @@ pub struct RepoConfig {
     pub allocation: Option<String>,
     pub retry_on_preempt: Option<u32>,
     pub keep_state: Option<bool>,
+    pub checkpoint_glob: Option<String>,
     pub torchrun: Option<bool>,
     pub auto_update: Option<bool>,
     pub gpus: Option<u32>,
@@ -79,6 +80,9 @@ impl RepoConfig {
         }
         if ov.keep_state.is_some() {
             self.keep_state = ov.keep_state;
+        }
+        if ov.checkpoint_glob.is_some() {
+            self.checkpoint_glob = ov.checkpoint_glob.clone();
         }
         if ov.torchrun.is_some() {
             self.torchrun = ov.torchrun;
@@ -498,6 +502,17 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.keep_state =
                 Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "keep_state must be boolean"))?);
         }
+        "checkpoint_glob" => {
+            let s = parse_string(rhs)
+                .ok_or_else(|| parse_err(line, "checkpoint_glob must be string"))?;
+            ml_exp_core::checkpoints::validate_glob(&s).map_err(|_| {
+                parse_err(
+                    line,
+                    "checkpoint_glob must be a safe $STATE_DIR-relative pattern",
+                )
+            })?;
+            cfg.checkpoint_glob = Some(s);
+        }
         "torchrun" => {
             cfg.torchrun =
                 Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "torchrun must be boolean"))?);
@@ -773,6 +788,7 @@ dockerfile = "Docker/Dockerfile.pai"
 allocation = "allow_idle"
 retry_on_preempt = 5
 keep_state = true
+checkpoint_glob = "work/train/checkpoints/step_*.pt"
 torchrun = true
 time = "2h"
 path_prepend = ["/opt/venv/bin"]
@@ -792,6 +808,10 @@ eval_benchmarks = "@eval_v2"
         assert_eq!(cfg.dockerfile.as_deref(), Some("Docker/Dockerfile.pai"));
         assert_eq!(cfg.retry_on_preempt, Some(5));
         assert_eq!(cfg.keep_state, Some(true));
+        assert_eq!(
+            cfg.checkpoint_glob.as_deref(),
+            Some("work/train/checkpoints/step_*.pt")
+        );
         assert_eq!(cfg.torchrun, Some(true));
         assert_eq!(cfg.walltime_seconds, Some(7200));
         assert_eq!(cfg.metrics, vec!["val/loss", "eval/recall6_f1_mean"]);

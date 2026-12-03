@@ -61,6 +61,9 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 .map_err(|_| ml_exp_worker::managed::Error::Configuration)?;
         }
         if args.sync {
+            if package.checkpoint_archive {
+                ml_exp_worker::checkpoint_scanner::scan_final(&package);
+            }
             let drained = ml_exp_worker::cloud_exchange::drain(&package, &cancelled)?;
             // A preempted worker's registered checkpoints are copied here too: the drain
             // above has registered its last ready generation, if it had one.

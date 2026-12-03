@@ -61,9 +61,21 @@ fn remove(root: &Directory, depth: usize, budget: &mut usize) -> io::Result<()> 
     }
     Ok(())
 }
+fn is_quota_or_space_full(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(28 | 122))
+}
+
 pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
     plan.validate().map_err(|_| invalid())?;
-    let worker = Directory::open(&plan.config.attempt_root, false)?;
+    let worker = match Directory::open(&plan.config.attempt_root, false) {
+        Ok(dir) => dir,
+        // Never-booted Attempts (cancelled in QUEUED or failed before startup
+        // directory creation due to QuotaExceeded) have no directory on CPFS at all.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return plan.receipt().map_err(|_| invalid());
+        }
+        Err(error) => return Err(error),
+    };
     let root = Directory::open(&plan.storage_root(), false)?;
     // The phase ledger: it is never created here, because a recreated ledger
     // reads as unstarted and could re-run training.
@@ -134,14 +146,25 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
     // Inspect all targets first so any permission or traversal error refuses cleanly
     // before mutating, then unlink payloads BEFORE allocating `.storage-maintenance`
     // blocks so a 0-byte full quota never deadlocks cleanup.
+    enum FoundTarget {
+        Dir(Directory, Directory, u64),
+        NonDir(Directory, String, u64),
+    }
     let mut pending = Vec::new();
     for path in plan.paths().map_err(|_| invalid())? {
         let entry = match parent(&root, &path) {
             Ok((parent, leaf)) if parent.entry_exists(OsStr::new(&leaf))? => {
-                let directory = parent.child(OsStr::new(&leaf), false)?;
-                inspect(&directory, 0, &mut 0)?;
-                let inode = directory.identity()?.1;
-                Some((parent, directory, inode))
+                if parent.entry_type(OsStr::new(&leaf))? == Some(EntryType::Directory) {
+                    let directory = parent.child(OsStr::new(&leaf), false)?;
+                    inspect(&directory, 0, &mut 0)?;
+                    let inode = directory.identity()?.1;
+                    Some(FoundTarget::Dir(parent, directory, inode))
+                } else {
+                    let file = parent.open_regular_read(OsStr::new(&leaf))?;
+                    use std::os::unix::fs::MetadataExt;
+                    let inode = file.metadata()?.ino();
+                    Some(FoundTarget::NonDir(parent, leaf, inode))
+                }
             }
             Ok(_) => None,
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -152,9 +175,13 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
     let mut targets = Vec::with_capacity(pending.len());
     for (path, entry) in pending {
         let inode = match entry {
-            Some((parent, directory, inode)) => {
+            Some(FoundTarget::Dir(parent, directory, inode)) => {
                 remove(&directory, 0, &mut 0)?;
                 parent.remove_staged_empty_child(&directory)?;
+                Some(inode)
+            }
+            Some(FoundTarget::NonDir(parent, leaf, inode)) => {
+                parent.remove_non_directory(OsStr::new(&leaf))?;
                 Some(inode)
             }
             None => None,
@@ -165,16 +192,28 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
             done: true,
         });
     }
-    let store = match store {
-        Some(store) => store,
-        None => worker.create_new_child(OsStr::new(".storage-maintenance"))?,
-    };
     let saved = Saved {
         plan: plan.clone(),
         targets,
         complete: true,
     };
-    store.publish_new(OsStr::new(&name), &serde_json::to_vec(&saved)?)?;
+    let receipt_write = (|| -> io::Result<()> {
+        let store = match store {
+            Some(store) => store,
+            None => worker.create_new_child(OsStr::new(".storage-maintenance"))?,
+        };
+        store.publish_new(OsStr::new(&name), &serde_json::to_vec(&saved)?)
+    })();
+    if let Err(error) = receipt_write {
+        if is_quota_or_space_full(&error) {
+            eprintln!(
+                "ML_EXPD_MAINTENANCE=LOCAL_RECEIPT_DEFERRED_QUOTA errno={:?}; all targets unlinked",
+                error.raw_os_error()
+            );
+        } else {
+            return Err(error);
+        }
+    }
     plan.receipt().map_err(|_| invalid())
 }
 
@@ -478,5 +517,18 @@ mod tests {
             run(&plan(&cfg, Selection::State, 'f')).unwrap()["paths"],
             json!(["state"])
         );
+    }
+
+    #[test]
+    fn missing_attempt_root_returns_removed_receipt_without_creating_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let attempt = temp.path().join("runs/demo/train/attempts/attempt-001");
+        let cfg = config(&attempt);
+        fs::remove_dir_all(&attempt).unwrap();
+        assert!(!attempt.exists());
+        let receipt = run(&plan(&cfg, Selection::State, 'm')).unwrap();
+        assert_eq!(receipt["status"], "REMOVED");
+        assert_eq!(receipt["paths"], json!(["state"]));
+        assert!(!attempt.exists());
     }
 }

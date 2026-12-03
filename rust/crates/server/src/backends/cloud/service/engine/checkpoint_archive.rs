@@ -185,6 +185,20 @@ impl Service {
                 Ok(json!({"archived": true, "receipt": kept}))
             }
             Operation::Synced => self.record_unfinished_sync(&prepared, now),
+            Operation::WithdrawVanished { checkpoint_id } => {
+                if registry
+                    .withdraw_vanished(&context, checkpoint_id, now)
+                    .map_err(why!(cloud::Error::evidence()))?
+                {
+                    Ok(json!({"withdrawn": true, "checkpoint_id": checkpoint_id}))
+                } else {
+                    Err(cloud::Error {
+                        code: "CHECKPOINT_WITHDRAW_REFUSED".into(),
+                        http_status: Some(409),
+                        uncertain: false,
+                    })
+                }
+            }
             Operation::Download { .. } => Err(cloud::Error::evidence()),
         }
     }
