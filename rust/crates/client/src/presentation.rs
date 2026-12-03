@@ -1888,6 +1888,12 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let is_stopping = matches!(native_state, "Stopping" | "Terminating" | "Cancelling");
     let has_live_metrics = !get(model, "step").is_null()
         || (get(model, "last_metric").is_object() && get(model, "last_metric")["name"].is_string());
+    let worker_live = matches!(
+        get(object(get(value, "worker_phase")), "phase")
+            .as_str()
+            .or_else(|| get(object(get(value, "worker")), "state").as_str()),
+        Some("STARTED" | "RUNNING" | "FINISHED")
+    );
     let state = if is_stopping && matches!(raw_sched, "RUNNING" | "UNKNOWN" | "") {
         "STOPPING".to_owned()
     } else if !raw_sched.is_empty()
@@ -1895,7 +1901,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         && raw_sched != "NOT_SUBMITTED"
         && raw_sched != "UNKNOWN"
     {
-        if has_live_metrics && matches!(raw_sched, "STARTING" | "QUEUED") {
+        if (has_live_metrics || worker_live) && matches!(raw_sched, "STARTING" | "QUEUED") {
             "RUNNING".to_owned()
         } else {
             raw_sched.to_owned()
@@ -2918,11 +2924,19 @@ pub fn compact_status_table(statuses: &[Value]) -> String {
                 .pointer("/model/last_metric/name")
                 .and_then(Value::as_str)
                 .is_some();
+        let worker_live = matches!(
+            val.pointer("/worker_phase/phase")
+                .and_then(Value::as_str)
+                .or_else(|| val.pointer("/worker/state").and_then(Value::as_str)),
+            Some("STARTED" | "RUNNING" | "FINISHED")
+        );
         let state = if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
             && matches!(raw_state.as_str(), "RUNNING" | "UNKNOWN")
         {
             "STOPPING".to_owned()
-        } else if has_live_metrics && matches!(raw_state.as_str(), "STARTING" | "QUEUED") {
+        } else if (has_live_metrics || worker_live)
+            && matches!(raw_state.as_str(), "STARTING" | "QUEUED")
+        {
             "RUNNING".to_owned()
         } else {
             raw_state
@@ -3847,5 +3861,20 @@ mod tests {
         assert!(summary.contains("State: STOPPING"), "{summary}");
         let table = compact_status_table(&[doc]);
         assert!(table.contains("STOPPING"), "{table}");
+    }
+
+    #[test]
+    fn concise_status_and_table_promote_queued_to_running_when_worker_is_live() {
+        let doc = json!({
+            "project": "pc-rgdn-clean",
+            "run_id": "s1-a0-gdn2-s0-c62fd0a",
+            "attempt_id": "attempt-001",
+            "scheduler": { "state": "QUEUED", "native_state": "Creating" },
+            "worker_phase": { "phase": "STARTED" }
+        });
+        let summary = concise_status_for(&doc, true).unwrap();
+        assert!(summary.contains("State: RUNNING"), "{summary}");
+        let table = compact_status_table(&[doc]);
+        assert!(table.contains("RUNNING"), "{table}");
     }
 }

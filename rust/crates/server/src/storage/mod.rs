@@ -287,6 +287,21 @@ impl SqliteDatabase {
             if validate().is_err() {
                 return Err(E::from(Error::EffectUncertain));
             }
+            if self.wal {
+                // Keep `-wal` bounded on disk so `?mode=ro&readonly_shm=1`
+                // readers never scan a multi-dozen-MiB WAL. Because
+                // `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` stays enabled, TRUNCATE
+                // shrinks `-wal` to 0 bytes while keeping `-wal` and `-shm`
+                // intact on disk for concurrent read-only observers.
+                let mut wal_path = self.path.as_os_str().to_os_string();
+                wal_path.push("-wal");
+                if std::fs::metadata(&wal_path)
+                    .map(|m| m.len() >= 4 * 1024 * 1024)
+                    .unwrap_or(false)
+                {
+                    let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+            }
             Ok(value)
         })();
         let result = Self::finish(connection, result, true);

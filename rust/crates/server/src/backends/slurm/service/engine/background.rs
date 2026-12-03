@@ -235,6 +235,18 @@ impl Service {
                     .snapshot_metadata(&run.reference)
                     .map_err(why!(Error::Authority))?;
                 for attempt in snapshot.attempts {
+                    let key = (
+                        project.project.clone(),
+                        snapshot.run_id.clone(),
+                        attempt.attempt_id.clone(),
+                    );
+                    if self
+                        .settled_attempts
+                        .lock()
+                        .is_ok_and(|guard| guard.contains(&key))
+                    {
+                        continue;
+                    }
                     let Some(prepared) = self.saved_attempt(
                         &project.project,
                         &snapshot.run_id,
@@ -263,6 +275,9 @@ impl Service {
                         && self.journal_terminal_recorded(&prepared)
                         && self.results_settled(&prepared)?
                     {
+                        if let Ok(mut guard) = self.settled_attempts.lock() {
+                            guard.insert(key);
+                        }
                         continue;
                     }
                     if self.actions.observe(action)?["execution"]["status"] != "VERIFIED" {

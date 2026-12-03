@@ -1328,6 +1328,28 @@ impl Api {
                                 .or_else(|| meta["startup_failure"].as_str())
                                 .or_else(|| meta["provider_state"].as_str())
                                 .map(str::to_owned);
+                            let worker_live = matches!(
+                                meta["worker_phase"].as_str(),
+                                Some("STARTED" | "RUNNING" | "FINISHED")
+                            );
+                            if worker_live && matches!(state.as_str(), "QUEUED" | "STARTING") {
+                                state = "RUNNING".into();
+                                let stale_pre_run = note.as_deref().is_none_or(|n| {
+                                    matches!(
+                                        n.trim().to_ascii_lowercase().as_str(),
+                                        "" | "envpreparing"
+                                            | "creating"
+                                            | "queuing"
+                                            | "queued"
+                                            | "initializing"
+                                            | "pending"
+                                            | "starting"
+                                    )
+                                });
+                                if stale_pre_run {
+                                    note = Some("Running (worker live)".into());
+                                }
+                            }
                         }
                     }
                 } else if let Some(slurm) = &self.submissions {
