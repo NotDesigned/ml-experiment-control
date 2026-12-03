@@ -3799,6 +3799,65 @@ fn a_run_that_does_not_copy_is_never_purged_and_a_running_sync_blocks() {
     }));
 }
 
+#[test]
+fn discard_purge_reclaims_unsynced_dead_run_without_blocking_on_sync_required() {
+    let c = CopyFixture::new(Kind::Pai, 1);
+    let service = c.open();
+    let (action, _) = c.f.ready(&service, "train");
+    c.f.execute(&service, &action).unwrap();
+    // Still running: even Discard refuses with ATTEMPT_NOT_TERMINAL.
+    let while_running = service
+        .purge_state_mode(
+            "demo",
+            "train",
+            "attempt-001",
+            cloud::service::PurgeMode::Discard,
+            T_RECONCILE,
+        )
+        .unwrap();
+    assert_eq!(while_running["status"], "BLOCKED");
+    assert_eq!(while_running["blocked_by"], json!(["ATTEMPT_NOT_TERMINAL"]));
+    assert_eq!(c.provider.creates(), 1);
+
+    // Job dies without worker finish or sync.
+    c.provider.world().rows[0]["Status"] = json!("Stopped");
+    service
+        .refresh(&action, T_RECONCILE, &AtomicBool::new(false))
+        .unwrap();
+    // Unfinished mode still blocks on SYNC_REQUIRED / CHECKPOINT_ARCHIVE_NOT_ENABLED.
+    let unfinished = service
+        .purge_state("demo", "train", "attempt-001", true, T_RECONCILE)
+        .unwrap();
+    assert_eq!(unfinished["status"], "BLOCKED");
+    assert!(
+        unfinished["blocked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "SYNC_REQUIRED"),
+        "{unfinished}"
+    );
+    // Explicit Discard mode succeeds and dispatches the 0-GPU maintenance purge job.
+    let discarded = service
+        .purge_state_mode(
+            "demo",
+            "train",
+            "attempt-001",
+            cloud::service::PurgeMode::Discard,
+            T_RECONCILE,
+        )
+        .unwrap();
+    assert_eq!(discarded["status"], "PURGING", "{discarded}");
+    assert_eq!(discarded["trigger"], "explicit_discard");
+    assert_eq!(c.provider.creates(), 2);
+    assert!(c.sync_entries().iter().any(|entry| {
+        entry["job"]["run_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("maintenance-")
+    }));
+}
+
 /// A purge record saved just before the service stopped, so its job was never asked
 /// for: the next request asks once, a repeat observes it, and only a job proven to have
 /// failed leads to one further job running the same plan.

@@ -497,6 +497,7 @@ mod rebuild;
 mod retry;
 pub mod startup_failure;
 mod state_purge;
+pub use state_purge::PurgeMode;
 mod synchronization;
 
 mod datasets;

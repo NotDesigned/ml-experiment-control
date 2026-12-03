@@ -15,7 +15,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::AppState>> {
         .merge(rebuild_http::routes())
         .merge(purge_http::routes())
 }
-pub use engine::{Continue, ExternalExecutors, Service};
+pub use engine::{Continue, ExternalExecutors, PurgeMode, Service};
 
 mod debug_http;
 mod derived_http;

@@ -388,9 +388,12 @@ Repeating the same command finds the same job and sends nothing new."
         project: Option<String>,
         #[arg(long)]
         attempt: Option<String>,
-        /// Allow purging an unfinished/preempted Attempt whose unarchived state may be lost.
+        /// Allow purging an unfinished/preempted Attempt after its state has been synced.
         #[arg(long)]
         unfinished: bool,
+        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim CPFS quota (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
+        #[arg(long, alias = "discard")]
+        force: bool,
     },
     /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger.
     Reconcile {
@@ -3286,6 +3289,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     project,
                     attempt,
                     unfinished,
+                    force,
                 } => {
                     let repo_cfg =
                         ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
@@ -3312,6 +3316,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             r_name,
                             attempt.as_deref(),
                             unfinished,
+                            force,
                         )?;
                         results_list.push((proj, r_name.to_owned(), val));
                     }
@@ -3323,23 +3328,36 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             Output::Json(serde_json::json!({ "purges": arr }))
                         }
                     } else {
+                        let mut any_force_hint = false;
                         let lines: Vec<String> = results_list
                             .iter()
                             .map(|(p, r, v)| {
                                 let status = v["status"].as_str().unwrap_or("REQUESTED");
-                                let blocked = v["blocked_by"]
+                                let codes: Vec<&str> = v["blocked_by"]
                                     .as_array()
-                                    .filter(|b| !b.is_empty())
-                                    .map(|b| {
-                                        let codes: Vec<&str> =
-                                            b.iter().filter_map(|x| x.as_str()).collect();
-                                        format!(" (blocked by: {})", codes.join(", "))
-                                    })
+                                    .map(|b| b.iter().filter_map(|x| x.as_str()).collect())
                                     .unwrap_or_default();
+                                if !force
+                                    && status == "BLOCKED"
+                                    && !codes.contains(&"ATTEMPT_NOT_TERMINAL")
+                                    && !codes.contains(&"SYNC_IN_PROGRESS")
+                                    && !codes.is_empty()
+                                {
+                                    any_force_hint = true;
+                                }
+                                let blocked = if codes.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" (blocked by: {})", codes.join(", "))
+                                };
                                 format!("{p}/{r}: state/ purge {status}{blocked}")
                             })
                             .collect();
-                        Output::Text(lines.join("\n"))
+                        let mut text = lines.join("\n");
+                        if any_force_hint {
+                            text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
+                        }
+                        Output::Text(text)
                     }
                 }
                 Command::Retry {

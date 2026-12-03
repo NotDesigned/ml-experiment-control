@@ -125,12 +125,20 @@ impl Evidence {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PurgeMode {
+    Standard,
+    Unfinished,
+    Discard,
+}
+
 /// Everything that stands in the way of a purge, in a fixed order. The same rules for
-/// both paths, except that only an explicit request may accept an unfinished worker or
-/// override `keep_state`.
-fn blocked_by(e: &Evidence, explicit: bool, accept_unfinished: bool) -> Vec<&'static str> {
+/// both paths, except that only an explicit request may accept an unfinished worker,
+/// override `keep_state`, or force-discard unsynced/unarchived state of an ended Attempt.
+fn blocked_by_mode(e: &Evidence, explicit: bool, mode: PurgeMode) -> Vec<&'static str> {
     let mut blocked = Vec::new();
-    if !e.archive_enabled {
+    let discard = explicit && mode == PurgeMode::Discard;
+    if !discard && !e.archive_enabled {
         blocked.push("CHECKPOINT_ARCHIVE_NOT_ENABLED");
     }
     if !explicit && e.keep_state {
@@ -142,23 +150,38 @@ fn blocked_by(e: &Evidence, explicit: bool, accept_unfinished: bool) -> Vec<&'st
     if e.sync_running {
         blocked.push("SYNC_IN_PROGRESS");
     }
-    if !e.worker_finished {
-        if !(explicit && accept_unfinished) {
-            blocked.push("WORKER_NOT_FINISHED");
-        } else if !e.unfinished_sync_delivered {
-            blocked.push("SYNC_REQUIRED");
+    if !discard {
+        if !e.worker_finished {
+            if !(explicit && mode == PurgeMode::Unfinished) {
+                blocked.push("WORKER_NOT_FINISHED");
+            } else if !e.unfinished_sync_delivered {
+                blocked.push("SYNC_REQUIRED");
+            }
+        }
+        if e.last_checkpoint_unverified {
+            blocked.push("LAST_CHECKPOINT_UNVERIFIED");
+        }
+        if e.results_pending {
+            blocked.push("RESULTS_NOT_PUBLISHED");
+        }
+        if e.checkpoint_unarchived {
+            blocked.push("CHECKPOINT_NOT_ARCHIVED");
         }
     }
-    if e.last_checkpoint_unverified {
-        blocked.push("LAST_CHECKPOINT_UNVERIFIED");
-    }
-    if e.results_pending {
-        blocked.push("RESULTS_NOT_PUBLISHED");
-    }
-    if e.checkpoint_unarchived {
-        blocked.push("CHECKPOINT_NOT_ARCHIVED");
-    }
     blocked
+}
+
+#[cfg(test)]
+fn blocked_by(e: &Evidence, explicit: bool, accept_unfinished: bool) -> Vec<&'static str> {
+    blocked_by_mode(
+        e,
+        explicit,
+        if accept_unfinished {
+            PurgeMode::Unfinished
+        } else {
+            PurgeMode::Standard
+        },
+    )
 }
 /// A `synced` report is kept only once training has ended and every copy exists.
 fn accepts_unfinished_sync(training_ended: bool, every_copy_verified: bool) -> bool {
@@ -433,13 +456,13 @@ impl Service {
         &self,
         prepared: &Prepared,
         explicit: bool,
-        accept_unfinished: bool,
+        mode: PurgeMode,
     ) -> cloud::Result<(Vec<&'static str>, Vec<String>)> {
         let package = prepared
             .execution
             .package()
             .map_err(why!(cloud::Error::evidence()))?;
-        // Only a Run that copies checkpoints is purged, by either path.
+        // Only a Run that copies checkpoints is purged automatically or under standard/unfinished modes.
         let archive_enabled = package.checkpoint_archive && package.checkpoint_context.is_some();
         let keep_state = if explicit {
             false
@@ -448,10 +471,10 @@ impl Service {
         };
         let training_ended =
             ended(self.outbox.optional_status(&prepared.execution.job)?)?.is_some();
-        let first = blocked_by(
+        let first = blocked_by_mode(
             &Evidence::first(archive_enabled, training_ended, keep_state),
             explicit,
-            accept_unfinished,
+            mode,
         );
         if !explicit && !first.is_empty() {
             return Ok((first, Vec::new()));
@@ -493,7 +516,7 @@ impl Service {
             checkpoint_unarchived: false,
             keep_state,
         };
-        let blocked = blocked_by(&evidence, explicit, accept_unfinished);
+        let blocked = blocked_by_mode(&evidence, explicit, mode);
         if !explicit && !blocked.is_empty() {
             return Ok((blocked, Vec::new()));
         }
@@ -503,9 +526,10 @@ impl Service {
             Vec::new()
         };
         evidence.checkpoint_unarchived = rows.iter().any(|(_, receipt)| receipt.is_none());
-        let blocked = blocked_by(&evidence, explicit, accept_unfinished);
+        let blocked = blocked_by_mode(&evidence, explicit, mode);
         let checkpoints = rows
             .iter()
+            .filter(|(_, receipt)| mode != PurgeMode::Discard || receipt.is_some())
             .map(|(document, _)| {
                 document["checkpoint_id"]
                     .as_str()
@@ -617,6 +641,31 @@ impl Service {
         accept_unfinished: bool,
         now: &str,
     ) -> cloud::Result<Value> {
+        self.purge_state_mode(
+            project,
+            run,
+            attempt,
+            if accept_unfinished {
+                PurgeMode::Unfinished
+            } else {
+                PurgeMode::Standard
+            },
+            now,
+        )
+    }
+    /// Explicit purge with full mode control (`Standard`, `Unfinished`, or `Discard`).
+    /// `PurgeMode::Discard` (`PURGE DISCARD P/R/A` / `ml-exp purge --force`) allows
+    /// urgent CPFS quota recovery on ended Runs even when unsynced/unarchived, while
+    /// still refusing active training jobs (`ATTEMPT_NOT_TERMINAL`) and active sync jobs
+    /// (`SYNC_IN_PROGRESS`).
+    pub fn purge_state_mode(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        mode: PurgeMode,
+        now: &str,
+    ) -> cloud::Result<Value> {
         if !self.enabled {
             return Err(cloud::Error::configuration());
         }
@@ -634,7 +683,7 @@ impl Service {
             }
         }
         let lock = self.lock("state_purge.purge_state")?;
-        let (blocked, checkpoints) = self.purge_blocked(&prepared, true, accept_unfinished)?;
+        let (blocked, checkpoints) = self.purge_blocked(&prepared, true, mode)?;
         if !blocked.is_empty() {
             drop(lock);
             return self.purge_view(&prepared, &blocked);
@@ -648,7 +697,11 @@ impl Service {
             None => Purge {
                 contract: CONTRACT.into(),
                 plan: self.purge_plan(&prepared)?,
-                trigger: "explicit".into(),
+                trigger: if mode == PurgeMode::Discard {
+                    "explicit_discard".into()
+                } else {
+                    "explicit".into()
+                },
                 eligible_at: None,
                 checkpoints: Vec::new(),
                 submitted_at: None,
@@ -674,7 +727,7 @@ impl Service {
             self.purge_follow_up(prepared, AUTOMATIC_JOBS)?;
             return Ok(false);
         }
-        let (blocked, checkpoints) = self.purge_blocked(prepared, false, false)?;
+        let (blocked, checkpoints) = self.purge_blocked(prepared, false, PurgeMode::Standard)?;
         let eligible_at = saved
             .as_ref()
             .and_then(|s| s.eligible_at.as_deref())
@@ -750,7 +803,7 @@ impl Service {
         if worker_finished || self.keep_state_enabled(prepared)? {
             return Ok(false);
         }
-        let (blocked, checkpoints) = self.purge_blocked(prepared, true, true)?;
+        let (blocked, checkpoints) = self.purge_blocked(prepared, true, PurgeMode::Unfinished)?;
         if blocked.contains(&"CHECKPOINT_ARCHIVE_NOT_ENABLED") {
             return Ok(true);
         }
@@ -1069,6 +1122,45 @@ mod tests {
             ..delivered
         };
         assert_eq!(blocked_by(&running, true, true), vec!["SYNC_IN_PROGRESS"]);
+    }
+
+    #[test]
+    fn discard_mode_bypasses_sync_and_archive_blocks_but_still_guards_live_runs_and_syncs() {
+        let unsynced_dead = Evidence {
+            archive_enabled: false,
+            training_ended: true,
+            sync_running: false,
+            worker_finished: false,
+            unfinished_sync_delivered: false,
+            last_checkpoint_unverified: true,
+            results_pending: true,
+            checkpoint_unarchived: true,
+            keep_state: true,
+        };
+        // Standard and Unfinished both block on unsynced dead attempts.
+        assert!(!blocked_by_mode(&unsynced_dead, true, PurgeMode::Standard).is_empty());
+        assert!(!blocked_by_mode(&unsynced_dead, true, PurgeMode::Unfinished).is_empty());
+        // Explicit Discard overrides archival/sync/worker blockers to free CPFS urgently.
+        assert!(blocked_by_mode(&unsynced_dead, true, PurgeMode::Discard).is_empty());
+        // Automatic path can never use Discard to bypass guards.
+        assert!(!blocked_by_mode(&unsynced_dead, false, PurgeMode::Discard).is_empty());
+        // Hard safety rails still block even under explicit Discard.
+        let still_running = Evidence {
+            training_ended: false,
+            ..unsynced_dead
+        };
+        assert_eq!(
+            blocked_by_mode(&still_running, true, PurgeMode::Discard),
+            vec!["ATTEMPT_NOT_TERMINAL"]
+        );
+        let sync_active = Evidence {
+            sync_running: true,
+            ..unsynced_dead
+        };
+        assert_eq!(
+            blocked_by_mode(&sync_active, true, PurgeMode::Discard),
+            vec!["SYNC_IN_PROGRESS"]
+        );
     }
 
     #[test]
