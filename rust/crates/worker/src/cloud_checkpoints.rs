@@ -460,7 +460,8 @@ fn pass(
     }
     pending.sort();
     let state_path = Path::new(&context.state_root);
-    let state_root = Directory::open(state_path, false).map_err(crate::managed::storage_failure!())?;
+    let state_root =
+        Directory::open(state_path, false).map_err(crate::managed::storage_failure!())?;
     let mut complete = true;
     for (step, id) in pending.into_iter().rev() {
         if cancelled.load(Ordering::Relaxed) {
@@ -1052,7 +1053,10 @@ mod tests {
             .unwrap();
         let hex = &document["checkpoint_id"].as_str().unwrap()["checkpoint.".len()..];
         let own = root.join(format!("demo/train/attempt-002/state/.restore/{hex}"));
-        assert_eq!(package.manifest.environment["RESUME_DIR"], own.to_str().unwrap());
+        assert_eq!(
+            package.manifest.environment["RESUME_DIR"],
+            own.to_str().unwrap()
+        );
         restore(&package, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             std::fs::read(own.join("work/train/checkpoints/step_0001000.pt")).unwrap(),

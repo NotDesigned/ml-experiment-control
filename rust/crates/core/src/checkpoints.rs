@@ -59,7 +59,9 @@ impl Manifest {
 
 /// True when every file uses the legacy `checkpoints/<generation>/...` directory layout.
 pub fn is_legacy_layout(files: &[FileRecord]) -> bool {
-    files.iter().all(|file| file.path.starts_with("checkpoints/"))
+    files
+        .iter()
+        .all(|file| file.path.starts_with("checkpoints/"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,7 +327,10 @@ pub fn manifest(value: &Value) -> Result<Manifest> {
         if legacy_generations.len() != 1 {
             return Err(Error::Manifest);
         }
-        legacy_generations.into_iter().next().ok_or(Error::Manifest)?
+        legacy_generations
+            .into_iter()
+            .next()
+            .ok_or(Error::Manifest)?
     } else if saw_flexible && !saw_legacy {
         format!("step-{step}")
     } else {
@@ -727,7 +732,14 @@ mod tests {
 
         validate_glob("work/train/checkpoints/step_*.pt").unwrap();
         validate_glob("**/step_*.pt").unwrap();
-        for bad_glob in ["", "/abs/*.pt", "../x/*.pt", ".restore/*.pt", "a//b.pt", "checkpoint.ready.json"] {
+        for bad_glob in [
+            "",
+            "/abs/*.pt",
+            "../x/*.pt",
+            ".restore/*.pt",
+            "a//b.pt",
+            "checkpoint.ready.json",
+        ] {
             assert!(validate_glob(bad_glob).is_err(), "{bad_glob}");
         }
     }

@@ -621,25 +621,39 @@ mod tests {
         let store = Store::open(temp.path()).unwrap();
         let context = context();
         let older = store
-            .register(&context, &ready(1000, "step-1000", 7), "2026-10-28T00:00:00Z")
+            .register(
+                &context,
+                &ready(1000, "step-1000", 7),
+                "2026-10-28T00:00:00Z",
+            )
             .unwrap();
         let older_id = older["checkpoint_id"].as_str().unwrap();
         // Cannot withdraw when it is the latest step.
-        assert!(!store
-            .withdraw_vanished(&context, older_id, "2026-10-28T00:01:00Z")
-            .unwrap());
+        assert!(
+            !store
+                .withdraw_vanished(&context, older_id, "2026-10-28T00:01:00Z")
+                .unwrap()
+        );
         // Register a newer step: now the older unarchived step can be withdrawn.
         let newer = store
-            .register(&context, &ready(2000, "step-2000", 7), "2026-10-28T00:02:00Z")
+            .register(
+                &context,
+                &ready(2000, "step-2000", 7),
+                "2026-10-28T00:02:00Z",
+            )
             .unwrap();
         let newer_id = newer["checkpoint_id"].as_str().unwrap();
-        assert!(store
-            .withdraw_vanished(&context, older_id, "2026-10-28T00:03:00Z")
-            .unwrap());
+        assert!(
+            store
+                .withdraw_vanished(&context, older_id, "2026-10-28T00:03:00Z")
+                .unwrap()
+        );
         // Latest step still cannot be withdrawn.
-        assert!(!store
-            .withdraw_vanished(&context, newer_id, "2026-10-28T00:04:00Z")
-            .unwrap());
+        assert!(
+            !store
+                .withdraw_vanished(&context, newer_id, "2026-10-28T00:04:00Z")
+                .unwrap()
+        );
         let listed = store.list_archived(&context).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0["checkpoint_id"], newer_id);

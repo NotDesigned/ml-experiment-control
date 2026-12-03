@@ -560,10 +560,7 @@ fn stage_and_hash_companion(
 
 /// Best-effort cleanup of `.checkpoint-staging/<generation>` after archive verification or skip.
 pub fn cleanup_staging(state_dir: &Path, generation: &str) {
-    if generation.is_empty()
-        || generation.contains('/')
-        || generation == "."
-        || generation == ".."
+    if generation.is_empty() || generation.contains('/') || generation == "." || generation == ".."
     {
         return;
     }
@@ -690,7 +687,11 @@ pub fn enqueue_async(state_dir: &Path, request: &RegisterRequest) -> io::Result<
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let name = format!("{nanos:020}-step-{:010}-{}.json", request.step, std::process::id());
+    let name = format!(
+        "{nanos:020}-step-{:010}-{}.json",
+        request.step,
+        std::process::id()
+    );
     let bytes = serde_json::to_vec(request)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     queue_dir.publish_new(OsStr::new(&name), &bytes)?;
@@ -790,8 +791,10 @@ impl Scanner {
 
     fn scan_glob(&mut self, state_dir: &Path, pattern: &str, final_pass: bool) -> bool {
         let candidates = discover_candidates(state_dir, pattern);
-        let current_paths: BTreeSet<&str> = candidates.iter().map(|c| c.rel_path.as_str()).collect();
-        self.observed.retain(|k, _| current_paths.contains(k.as_str()));
+        let current_paths: BTreeSet<&str> =
+            candidates.iter().map(|c| c.rel_path.as_str()).collect();
+        self.observed
+            .retain(|k, _| current_paths.contains(k.as_str()));
 
         let now = Instant::now();
         let mut ready = Vec::new();
@@ -850,8 +853,7 @@ impl Scanner {
         };
         match publish_checkpoint(state_dir, step, &primary, &companions) {
             Ok(true) => {
-                self.published
-                    .insert((chosen.rel_path, chosen.fingerprint));
+                self.published.insert((chosen.rel_path, chosen.fingerprint));
                 self.next_fallback_step = self.next_fallback_step.max(step.saturating_add(1));
                 true
             }
@@ -900,7 +902,10 @@ mod tests {
 
     #[test]
     fn infers_step_from_common_checkpoint_names() {
-        assert_eq!(infer_step("work/train/checkpoints/step_0010000.pt", 1), 10000);
+        assert_eq!(
+            infer_step("work/train/checkpoints/step_0010000.pt", 1),
+            10000
+        );
         assert_eq!(infer_step("checkpoints/step-42/model.pt", 1), 1);
         assert_eq!(infer_step("work/ckpt_step-500.safetensors", 1), 500);
         assert_eq!(infer_step("work/model_0008000.pt", 1), 8000);
@@ -924,11 +929,7 @@ mod tests {
         .unwrap();
 
         let mut scanner = Scanner::new(Duration::ZERO);
-        assert!(scanner.poll(
-            temp.path(),
-            Some("work/train/checkpoints/step_*.pt"),
-            false
-        ));
+        assert!(scanner.poll(temp.path(), Some("work/train/checkpoints/step_*.pt"), false));
         let ready_bytes = fs::read(temp.path().join("checkpoint.ready.json")).unwrap();
         let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).unwrap();
         let manifest = checkpoints::manifest(&ready).unwrap();
@@ -962,11 +963,7 @@ mod tests {
             0
         );
         // Polling again with no new file does not republish.
-        assert!(!scanner.poll(
-            temp.path(),
-            Some("work/train/checkpoints/step_*.pt"),
-            false
-        ));
+        assert!(!scanner.poll(temp.path(), Some("work/train/checkpoints/step_*.pt"), false));
     }
 
     #[test]
