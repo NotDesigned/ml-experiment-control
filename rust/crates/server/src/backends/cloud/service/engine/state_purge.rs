@@ -803,7 +803,7 @@ impl Service {
         if worker_finished || self.keep_state_enabled(prepared)? {
             return Ok(false);
         }
-        let (blocked, checkpoints) = self.purge_blocked(prepared, true, true)?;
+        let (blocked, checkpoints) = self.purge_blocked(prepared, true, PurgeMode::Unfinished)?;
         if blocked.contains(&"CHECKPOINT_ARCHIVE_NOT_ENABLED") {
             return Ok(true);
         }
