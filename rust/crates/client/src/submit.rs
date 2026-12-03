@@ -3724,15 +3724,16 @@ mod tests {
     #[test]
     fn oversized_inline_command_fails_fast_with_clear_length_message() {
         let huge = "x".repeat(35_000);
-        let err = spec_of(
+        let err = match spec_of(
             Options {
                 command: vec!["bash".into(), "-c".into(), huge],
                 ..complete()
             },
             None,
-        )
-        .unwrap_err()
-        .to_string();
+        ) {
+            Ok(_) => panic!("expected command length error"),
+            Err(err) => err.to_string(),
+        };
         assert!(err.contains("35000 bytes"), "{err}");
         assert!(err.contains("8192 bytes"), "{err}");
     }
