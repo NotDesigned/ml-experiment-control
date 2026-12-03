@@ -40,11 +40,18 @@ impl Polled for Polling {
             .map_err(why!(()))
             .and_then(|(now, _)| {
                 let value = self.0.refresh(action, &now, stop).map_err(why!(()))?;
-                let _ = self.0.maybe_auto_retry_preempted(action, &now, stop);
-                let _ = self
-                    .0
-                    .maybe_fallback_self_quota_allocation(action, &now, stop);
-                let _ = self.0.maybe_fallback_queued_gpus(action, &now, stop);
+                for outcome in [
+                    self.0.maybe_auto_retry_preempted(action, &now, stop),
+                    self.0
+                        .maybe_fallback_self_quota_allocation(action, &now, stop),
+                    self.0.maybe_fallback_queued_gpus(action, &now, stop),
+                ] {
+                    if let Err(err) = outcome {
+                        if err.code == "CLOUD_EVIDENCE_INVALID" {
+                            self.0.mark_auto_retry_settled(action);
+                        }
+                    }
+                }
                 Ok(value)
             });
         if refreshed.is_ok() {
@@ -86,6 +93,13 @@ impl Service {
             if !preparation_slot(name) {
                 continue;
             }
+            if self
+                .settled_slots
+                .lock()
+                .is_ok_and(|guard| guard.contains(name))
+            {
+                continue;
+            }
             let prepared: Prepared =
                 serde_json::from_value(super::engine::read(&self.slots, name)?)
                     .map_err(why!(crate::backends::cloud::Error::evidence()))?;
@@ -101,14 +115,9 @@ impl Service {
             {
                 continue;
             }
-            let action = prepared.plan["action_id"]
-                .as_str()
-                .ok_or_else(crate::backends::cloud::Error::evidence)?;
-            if self.actions.observe(action).map_err(super::engine::op)?["execution"]["status"]
-                != "VERIFIED"
-            {
-                continue;
-            }
+            // Check the local outbox BEFORE opening SQLite via actions.observe:
+            // hundreds of historical terminal slots are retired immediately without
+            // acquiring the global actions lock or reading the actions WAL.
             let state = self.outbox.optional_status(&prepared.execution.job)?;
             let terminal = state
                 .as_ref()
@@ -119,9 +128,24 @@ impl Service {
                         "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
                     )
                 });
-            if !terminal {
-                result.insert(action.into());
+            let cancel_unverified = state.as_ref().is_some_and(|s| {
+                s["cancellation_started"] == true && s["termination_verified"] != true
+            });
+            if terminal && !cancel_unverified {
+                if let Ok(mut guard) = self.settled_slots.lock() {
+                    guard.insert(name.to_owned());
+                }
+                continue;
             }
+            let action = prepared.plan["action_id"]
+                .as_str()
+                .ok_or_else(crate::backends::cloud::Error::evidence)?;
+            if self.actions.observe(action).map_err(super::engine::op)?["execution"]["status"]
+                != "VERIFIED"
+            {
+                continue;
+            }
+            result.insert(action.into());
         }
         Ok(result)
     }

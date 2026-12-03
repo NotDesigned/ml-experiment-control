@@ -137,13 +137,16 @@ impl Cycle {
         }
     }
     pub fn step(&mut self, polled: &impl Polled, clock: &dyn Fn() -> u64, stop: &AtomicBool) {
-        let elapsed = clock();
-        if elapsed >= self.discover_at {
+        if clock() >= self.discover_at {
             if let Some(found) = polled.discover() {
                 self.candidates = found;
             }
-            self.discover_at = elapsed.saturating_add(REDISCOVER_SECONDS);
+            // Schedule the next discovery relative to when this discovery
+            // *finished*, so a slow discovery never triggers back-to-back on
+            // every single step and starves sampling.
+            self.discover_at = clock().saturating_add(REDISCOVER_SECONDS);
         }
+        let elapsed = clock();
         let (next, selected) =
             std::mem::take(&mut self.schedule).select(&self.candidates, elapsed, &self.policy);
         self.schedule = next;
@@ -255,6 +258,44 @@ mod tests {
         assert_eq!(fake.script().discoveries, 2);
         walk(&mut cycle, &fake, 60..61);
         assert_eq!(fake.script().discoveries, 3);
+    }
+
+    #[test]
+    fn slow_discovery_waits_full_interval_after_completion_before_rediscovering() {
+        struct SlowDiscover(
+            Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicU64>,
+        );
+        impl Polled for SlowDiscover {
+            fn discover(&self) -> Option<BTreeSet<String>> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                // Simulate a 45s discovery (> REDISCOVER_SECONDS = 30s).
+                self.0.fetch_add(45, Ordering::Relaxed);
+                Some(one("a"))
+            }
+            fn sample(&self, _: &str, _: Phase, _: &AtomicBool) -> Sample {
+                Sample::Done
+            }
+        }
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let discoveries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let polled = SlowDiscover(clock.clone(), discoveries.clone());
+        let mut cycle = Cycle::new(policy());
+        let stop = AtomicBool::new(false);
+        // Step at t=0: discover runs (clock becomes 45), next discover_at = 75.
+        cycle.step(&polled, &|| clock.load(Ordering::Relaxed), &stop);
+        assert_eq!(discoveries.load(Ordering::Relaxed), 1);
+        assert_eq!(clock.load(Ordering::Relaxed), 45);
+        // Stepping through t=46..74 must NOT rediscover.
+        for t in 46..75 {
+            clock.store(t, Ordering::Relaxed);
+            cycle.step(&polled, &|| clock.load(Ordering::Relaxed), &stop);
+        }
+        assert_eq!(discoveries.load(Ordering::Relaxed), 1);
+        // At t=75, rediscovery fires.
+        clock.store(75, Ordering::Relaxed);
+        cycle.step(&polled, &|| clock.load(Ordering::Relaxed), &stop);
+        assert_eq!(discoveries.load(Ordering::Relaxed), 2);
     }
 
     #[test]
