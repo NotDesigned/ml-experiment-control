@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_COMMAND_ARGS: usize = 128;
+pub const MAX_COMMAND_ARG_BYTES: usize = 8192;
 /// A refusal the caller can act on, so it keeps its own words at the HTTP boundary.
 pub const CODE_DELIVERY_UNSUPPORTED: &str = "code_source_id needs a Slurm executor that delivers code, with a delivery root and a worker store configured; keep the code in the image";
 #[derive(Clone, Serialize, Deserialize)]
@@ -210,26 +212,38 @@ impl Request {
         identity::validate_id(project).map_err(|_| Error("project"))?;
         identity::validate_id(&self.run_id).map_err(|_| Error("run_id"))?;
         identity::validate_id(&self.executor).map_err(|_| Error("executor"))?;
+        if self.command.is_empty() || self.command[0].is_empty() {
+            return Err(Error("Run command is empty"));
+        }
+        if self.command.len() > MAX_COMMAND_ARGS {
+            return Err(Error("Run command exceeds 128-argument limit"));
+        }
+        if self.command.iter().any(|v| v.contains('\0')) {
+            return Err(Error("Run command contains NUL byte"));
+        }
+        if self.command.iter().any(|v| v.len() > MAX_COMMAND_ARG_BYTES) {
+            return Err(Error(
+                "Run command argument exceeds 8192-byte limit (put large inline scripts in a workspace file instead of passing them after `--`)",
+            ));
+        }
         if !self.runtime_id.strip_prefix("runtime.").is_some_and(|s| {
             s.len() == 64
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }) || self.command.is_empty()
-            || self.command.len() > 128
-            || self.command[0].is_empty()
-            || self
-                .command
-                .iter()
-                .any(|v| v.len() > 8192 || v.contains('\0'))
-            || self.resources.memory_gb.is_none()
+        }) || self.resources.memory_gb.is_none()
             || self.walltime_seconds == 0
             || self.walltime_seconds > 1000 * 3600
-            || serde_json::to_vec(self)
-                .map_err(|_| Error("Run request encoding"))?
-                .len()
-                > MAX_REQUEST_BYTES
         {
             return Err(Error("Run request bounds"));
+        }
+        if serde_json::to_vec(self)
+            .map_err(|_| Error("Run request encoding"))?
+            .len()
+            > MAX_REQUEST_BYTES
+        {
+            return Err(Error(
+                "Run request JSON exceeds 64 KiB limit (shorten inline command/env or move inline script to a workspace file)",
+            ));
         }
         self.resources
             .validate_compute()
