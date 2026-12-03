@@ -531,7 +531,7 @@ fn stage_and_hash_companion(
     staging_gen: &Directory,
     rel_path: &str,
 ) -> io::Result<Option<(u64, String)>> {
-    let mut src = match open_relative(state_root, rel_path) {
+    let src = match open_relative(state_root, rel_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
