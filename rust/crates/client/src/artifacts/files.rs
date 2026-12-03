@@ -290,19 +290,26 @@ pub fn cat(
             .map_err(|_| invalid())?;
     }
     temp.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
-    let limit = max_bytes.max(1);
-    let mut buf = Vec::with_capacity((record.bytes as usize).min(limit));
-    temp.take(limit as u64)
-        .read_to_end(&mut buf)
-        .map_err(|_| invalid())?;
+    let buf = if max_bytes == 0 {
+        let mut all = Vec::with_capacity(record.bytes as usize);
+        temp.read_to_end(&mut all).map_err(|_| invalid())?;
+        all
+    } else {
+        let mut bounded = Vec::with_capacity((record.bytes as usize).min(max_bytes));
+        temp.take(max_bytes as u64)
+            .read_to_end(&mut bounded)
+            .map_err(|_| invalid())?;
+        bounded
+    };
     let truncated = record.bytes > buf.len() as u64;
+    let returned_bytes = buf.len();
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(json!({
         "submission_id": action,
         "source": "verified_result_archive",
         "path": record.path,
         "bytes": record.bytes,
-        "returned_bytes": buf.len(),
+        "returned_bytes": returned_bytes,
         "truncated": truncated,
         "content": content,
     }))

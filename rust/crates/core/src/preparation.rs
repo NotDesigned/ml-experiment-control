@@ -40,8 +40,7 @@ impl Request {
         }
         let run: creation::Request = serde_json::from_value(Value::Object(run))
             .map_err(|_| "preparation Run configuration")?;
-        run.validate(project)
-            .map_err(|_| "preparation Run validation")?;
+        run.validate(project).map_err(|e| e.0)?;
         Ok(run)
     }
     pub fn id(&self, project: &str) -> Result<String, &'static str> {

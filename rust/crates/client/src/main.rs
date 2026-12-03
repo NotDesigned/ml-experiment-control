@@ -350,9 +350,15 @@ Repeating the same command finds the same job and sends nothing new."
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
-        /// Maximum bytes to print (`262144` = 256 KiB by default).
-        #[arg(long, default_value_t = 262_144)]
+        /// Maximum bytes to print (`4194304` = 4 MiB by default; `0` = unlimited).
+        #[arg(long, default_value_t = 4_194_304)]
         max_bytes: usize,
+        /// Print the complete file with no byte limit (shorthand for `--max-bytes 0`).
+        #[arg(long)]
+        no_limit: bool,
+        /// Stream the complete verified file directly to this local path without truncation.
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
         /// Expand collapsed cache directories (e.g. `cache/triton/*`) when listing files.
         #[arg(long)]
         all: bool,
@@ -3029,6 +3035,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     project,
                     max_bytes,
+                    no_limit,
+                    output,
                     all,
                 } => {
                     let repo_cfg =
@@ -3053,6 +3061,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             ))?;
                     match path {
                         None => {
+                            if output.is_some() {
+                                return Err("`-o/--output` requires `<PATH>` (`ml-exp cat <RUN> <PATH> -o FILE`)".into());
+                            }
                             let listed = artifacts::files(&client, &submission, &health)?;
                             if args.json {
                                 Output::Json(listed)
@@ -3066,23 +3077,46 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Some(rel_path) => {
-                            let val = artifacts::cat_file(
-                                &client,
-                                &submission,
-                                &rel_path,
-                                max_bytes,
-                                &health,
-                            )?;
-                            if args.json {
-                                Output::Json(val)
-                            } else {
-                                if val["truncated"] == true {
-                                    eprintln!(
-                                        "note: truncated to {} of {} bytes (pass --max-bytes to read more)",
-                                        val["returned_bytes"], val["bytes"]
-                                    );
+                            if let Some(dest) = output {
+                                let val = artifacts::download_file(
+                                    &client,
+                                    &submission,
+                                    &rel_path,
+                                    &dest,
+                                    &health,
+                                )?;
+                                if args.json {
+                                    Output::Json(val)
+                                } else {
+                                    Output::Text(format!(
+                                        "Pulled {}/{} -> {}",
+                                        latest.run_id,
+                                        rel_path,
+                                        dest.display()
+                                    ))
                                 }
-                                Output::Text(val["content"].as_str().unwrap_or_default().to_owned())
+                            } else {
+                                let effective_limit = if no_limit { 0 } else { max_bytes };
+                                let val = artifacts::cat_file(
+                                    &client,
+                                    &submission,
+                                    &rel_path,
+                                    effective_limit,
+                                    &health,
+                                )?;
+                                if args.json {
+                                    Output::Json(val)
+                                } else {
+                                    if val["truncated"] == true {
+                                        eprintln!(
+                                            "warning: truncated {} to {} of {} bytes (pass --no-limit, --max-bytes 0, or -o FILE for the full file)",
+                                            rel_path, val["returned_bytes"], val["bytes"]
+                                        );
+                                    }
+                                    Output::Text(
+                                        val["content"].as_str().unwrap_or_default().to_owned(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -3591,8 +3625,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     if val["truncated"] == true {
                                         eprintln!(
-                                            "note: truncated to {} of {} bytes (pass -o FILE or --max-bytes to read more)",
-                                            val["returned_bytes"], val["bytes"]
+                                            "warning: truncated {} to {} of {} bytes (pass -o FILE or --max-bytes 0 for the full file)",
+                                            path, val["returned_bytes"], val["bytes"]
                                         );
                                     }
                                     Output::Text(

@@ -100,8 +100,12 @@ async fn prepare(
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };
-    if request.validate(&project).is_err() {
-        return http_effect::failure(invalid());
+    if let Err(reason) = request.validate(&project) {
+        return http_effect::failure(Error {
+            status: 422,
+            code: "INVALID_EXPERIMENT_PREPARATION",
+            detail: reason,
+        });
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         if let Some(cloud) = api.cloud() {

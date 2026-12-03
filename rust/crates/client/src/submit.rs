@@ -401,6 +401,34 @@ pub fn spec(
     } else if options.fallback_timeout_seconds.is_some() {
         return Err(Error::Submit("--queue-timeout requires --min-gpus".into()));
     }
+    if command.len() > ml_exp_core::first_submission::native::creation::MAX_COMMAND_ARGS {
+        return Err(Error::Submit(format!(
+            "command has {} arguments (limit is {}); put complex invocations in a script file inside your workspace instead",
+            command.len(),
+            ml_exp_core::first_submission::native::creation::MAX_COMMAND_ARGS
+        )));
+    }
+    let mut total_cmd_bytes: usize = 0;
+    for (idx, arg) in command.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(Error::Submit(format!(
+                "command argument #{idx} contains a NUL byte"
+            )));
+        }
+        if arg.len() > ml_exp_core::first_submission::native::creation::MAX_COMMAND_ARG_BYTES {
+            return Err(Error::Submit(format!(
+                "command argument #{idx} is {} bytes (limit is {} bytes per argument); put large inline scripts in a file inside your workspace and invoke it (e.g. `-- bash scripts/run.sh`) instead of inlining after `--`",
+                arg.len(),
+                ml_exp_core::first_submission::native::creation::MAX_COMMAND_ARG_BYTES
+            )));
+        }
+        total_cmd_bytes = total_cmd_bytes.saturating_add(arg.len());
+    }
+    if total_cmd_bytes > 56 * 1024 {
+        return Err(Error::Submit(format!(
+            "total command length is {total_cmd_bytes} bytes (Run request JSON limit is 64 KiB); move inline scripts or long argument lists into a file in your workspace"
+        )));
+    }
     Ok(Spec {
         project: options
             .project
@@ -2548,10 +2576,6 @@ fn run_with_archive(
         })?;
         crate::projects::execute(client, &create, health)?;
     }
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, None, false),
-    );
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
@@ -2583,7 +2607,16 @@ fn run_with_archive(
             }
         };
         let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
+        remember(
+            state_directory,
+            &latest_for(spec, &plan.run_id, None, false),
+        );
         preparations::prepare(client, &spec.project, &request, &state, health)?;
+    } else {
+        remember(
+            state_directory,
+            &latest_for(spec, &plan.run_id, None, false),
+        );
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
@@ -3687,6 +3720,21 @@ mod tests {
         assert_eq!(parse_env("A=b=c"), Ok(("A".to_owned(), "b=c".to_owned())));
         assert!(parse_env("A").is_err());
         assert!(parse_env("=b").is_err());
+    }
+    #[test]
+    fn oversized_inline_command_fails_fast_with_clear_length_message() {
+        let huge = "x".repeat(35_000);
+        let err = spec_of(
+            Options {
+                command: vec!["bash".into(), "-c".into(), huge],
+                ..complete()
+            },
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("35000 bytes"), "{err}");
+        assert!(err.contains("8192 bytes"), "{err}");
     }
     #[test]
     fn data_names_an_uploaded_asset() {
