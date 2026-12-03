@@ -81,6 +81,8 @@ struct World {
     /// Job reads that still succeed before the read path goes down.
     gets_left: Option<u32>,
     terminal: bool,
+    status_override: Option<String>,
+    stop_sequence: std::collections::VecDeque<String>,
 }
 struct FakeProvider {
     profile: Profile,
@@ -121,6 +123,9 @@ impl FakeProvider {
         let mut row = world.row.clone();
         match &self.profile {
             Profile::Pai(_) => {
+                if let Some(status) = &world.status_override {
+                    row["Status"] = json!(status);
+                }
                 if world.terminal {
                     row["Status"] = json!("Failed");
                 }
@@ -153,6 +158,14 @@ impl Transport for FakeProvider {
                 Profile::Pai(_) => json!({"JobId":PAI_JOB_ID}),
             });
         }
+        if action == "StopJob" {
+            let next = world
+                .stop_sequence
+                .pop_front()
+                .unwrap_or_else(|| "Stopped".into());
+            world.status_override = Some(next);
+            return Ok(json!({}));
+        }
         let is_get = matches!(action, "GetJob" | "GetTrainingJob");
         if world.down || is_get && world.gets_left == Some(0) {
             return Err(cloud::Error {
@@ -165,6 +178,11 @@ impl Transport for FakeProvider {
             world.gets_left = world.gets_left.map(|left| left - 1);
         }
         let row = self.observed_row(&world);
+        if is_get {
+            if let Some(next) = world.stop_sequence.pop_front() {
+                world.status_override = Some(next);
+            }
+        }
         match action {
             "ListJobs" => Ok(if world.exists {
                 json!({"Jobs":[row],"TotalCount":1})
@@ -4342,4 +4360,77 @@ fn an_archived_metrics_file_with_another_prefix_is_refused_and_imports_nothing()
         "METRICS_PREFIX_MISMATCH"
     );
     assert_eq!(g.f.provider.creates(), 1);
+}
+
+#[test]
+fn reconcile_on_verified_submission_syncs_terminal_cancelled_state_without_replay() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = f.open();
+        let (action, _) = f.ready(&service, "train");
+        let view = f.execute(&service, &action).unwrap();
+        assert_eq!(view["status"], "VERIFIED");
+        assert_eq!(view["cloud_observation"]["observation"]["state"], "RUNNING");
+
+        // Simulate cached observation stuck in UNKNOWN on a VERIFIED submission.
+        f.provider.world().status_override = Some("UnrecognizedTransientState".into());
+        let stale = service
+            .refresh(&action, T_RECONCILE, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            stale["cloud_observation"]["observation"]["state"],
+            "UNKNOWN"
+        );
+
+        // Provider finishes stopping; explicit reconcile must poll GetJob and sync CANCELLED.
+        f.provider.world().status_override = Some("Stopped".into());
+        let reconciled = f.reconcile(&service, &action);
+        assert_eq!(reconciled["status"], "VERIFIED");
+        assert_eq!(
+            reconciled["cloud_observation"]["observation"]["state"],
+            "CANCELLED"
+        );
+        assert_eq!(
+            reconciled["cloud_observation"]["observation"]["provider_state"],
+            "Stopped"
+        );
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+#[test]
+fn cancel_settles_through_stopping_to_cancelled() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = f.open();
+        let (action, _) = f.ready(&service, "train");
+        let view = f.execute(&service, &action).unwrap();
+        assert_eq!(view["status"], "VERIFIED");
+
+        {
+            let mut world = f.provider.world();
+            world.stop_sequence.push_back("Stopping".into());
+            world.stop_sequence.push_back("Stopped".into());
+        }
+        let cancelled = service
+            .cancel(
+                &action,
+                &format!("CANCEL {action}"),
+                T_RECONCILE,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(cancelled["status"], "VERIFIED");
+        assert_eq!(cancelled["cloud_observation"]["cancellation_started"], true);
+        assert_eq!(cancelled["cloud_observation"]["termination_verified"], true);
+        assert_eq!(
+            cancelled["cloud_observation"]["observation"]["state"],
+            "CANCELLED"
+        );
+        assert_eq!(
+            cancelled["cloud_observation"]["observation"]["provider_state"],
+            "Stopped"
+        );
+        assert_eq!(f.provider.creates(), 1);
+    }
 }

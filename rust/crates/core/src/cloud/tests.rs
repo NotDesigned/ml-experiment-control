@@ -580,6 +580,20 @@ fn dlc_resources_idle_permission_personal_mounts_and_frozen_ownership_are_explic
             .state,
         crate::state::RunState::Failed
     );
+    let mut stopping = row.clone();
+    stopping["Status"] = json!("Stopping");
+    let stopping_obs = p.validate_job(&stopping, &job, Some("dlc1")).unwrap();
+    assert_eq!(stopping_obs.state, crate::state::RunState::Running);
+    assert_eq!(stopping_obs.provider_state, "Stopping");
+    for stopped_status in ["Stopped", "StoppedReserving", "Terminated"] {
+        let mut stopped = row.clone();
+        stopped["Status"] = json!(stopped_status);
+        assert_eq!(
+            p.validate_job(&stopped, &job, Some("dlc1")).unwrap().state,
+            crate::state::RunState::Cancelled,
+            "{stopped_status}"
+        );
+    }
     let mut bad = row.clone();
     bad["Settings"]["Tags"]["ml-expd.attempt"] = json!("attempt-002");
     assert!(p.validate_job(&bad, &job, Some("dlc1")).is_err());

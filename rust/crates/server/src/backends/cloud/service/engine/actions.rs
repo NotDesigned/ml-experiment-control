@@ -183,9 +183,10 @@ impl Service {
         transition: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
-        let _lock = self.lock("actions.reconcile")?;
+        let lock = self.lock("actions.reconcile")?;
         let prepared = self.load(action)?;
         let snapshot = self.actions.observe(action).map_err(op)?;
+        let was_verified = snapshot["execution"]["status"] == "VERIFIED";
         if let Some(transition_value) =
             ml_exp_core::operations::interrupted(&snapshot["execution"], now)
                 .map_err(why!(cloud::Error::evidence()))?
@@ -207,6 +208,34 @@ impl Service {
             outbox: &self.outbox,
         }
         .reconcile(action, &check, cancelled)?;
+        // When the submission was already VERIFIED, Runner::reconcile returns
+        // without polling the provider. Sync the live provider state via the
+        // read-only outbox reconcile whenever the cached observation is still
+        // non-terminal or a cancellation has not yet verified termination
+        // (e.g. PAI returned Stopping/UNKNOWN right after StopJob).
+        if was_verified {
+            let needs_sync = self.outbox.optional_status(job)?.is_some_and(|obs| {
+                let state = obs["observation"]["state"].as_str();
+                let terminal = matches!(
+                    state,
+                    Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED")
+                );
+                let cancel_unverified =
+                    obs["cancellation_started"] == true && obs["termination_verified"] != true;
+                !terminal || cancel_unverified
+            });
+            if needs_sync {
+                drop(lock);
+                self.outbox.reconcile(
+                    &adapter,
+                    job,
+                    prepared.execution.allocation,
+                    &check,
+                    cancelled,
+                )?;
+                return self.get(action, now);
+            }
+        }
         self.view(&prepared, snapshot, now)
     }
     pub fn refresh(&self, action: &str, now: &str, cancelled: &AtomicBool) -> cloud::Result<Value> {
@@ -243,7 +272,7 @@ impl Service {
         if !self.enabled || confirmation != format!("CANCEL {action}") {
             return Err(cloud::Error::configuration());
         }
-        let _lock = self.lock("actions.cancel")?;
+        let lock = self.lock("actions.cancel")?;
         let prepared = self.load(action)?;
         let execution = &prepared.execution;
         if self.actions.observe(action).map_err(op)?["execution"]["status"] != "VERIFIED" {
@@ -254,23 +283,57 @@ impl Service {
             .existing_observation_guard(&execution.job.project, &execution.job.run_id)
             .map_err(why!(cloud::Error::evidence()))?;
         let check = || self.still_live(&guard, &execution.job.project, &execution.job.run_id);
+        let adapter = self.execution_adapter(execution)?;
         let current = self.outbox.status(&execution.job)?;
-        if current["cancellation_started"] == true {
+        let mut outbox_state = if current["cancellation_started"] == true {
             self.outbox.reconcile(
-                &self.execution_adapter(execution)?,
+                &adapter,
                 &execution.job,
                 execution.allocation,
                 &check,
                 cancelled,
-            )?;
+            )?
         } else {
             self.outbox.stop(
-                &self.execution_adapter(execution)?,
+                &adapter,
                 &execution.job,
                 execution.allocation,
                 &check,
                 cancelled,
-            )?;
+            )?
+        };
+        drop(lock);
+        // PAI DLC commonly reports "Stopping" on the immediate post-stop GetJob
+        // and transitions to "Stopped" within a few seconds. Poll briefly
+        // without holding the global cloud-lock so `ml-exp cancel` settles to
+        // CANCELLED promptly when the container stops quickly.
+        if outbox_state["termination_verified"] != true && outbox_state["diagnostic"].is_null() {
+            for _ in 0..12 {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                match self.outbox.reconcile(
+                    &adapter,
+                    &execution.job,
+                    execution.allocation,
+                    &check,
+                    cancelled,
+                ) {
+                    Ok(next) => {
+                        outbox_state = next;
+                        if outbox_state["termination_verified"] == true
+                            || !outbox_state["diagnostic"].is_null()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         self.get(action, now)
     }
