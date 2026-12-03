@@ -1884,12 +1884,18 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let mut prep_detail: Option<String> = None;
     let mut image_error_line: Option<String> = None;
 
+    let has_live_metrics = !get(model, "step").is_null()
+        || (get(model, "last_metric").is_object() && get(model, "last_metric")["name"].is_string());
     let state = if !raw_sched.is_empty()
         && raw_sched != "NOT_OBSERVED"
         && raw_sched != "NOT_SUBMITTED"
         && raw_sched != "UNKNOWN"
     {
-        raw_sched.to_owned()
+        if has_live_metrics && matches!(raw_sched, "STARTING" | "QUEUED") {
+            "RUNNING".to_owned()
+        } else {
+            raw_sched.to_owned()
+        }
     } else if rt_status == "EXECUTING"
         || matches!(rt_err_code, "OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
     {
@@ -2899,7 +2905,17 @@ pub fn compact_status_table(statuses: &[Value]) -> String {
     let mut rows = Vec::with_capacity(statuses.len());
     for val in statuses {
         let run_id = truncate_cell(&text(get(val, "run_id"), "-"), 36);
-        let state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
+        let raw_state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
+        let has_live_metrics = val.pointer("/model/step").is_some_and(|s| !s.is_null())
+            || val
+                .pointer("/model/last_metric/name")
+                .and_then(Value::as_str)
+                .is_some();
+        let state = if has_live_metrics && matches!(raw_state.as_str(), "STARTING" | "QUEUED") {
+            "RUNNING".to_owned()
+        } else {
+            raw_state
+        };
         let gpu = val
             .get("shape")
             .and_then(|s| s.get("gpus"))
@@ -3783,5 +3799,23 @@ mod tests {
         });
         let hint2 = empty_logs_hint(&empty, "both", None);
         assert!(hint2.contains("mode=local_file"), "{hint2}");
+    }
+
+    #[test]
+    fn concise_status_and_table_promote_starting_to_running_when_metrics_are_live() {
+        let doc = json!({
+            "project": "pc-rgdn-clean",
+            "run_id": "pai-live-step",
+            "attempt_id": "attempt-001",
+            "scheduler": { "state": "STARTING" },
+            "model": {
+                "step": 6020,
+                "last_metric": { "name": "train/loss", "value": 3.41 }
+            }
+        });
+        let summary = concise_status_for(&doc, true).unwrap();
+        assert!(summary.contains("RUNNING"), "{summary}");
+        let table = compact_status_table(&[doc]);
+        assert!(table.contains("RUNNING"), "{table}");
     }
 }
