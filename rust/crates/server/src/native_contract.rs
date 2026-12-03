@@ -470,7 +470,7 @@ pub(crate) fn extend(document: &mut Value) {
         "Remove one ended Attempt's state/ on backend storage now, through the backend's CPU job, under the conditions of the automatic purge without its delay: the scheduler job ended, its worker reported its end, published results are published, and every registered checkpoint has a verified object-store copy. A blocked request changes nothing and answers BLOCKED with blocked_by. outputs/ and checkpoint records are kept. Repeating it observes the same job",
         Some(object(
             &["confirmation"],
-            json!({"confirmation":{"type":"string","description":"PURGE {project}/{run}/{attempt}, or PURGE UNFINISHED {project}/{run}/{attempt} to accept a worker that never reported its end"}}),
+            json!({"confirmation":{"type":"string","description":"PURGE {project}/{run}/{attempt}, PURGE UNFINISHED {project}/{run}/{attempt} (after sync), or PURGE DISCARD {project}/{run}/{attempt} to force-discard unsynced state/ of an ended Attempt"}}),
         )),
     );
     insert(

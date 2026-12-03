@@ -1,6 +1,7 @@
 //! `POST /api/runs/P/R/attempts/A/purge-state`: remove one ended Attempt's `state/`
 //! on backend storage now, under the same conditions as the automatic purge. The
 //! identity and confirmation are checked here, before any state is read.
+use super::PurgeMode;
 use crate::{
     AppState, api,
     error::Error,
@@ -49,7 +50,7 @@ fn invalid() -> Error {
     Error {
         status: 422,
         code: "INVALID_STATE_PURGE_REQUEST",
-        detail: "send the exact Attempt and its confirmation: PURGE P/R/A, or PURGE UNFINISHED P/R/A for an Attempt whose worker never reported its end",
+        detail: "send the exact Attempt and its confirmation: PURGE P/R/A, PURGE UNFINISHED P/R/A, or PURGE DISCARD P/R/A to force-discard unsynced state/ of an ended Attempt",
     }
 }
 
@@ -57,13 +58,17 @@ fn invalid() -> Error {
 pub(crate) fn confirmation(project: &str, run: &str, attempt: &str) -> String {
     format!("PURGE {project}/{run}/{attempt}")
 }
-/// The same, accepting that the worker never reported its end.
+/// The same, accepting that the worker never reported its end (after sync).
 pub(crate) fn unfinished_confirmation(project: &str, run: &str, attempt: &str) -> String {
     format!("PURGE UNFINISHED {project}/{run}/{attempt}")
 }
+/// Force-discard `state/` of an ended Attempt without waiting for sync or archive.
+pub(crate) fn discard_confirmation(project: &str, run: &str, attempt: &str) -> String {
+    format!("PURGE DISCARD {project}/{run}/{attempt}")
+}
 
-/// Whether the request accepts an unfinished worker.
-fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<bool, Error> {
+/// Which purge confirmation mode the request authorizes.
+fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<PurgeMode, Error> {
     if ml_exp_core::identity::validate_id(project).is_err()
         || ml_exp_core::identity::validate_id(run).is_err()
         || ml_exp_core::identity::validate_attempt(attempt).is_err()
@@ -75,9 +80,11 @@ fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<bool
         .and_then(|mapping| serde_json::from_value(serde_json::Value::Object(mapping)).ok())
         .ok_or_else(invalid)?;
     if request.confirmation == confirmation(project, run, attempt) {
-        Ok(false)
+        Ok(PurgeMode::Standard)
     } else if request.confirmation == unfinished_confirmation(project, run, attempt) {
-        Ok(true)
+        Ok(PurgeMode::Unfinished)
+    } else if request.confirmation == discard_confirmation(project, run, attempt) {
+        Ok(PurgeMode::Discard)
     } else {
         Err(invalid())
     }
@@ -105,7 +112,7 @@ async fn purge(
     let Ok(body) = body else {
         return http_effect::failure(invalid());
     };
-    let unfinished = match validate(&project, &run, &attempt, &body) {
+    let mode = match validate(&project, &run, &attempt, &body) {
         Ok(value) => value,
         Err(error) => return http_effect::failure(error),
     };
@@ -116,7 +123,7 @@ async fn purge(
         std::time::Duration::from_secs(180),
         move |api, now| {
             api.cloud_only()?
-                .purge_state(&project, &run, &attempt, unfinished, &clock(now)?)
+                .purge_state_mode(&project, &run, &attempt, mode, &clock(now)?)
                 .map_err(Into::into)
         },
     )
@@ -204,23 +211,35 @@ mod tests {
     fn a_request_names_its_attempt_and_whether_its_worker_finished() {
         let body =
             |text: &str| serde_json::to_vec(&serde_json::json!({"confirmation":text})).unwrap();
-        assert!(
-            !validate(
+        assert_eq!(
+            validate(
                 "demo",
                 "train",
                 "attempt-001",
                 &body("PURGE demo/train/attempt-001")
             )
-            .unwrap()
+            .unwrap(),
+            PurgeMode::Standard
         );
-        assert!(
+        assert_eq!(
             validate(
                 "demo",
                 "train",
                 "attempt-001",
                 &body("PURGE UNFINISHED demo/train/attempt-001")
             )
-            .unwrap()
+            .unwrap(),
+            PurgeMode::Unfinished
+        );
+        assert_eq!(
+            validate(
+                "demo",
+                "train",
+                "attempt-001",
+                &body("PURGE DISCARD demo/train/attempt-001")
+            )
+            .unwrap(),
+            PurgeMode::Discard
         );
         assert!(
             validate(

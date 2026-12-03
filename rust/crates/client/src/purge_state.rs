@@ -25,11 +25,12 @@ pub fn purge(
     };
     let expected = format!("PURGE {project}/{run}/{attempt}");
     let unfinished = format!("PURGE UNFINISHED {project}/{run}/{attempt}");
-    if confirmation != expected && confirmation != unfinished {
+    let discard = format!("PURGE DISCARD {project}/{run}/{attempt}");
+    if confirmation != expected && confirmation != unfinished && confirmation != discard {
         return Err(Error::Submit(format!(
             "confirm with --confirmation '{expected}'; nothing was sent. For an Attempt whose \
-             worker never reported its end, such as after a preemption, '{unfinished}' also \
-             accepts that a generation it never registered is removed"
+             worker never reported its end, '{unfinished}' accepts a synced unfinished Attempt, \
+             and '{discard}' force-discards unsynced state/ of an ended Attempt"
         )));
     }
     client.post(
@@ -47,6 +48,7 @@ pub fn purge_auto(
     run: &str,
     attempt: Option<&str>,
     unfinished: bool,
+    force: bool,
 ) -> Result<Value, Error> {
     let project_segment = observation::segment(project)?;
     let run_segment = observation::segment(run)?;
@@ -59,7 +61,9 @@ pub fn purge_auto(
                 .to_owned()
         }
     };
-    let confirmation = if unfinished {
+    let confirmation = if force {
+        format!("PURGE DISCARD {project}/{run}/{attempt}")
+    } else if unfinished {
         format!("PURGE UNFINISHED {project}/{run}/{attempt}")
     } else {
         format!("PURGE {project}/{run}/{attempt}")
