@@ -118,6 +118,9 @@ pub struct Service {
     creation_roots: BTreeMap<String, Directory>,
     tracking: ml_exp_core::tracking::RoutingSettings,
     runtime_builder: Option<Arc<dyn RuntimeBuilder>>,
+    /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
+    /// Slurm background discovery passes.
+    settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
 }
 /// A Runtime this backend does not list in its configuration but may have had
 /// built for it, and the workers those builds keep. This is all Slurm asks of
@@ -388,6 +391,7 @@ impl Service {
             creation_roots: BTreeMap::new(),
             tracking: ml_exp_core::tracking::RoutingSettings::default(),
             runtime_builder: None,
+            settled_attempts: Default::default(),
         })
     }
     fn public(&self, snapshot: Value, now: &str) -> Result<Value> {

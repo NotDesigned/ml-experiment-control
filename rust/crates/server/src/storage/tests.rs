@@ -161,3 +161,47 @@ fn pathname_identity_checks_do_not_release_sqlite_posix_locks() {
     );
     connection.execute_batch("ROLLBACK;").unwrap();
 }
+
+#[test]
+fn large_wal_auto_truncates_while_preserving_readonly_wal_and_shm() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::new(temp.path().join("bounded.sqlite")).with_wal();
+    initialize(&db);
+    // Write > 4 MiB of payload across commits to exceed the 4 MiB WAL truncate threshold.
+    let big = "x".repeat(512 * 1024);
+    for i in 0..10 {
+        db.transaction(
+            || Ok::<_, Error>(()),
+            |tx| {
+                tx.execute("UPDATE values_ SET value = ?1", [format!("{i}:{big}")])?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    let wal_path = temp.path().join("bounded.sqlite-wal");
+    let shm_path = temp.path().join("bounded.sqlite-shm");
+    assert!(
+        wal_path.exists(),
+        "-wal must remain on disk for readonly_shm"
+    );
+    assert!(
+        shm_path.exists(),
+        "-shm must remain on disk for readonly_shm"
+    );
+    assert!(
+        fs::metadata(&wal_path).unwrap().len() < 4 * 1024 * 1024,
+        "WAL should be truncated below 4 MiB, got {} bytes",
+        fs::metadata(&wal_path).unwrap().len()
+    );
+    let observed = db
+        .read_only(|connection| {
+            Ok::<_, Error>(
+                connection.query_row("SELECT value FROM values_", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert!(observed.starts_with("9:"));
+}
