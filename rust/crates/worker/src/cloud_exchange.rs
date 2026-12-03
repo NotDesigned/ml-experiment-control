@@ -296,22 +296,7 @@ pub fn once(package: &Package, transport: &impl Transport) -> Result<bool> {
     if state.package_sha256 != sha || (state.sequence == 0) != state.packet_sha256.is_none() {
         return Err(Error::Binding);
     }
-    let has_new_checkpoint = package.checkpoint_context.as_ref().is_some_and(|context| {
-        Directory::open(Path::new(&context.state_root), false)
-            .ok()
-            .and_then(|dir| {
-                dir.read_regular(
-                    OsStr::new("checkpoint.ready.json"),
-                    ml_exp_core::checkpoints::MANIFEST_LIMIT as u64,
-                )
-                .ok()
-            })
-            .is_some_and(|bytes| {
-                state.verified_ready_sha256.as_deref()
-                    != Some(ml_exp_core::slurm::helper::sha256_bytes(&bytes).as_str())
-            })
-    });
-    if state.complete && state.pending.is_none() && !has_new_checkpoint {
+    if state.complete && state.pending.is_none() {
         return Ok(true);
     }
     if state.pending.is_none() {

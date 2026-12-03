@@ -526,7 +526,7 @@ mod tests {
         let cfg = config(&attempt);
         fs::remove_dir_all(&attempt).unwrap();
         assert!(!attempt.exists());
-        let receipt = run(&plan(&cfg, Selection::State, 'm')).unwrap();
+        let receipt = run(&plan(&cfg, Selection::State, 'e')).unwrap();
         assert_eq!(receipt["status"], "REMOVED");
         assert_eq!(receipt["paths"], json!(["state"]));
         assert!(!attempt.exists());
