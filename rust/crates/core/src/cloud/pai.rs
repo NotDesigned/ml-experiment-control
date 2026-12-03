@@ -834,11 +834,11 @@ pub fn normalize(value: &str) -> RunState {
     match value {
         "Creating" | "Queuing" | "Bidding" => RunState::Queued,
         "Dequeued" | "WaitingConfig" | "EnvPreparing" | "SanityChecking" => RunState::Starting,
-        "Running" | "Restarting" => RunState::Running,
+        "Running" | "Restarting" | "Stopping" | "Terminating" | "Cancelling" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
         "Preempted" | "Evicted" => RunState::Preempted,
         "FailedReserving" | "Failed" => RunState::Failed,
-        "Stopped" => RunState::Cancelled,
+        "Stopped" | "StoppedReserving" | "Terminated" => RunState::Cancelled,
         _ => RunState::Unknown,
     }
 }

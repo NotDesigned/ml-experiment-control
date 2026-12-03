@@ -1884,9 +1884,13 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let mut prep_detail: Option<String> = None;
     let mut image_error_line: Option<String> = None;
 
+    let native_state = get(scheduler, "native_state").as_str().unwrap_or("");
+    let is_stopping = matches!(native_state, "Stopping" | "Terminating" | "Cancelling");
     let has_live_metrics = !get(model, "step").is_null()
         || (get(model, "last_metric").is_object() && get(model, "last_metric")["name"].is_string());
-    let state = if !raw_sched.is_empty()
+    let state = if is_stopping && matches!(raw_sched, "RUNNING" | "UNKNOWN" | "") {
+        "STOPPING".to_owned()
+    } else if !raw_sched.is_empty()
         && raw_sched != "NOT_OBSERVED"
         && raw_sched != "NOT_SUBMITTED"
         && raw_sched != "UNKNOWN"
@@ -2906,12 +2910,19 @@ pub fn compact_status_table(statuses: &[Value]) -> String {
     for val in statuses {
         let run_id = truncate_cell(&text(get(val, "run_id"), "-"), 36);
         let raw_state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
+        let native_state = get(object(get(val, "scheduler")), "native_state")
+            .as_str()
+            .unwrap_or("");
         let has_live_metrics = val.pointer("/model/step").is_some_and(|s| !s.is_null())
             || val
                 .pointer("/model/last_metric/name")
                 .and_then(Value::as_str)
                 .is_some();
-        let state = if has_live_metrics && matches!(raw_state.as_str(), "STARTING" | "QUEUED") {
+        let state = if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
+            && matches!(raw_state.as_str(), "RUNNING" | "UNKNOWN")
+        {
+            "STOPPING".to_owned()
+        } else if has_live_metrics && matches!(raw_state.as_str(), "STARTING" | "QUEUED") {
             "RUNNING".to_owned()
         } else {
             raw_state
@@ -3817,5 +3828,24 @@ mod tests {
         assert!(summary.contains("RUNNING"), "{summary}");
         let table = compact_status_table(&[doc]);
         assert!(table.contains("RUNNING"), "{table}");
+    }
+
+    #[test]
+    fn concise_status_and_table_show_stopping_instead_of_unknown() {
+        let doc = json!({
+            "project": "pc-rgdn-clean",
+            "run_id": "gdn2-350m-15b-s0",
+            "attempt_id": "attempt-001",
+            "scheduler": {
+                "state": "RUNNING",
+                "backend": "pai-h200",
+                "job_id": "dlc123",
+                "native_state": "Stopping"
+            }
+        });
+        let summary = concise_status_for(&doc, true).unwrap();
+        assert!(summary.contains("State: STOPPING"), "{summary}");
+        let table = compact_status_table(&[doc]);
+        assert!(table.contains("STOPPING"), "{table}");
     }
 }

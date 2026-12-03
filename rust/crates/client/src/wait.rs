@@ -1,6 +1,6 @@
 //! Multi-run condition waiting (`ml-exp wait <RUN>... --until running|terminal|step>=N`).
 //! Pure read-only polling using `status::observe` and `read::observe`; never mutates or retries.
-use crate::{Client, Error, observation::Selection, presentation, read, status};
+use crate::{Client, Error, observation::Selection, presentation, read, status, submissions};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -172,17 +172,66 @@ pub fn run(
     let mut latest_status: Vec<Value> = vec![Value::Null; targets.len()];
     let mut outcomes: Vec<RunOutcome> = vec![RunOutcome::Pending; targets.len()];
 
+    let can_refresh = health
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|v| v == "native-scheduler-observation.v1"));
+    let mut submission_ids: Vec<Option<Option<String>>> = vec![None; targets.len()];
+    let mut poll_round: u64 = 0;
+
+    let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
+        if !can_refresh {
+            return false;
+        }
+        let sub_id = match &submission_ids[idx] {
+            Some(cached) => cached.clone(),
+            None => {
+                let path = format!("/api/runs/{}/{}/submission", target.project, target.run_id);
+                let found = client
+                    .get(&path)
+                    .ok()
+                    .and_then(|v| v["submission_id"].as_str().map(str::to_owned));
+                submission_ids[idx] = Some(found.clone());
+                found
+            }
+        };
+        let Some(id) = sub_id else {
+            return false;
+        };
+        let Ok(plan) = submissions::plan(submissions::Command::Refresh { submission: &id }) else {
+            return false;
+        };
+        submissions::execute(client, &plan, health).is_ok()
+    };
+
     loop {
         for (idx, target) in targets.iter().enumerate() {
             if outcomes[idx] != RunOutcome::Pending {
                 continue;
+            }
+            if poll_round > 0 {
+                let _ = refresh_target(idx, target);
             }
             let sel = Selection {
                 project: Some(target.project.as_str()),
                 run: Some(target.run_id.as_str()),
                 attempt: target.attempt.as_deref(),
             };
-            let val = status::observe(client, health, None, sel, false)?;
+            let mut val = status::observe(client, health, None, sel, false)?;
+            // If cached status is UNKNOWN on the first poll (e.g. immediately
+            // after cancel while the backend was still Stopping), trigger one
+            // read-only scheduler refresh and re-read before printing/waiting.
+            if poll_round == 0 && scheduler_state(&val) == "UNKNOWN" && refresh_target(idx, target)
+            {
+                let sel_again = Selection {
+                    project: Some(target.project.as_str()),
+                    run: Some(target.run_id.as_str()),
+                    attempt: target.attempt.as_deref(),
+                };
+                if let Ok(refreshed) = status::observe(client, health, None, sel_again, false) {
+                    val = refreshed;
+                }
+            }
             let state = scheduler_state(&val);
             let step_str = current_step(&val)
                 .map(|s| format!(" step={s}"))
@@ -195,6 +244,7 @@ pub fn run(
             outcomes[idx] = evaluate_run(&val, options.until);
             latest_status[idx] = val;
         }
+        poll_round = poll_round.saturating_add(1);
 
         let satisfied_count = outcomes
             .iter()
