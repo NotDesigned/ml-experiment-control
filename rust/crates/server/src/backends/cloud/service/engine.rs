@@ -68,6 +68,14 @@ pub struct Service {
     lock_holder: lock_diagnostics::Holder,
     pub(super) polling: ml_exp_core::polling::Policy,
     pub(super) archive: super::config::CheckpointArchive,
+    /// Slot filenames already confirmed terminal in the outbox; skipped on
+    /// subsequent observer discovery passes without touching SQLite or disk.
+    pub(super) settled_slots: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Slot filenames that can never trigger an automatic preemption retry.
+    pub(super) settled_preempt_slots: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Actions whose automatic retry/fallback failed with a permanent evidence
+    /// mismatch (e.g. legacy worker schema), excluded from further observer retries.
+    pub(super) failed_auto_retries: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 pub(super) fn op(error: operations::Error) -> cloud::Error {
     if matches!(error, operations::Error::NotFound) {
@@ -277,7 +285,20 @@ impl Service {
             lock_holder: lock_diagnostics::Holder::new("cloud-lock"),
             polling: config.polling,
             archive: config.checkpoint_archive,
+            settled_slots: Default::default(),
+            settled_preempt_slots: Default::default(),
+            failed_auto_retries: Default::default(),
         })
+    }
+    pub(super) fn mark_auto_retry_settled(&self, action: &str) {
+        if let Ok(mut guard) = self.failed_auto_retries.lock() {
+            guard.insert(action.to_owned());
+        }
+    }
+    pub(super) fn auto_retry_settled(&self, action: &str) -> bool {
+        self.failed_auto_retries
+            .lock()
+            .is_ok_and(|guard| guard.contains(action))
     }
     pub fn matches(
         &self,

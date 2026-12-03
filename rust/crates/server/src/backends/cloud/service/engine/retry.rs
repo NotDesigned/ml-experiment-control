@@ -198,11 +198,42 @@ impl Service {
             if !super::super::observer::preparation_slot(name) {
                 continue;
             }
+            if self
+                .settled_preempt_slots
+                .lock()
+                .is_ok_and(|guard| guard.contains(name))
+            {
+                continue;
+            }
             let Ok(prepared) = read(&self.slots, name).and_then(|v| {
                 serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
             }) else {
                 continue;
             };
+            let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) else {
+                continue;
+            };
+            let obs_state = state["observation"]["state"].as_str().unwrap_or("");
+            if matches!(obs_state, "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT")
+                || state["cancellation_started"] == true
+            {
+                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                    guard.insert(name.to_owned());
+                }
+                continue;
+            }
+            if obs_state != "PREEMPTED" {
+                continue;
+            }
+            if prepared.plan["action_id"]
+                .as_str()
+                .is_some_and(|act| self.auto_retry_settled(act))
+            {
+                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                    guard.insert(name.to_owned());
+                }
+                continue;
+            }
             let b = &prepared.execution.binding;
             let Ok(attempt_num) = common::number(&b.attempt_id) else {
                 continue;
@@ -211,6 +242,9 @@ impl Service {
                 continue;
             };
             if !root.entry_exists(OsStr::new(&b.run_id)).unwrap_or(false) {
+                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                    guard.insert(name.to_owned());
+                }
                 continue;
             }
             let Ok(run_dir) = root.child(OsStr::new(&b.run_id), false) else {
@@ -223,13 +257,9 @@ impl Service {
                 .as_u64()
                 .unwrap_or(0) as u32;
             if max_retries == 0 || attempt_num > max_retries {
-                continue;
-            }
-            let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) else {
-                continue;
-            };
-            if state["observation"]["state"] != "PREEMPTED" || state["cancellation_started"] == true
-            {
+                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                    guard.insert(name.to_owned());
+                }
                 continue;
             }
             let Ok(next) = common::next(&b.attempt_id) else {
@@ -245,10 +275,12 @@ impl Service {
                     Some(obs["execution"]["status"] == "VERIFIED")
                 })
                 .unwrap_or(false);
-            if !already_dispatched {
-                if let Some(action) = prepared.plan["action_id"].as_str() {
-                    out.insert(action.to_owned());
+            if already_dispatched {
+                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                    guard.insert(name.to_owned());
                 }
+            } else if let Some(action) = prepared.plan["action_id"].as_str() {
+                out.insert(action.to_owned());
             }
         }
         Ok(out)
@@ -403,7 +435,9 @@ impl Service {
                 .unwrap_or(false);
             if !already_dispatched {
                 if let Some(action) = prepared.plan["action_id"].as_str() {
-                    out.insert(action.to_owned());
+                    if !self.auto_retry_settled(action) {
+                        out.insert(action.to_owned());
+                    }
                 }
             }
         }
@@ -601,7 +635,9 @@ impl Service {
             if let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) {
                 if state["observation"]["state"].as_str() == Some("CANCELLED") {
                     if let Some(action) = prepared.plan["action_id"].as_str() {
-                        out.insert(action.to_owned());
+                        if !self.auto_retry_settled(action) {
+                            out.insert(action.to_owned());
+                        }
                     }
                 }
             }

@@ -246,15 +246,13 @@ impl Service {
                     let action = prepared.plan["action_id"]
                         .as_str()
                         .ok_or(Error::Authority)?;
-                    if self.actions.observe(action)?["execution"]["status"] != "VERIFIED" {
-                        continue;
-                    }
                     // A terminal scheduler receipt is independent of process and
-                    // history completion. All three must be complete to retire.
+                    // history completion. Check local settled files BEFORE opening
+                    // SQLite via actions.observe to avoid scanning historical actions
+                    // on every 30-second discovery pass.
                     let terminal = self
                         .scheduler_observation(&prepared)?
                         .is_some_and(|saved| saved.observation.status.state.is_terminal());
-                    Self::background_admitted(&prepared)?;
                     let finished = self.observation(&prepared)?.is_some_and(|saved| {
                         saved.evidence.worker.phase
                             == ml_exp_core::managed::evidence::Phase::Finished
@@ -267,6 +265,10 @@ impl Service {
                     {
                         continue;
                     }
+                    if self.actions.observe(action)?["execution"]["status"] != "VERIFIED" {
+                        continue;
+                    }
+                    Self::background_admitted(&prepared)?;
                     actions.insert(action.into());
                 }
             }
