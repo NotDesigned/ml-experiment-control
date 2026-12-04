@@ -297,6 +297,28 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if let Command::Changelog {
+        version,
+        since,
+        limit,
+        all,
+    } = &args.command
+    {
+        let (selected, total) =
+            ml_exp_client::changelog::select(version.as_deref(), since.as_deref(), *all, *limit)?;
+        if args.json {
+            write_stdout_line(&serde_json::to_string_pretty(
+                &ml_exp_client::changelog::to_json(&selected, total),
+            )?)?;
+        } else {
+            write_stdout_line(&ml_exp_client::changelog::render_text(
+                &selected,
+                total,
+                since.as_deref(),
+            ))?;
+        }
+        return Ok(());
+    }
     if let Command::Update { version, check } = &args.command {
         let config_file = config_path(args.config.clone());
         let settings = credentials::load_settings(&config_file).unwrap_or_default();
@@ -316,6 +338,26 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
         } else {
             write_stdout_line(&presentation::update_summary(&value))?;
+            let old_ver = env!("CARGO_PKG_VERSION");
+            let upgraded = value["installed"] == true
+                && value["version"].as_str().is_some_and(|v| v != old_ver);
+            if upgraded {
+                let notes = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| {
+                        std::process::Command::new(exe)
+                            .args(["changelog", "--since", old_ver])
+                            .output()
+                            .ok()
+                    })
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(notes) = notes {
+                    write_stdout_line("")?;
+                    write_stdout_line(&notes)?;
+                }
+            }
         }
         return Ok(());
     }
