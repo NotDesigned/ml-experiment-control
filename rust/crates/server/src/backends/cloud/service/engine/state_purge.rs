@@ -108,6 +108,8 @@ struct Evidence {
     checkpoint_unarchived: bool,
     /// The Run or Attempt explicitly asked to keep `state/` until manual purge.
     keep_state: bool,
+    /// At least one currently non-terminal consumer Run mounts or forks this `state/`.
+    active_dependent: bool,
 }
 impl Evidence {
     /// Facts not read yet, taken as holding, so only the ones read can block.
@@ -122,6 +124,7 @@ impl Evidence {
             results_pending: false,
             checkpoint_unarchived: false,
             keep_state,
+            active_dependent: false,
         }
     }
 }
@@ -149,6 +152,9 @@ fn blocked_by_mode(e: &Evidence, explicit: bool, mode: PurgeMode) -> Vec<&'stati
     }
     if e.sync_running {
         blocked.push("SYNC_IN_PROGRESS");
+    }
+    if !discard && e.active_dependent {
+        blocked.push("MOUNTED_BY_ACTIVE_RUN");
     }
     if !discard {
         if !e.worker_finished {
@@ -276,6 +282,42 @@ impl Service {
         }
         let dir = root.child(OsStr::new(&job.run_id), false).map_err(io)?;
         Ok(read(&dir, "manifest.json")?["native_cloud"]["keep_state"] == true)
+    }
+
+    /// Return consumer runs listed in `*.mounted-by.json` that are currently non-terminal
+    /// (still QUEUED/STARTING/RUNNING/UNKNOWN), so purging this `state/` cannot crash a
+    /// live downstream job.
+    fn active_mount_consumers(&self, prepared: &Prepared) -> cloud::Result<Vec<String>> {
+        let job = &prepared.execution.job;
+        let name = format!(
+            "{}.mounted-by.json",
+            Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
+        );
+        if !self.slots.entry_exists(OsStr::new(&name)).map_err(io)? {
+            return Ok(Vec::new());
+        }
+        let consumers: Vec<String> =
+            serde_json::from_value(read(&self.slots, &name)?["consumers"].clone())
+                .unwrap_or_default();
+        let mut active = Vec::new();
+        for entry in consumers {
+            let (c_proj, c_run) = match entry.split_once('/') {
+                Some((p, r)) => (p, r),
+                None => (job.project.as_str(), entry.as_str()),
+            };
+            let Ok(Some(consumer_prepared)) = self.saved(c_proj, c_run) else {
+                continue;
+            };
+            if ended(
+                self.outbox
+                    .optional_status(&consumer_prepared.execution.job)?,
+            )?
+            .is_none()
+            {
+                active.push(entry);
+            }
+        }
+        Ok(active)
     }
 
     pub(super) fn pin_mounted_source(
@@ -503,6 +545,7 @@ impl Service {
             && !self
                 .artifact_saved(prepared)?
                 .is_some_and(|s| s.state.is_some() || s.administrative_release.is_some());
+        let active_dependents = self.active_mount_consumers(prepared)?;
         let mut evidence = Evidence {
             archive_enabled,
             training_ended,
@@ -515,6 +558,7 @@ impl Service {
             results_pending,
             checkpoint_unarchived: false,
             keep_state,
+            active_dependent: !active_dependents.is_empty(),
         };
         let blocked = blocked_by_mode(&evidence, explicit, mode);
         if !explicit && !blocked.is_empty() {
@@ -554,12 +598,14 @@ impl Service {
             _ if blocked.is_empty() => "ELIGIBLE",
             _ => "BLOCKED",
         };
+        let active_dependents = self.active_mount_consumers(prepared).unwrap_or_default();
         Ok(json!({
             "project": job.project,
             "run_id": job.run_id,
             "attempt_id": job.attempt_id,
             "status": status,
             "blocked_by": blocked,
+            "active_dependents": active_dependents,
             "purge_delay_seconds": self.archive.purge_delay_seconds,
             "path": "state",
             "plan_id": saved.as_ref().map(|s| s.plan.id()).transpose().map_err(why!(cloud::Error::evidence()))?,
@@ -1136,6 +1182,7 @@ mod tests {
             results_pending: true,
             checkpoint_unarchived: true,
             keep_state: true,
+            active_dependent: true,
         };
         // Standard and Unfinished both block on unsynced dead attempts.
         assert!(!blocked_by_mode(&unsynced_dead, true, PurgeMode::Standard).is_empty());
@@ -1160,6 +1207,23 @@ mod tests {
         assert_eq!(
             blocked_by_mode(&sync_active, true, PurgeMode::Discard),
             vec!["SYNC_IN_PROGRESS"]
+        );
+        // Active dependent Run blocks automatic, standard, and unfinished purge.
+        let mounted_active = Evidence {
+            active_dependent: true,
+            ..clear()
+        };
+        assert_eq!(
+            blocked_by_mode(&mounted_active, false, PurgeMode::Standard),
+            vec!["MOUNTED_BY_ACTIVE_RUN"]
+        );
+        assert_eq!(
+            blocked_by_mode(&mounted_active, true, PurgeMode::Standard),
+            vec!["MOUNTED_BY_ACTIVE_RUN"]
+        );
+        assert_eq!(
+            blocked_by_mode(&mounted_active, true, PurgeMode::Unfinished),
+            vec!["MOUNTED_BY_ACTIVE_RUN"]
         );
     }
 

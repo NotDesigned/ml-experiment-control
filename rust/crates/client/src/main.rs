@@ -81,6 +81,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// W&B project name, overriding `ml-exp.toml` or Project name.
         #[arg(long)]
         wandb_project: Option<String>,
+        /// Append W&B metrics onto an existing Run's W&B curve (`RUN` in the same Project; supports multi-hop chains).
+        #[arg(long = "wandb-resume-from", visible_alias = "lineage")]
+        wandb_resume_from: Option<String>,
         /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
         #[arg(long)]
         keep_state: bool,
@@ -2071,6 +2074,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     tracking,
                     mlflow_experiment,
                     wandb_project,
+                    wandb_resume_from,
                     keep_state,
                     checkpoint_glob,
                     retry_on_preempt,
@@ -2285,6 +2289,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .clone()
                                         .or_else(|| defs.wandb_project.clone())
                                         .or(repo_cfg.wandb_project),
+                                    wandb_resume_from: item
+                                        .wandb_resume_from
+                                        .clone()
+                                        .or_else(|| wandb_resume_from.clone()),
                                     keep_state: item
                                         .keep_state
                                         .or(defs.keep_state)
@@ -2526,6 +2534,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 tracking: tracking.or(repo_cfg.tracking),
                                 mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
                                 wandb_project: wandb_project.or(repo_cfg.wandb_project),
+                                wandb_resume_from,
                                 keep_state: keep_state || repo_cfg.keep_state == Some(true),
                                 checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
                                 retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
@@ -3352,14 +3361,24 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     && status == "BLOCKED"
                                     && !codes.contains(&"ATTEMPT_NOT_TERMINAL")
                                     && !codes.contains(&"SYNC_IN_PROGRESS")
+                                    && !codes.contains(&"MOUNTED_BY_ACTIVE_RUN")
                                     && !codes.is_empty()
                                 {
                                     any_force_hint = true;
                                 }
+                                let dependents: Vec<&str> = v["active_dependents"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                    .unwrap_or_default();
+                                let dep_note = if dependents.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("; active dependents: {}", dependents.join(", "))
+                                };
                                 let blocked = if codes.is_empty() {
                                     String::new()
                                 } else {
-                                    format!(" (blocked by: {})", codes.join(", "))
+                                    format!(" (blocked by: {}{dep_note})", codes.join(", "))
                                 };
                                 format!("{p}/{r}: state/ purge {status}{blocked}")
                             })

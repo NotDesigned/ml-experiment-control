@@ -309,6 +309,10 @@ pub fn plan_for_document(
                 if let Some(state_path) =
                     resolve_slurm_state(m.project.as_deref(), &m.run_id, &m.attempt_id)
                 {
+                    package.manifest.environment.insert(
+                        crate::environment::mount_env_key(&m.name),
+                        state_path.clone(),
+                    );
                     map.insert(m.name, state_path);
                 }
             }

@@ -143,6 +143,14 @@ impl Service {
                 attempt_id: parent_attempt.clone(),
             },
         );
+        if req.wandb.as_ref().is_none_or(|w| w.enabled) {
+            if let Ok(parent_manifest) = read(&parent_dir, "manifest.json") {
+                if parent_manifest["tracking_route"]["enabled"] == true {
+                    req.wandb.get_or_insert_with(Default::default).resume_from =
+                        Some(parent_run.to_owned());
+                }
+            }
+        }
 
         let new_run_id = match overrides.new_run_id {
             Some(id) => id,
@@ -234,12 +242,63 @@ impl Service {
             )?["tracking_route"]
                 .clone()
         } else {
-            ml_exp_core::tracking::resolve_routes(
+            let mut resolved = ml_exp_core::tracking::resolve_routes(
                 request.wandb.as_ref(),
                 request.mlflow.as_ref(),
                 &self.tracking,
                 project,
-            )
+            );
+            if resolved["enabled"] == true {
+                if let Some(parent_run) = request
+                    .wandb
+                    .as_ref()
+                    .and_then(|w| w.resume_from.as_deref())
+                {
+                    let parent_manifest =
+                        if root.entry_exists(OsStr::new(parent_run)).unwrap_or(false) {
+                            root.child(OsStr::new(parent_run), false)
+                                .ok()
+                                .and_then(|dir| read(&dir, "manifest.json").ok())
+                        } else {
+                            None
+                        };
+                    let target = crate::records::resolve_wandb_lineage(
+                        &self.settings.registry_root,
+                        project,
+                        parent_run,
+                        parent_manifest.as_ref(),
+                    )
+                    .map_err(why!(cloud::Error::evidence()))?
+                    .ok_or_else(|| cloud::Error {
+                        code: "WANDB_LINEAGE_UNAVAILABLE".into(),
+                        http_status: Some(404),
+                        uncertain: false,
+                    })?;
+                    if request
+                        .wandb
+                        .as_ref()
+                        .and_then(|w| w.entity.as_ref())
+                        .is_none()
+                    {
+                        if let Some(entity) = target.entity {
+                            resolved["entity"] = json!(entity);
+                        }
+                    }
+                    if request
+                        .wandb
+                        .as_ref()
+                        .and_then(|w| w.project.as_ref())
+                        .is_none()
+                    {
+                        if let Some(proj) = target.project {
+                            resolved["project"] = json!(proj);
+                        }
+                    }
+                    resolved["resume_wandb_id"] = json!(target.wandb_id);
+                    resolved["resume_from_run"] = json!(parent_run);
+                }
+            }
+            resolved
         };
         let docs = self.documents(project, &request, &route, now)?;
         let checked = |directory: &Directory, reused: bool| -> cloud::Result<Value> {

@@ -377,9 +377,14 @@ impl Service {
             documents.run["native_cloud"]["checkpoint_archive"] = archive.clone();
             documents.attempt["native_cloud"]["checkpoint_archive"] = archive;
         }
+        let consumer_ref = format!("{project}/{}", request.run_id);
         for m in &request.mount_runs {
             let src_proj = m.project.as_deref().unwrap_or(project);
-            self.pin_mounted_source(src_proj, &m.run_id, &m.attempt_id, &request.run_id)?;
+            self.pin_mounted_source(src_proj, &m.run_id, &m.attempt_id, &consumer_ref)?;
+        }
+        if let Some(src) = &request.resume_state_from {
+            let src_proj = src.project.as_deref().unwrap_or(project);
+            self.pin_mounted_source(src_proj, &src.run_id, &src.attempt_id, &consumer_ref)?;
         }
         Ok(documents)
     }

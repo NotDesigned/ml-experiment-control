@@ -64,6 +64,8 @@ pub struct BatchRun {
     pub launcher: Option<String>,
     pub fork_state: Option<String>,
     pub resume_from: Option<String>,
+    #[serde(default, alias = "lineage")]
+    pub wandb_resume_from: Option<String>,
     pub seed: Option<i64>,
     #[serde(default)]
     pub command: Vec<String>,
@@ -415,6 +417,7 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "launcher" => r.launcher = Some(parse_string(val)?),
         "fork_state" => r.fork_state = Some(parse_string(val)?),
         "resume_from" => r.resume_from = Some(parse_string(val)?),
+        "wandb_resume_from" | "lineage" => r.wandb_resume_from = Some(parse_string(val)?),
         "seed" => r.seed = Some(parse_i64(val, key)?),
         "command" => r.command = parse_string_list(val)?,
         "args" => r.args = parse_string_list(val)?,

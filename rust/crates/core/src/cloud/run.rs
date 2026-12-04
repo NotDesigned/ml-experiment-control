@@ -345,10 +345,12 @@ pub fn execution(
                 identity::validate_attempt(&m.attempt_id)
                     .map_err(|_| Error("frozen mount_runs"))?;
                 let src_proj = m.project.as_deref().unwrap_or(project.as_str());
-                map.insert(
-                    m.name,
-                    format!("{root}/{src_proj}/{}/{}/state", m.run_id, m.attempt_id),
+                let state_path = format!("{root}/{src_proj}/{}/{}/state", m.run_id, m.attempt_id);
+                package.manifest.environment.insert(
+                    crate::environment::mount_env_key(&m.name),
+                    state_path.clone(),
                 );
+                map.insert(m.name, state_path);
             }
             package.manifest.environment.insert(
                 "MOUNTED_RUNS_JSON".into(),

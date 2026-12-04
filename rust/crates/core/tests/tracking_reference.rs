@@ -258,3 +258,36 @@ fn mlflow_options_and_routes_allow_independent_selection_and_experiment_override
         json!({"enabled": false, "reason": "CREDENTIALS_NOT_CONFIGURED", "experiment": "wanted"})
     );
 }
+
+#[test]
+fn wandb_lineage_resume_option_and_id_reuse() {
+    let parsed = WandbOptions::from_value(&json!({
+        "enabled": true,
+        "project": "r-gdn",
+        "resume_from": "s1-a4-root"
+    }))
+    .unwrap();
+    assert_eq!(parsed.resume_from.as_deref(), Some("s1-a4-root"));
+    assert_eq!(
+        parsed.to_value(),
+        json!({"enabled": true, "entity": null, "project": "r-gdn", "resume_from": "s1-a4-root"})
+    );
+    // Omitted resume_from stays absent from serialized JSON.
+    let plain = WandbOptions::default().to_value();
+    assert!(plain.get("resume_from").is_none());
+    // Invalid run ID is rejected.
+    assert!(WandbOptions::from_value(&json!({"resume_from": "../bad"})).is_err());
+
+    // records::wandb_id reuses resume_wandb_id when frozen on the route.
+    let route = json!({
+        "enabled": true,
+        "entity": "team",
+        "project": "r-gdn",
+        "resume_wandb_id": "abc123def456",
+        "resume_from_run": "s1-a4-root"
+    });
+    assert_eq!(
+        ml_exp_core::records::wandb_id("ws-1", "demo/s1-a4-cont1/attempt-001", &route).unwrap(),
+        "abc123def456"
+    );
+}

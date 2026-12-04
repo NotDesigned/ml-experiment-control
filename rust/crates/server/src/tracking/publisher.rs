@@ -389,8 +389,13 @@ fn publish_ended(
         terminal: drained || ended.is_some(),
         finished: saved.remote_finished,
     });
+    let lineage_resume = binding["route"]
+        .get("resume_wandb_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
     let job = json!({"api_key":runtime.key,"route":binding["route"],"wandb_id":wandb_id,
         "scope":status,"config":binding["config"],
+        "lineage_resume":lineage_resume,
         "resume":if saved.ever_opened || confirmed > 0 {"must"} else {"allow"}});
     let sent = match step {
         Step::Idle => {

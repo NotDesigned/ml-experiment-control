@@ -67,6 +67,19 @@ pub fn digest(value: &Value) -> Result<String> {
 }
 
 pub fn wandb_id(workspace: &str, scope: &str, frozen_route: &Value) -> Result<String> {
+    if let Some(id) = frozen_route
+        .get("resume_wandb_id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return Ok(id.to_owned());
+    }
     Ok(digest(&json!([workspace, scope, frozen_route]))?[..32].to_owned())
 }
 

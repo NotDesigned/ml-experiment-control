@@ -5,7 +5,10 @@ mod layout;
 pub mod migrate;
 mod store;
 pub use layout::{PREDATES_COMPACT_LAYOUT, predates_compact_layout};
-pub use store::{DerivedBatch, EventRow, ImportSummary, RecordGuard, Store, WandbRebuild};
+pub use store::{
+    DerivedBatch, EventRow, ImportSummary, LineageTarget, RecordGuard, Store, WandbRebuild,
+    resolve_wandb_lineage,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
