@@ -26,6 +26,10 @@ pub struct Receipt {
     pub fallback_resources: Option<crate::slurm::Resources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_allocation: Option<pai::Allocation>,
+    /// Provenance-resolved ancestor Attempt `state/` to expose as `$RESUME_STATE_DIR`
+    /// (skips empty/unstarted intermediate Attempts and cross-Run rescale placeholders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state_from: Option<crate::first_submission::native::creation::StateSource>,
 }
 impl Receipt {
     pub fn validate(&self, run: &Value, attempt: &str) -> Result<()> {

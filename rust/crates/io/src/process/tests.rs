@@ -708,3 +708,64 @@ fn file_short_writes_hash_only_the_successfully_retained_prefix() {
     assert_eq!(fs::read(&path).unwrap(), b"1234567");
     assert!(result.stdout.truncated);
 }
+
+#[test]
+fn pre_expiry_sigusr1_lets_child_exit_99_before_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let result = execute_with_hooks(
+        Request {
+            argv: &shell("trap 'exit 99' USR1; while true; do sleep 0.05; done"),
+            cwd: root.path(),
+            environment: Environment::Inherit(&BTreeMap::new()),
+            stdin: Input::Null,
+            stdout: Capture::Memory { limit: 1024 },
+            stderr: Capture::Memory { limit: 1024 },
+            deadline: Instant::now() + Duration::from_secs(5),
+            termination_grace: Duration::from_millis(200),
+            drain_grace: Duration::from_millis(100),
+            cancelled: &AtomicBool::new(false),
+        },
+        ExecutionHooks {
+            pre_expiry_signal_lead: Some(Duration::from_millis(4700)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(99));
+    assert!(!result.timed_out);
+    assert!(!result.cancelled);
+    assert!(result.failure.is_none());
+}
+
+#[test]
+fn stall_watchdog_terminates_hung_process_with_stalled_diagnostic() {
+    let root = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let result = execute_with_hooks(
+        Request {
+            argv: &shell("sleep 30"),
+            cwd: root.path(),
+            environment: Environment::Inherit(&BTreeMap::new()),
+            stdin: Input::Null,
+            stdout: Capture::Memory { limit: 1024 },
+            stderr: Capture::Memory { limit: 1024 },
+            deadline: Instant::now() + Duration::from_secs(10),
+            termination_grace: Duration::from_millis(200),
+            drain_grace: Duration::from_millis(100),
+            cancelled: &AtomicBool::new(false),
+        },
+        ExecutionHooks {
+            stall_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(
+        result.failure,
+        Some(Failure {
+            stage: "WATCHDOG",
+            code: "STALLED",
+        })
+    );
+}

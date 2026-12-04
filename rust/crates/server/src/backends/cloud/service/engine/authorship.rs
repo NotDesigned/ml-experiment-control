@@ -18,11 +18,20 @@ pub struct ContinueRequest {
     #[serde(default)]
     pub retry_on_preempt: Option<u32>,
     #[serde(default)]
+    pub max_continuations: Option<u32>,
+    #[serde(default)]
+    pub drain_grace_seconds: Option<u64>,
+    #[serde(default)]
+    pub stall_timeout_seconds: Option<u64>,
+    #[serde(default)]
     pub min_gpus: Option<u32>,
     #[serde(default)]
     pub fallback_timeout_seconds: Option<u64>,
     #[serde(default)]
     pub checkpoint_id: Option<String>,
+    /// Optional newly uploaded code source ID (`--reupload-code`); omitted freezes the parent's exact code snapshot.
+    #[serde(default)]
+    pub code_source_id: Option<String>,
 }
 
 impl Service {
@@ -100,6 +109,29 @@ impl Service {
         if let Some(rop) = overrides.retry_on_preempt {
             req.retry_on_preempt = rop;
         }
+        if let Some(mc) = overrides.max_continuations {
+            if mc > 50 {
+                return Err(cloud::Error::configuration());
+            }
+            req.max_continuations = mc;
+        }
+        if let Some(dg) = overrides.drain_grace_seconds {
+            if !(10..=3600).contains(&dg) || dg >= req.walltime_seconds {
+                return Err(cloud::Error::configuration());
+            }
+            req.drain_grace_seconds = Some(dg);
+        } else if req
+            .drain_grace_seconds
+            .is_some_and(|dg| dg >= req.walltime_seconds)
+        {
+            req.drain_grace_seconds = None;
+        }
+        if let Some(st) = overrides.stall_timeout_seconds {
+            if !(60..=86400).contains(&st) {
+                return Err(cloud::Error::configuration());
+            }
+            req.stall_timeout_seconds = Some(st);
+        }
         if let Some(mg) = overrides.min_gpus {
             if mg == 0 || mg >= req.resources.gpus {
                 return Err(cloud::Error::configuration());
@@ -131,18 +163,28 @@ impl Service {
                     ))
                 }),
         };
+        if let Some(new_code) = overrides.code_source_id.as_deref() {
+            ml_exp_core::sources::validate_source_id(new_code)
+                .map_err(why!(cloud::Error::configuration()))?;
+            self.check_code(project, new_code)?;
+            req.code_source_id = Some(new_code.to_owned());
+        }
         req.resume_from = ckpt_id.map(|(att, cid)| ml_exp_core::checkpoints::Reference {
             run_id: parent_run.into(),
             attempt_id: att,
             checkpoint_id: cid,
         });
-        req.resume_state_from = Some(
-            ml_exp_core::first_submission::native::creation::StateSource {
-                project: None,
-                run_id: parent_run.into(),
-                attempt_id: parent_attempt.clone(),
-            },
-        );
+        req.resume_state_from = self
+            .resolve_provenance_state_source(project, parent_run, &parent_attempt)
+            .or_else(|| {
+                Some(
+                    ml_exp_core::first_submission::native::creation::StateSource {
+                        project: None,
+                        run_id: parent_run.into(),
+                        attempt_id: parent_attempt.clone(),
+                    },
+                )
+            });
         let parent_wandb_enabled = read(&parent_dir, "manifest.json")
             .ok()
             .is_some_and(|m| m["tracking_route"]["enabled"] == true);
@@ -154,7 +196,7 @@ impl Service {
         let new_run_id = match overrides.new_run_id {
             Some(id) => id,
             None => {
-                let digest = canonical::digest(&json!([
+                let mut key = json!([
                     "continue-run.v1",
                     parent_run,
                     parent_attempt,
@@ -163,8 +205,21 @@ impl Service {
                     req.scheduling,
                     req.retry_on_preempt,
                     req.resume_from,
-                ]))
-                .map_err(why!(cloud::Error::evidence()))?;
+                ]);
+                if let Some(ref code) = overrides.code_source_id {
+                    key.as_array_mut().unwrap().push(json!(code));
+                }
+                if overrides.max_continuations.is_some()
+                    || overrides.drain_grace_seconds.is_some()
+                    || overrides.stall_timeout_seconds.is_some()
+                {
+                    key.as_array_mut().unwrap().push(json!([
+                        overrides.max_continuations,
+                        overrides.drain_grace_seconds,
+                        overrides.stall_timeout_seconds,
+                    ]));
+                }
+                let digest = canonical::digest(&key).map_err(why!(cloud::Error::evidence()))?;
                 let prefix_limit = 64usize.saturating_sub(8);
                 let base: String = parent_run.chars().take(prefix_limit).collect();
                 let base = base.trim_end_matches(['-', '_', '.']);

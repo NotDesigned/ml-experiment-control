@@ -293,6 +293,36 @@ pub fn plan_for_document(
             env_mutated = true;
         }
     }
+    if let Some(drain) = document["native_creation"]
+        .get("drain_grace_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        package
+            .manifest
+            .environment
+            .insert("ML_EXP_DRAIN_GRACE_SECONDS".into(), drain.to_string());
+        package.manifest.environment.insert(
+            "ML_EXP_WALLTIME_SECONDS".into(),
+            package.manifest.timeout_seconds.to_string(),
+        );
+        env_mutated = true;
+    }
+    if let Some(stall) = document["native_creation"]
+        .get("stall_timeout_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        package
+            .manifest
+            .environment
+            .insert("ML_EXP_STALL_TIMEOUT_SECONDS".into(), stall.to_string());
+        if let Some(state_dir) = package.manifest.environment.get("STATE_DIR").cloned() {
+            package.manifest.environment.insert(
+                "ML_EXP_HEARTBEAT_PATH".into(),
+                format!("{state_dir}/.heartbeat"),
+            );
+        }
+        env_mutated = true;
+    }
     if let Some(mounts_val) = document["native_creation"].get("mount_runs") {
         let mounts: Vec<crate::first_submission::native::creation::MountedRun> =
             serde_json::from_value(mounts_val.clone()).map_err(|_| helper::Error::Metadata)?;

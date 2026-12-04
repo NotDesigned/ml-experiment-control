@@ -125,6 +125,8 @@ impl Service {
             let next_gpus = fallback_resources
                 .as_ref()
                 .map_or(parent.execution.job.gpus, |r| r.gpus);
+            let provenance_state =
+                self.resolve_provenance_state_source(project, run, &binding.attempt_id);
             let receipt = retry::Receipt {
                 contract: retry::CONTRACT.into(),
                 parent_action: action.into(),
@@ -141,6 +143,7 @@ impl Service {
                 created_at: now.into(),
                 fallback_resources,
                 fallback_allocation,
+                resume_state_from: provenance_state,
             };
             let attempt = retry::plan(&manifest, receipt, &checkpoint)
                 .map_err(why!(cloud::Error::evidence()))?;
@@ -184,8 +187,168 @@ impl Service {
         )
     }
 
-    /// Actions of PREEMPTED Attempts whose Run opted into `retry_on_preempt > 0` and
-    /// whose next Attempt has not been verified-dispatched yet.
+    /// Walk backward along a Run's Attempts (`start_attempt`..`attempt-001`) and then
+    /// along its `resume_state_from` ancestor chain (up to 16 hops) to find the most
+    /// recent non-purged Attempt that actually ran and produced state. Prevents empty
+    /// unstarted Attempts or queued rescale placeholders from wiping `$RESUME_STATE_DIR`.
+    pub(super) fn resolve_provenance_state_source(
+        &self,
+        target_project: &str,
+        start_run: &str,
+        start_attempt: &str,
+    ) -> Option<ml_exp_core::first_submission::native::creation::StateSource> {
+        let mut visited = BTreeSet::new();
+        let mut cur_proj = target_project.to_owned();
+        let mut cur_run = start_run.to_owned();
+        let mut cur_att_num = common::number(start_attempt).ok()?;
+        for _ in 0..16 {
+            if !visited.insert((cur_proj.clone(), cur_run.clone())) {
+                break;
+            }
+            for num in (1..=cur_att_num).rev() {
+                let att_id = format!("attempt-{num:03}");
+                if self.attempt_has_usable_state(&cur_proj, &cur_run, &att_id) {
+                    return Some(
+                        ml_exp_core::first_submission::native::creation::StateSource {
+                            project: (cur_proj != target_project).then_some(cur_proj),
+                            run_id: cur_run,
+                            attempt_id: att_id,
+                        },
+                    );
+                }
+            }
+            let next_src = self
+                .authority(&cur_proj, &cur_run)
+                .ok()
+                .filter(|root| root.entry_exists(OsStr::new(&cur_run)).unwrap_or(false))
+                .and_then(|root| root.child(OsStr::new(&cur_run), false).ok())
+                .and_then(|dir| read(&dir, "manifest.json").ok())
+                .and_then(|m| m["native_cloud"].get("resume_state_from").cloned())
+                .and_then(|v| {
+                    serde_json::from_value::<
+                        ml_exp_core::first_submission::native::creation::StateSource,
+                    >(v)
+                    .ok()
+                });
+            let Some(src) = next_src else {
+                break;
+            };
+            cur_proj = src.project.unwrap_or(cur_proj);
+            cur_run = src.run_id;
+            cur_att_num = common::number(&src.attempt_id).ok()?;
+        }
+        None
+    }
+
+    fn attempt_has_usable_state(&self, project: &str, run: &str, attempt: &str) -> bool {
+        let Ok(Some(prepared)) = self.saved_attempt(project, run, attempt) else {
+            return false;
+        };
+        if self
+            .purge_saved(&prepared)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.completed_at.is_some() || p.receipt.is_some())
+        {
+            return false;
+        }
+        let has_ckpt = self
+            .checkpoints(project, run, attempt, None)
+            .ok()
+            .and_then(|v| v["checkpoints"].as_array().map(|a| !a.is_empty()))
+            .unwrap_or(false);
+        if has_ckpt {
+            return true;
+        }
+        self.exchange_saved(&prepared)
+            .ok()
+            .flatten()
+            .is_some_and(|ex| {
+                ex.evidence.worker.phase != ml_exp_core::managed::evidence::Phase::Prepared
+                    && ex.evidence.worker.state_bytes.unwrap_or(1) > 0
+            })
+    }
+
+    /// Decide whether a terminal Attempt qualifies for automatic same-Run continuation:
+    /// - `SUCCEEDED` (exit 0), `CANCELLED`, or manual `cancellation_started` NEVER continue.
+    /// - `PREEMPTED` (worker unfinished) continues up to `retry_on_preempt`.
+    /// - Clean pre-expiry drain (`exit 99` / `SIGUSR1`), walltime `TIMEOUT` / `timed_out`,
+    ///   or `WATCHDOG:STALLED` continues up to `max_continuations` (and `STALLED` also
+    ///   honors `retry_on_preempt`).
+    /// - Ordinary failures (exit 1 / OOM / NaN / code bug) stop immediately.
+    fn auto_continue_trigger(
+        &self,
+        prepared: &Prepared,
+        outbox_state: &Value,
+        manifest: &Value,
+    ) -> Option<(&'static str, u32)> {
+        if outbox_state["cancellation_started"] == true {
+            return None;
+        }
+        let obs_state = outbox_state["observation"]["state"].as_str().unwrap_or("");
+        if matches!(obs_state, "SUCCEEDED" | "CANCELLED") {
+            return None;
+        }
+        let max_preempt = manifest["native_cloud"]["retry_on_preempt"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        let max_cont = manifest["native_cloud"]["max_continuations"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        if max_preempt == 0 && max_cont == 0 {
+            return None;
+        }
+        let exchange = self.exchange_saved(prepared).ok().flatten();
+        let worker = exchange.as_ref().map(|e| &e.evidence.worker);
+        let receipt = worker.and_then(|w| w.receipt.as_ref());
+
+        if receipt.is_some_and(|r| r.process.exit_code == Some(0)) {
+            return None;
+        }
+        if obs_state == "PREEMPTED"
+            && max_preempt > 0
+            && !worker.is_some_and(|w| w.phase == ml_exp_core::managed::evidence::Phase::Finished)
+        {
+            return Some(("preemption", max_preempt));
+        }
+        if let Some(r) = receipt {
+            if r.process
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == "STALLED")
+            {
+                let cap = max_cont.max(max_preempt);
+                if cap > 0 {
+                    return Some(("stall-watchdog", cap));
+                }
+            }
+            if max_cont > 0 {
+                if matches!(r.process.exit_code, Some(99 | 138)) {
+                    return Some(("pre-expiry-drain", max_cont));
+                }
+                if r.process.termination_signal == Some(10) {
+                    return Some(("sigusr1-drain", max_cont));
+                }
+                if r.process.timed_out {
+                    return Some(("walltime", max_cont));
+                }
+            }
+        }
+        let provider_state = outbox_state["observation"]["provider_state"]
+            .as_str()
+            .unwrap_or("");
+        if max_cont > 0
+            && (obs_state == "TIMEOUT"
+                || matches!(provider_state, "Timeout" | "TimedOut" | "TIMEOUT"))
+        {
+            return Some(("walltime", max_cont));
+        }
+        None
+    }
+
+    /// Actions of terminal Attempts whose Run qualifies for automatic same-Run retry
+    /// or continuation (preemption, walltime, pre-expiry exit 99/SIGUSR1, or stall watchdog)
+    /// and whose next Attempt has not been verified-dispatched yet.
     pub fn pending_preempt_retries(&self) -> cloud::Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         if !self.enabled || !self.creation {
@@ -214,7 +377,7 @@ impl Service {
                 continue;
             };
             let obs_state = state["observation"]["state"].as_str().unwrap_or("");
-            if matches!(obs_state, "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT")
+            if matches!(obs_state, "SUCCEEDED" | "CANCELLED")
                 || state["cancellation_started"] == true
             {
                 if let Ok(mut guard) = self.settled_preempt_slots.lock() {
@@ -222,7 +385,7 @@ impl Service {
                 }
                 continue;
             }
-            if obs_state != "PREEMPTED" {
+            if !matches!(obs_state, "PREEMPTED" | "FAILED" | "TIMEOUT") {
                 continue;
             }
             if prepared.plan["action_id"]
@@ -253,10 +416,27 @@ impl Service {
             let Ok(manifest) = read(&run_dir, "manifest.json") else {
                 continue;
             };
-            let max_retries = manifest["native_cloud"]["retry_on_preempt"]
-                .as_u64()
-                .unwrap_or(0) as u32;
-            if max_retries == 0 || attempt_num > max_retries {
+            let Some((_, max_allowed)) = self.auto_continue_trigger(&prepared, &state, &manifest)
+            else {
+                let no_auto_policy = manifest["native_cloud"]["retry_on_preempt"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    == 0
+                    && manifest["native_cloud"]["max_continuations"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        == 0;
+                let exchange_known = obs_state != "FAILED"
+                    || self.exchange_saved(&prepared).ok().flatten().is_some();
+                if no_auto_policy || exchange_known {
+                    let _ = self
+                        .settled_preempt_slots
+                        .lock()
+                        .map(|mut guard| guard.insert(name.to_owned()));
+                }
+                continue;
+            };
+            if max_allowed == 0 || attempt_num > max_allowed {
                 if let Ok(mut guard) = self.settled_preempt_slots.lock() {
                     guard.insert(name.to_owned());
                 }
@@ -286,8 +466,9 @@ impl Service {
         Ok(out)
     }
 
-    /// Automatically create, prepare and dispatch the next Attempt when an Attempt of a Run
-    /// with `retry_on_preempt > 0` is proven `PREEMPTED` by the scheduler.
+    /// Automatically create, prepare and dispatch the next Attempt when an Attempt
+    /// qualifies for preemption retry, walltime/SIGUSR1/exit-99 continuation, or
+    /// stall-watchdog self-healing.
     pub fn maybe_auto_retry_preempted(
         &self,
         action: &str,
@@ -306,23 +487,16 @@ impl Service {
         }
         let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
         let manifest = read(&run_dir, "manifest.json")?;
-        let max_retries = manifest["native_cloud"]["retry_on_preempt"]
-            .as_u64()
-            .unwrap_or(0) as u32;
-        if max_retries == 0 || attempt_num > max_retries {
-            return Ok(false);
-        }
         self.require_live(&b.project, &b.run_id)?;
         let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
             return Ok(false);
         };
-        if state["observation"]["state"] != "PREEMPTED" || state["cancellation_started"] == true {
+        let Some((trigger, max_allowed)) = self.auto_continue_trigger(&prepared, &state, &manifest)
+        else {
             return Ok(false);
-        }
-        if let Some(exchange) = self.exchange_saved(&prepared)? {
-            if exchange.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished {
-                return Ok(false);
-            }
+        };
+        if max_allowed == 0 || attempt_num > max_allowed {
+            return Ok(false);
         }
         let next = common::next(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
         if self.current_attempt(&b.project, &b.run_id)? == b.attempt_id {
@@ -353,7 +527,7 @@ impl Service {
                     None
                 },
                 max_gpu_hours: prepared.approval.max_gpu_hours,
-                reason: format!("automatic preemption retry {attempt_num}/{max_retries}"),
+                reason: format!("automatic {trigger} continuation {attempt_num}/{max_allowed}"),
             };
             self.retry(action, req, now, cancelled)?;
         }
@@ -386,7 +560,7 @@ impl Service {
             self.execute(
                 &next_action,
                 &format!("EXECUTE {next_action}"),
-                "auto-retry on preemption",
+                &format!("auto-continue on {trigger}"),
                 now,
                 &exec_tx,
                 cancelled,

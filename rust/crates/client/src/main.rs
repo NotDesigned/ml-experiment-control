@@ -1562,6 +1562,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     min_gpus,
                     queue_timeout,
                     retry_on_preempt,
+                    max_continuations,
+                    drain_grace,
+                    stall_timeout,
+                    reupload_code,
+                    dir,
                     new_run,
                     wait,
                     confirm: ask_confirm,
@@ -1583,9 +1588,14 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         walltime_seconds: time,
                         allocation,
                         retry_on_preempt,
+                        max_continuations,
+                        drain_grace_seconds: drain_grace,
+                        stall_timeout_seconds: stall_timeout,
                         min_gpus,
                         fallback_timeout_seconds: queue_timeout,
                         checkpoint: checkpoint.clone(),
+                        reupload_code_dir: reupload_code
+                            .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
                     };
                     let state_dir = submissions_directory(&config);
                     let raw_target = run_pos
@@ -1637,6 +1647,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     time,
                     allocation,
                     retry_on_preempt,
+                    max_continuations,
+                    drain_grace,
+                    stall_timeout,
+                    reupload_code,
+                    dir,
                     checkpoint,
                     new_run,
                     timeout,
@@ -1658,13 +1673,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         walltime_seconds: time,
                         allocation,
                         retry_on_preempt,
+                        max_continuations,
+                        drain_grace_seconds: drain_grace,
+                        stall_timeout_seconds: stall_timeout,
                         min_gpus,
                         fallback_timeout_seconds: queue_timeout,
                         checkpoint,
+                        reupload_code_dir: reupload_code
+                            .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
                     };
                     if !overrides.has_shape_changes() {
                         return Err(
-                            "specify at least one new resource/time/allocation override (e.g. `--gpus 4`, `--time 6h`, `--allocation guaranteed`)"
+                            "specify at least one override (e.g. `--gpus 4`, `--time 6h`, `--allocation guaranteed`, `--max-continuations 3`, or `--reupload-code`)"
                                 .into(),
                         );
                     }

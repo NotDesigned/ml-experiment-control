@@ -142,30 +142,53 @@ fn execute_environment(
         ));
     }
     environment.insert("OUTPUT_DIR".into(), canonical_output);
-    let outcome = process::execute(process::Request {
-        argv,
-        cwd: workdir,
-        environment: if explicit.is_some() {
-            process::Environment::Replace(&environment)
-        } else {
-            process::Environment::Inherit(&environment)
+    let mut hooks = process::ExecutionHooks::default();
+    if let Some(lead) = environment
+        .get("ML_EXP_DRAIN_GRACE_SECONDS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    {
+        hooks.pre_expiry_signal_lead = Some(Duration::from_secs(lead));
+    }
+    if let Some(stall) = environment
+        .get("ML_EXP_STALL_TIMEOUT_SECONDS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    {
+        hooks.stall_timeout = Some(Duration::from_secs(stall));
+        for key in ["METRICS_PATH", "ML_EXP_HEARTBEAT_PATH"] {
+            if let Some(p) = environment.get(key).filter(|s| !s.is_empty()) {
+                hooks.stall_watch_paths.push(PathBuf::from(p));
+            }
+        }
+    }
+    let outcome = process::execute_with_hooks(
+        process::Request {
+            argv,
+            cwd: workdir,
+            environment: if explicit.is_some() {
+                process::Environment::Replace(&environment)
+            } else {
+                process::Environment::Inherit(&environment)
+            },
+            stdin: process::Input::Null,
+            stdout: process::Capture::File {
+                file: &mut stdout.file,
+                limit: LOG_LIMIT,
+            },
+            stderr: process::Capture::File {
+                file: &mut stderr.file,
+                limit: LOG_LIMIT,
+            },
+            deadline: Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| io::Error::other("invalid native execution deadline"))?,
+            termination_grace: Duration::from_secs(2),
+            drain_grace: Duration::from_millis(250),
+            cancelled,
         },
-        stdin: process::Input::Null,
-        stdout: process::Capture::File {
-            file: &mut stdout.file,
-            limit: LOG_LIMIT,
-        },
-        stderr: process::Capture::File {
-            file: &mut stderr.file,
-            limit: LOG_LIMIT,
-        },
-        deadline: Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| io::Error::other("invalid native execution deadline"))?,
-        termination_grace: Duration::from_secs(2),
-        drain_grace: Duration::from_millis(250),
-        cancelled,
-    })?;
+        hooks,
+    )?;
     let mut result = Execution {
         contract: "native-local-execution.v1",
         exit_code: outcome.exit_code,

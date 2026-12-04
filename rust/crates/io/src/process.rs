@@ -69,6 +69,20 @@ pub struct Request<'a> {
     pub cancelled: &'a AtomicBool,
 }
 
+/// Optional cooperative training-lifecycle hooks for managed workers (kept separate
+/// from `Request` so every existing bounded-command caller stays untouched).
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionHooks {
+    /// Send `SIGUSR1` to the child process group this long before `deadline` so
+    /// training code can flush an atomic checkpoint and exit cleanly (e.g. exit 99).
+    pub pre_expiry_signal_lead: Option<Duration>,
+    /// Terminate the child process group with `WATCHDOG:STALLED` if neither
+    /// stdout/stderr nor any watched file shows activity for this duration.
+    pub stall_timeout: Option<Duration>,
+    /// Files whose `(len, modified)` changes count as liveness for `stall_timeout`.
+    pub stall_watch_paths: Vec<std::path::PathBuf>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Captured {
     /// Empty for file captures, whose caller retains the file descriptor.
@@ -588,6 +602,12 @@ fn drain_outputs(
 /// Regular-file I/O and process spawn/wait still rely on the OS returning from
 /// its syscalls; the deadline bounds pipe waiting, not an uninterruptible kernel.
 pub fn execute(request: Request<'_>) -> io::Result<Outcome> {
+    execute_with_hooks(request, ExecutionHooks::default())
+}
+
+/// Same bounded execution as [`execute`], with optional pre-expiry `SIGUSR1`
+/// drain signaling and progress stall-watchdog supervision.
+pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Result<Outcome> {
     if request.argv.is_empty()
         || request.argv[0].is_empty()
         || !request.cwd.is_dir()
@@ -679,6 +699,26 @@ pub fn execute(request: Request<'_>) -> io::Result<Outcome> {
         err_pipe = None;
     }
     if result.failure.is_none() {
+        let pre_expiry_at = hooks
+            .pre_expiry_signal_lead
+            .and_then(|lead| request.deadline.checked_sub(lead));
+        let mut pre_expiry_sent = false;
+        let mut last_activity = Instant::now();
+        let mut last_watch_poll = Instant::now();
+        let file_sig = |p: &Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        };
+        let mut watch_sigs: Vec<Option<(u64, Option<std::time::SystemTime>)>> = hooks
+            .stall_watch_paths
+            .iter()
+            .map(|p| file_sig(p))
+            .collect();
+        let watch_poll_interval = hooks
+            .stall_timeout
+            .map(|t| (t / 4).clamp(Duration::from_millis(25), Duration::from_secs(5)))
+            .unwrap_or(Duration::from_secs(5));
         loop {
             let mut progressed = drain_outputs(
                 &mut stdout,
@@ -687,6 +727,9 @@ pub fn execute(request: Request<'_>) -> io::Result<Outcome> {
                 &mut err_pipe,
                 &mut result,
             );
+            if progressed {
+                last_activity = Instant::now();
+            }
             match input.pump(&mut in_pipe) {
                 Ok(value) => progressed |= value,
                 Err(error) => {
@@ -713,9 +756,43 @@ pub fn execute(request: Request<'_>) -> io::Result<Outcome> {
                 result.cancelled = true;
                 break;
             }
-            if Instant::now() >= request.deadline {
+            let now = Instant::now();
+            if now >= request.deadline {
                 result.timed_out = true;
                 break;
+            }
+            if !pre_expiry_sent && pre_expiry_at.is_some_and(|at| now >= at) {
+                pre_expiry_sent = true;
+                let lead_secs = hooks.pre_expiry_signal_lead.map_or(0, |d| d.as_secs());
+                eprintln!(
+                    "[ml-expd] pre-expiry SIGUSR1 sent to process group ({lead_secs}s before walltime)"
+                );
+                let _ = group.signal(libc::SIGUSR1);
+            }
+            if let Some(stall_limit) = hooks.stall_timeout {
+                if !hooks.stall_watch_paths.is_empty()
+                    && last_watch_poll.elapsed() >= watch_poll_interval
+                {
+                    last_watch_poll = now;
+                    for (idx, path) in hooks.stall_watch_paths.iter().enumerate() {
+                        let current = file_sig(path);
+                        if current != watch_sigs[idx] {
+                            watch_sigs[idx] = current;
+                            last_activity = now;
+                        }
+                    }
+                }
+                if last_activity.elapsed() >= stall_limit {
+                    eprintln!(
+                        "[ml-expd] stall watchdog triggered after {}s without progress; terminating process group",
+                        stall_limit.as_secs()
+                    );
+                    result.failure = Some(Failure {
+                        stage: "WATCHDOG",
+                        code: "STALLED",
+                    });
+                    break;
+                }
             }
             if !progressed {
                 std::thread::sleep(Duration::from_millis(5));

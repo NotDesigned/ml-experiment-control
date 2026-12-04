@@ -102,6 +102,20 @@ pub struct Request {
     /// Maximum automatic same-Run retries when the scheduler preempts/evicts an Attempt (`0..=20`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retry_on_preempt: u32,
+    /// Maximum automatic same-Run continuations when an Attempt hits walltime,
+    /// exits cleanly with code 99 / `SIGUSR1` (pre-expiry drain), or triggers the
+    /// stall watchdog (`0..=50`). Exit code 0 never continues; ordinary failures stop.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_continuations: u32,
+    /// Send `SIGUSR1` to the training process group this many seconds before walltime
+    /// (`10..=3600`, must be `< walltime_seconds`) so `train.py` can flush an atomic
+    /// checkpoint and exit with code 99 (zero wasted steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_grace_seconds: Option<u64>,
+    /// Kill and mark `WATCHDOG:STALLED` if neither stdout/stderr nor `METRICS_PATH` /
+    /// `$ML_EXP_HEARTBEAT_PATH` shows progress for this many seconds (`60..=86400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_seconds: Option<u64>,
     /// Wrap the training command with `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub torchrun: bool,
@@ -198,6 +212,23 @@ impl Request {
         }
         if self.retry_on_preempt > 20 {
             return Err(Error("retry_on_preempt exceeds maximum 20"));
+        }
+        if self.max_continuations > 50 {
+            return Err(Error("max_continuations exceeds maximum 50"));
+        }
+        if self
+            .drain_grace_seconds
+            .is_some_and(|drain| !(10..=3600).contains(&drain) || drain >= self.walltime_seconds)
+        {
+            return Err(Error(
+                "drain_grace_seconds must be 10..=3600 and strictly less than walltime_seconds",
+            ));
+        }
+        if self
+            .stall_timeout_seconds
+            .is_some_and(|stall| !(60..=86400).contains(&stall))
+        {
+            return Err(Error("stall_timeout_seconds must be 60..=86400"));
         }
         if self.mount_runs.len() > 16 {
             return Err(Error("mount_runs exceeds maximum 16"));
@@ -491,6 +522,12 @@ pub fn plan(
     }
     if let Some(ref src) = request.resume_state_from {
         run["native_creation"]["resume_state_from"] = json!(src);
+    }
+    if let Some(drain) = request.drain_grace_seconds {
+        run["native_creation"]["drain_grace_seconds"] = json!(drain);
+    }
+    if let Some(stall) = request.stall_timeout_seconds {
+        run["native_creation"]["stall_timeout_seconds"] = json!(stall);
     }
     if !request.mount_runs.is_empty() {
         run["native_creation"]["mount_runs"] = json!(request.mount_runs);

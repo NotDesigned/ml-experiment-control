@@ -83,6 +83,9 @@ pub struct Options {
     pub checkpoint_glob: Option<String>,
     pub no_checkpoints: bool,
     pub retry_on_preempt: Option<u32>,
+    pub max_continuations: Option<u32>,
+    pub drain_grace_seconds: Option<u64>,
+    pub stall_timeout_seconds: Option<u64>,
     pub resume_from: Option<String>,
     pub mount_runs: Vec<String>,
     pub torchrun: bool,
@@ -314,6 +317,32 @@ pub fn spec(
         if retries > 0 {
             extra.insert("retry_on_preempt".into(), json!(retries));
         }
+    }
+    if let Some(conts) = options.max_continuations {
+        if conts > 50 {
+            return Err(Error::Submit(
+                "--max-continuations must be between 0 and 50".into(),
+            ));
+        }
+        if conts > 0 {
+            extra.insert("max_continuations".into(), json!(conts));
+        }
+    }
+    if let Some(drain) = options.drain_grace_seconds {
+        if !(10..=3600).contains(&drain) {
+            return Err(Error::Submit(
+                "--drain-grace must be between 10s and 1h (e.g. 4m)".into(),
+            ));
+        }
+        extra.insert("drain_grace_seconds".into(), json!(drain));
+    }
+    if let Some(stall) = options.stall_timeout_seconds {
+        if !(60..=86400).contains(&stall) {
+            return Err(Error::Submit(
+                "--stall-timeout must be between 1m and 24h (e.g. 20m)".into(),
+            ));
+        }
+        extra.insert("stall_timeout_seconds".into(), json!(stall));
     }
     if let Some(resume_raw) = options.resume_from {
         let trimmed = resume_raw.trim();
@@ -2897,9 +2926,14 @@ pub struct RetryOverrides {
     pub walltime_seconds: Option<u64>,
     pub allocation: Option<String>,
     pub retry_on_preempt: Option<u32>,
+    pub max_continuations: Option<u32>,
+    pub drain_grace_seconds: Option<u64>,
+    pub stall_timeout_seconds: Option<u64>,
     pub min_gpus: Option<u32>,
     pub fallback_timeout_seconds: Option<u64>,
     pub checkpoint: Option<String>,
+    /// Optional local directory to pack and upload as a fresh code snapshot (`--reupload-code`).
+    pub reupload_code_dir: Option<PathBuf>,
 }
 
 impl RetryOverrides {
@@ -2911,8 +2945,12 @@ impl RetryOverrides {
             || self.walltime_seconds.is_some()
             || self.allocation.is_some()
             || self.retry_on_preempt.is_some()
+            || self.max_continuations.is_some()
+            || self.drain_grace_seconds.is_some()
+            || self.stall_timeout_seconds.is_some()
             || self.min_gpus.is_some()
             || self.fallback_timeout_seconds.is_some()
+            || self.reupload_code_dir.is_some()
     }
 }
 
@@ -2938,6 +2976,18 @@ pub fn continue_with_overrides(
             job_state(&current).unwrap_or("unknown"),
         )));
     }
+    let code_source_id = match &overrides.reupload_code_dir {
+        Some(dir) => {
+            let uploaded = crate::sources::import_directory(client, &latest.project, dir, &health)?;
+            Some(
+                uploaded["source_id"]
+                    .as_str()
+                    .ok_or(Error::Response)?
+                    .to_owned(),
+            )
+        }
+        None => None,
+    };
     let body = json!({
         "new_run_id": overrides.new_run_id,
         "gpus": overrides.gpus,
@@ -2946,9 +2996,13 @@ pub fn continue_with_overrides(
         "walltime_seconds": overrides.walltime_seconds,
         "allocation": overrides.allocation,
         "retry_on_preempt": overrides.retry_on_preempt,
+        "max_continuations": overrides.max_continuations,
+        "drain_grace_seconds": overrides.drain_grace_seconds,
+        "stall_timeout_seconds": overrides.stall_timeout_seconds,
         "min_gpus": overrides.min_gpus,
         "fallback_timeout_seconds": overrides.fallback_timeout_seconds,
         "checkpoint_id": overrides.checkpoint,
+        "code_source_id": code_source_id,
     });
     let created = client.post(
         &format!(

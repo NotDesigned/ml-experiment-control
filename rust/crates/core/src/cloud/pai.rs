@@ -832,13 +832,14 @@ pub(super) fn text(v: &Value) -> Result<String> {
 }
 pub fn normalize(value: &str) -> RunState {
     match value {
-        "Creating" | "Queuing" | "Bidding" => RunState::Queued,
+        "Creating" | "Queuing" | "Bidding" | "Pending" => RunState::Queued,
         "Dequeued" | "WaitingConfig" | "EnvPreparing" | "SanityChecking" => RunState::Starting,
         "Running" | "Restarting" | "Stopping" | "Terminating" | "Cancelling" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
         "Preempted" | "Evicted" => RunState::Preempted,
-        "FailedReserving" | "Failed" => RunState::Failed,
-        "Stopped" | "StoppedReserving" | "Terminated" => RunState::Cancelled,
+        "FailedReserving" | "Failed" | "Timeout" | "TimedOut" => RunState::Failed,
+        "Stopped" | "StoppedReserving" | "Terminated" | "Canceled" | "Cancelled"
+        | "UserStopped" | "Killed" | "Deleted" => RunState::Cancelled,
         _ => RunState::Unknown,
     }
 }
