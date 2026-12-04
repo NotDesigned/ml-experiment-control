@@ -76,7 +76,7 @@ pub struct Service {
     pub(super) settled_setups: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Cached immutable Attempt metadata + terminal PURGED state keyed by slot filename,
     /// speeding up `storage_inventory` and `count_unpurged_keep_state`.
-    pub(super) storage_slot_cache:
+    storage_slot_cache:
         std::sync::Mutex<std::collections::HashMap<String, state_purge::CachedSlotMeta>>,
     /// Slot filenames that can never trigger an automatic preemption retry.
     pub(super) settled_preempt_slots: std::sync::Mutex<std::collections::HashSet<String>>,
