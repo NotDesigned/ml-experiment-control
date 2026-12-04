@@ -1,0 +1,1370 @@
+//! CLI argument and subcommand definitions for the `ml-exp` binary.
+use clap::{Parser, Subcommand};
+use ml_exp_client::{observation, projects, submissions};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "ml-exp",
+    version,
+    about = "Submit experiments, inspect progress and retrieve verified results",
+    after_help = "Every command, including recovery and administration: ml-exp --help-all"
+)]
+pub(crate) struct Args {
+    #[arg(long, global = true, env = "ML_EXPD_API_URL")]
+    pub(crate) url: Option<String>,
+    #[arg(long, global = true, env = "ML_EXPD_CLIENT_CONFIG")]
+    pub(crate) config: Option<PathBuf>,
+    /// Explicit proxy URL for API & update traffic (`http://`, `https://`, `socks5://`, `socks5h://`, `system`, or `direct`; also `ML_EXPD_PROXY`).
+    #[arg(long, global = true)]
+    pub(crate) proxy: Option<String>,
+    /// Return complete JSON rather than the human status summary.
+    #[arg(long, global = true)]
+    pub(crate) json: bool,
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Submit an experiment asynchronously (reads defaults from `ml-exp.toml` / `pyproject.toml`).
+    #[command(
+        after_help = "Examples:\n  ml-exp submit my-run --gpus 4 -- python src/train.py --lr 3e-4\n  ml-exp submit my-run --gpus 4 --seeds 0,1,2 --torchrun -- src/train.py\n\n\
+Repeating the same command finds the same job and sends nothing new."
+    )]
+    Submit(Box<SubmitArgs>),
+    /// Show active Runs across ALL Projects with per-executor GPU/NPU usage summary.
+    #[command(visible_alias = "active")]
+    Ps {
+        /// Restrict to a single Project (default: all active Projects).
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by experiment group/campaign (ignores `ML_EXP_GROUP` unless explicitly passed).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
+        #[arg(long)]
+        executor: Option<String>,
+        /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image`).
+        #[arg(long)]
+        state: Option<String>,
+        /// Include terminal Runs across all Projects as well (up to `--limit`).
+        #[arg(long)]
+        all: bool,
+        /// Maximum Runs to show (1..500).
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+    },
+    /// List recent Runs in the Project with state, GPUs, north-star metrics and queue note.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// List Runs across ALL active Projects (`ml-exp ps` view).
+        #[arg(long, short = 'A')]
+        all_projects: bool,
+        /// Filter by experiment group/campaign (defaults to `ML_EXP_GROUP` env var if set).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Show Runs from all groups even when `ML_EXP_GROUP` is set.
+        #[arg(long)]
+        all_groups: bool,
+        /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
+        #[arg(long)]
+        executor: Option<String>,
+        /// Maximum Runs to show (1..500).
+        #[arg(long, short = 'n', default_value_t = 20)]
+        limit: usize,
+        /// Comma-separated state filter, e.g. `running,queued,failed`.
+        #[arg(long)]
+        state: Option<String>,
+        /// Show only active Runs (`running,starting,queued,building,preparing_image`).
+        #[arg(long, conflicts_with = "state")]
+        active: bool,
+        /// Pin specific metric column(s), e.g. `--cols val/loss,eval/recall6_f1_mean`.
+        #[arg(long, visible_alias = "cols", value_delimiter = ',')]
+        metric: Vec<String>,
+        /// Show up to 100 Runs (including unsubmitted `NOT_SUBMITTED` rows) unless `--limit` was given.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show recent Project Runs (when bare), concise status of `<RUN>`, or a compact table for multiple Runs / globs.
+    Status {
+        /// Run name(s) or glob pattern(s) (`RUN`, `A B`, `A,B`, `pc-rgdn-*`). Omit to list recent Runs.
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        #[command(flatten)]
+        target: Target,
+        /// Show active Runs across ALL Projects (shorthand for `ml-exp ps`).
+        #[arg(long, short = 'A', conflicts_with_all = ["details", "watch"])]
+        all_projects: bool,
+        /// Filter listed Runs by experiment group/campaign (defaults to `ML_EXP_GROUP` env var if set).
+        #[arg(long, visible_alias = "campaign")]
+        group: Option<String>,
+        /// Show Runs from all groups even when `ML_EXP_GROUP` is set.
+        #[arg(long)]
+        all_groups: bool,
+        /// Show full multi-layer protocol diagnostics.
+        #[arg(long, short = 'v', visible_alias = "verbose")]
+        details: bool,
+        /// Emit full unpruned protocol JSON (with `--json`; default `--json` omits null/hash boilerplate).
+        #[arg(long)]
+        verbose_json: bool,
+        /// Show a compact overview of recent Runs in the Project (`ml-exp list`).
+        #[arg(long, conflicts_with_all = ["details", "watch"])]
+        all: bool,
+        /// Observe the same Attempt until terminal.
+        #[arg(long, short = 'w')]
+        watch: bool,
+        /// Observation budget; an in-flight HTTP read keeps its own timeout.
+        #[arg(long, default_value_t = 1800.0)]
+        seconds: f64,
+    },
+    /// Stream plain-text logs of `<RUN>` (`-n` tail, `--head`, `--summary`, `--no-stderr`, `--grep`).
+    Logs {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
+        stream: String,
+        /// Omit stderr stream (shorthand for `--stream stdout`).
+        #[arg(long)]
+        no_stderr: bool,
+        #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
+        lines: i64,
+        /// Return the first N lines of the log buffer instead of tailing.
+        #[arg(long, conflicts_with = "lines")]
+        head: Option<i64>,
+        /// Emit a compact ~12-line digest (startup config + val milestones + recent perf + alerts).
+        #[arg(long)]
+        summary: bool,
+        /// Disable automatic collapsing of repeated stderr / multi-rank warnings.
+        #[arg(long)]
+        raw: bool,
+        /// Keep only lines containing this substring.
+        #[arg(long)]
+        grep: Option<String>,
+    },
+    /// Query structured metrics and align curves across one or more Runs by step.
+    #[command(visible_alias = "compare")]
+    Metrics {
+        /// Run name(s) (`RUN`, `A,B,C`, or `PROJECT/RUN`).
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        /// Optional `--run A,B,C` flag alias.
+        #[arg(long = "run", value_delimiter = ',')]
+        runs_flag: Vec<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Metric key(s) to display, e.g. `--metrics val/loss,eval/passkey_acc_mean`.
+        #[arg(long, short = 'k', visible_aliases = ["metric", "metrics"], value_delimiter = ',')]
+        keys: Vec<String>,
+        /// Exact milestone step(s) to align as a compact Markdown table, e.g. `--steps 500,1000,1908`.
+        #[arg(long, value_delimiter = ',')]
+        steps: Vec<i64>,
+        /// Maximum step rows to print.
+        #[arg(long, short = 'n', default_value_t = 40)]
+        rows: usize,
+        /// Maximum raw points fetched per Run.
+        #[arg(long, default_value_t = 2000)]
+        max_points: i64,
+    },
+    /// Verify and unpack results of one or more Runs into local directories (read-only on server by default).
+    Results {
+        /// Run name(s) (`RUN`, `A B`, `A,B`, or `PROJECT/RUN`).
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long, value_delimiter = ',')]
+        run: Vec<String>,
+        /// Optional Project override.
+        #[arg(long)]
+        project: Option<String>,
+        /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar` (single Run).
+        #[arg(long, short = 'o', visible_alias = "out-dir")]
+        output: Option<PathBuf>,
+        /// Print compact one-line summary per Run (`<run>: N files OK`).
+        #[arg(long, short = 'q')]
+        quiet: bool,
+        /// Accepted for backwards compatibility (server copy is now kept by default).
+        #[arg(long, hide = true)]
+        keep: bool,
+        /// Explicitly release the server's archive copy after verification.
+        #[arg(long)]
+        purge_server: bool,
+        /// Also pin backend `state/` indefinitely against TTL auto-purge.
+        #[arg(long, conflicts_with = "collect")]
+        keep_state: bool,
+        /// Publish results an ended job could not upload, with a zero-GPU job.
+        #[arg(long, conflicts_with_all = ["output", "purge_server"])]
+        collect: bool,
+    },
+    /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, or `step>=N`).
+    Wait {
+        /// Run(s) to wait on (`RUN`, `A,B`, or `PROJECT/RUN`).
+        #[arg(required = true, value_delimiter = ',')]
+        runs: Vec<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Condition to wait for: `running`, `terminal`, `succeeded`, or `step>=N`.
+        #[arg(long, default_value = "terminal")]
+        until: String,
+        /// Return as soon as ANY Run satisfies `--until` (default waits for all).
+        #[arg(long)]
+        any: bool,
+        /// Maximum time to wait, e.g. `30m`, `2h`, `1800` (`0` waits indefinitely).
+        #[arg(long, default_value = "30m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+        /// Polling interval in seconds (minimum 2).
+        #[arg(long, default_value_t = 10)]
+        interval: u64,
+        /// Tail log lines printed on early failure (`0` disables).
+        #[arg(long, default_value_t = 40)]
+        tail: i64,
+    },
+    /// Print a single file (or list files) from a Run's verified result archive without unpacking.
+    Cat {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        /// Relative file path inside results (omit to list available files).
+        path: Option<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum bytes to print (`4194304` = 4 MiB by default; `0` = unlimited).
+        #[arg(long, default_value_t = 4_194_304)]
+        max_bytes: usize,
+        /// Print the complete file with no byte limit (shorthand for `--max-bytes 0`).
+        #[arg(long)]
+        no_limit: bool,
+        /// Stream the complete verified file directly to this local path without truncation.
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Expand collapsed cache directories (e.g. `cache/triton/*`) when listing files.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Cancel one or more explicitly named Runs (`ml-exp cancel <RUN>...`).
+    Cancel {
+        /// Run(s) to cancel (`RUN`, `A,B`, or `PROJECT/RUN`). Required to prevent accidental kills.
+        #[arg(value_delimiter = ',')]
+        runs_pos: Vec<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long, value_delimiter = ',')]
+        run: Vec<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Ask interactive confirmation before cancelling.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+    },
+    /// Explicitly reclaim backend CPFS `state/` of ended Run(s).
+    Purge {
+        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`).
+        #[arg(required = true, value_delimiter = ',')]
+        runs: Vec<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        attempt: Option<String>,
+        /// Allow purging an unfinished/preempted Attempt after its state has been synced.
+        #[arg(long)]
+        unfinished: bool,
+        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim CPFS quota (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
+        #[arg(long, alias = "discard")]
+        force: bool,
+    },
+    /// Inspect backend CPFS `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
+    Storage {
+        #[arg(long)]
+        project: Option<String>,
+        /// Summarize across all Projects instead of only the current default Project.
+        #[arg(long, short = 'A')]
+        all_projects: bool,
+        /// Only list unpurged Attempts (`LIVE`, `ACTIVE`, `PURGE_PENDING`); this is the default.
+        #[arg(long, conflicts_with = "all")]
+        live: bool,
+        /// Include already-`PURGED` Attempts in the detailed table (by default only unpurged Attempts are listed).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger.
+    Reconcile {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Retry or continue `<RUN>` (supports `--gpus` / `--time` / `--allocation` overrides).
+    Retry {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// A checkpoint from `ml-exp run checkpoints`.
+        #[arg(long)]
+        checkpoint: Option<String>,
+        /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
+        #[arg(long, visible_alias = "npus")]
+        gpus: Option<u32>,
+        /// Override CPU count when continuing with new resources.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Override memory in GB when continuing with new resources.
+        #[arg(long)]
+        memory: Option<u32>,
+        /// Override walltime, e.g. 2h or 6h (creates an idempotent continuation Run inheriting state/).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        time: Option<u64>,
+        /// Override PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        allocation: Option<String>,
+        /// Override minimum acceptable GPU floor for elastic step-down.
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Override queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
+        /// Override automatic preemption retry count (`0..=20`).
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Explicit Run name for the continuation Run when overriding shape/time.
+        #[arg(long)]
+        new_run: Option<String>,
+        /// Follow the retried job until it ends (async return by default).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before retrying.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+        #[arg(long, hide = true)]
+        detach: bool,
+    },
+    /// Gracefully cancel an active Run, wait until stopped, and continue with a new GPU/time/allocation shape inheriting `state/`.
+    Rescale {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// New GPU count for the continuation Run.
+        #[arg(long)]
+        gpus: Option<u32>,
+        /// New minimum GPU floor for elastic step-down.
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
+        /// New CPU count.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// New memory in GB.
+        #[arg(long)]
+        memory: Option<u32>,
+        /// New walltime, e.g. `4h` or `12h`.
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        time: Option<u64>,
+        /// New PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        allocation: Option<String>,
+        /// New automatic preemption retry count (`0..=20`).
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Explicit checkpoint ID to resume from.
+        #[arg(long)]
+        checkpoint: Option<String>,
+        /// Explicit Run name for the continuation Run.
+        #[arg(long)]
+        new_run: Option<String>,
+        /// Maximum time to wait for the active Run to stop after cancel (e.g. `5m`, `300`).
+        #[arg(long, default_value = "5m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+        /// Follow the new continuation Run until completion (async return by default).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before cancelling and rescaling.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+    },
+    /// List or pull lightweight small files (JSON/logs/summaries) from a Run's collected outputs & `state/` (including `CANCELLED` Runs).
+    State {
+        #[command(subcommand)]
+        command: StateCmd,
+    },
+    /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query).
+    Backend {
+        /// Executor name (`ml-exp.toml` or saved executor when `--refresh` is passed without one).
+        executor: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Plan and execute administrative payload removal or Run retirement.
+    #[command(hide = true)]
+    Admin {
+        #[command(subcommand)]
+        command: ml_exp_client::administration::Command,
+    },
+    /// Create, inspect and stop an explicitly leased SSH debug machine.
+    #[command(hide = true)]
+    Debug {
+        #[command(subcommand)]
+        command: ml_exp_client::debug::Command,
+    },
+    /// Build, inspect and reconcile a reusable Dockerfile environment.
+    #[command(name = "env")]
+    Environment {
+        #[command(subcommand)]
+        command: ml_exp_client::runtime::Command,
+    },
+    /// Check or install a checksum-verified standalone native release.
+    Update {
+        /// Exact native version; omitted selects the latest stable native release.
+        #[arg(long)]
+        version: Option<String>,
+        /// Check whether a newer release exists without replacing the binary.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Upload or inspect immutable datasets and `@ALIAS` bindings.
+    Data {
+        #[command(subcommand)]
+        command: Data,
+    },
+    /// Validate the authenticated connection (no job submission).
+    #[command(hide = true)]
+    Check,
+    /// Read a JSON endpoint under /api/.
+    #[command(hide = true)]
+    Get { path: String },
+    /// Create, submit or observe an experiment through explicit low-level protocol operations.
+    #[command(hide = true)]
+    Run {
+        #[command(subcommand)]
+        command: Run,
+    },
+    /// Register and manage daemon tracking; research files and jobs are unchanged.
+    #[command(hide = true)]
+    Project {
+        #[command(subcommand)]
+        command: Project,
+    },
+    /// Pack and publish immutable source, or inspect an exact source identity.
+    #[command(hide = true)]
+    Source {
+        #[command(subcommand)]
+        command: Source,
+    },
+    /// Save URL-bound private credentials, or show redacted settings.
+    Config {
+        #[command(subcommand)]
+        command: Config,
+    },
+    /// Print the installed `ml-exp` version.
+    #[command(hide = true)]
+    Version,
+}
+#[derive(Subcommand)]
+pub(crate) enum StateCmd {
+    /// List small collected files (outputs + lightweight `state/` JSON/logs) for `<RUN>`, triggering zero-GPU collection if needed.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Explicitly request/re-check zero-GPU collection even if not yet collected.
+        #[arg(long)]
+        collect: bool,
+        /// Return immediately after requesting collection instead of waiting for the archive.
+        #[arg(long)]
+        no_wait: bool,
+        /// Maximum time to wait for zero-GPU collection to finish (e.g. `3m`, `180`).
+        #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+        /// Expand collapsed cache directories (e.g. `cache/triton/*`).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Pull one lightweight file from `<RUN>`'s verified archive to stdout or `-o <PATH>`.
+    #[command(visible_alias = "get")]
+    Pull {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run: String,
+        /// Relative path inside the Run's archive (see `ml-exp state ls <RUN>`).
+        path: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Save to a local file instead of printing to stdout.
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Maximum bytes to print when streaming to stdout (default 65536).
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        /// Trigger zero-GPU collection and wait if the Run's archive is not yet published.
+        #[arg(long)]
+        collect: bool,
+        /// Maximum time to wait when collection is triggered (e.g. `3m`, `180`).
+        #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Data {
+    /// Inspect an existing PAI data copy with one read-only, zero-GPU diagnostic.
+    Diagnose {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        executor: String,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        request_id: String,
+        /// Read retained diagnostic evidence only; no provider query or creation.
+        #[arg(long, conflicts_with = "provider")]
+        status: bool,
+        /// Ask the provider for this copy's reason, events and log tail; creates nothing.
+        #[arg(long)]
+        provider: bool,
+        #[arg(long, default_value_t = 200, requires = "provider")]
+        lines: u32,
+    },
+    /// Import a complete plain tar already in an approved OSS dataset prefix.
+    ImportOss {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
+        #[arg(long)]
+        object_key: String,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        archive_bytes: u64,
+        /// Optional short alias (`@ALIAS`) to bind to the imported asset.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// List retained dataset identities and delivery readiness; no backend query.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
+    },
+    /// Bind or delete a project-scoped dataset short alias (`--data name=@ALIAS`).
+    Alias {
+        /// Short alias name (without `@`).
+        alias: String,
+        /// Target `asset.<sha256>` (required unless `--delete`).
+        #[arg(required_unless_present = "delete", conflicts_with = "delete")]
+        asset: Option<String>,
+        /// Remove this alias instead of binding it.
+        #[arg(long)]
+        delete: bool,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List project-scoped dataset aliases (`@ALIAS -> asset.<sha256>`).
+    Aliases {
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Download {
+        /// Asset ID (`asset.<sha256>`).
+        asset_pos: Option<String>,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
+    },
+    /// Prepare data on persistent storage with a zero-GPU copy (PAI: existing Runtime).
+    Publish {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        executor: String,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        confirmation: String,
+        /// PAI: reuse this READY Runtime; no image build is performed.
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Upload a directory as an immutable dataset (`ml-exp data upload ./dir --alias name`).
+    Upload {
+        /// Directory to upload.
+        dir_pos: Option<PathBuf>,
+        /// Optional `--directory` flag alias.
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Uses `ml-exp.toml` or saved executor unless given.
+        #[arg(long)]
+        executor: Option<String>,
+        /// Send the parts through the server, when object storage cannot be reached.
+        #[arg(long)]
+        via_server: bool,
+        /// Optional short alias (`@ALIAS`) to bind once the upload completes.
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    Show {
+        /// Asset ID (`asset.<sha256>`).
+        asset_pos: Option<String>,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Source {
+    /// Pack local code without running it, then upload once to an approved Project.
+    Import {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        directory: PathBuf,
+    },
+    /// Read and verify one immutable source metadata record.
+    Show {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        source: String,
+    },
+    /// Reconcile a possibly lost publication response using its archive SHA.
+    Lookup {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        sha256: String,
+    },
+}
+impl Source {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let project = match self {
+            Self::Import { project, .. }
+            | Self::Show { project, .. }
+            | Self::Lookup { project, .. } => project,
+        };
+        ml_exp_core::identity::validate_id(project)?;
+        match self {
+            Self::Show { source, .. } => {
+                ml_exp_core::sources::validate_source_id(source)?;
+            }
+            Self::Lookup { sha256, .. } => {
+                ml_exp_core::sources::validate_archive_digest(sha256)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+#[derive(clap::Args)]
+pub(crate) struct ProjectTarget {
+    pub(crate) project: String,
+    #[arg(long, default_value = "")]
+    pub(crate) reason: String,
+    /// Compare-and-swap against a revision returned by project list.
+    #[arg(long)]
+    pub(crate) expected_revision: Option<u64>,
+}
+#[derive(Subcommand)]
+pub(crate) enum Project {
+    /// List registered projects and lifecycle audit events.
+    List,
+    /// Create or confirm a managed Project on the server; uploads no file.
+    Create {
+        project: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Register an approved manifest already on the daemon host; uploads no file.
+    Register {
+        /// Absolute daemon-host path, not a path on this client.
+        manifest_path: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Pause daemon tracking without stopping training jobs.
+    Pause(ProjectTarget),
+    /// Resume a paused project.
+    Resume(ProjectTarget),
+    /// Archive daemon tracking; requires a nonempty --reason.
+    Archive(ProjectTarget),
+    /// Restore an archived project to paused.
+    Restore(ProjectTarget),
+    /// Remove one registration; research files and jobs are unchanged.
+    Unregister(ProjectTarget),
+    /// Remove all registrations; research files and jobs are unchanged.
+    UnregisterAll {
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+}
+impl Project {
+    pub(crate) fn plan(&self) -> Result<projects::Plan, ml_exp_client::Error> {
+        let (target, action) = match self {
+            Self::List => return projects::plan(projects::Command::List),
+            Self::Create { project, title } => {
+                return projects::plan(projects::Command::Create {
+                    project,
+                    title: title.as_deref(),
+                });
+            }
+            Self::Register {
+                manifest_path,
+                expected_revision,
+            } => {
+                return projects::plan(projects::Command::Register {
+                    manifest_path,
+                    expected_revision: *expected_revision,
+                });
+            }
+            Self::UnregisterAll {
+                reason,
+                expected_revision,
+            } => {
+                return projects::plan(projects::Command::UnregisterAll {
+                    reason,
+                    expected_revision: *expected_revision,
+                });
+            }
+            Self::Pause(t) => (t, projects::Action::Pause),
+            Self::Resume(t) => (t, projects::Action::Resume),
+            Self::Archive(t) => (t, projects::Action::Archive),
+            Self::Restore(t) => (t, projects::Action::Restore),
+            Self::Unregister(t) => (t, projects::Action::Unregister),
+        };
+        projects::plan(projects::Command::Change {
+            project: &target.project,
+            action,
+            reason: &target.reason,
+            expected_revision: target.expected_revision,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Config {
+    Set {
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// The Project `submit` uses when none is given.
+        #[arg(long)]
+        project: Option<String>,
+        /// The executor `submit` uses when none is given.
+        #[arg(long)]
+        executor: Option<String>,
+        /// Opt in (`true`) or out (`false`) of ambient `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`.
+        #[arg(long)]
+        use_system_proxy: Option<bool>,
+    },
+    Show,
+}
+pub(crate) fn parse_attempt_arg(raw: &str) -> Result<String, String> {
+    Ok(ml_exp_client::submit::normalize_attempt_id(raw))
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Target {
+    /// Original private experiment JSON state.
+    #[arg(long)]
+    pub(crate) state: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) project: Option<String>,
+    #[arg(long)]
+    pub(crate) run: Option<String>,
+    /// Attempt identity (`attempt-001` or short numeric `1`).
+    #[arg(long, value_parser = parse_attempt_arg)]
+    pub(crate) attempt: Option<String>,
+}
+impl Target {
+    pub(crate) fn selection(&self) -> observation::Selection<'_> {
+        observation::Selection {
+            project: self.project.as_deref(),
+            run: self.run.as_deref(),
+            attempt: self.attempt.as_deref(),
+        }
+    }
+}
+#[derive(Subcommand)]
+pub(crate) enum Run {
+    /// Upload an existing local JSONL stream; never start, stop or signal training.
+    Attach {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        metrics: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, conflicts_with = "finish")]
+        watch: bool,
+        #[arg(long, value_parser = ["succeeded", "failed", "cancelled"])]
+        finish: Option<String>,
+    },
+    /// Read local ingress cursor and daemon W&B progress; no process/provider probe.
+    LocalStatus {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+    },
+    /// Prepare a bounded parameter/seed matrix; saves every recovery identity.
+    Batch {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Read one status row per saved experiment without submitting any work.
+    BatchStatus {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Advance environment and data preparation for every saved experiment.
+    BatchContinue {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Submit prepared children once, within this batch's concurrency cap.
+    BatchSubmit {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        max_active: usize,
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Freeze one experiment configuration; save its recovery identity before sending.
+    Start {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+    },
+    /// Advance the same environment/Run preparation; never submit training.
+    Continue {
+        #[arg(long)]
+        project: String,
+        preparation: String,
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Deliver retained cloud metadata with an explicit zero-GPU CPU job.
+    Sync {
+        submission: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long, default_value = "")]
+        confirmation: String,
+        /// Read retained evidence only; never submit or query the provider.
+        #[arg(long, conflicts_with = "retry_failed_job")]
+        status: bool,
+        /// One CPU retry under the same request, bound to this exact FAILED job.
+        #[arg(long)]
+        retry_failed_job: Option<String>,
+        /// Create or observe one read-only CPU diagnostic; no worker replay.
+        #[arg(long, conflicts_with = "retry_failed_job")]
+        diagnose: bool,
+    },
+    /// Show the frozen W&B route and local publication cursors/errors; no cloud request.
+    Tracking {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+    },
+    /// Ingest the next metrics history page; repeat until COMPLETE. Does not change the job.
+    History { submission: String },
+    /// Append a new Attempt from an explicit checkpoint or full restart; does not submit.
+    Retry {
+        submission: String,
+        #[arg(long, default_value = "")]
+        confirmation: String,
+        #[arg(long)]
+        run: String,
+        /// The submission's Attempt unless given; a checkpoint names its own.
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(
+            long,
+            required_unless_present = "from_start",
+            conflicts_with = "from_start"
+        )]
+        checkpoint: Option<String>,
+        /// Restart from the beginning after the parent job is terminal.
+        #[arg(long)]
+        from_start: bool,
+        #[arg(long, default_value_t = 0.)]
+        max_gpu_hours: f64,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Cancel an exact owned job; repeated calls reconcile the same cancel intent.
+    Cancel {
+        submission: String,
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Create immutable Run/Attempt metadata from one local JSON configuration; does not submit.
+    Create {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Prepare the already-authored first Run/Attempt; never dispatch a job.
+    Prepare {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long, default_value_t = 0.)]
+        max_gpu_hours: f64,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Recover the original preparation after a lost response, without creating one.
+    Preparation {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+    },
+    /// Read the exact original Submission.
+    Submission { submission: String },
+    /// Replace an expired, never-started gate with a fresh one.
+    Renew {
+        submission: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Dispatch once using the exact confirmation shown by preparation.
+    Execute {
+        submission: String,
+        #[arg(long)]
+        confirmation: String,
+        /// Why this is being sent; recorded with the execution.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Inspect the original scheduler identity; never submit a second job.
+    Reconcile { submission: String },
+    /// Sample bounded logs, metrics and process evidence from the exact remote worker.
+    Refresh { submission: String },
+    /// Collect completed process outputs on backend storage.
+    Collect { submission: String },
+    /// Read the original backend result bundle and retention.
+    Artifacts { submission: String },
+    /// List files in the verified result archive; reads metadata only.
+    Files { submission: String },
+    /// Download one file while verifying the archive; never ACK or release it.
+    File {
+        submission: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Download, verify every file, then acknowledge (use --keep to retain the generated archive).
+    Download {
+        submission: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        keep: bool,
+        #[arg(long)]
+        keep_state: bool,
+    },
+    /// Verify a complete backend checkpoint and register its metadata.
+    Checkpoint { submission: String },
+    /// List registered checkpoints, or read one exact --checkpoint identity.
+    Checkpoints {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+        /// The Run's current Attempt unless given; with --checkpoint, the Attempt that
+        /// registered it.
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
+    /// Remove an ended Attempt's state/ on backend storage once every checkpoint it
+    /// registered has a verified object-store copy; outputs/ and records stay.
+    PurgeState {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run: String,
+        /// The Run's current Attempt unless given.
+        #[arg(long)]
+        attempt: Option<String>,
+        /// PURGE PROJECT/RUN/ATTEMPT; a wrong value prints the exact one.
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Show independent scheduler, training and result-publication evidence.
+    Status {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        details: bool,
+        /// Observe the same Attempt without submitting or restarting it.
+        #[arg(long)]
+        watch: bool,
+        /// Observation budget; an in-flight HTTP read keeps its own timeout.
+        #[arg(long, default_value_t = 1800.0)]
+        seconds: f64,
+        #[arg(skip)]
+        concise: bool,
+        #[arg(skip)]
+        verbose_json: bool,
+    },
+    /// Read bounded logs from the bound Attempt.
+    Logs {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
+        stream: String,
+        #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
+        lines: i64,
+        /// Return the first N lines instead of tailing.
+        #[arg(long)]
+        head: bool,
+        /// Compact ~12-line digest (startup + milestones + perf + alerts).
+        #[arg(long)]
+        summary: bool,
+        /// Disable stderr duplicate warning collapsing.
+        #[arg(long)]
+        raw: bool,
+        /// Keep only lines containing this substring.
+        #[arg(long)]
+        grep: Option<String>,
+    },
+    /// Ask the provider why this Attempt is in its state: reason, pods, events and log tail.
+    Diagnose {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value_t = 200)]
+        lines: u32,
+    },
+    /// Add post-hoc metrics to an ended Attempt as one separate batch; W&B shows them on its Run.
+    AppendDerived {
+        #[command(flatten)]
+        target: Target,
+        /// JSONL, one record per line with name, value and unit.
+        #[arg(long)]
+        metrics: PathBuf,
+        /// APPEND PROJECT/RUN/ATTEMPT; a wrong value prints the exact one.
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Publish a finished Attempt again to a new W&B Run without some metric names; deletes no W&B Run.
+    RebuildWandb {
+        #[command(flatten)]
+        target: Target,
+        /// One full metric name per line, matched exactly; blank lines are ignored.
+        #[arg(long)]
+        exclude_names: PathBuf,
+        /// REBUILD PROJECT/RUN/ATTEMPT; a wrong value prints the exact one.
+        #[arg(long)]
+        confirmation: String,
+    },
+    /// Query arbitrary declared metrics with their original context and units.
+    Metrics {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value_t = 2000)]
+        max_points: i64,
+        #[arg(long = "name")]
+        names: Vec<String>,
+    },
+}
+impl Run {
+    pub(crate) fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Status { target, .. }
+            | Self::Logs { target, .. }
+            | Self::Diagnose { target, .. }
+            | Self::AppendDerived { target, .. }
+            | Self::RebuildWandb { target, .. }
+            | Self::Metrics { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+    pub(crate) fn submission_plan(
+        &self,
+    ) -> Result<Option<submissions::Plan>, ml_exp_client::Error> {
+        let command = match self {
+            Self::Sync {
+                submission,
+                request_id,
+                confirmation,
+                status,
+                retry_failed_job,
+                diagnose,
+            } => {
+                if *diagnose {
+                    submissions::Command::SyncDiagnostic {
+                        submission,
+                        request_id,
+                        status: *status,
+                    }
+                } else if *status {
+                    submissions::Command::SyncStatus {
+                        submission,
+                        request_id,
+                    }
+                } else if let Some(id) = retry_failed_job {
+                    submissions::Command::SyncRetry {
+                        submission,
+                        request_id,
+                        request: ml_exp_core::cloud::exchange::SyncRetry {
+                            expected_failed_job_id: id.clone(),
+                            confirmation: confirmation.clone(),
+                        },
+                    }
+                } else {
+                    submissions::Command::Sync {
+                        submission,
+                        request_id,
+                        confirmation,
+                    }
+                }
+            }
+            Self::Tracking { project, run } => submissions::Command::Tracking { project, run },
+            Self::History { submission } => submissions::Command::History { submission },
+            Self::Cancel {
+                submission,
+                confirmation,
+            } => submissions::Command::Cancel {
+                submission,
+                confirmation,
+            },
+            Self::Prepare {
+                project,
+                run,
+                max_gpu_hours,
+                reason,
+            } => submissions::Command::Prepare {
+                project,
+                run,
+                max_gpu_hours: *max_gpu_hours,
+                reason,
+            },
+            Self::Preparation { project, run } => submissions::Command::Discovery { project, run },
+            Self::Submission { submission } => submissions::Command::Show { submission },
+            Self::Renew {
+                submission,
+                request_id,
+                confirmation,
+            } => submissions::Command::Renew {
+                submission,
+                request_id,
+                confirmation,
+            },
+            Self::Execute {
+                submission,
+                confirmation,
+                reason,
+            } => submissions::Command::Execute {
+                submission,
+                confirmation,
+                reason,
+            },
+            Self::Reconcile { submission } => submissions::Command::Reconcile { submission },
+            Self::Refresh { submission } => submissions::Command::Refresh { submission },
+            Self::Checkpoint { submission } => submissions::Command::Checkpoint { submission },
+            Self::Checkpoints {
+                project,
+                run,
+                attempt,
+                checkpoint,
+            } => submissions::Command::Checkpoints {
+                project,
+                run,
+                attempt: attempt.as_deref(),
+                checkpoint: checkpoint.as_deref(),
+            },
+            _ => return Ok(None),
+        };
+        submissions::plan(command).map(Some)
+    }
+}
+
+#[derive(clap::Args)]
+pub(crate) struct SubmitArgs {
+    /// Run name (`my-run`) or source directory (`.` when omitted).
+    pub(crate) target: Option<String>,
+    #[arg(long, visible_alias = "npus")]
+    pub(crate) gpus: Option<u32>,
+    /// Minimum acceptable GPUs for automatic queue/fragmentation fallback (`1..gpus`).
+    #[arg(long)]
+    pub(crate) min_gpus: Option<u32>,
+    /// Queue wait before stepping down toward `--min-gpus` (default `2m`, e.g. `90s`, `3m`).
+    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+    pub(crate) queue_timeout: Option<u64>,
+    /// Longest the job may run, such as 90s, 10m, 2h or 1d.
+    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+    pub(crate) time: Option<u64>,
+    /// Uses `ml-exp.toml` or saved project unless given.
+    #[arg(long)]
+    pub(crate) project: Option<String>,
+    /// Uses `ml-exp.toml` or saved executor unless given; `ml-exp backend` lists them.
+    #[arg(long)]
+    pub(crate) executor: Option<String>,
+    /// Explicit source directory when positional `<TARGET>` names the Run.
+    #[arg(long, short = 'C')]
+    pub(crate) dir: Option<PathBuf>,
+    /// Sized from --gpus unless given. A fixed shape always runs whole.
+    #[arg(long)]
+    pub(crate) cpus: Option<u32>,
+    /// In GB. Sized from --gpus unless given. A fixed shape always runs whole.
+    #[arg(long)]
+    pub(crate) memory: Option<u32>,
+    /// Dataset as `NAME=asset.HASH` or `NAME=@ALIAS` (also symlinked at `./data/NAME`).
+    #[arg(long, value_parser = ml_exp_client::submit::parse_data)]
+    pub(crate) data: Vec<(String, String)>,
+    /// Environment variable for the job, as `KEY=VALUE`.
+    #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+    pub(crate) env: Vec<(String, String)>,
+    /// PAI allocation: `auto`, `allow_idle`, `idle_only`, or `guaranteed`.
+    #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+    pub(crate) allocation: Option<String>,
+    /// Where the server publishes metrics: `mlflow,wandb`, `mlflow`, `wandb` or `none`.
+    #[arg(long, value_parser = ml_exp_client::submit::parse_tracking)]
+    pub(crate) tracking: Option<ml_exp_client::submit::Tracking>,
+    /// MLflow experiment name, overriding `<prefix><project>`.
+    #[arg(long)]
+    pub(crate) mlflow_experiment: Option<String>,
+    /// W&B project name, overriding `ml-exp.toml` or Project name.
+    #[arg(long)]
+    pub(crate) wandb_project: Option<String>,
+    /// Append W&B metrics onto an existing Run's W&B curve (`RUN` in the same Project; supports multi-hop chains).
+    #[arg(long = "wandb-resume-from", visible_alias = "lineage")]
+    pub(crate) wandb_resume_from: Option<String>,
+    /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
+    #[arg(long)]
+    pub(crate) keep_state: bool,
+    /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
+    #[arg(long)]
+    pub(crate) checkpoint_glob: Option<String>,
+    /// Declare that this Run writes no checkpoints (e.g. eval/benchmark/diagnostic jobs) when server enforces checkpoint management.
+    #[arg(long, conflicts_with_all = ["keep_state", "checkpoint_glob"])]
+    pub(crate) no_checkpoints: bool,
+    /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
+    #[arg(long)]
+    pub(crate) retry_on_preempt: Option<u32>,
+    /// Resume weights/state (deep copy) from an existing Run (`RUN` or `RUN:CHECKPOINT`).
+    #[arg(long, conflicts_with = "fork_state")]
+    pub(crate) resume_from: Option<String>,
+    /// Fork an existing Run's latest `state/` as `$RESUME_STATE_DIR` without requiring a registered checkpoint (`RUN` or `RUN:ATTEMPT`).
+    #[arg(long, conflicts_with = "resume_from")]
+    pub(crate) fork_state: Option<String>,
+    /// Submit a matrix of Runs serially from a TOML or JSON spec file and print one summary table.
+    #[arg(long, conflicts_with = "seeds")]
+    pub(crate) batch: Option<PathBuf>,
+    /// Mount an existing Run's `state/` zero-copy (`RUN` or `ALIAS=RUN`, sets `MOUNTED_RUNS_JSON` & `./mounted_runs/ALIAS`).
+    #[arg(long = "mount-run", visible_alias = "mount-state")]
+    pub(crate) mount_runs: Vec<String>,
+    /// Wrap command with `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS`.
+    #[arg(long)]
+    pub(crate) torchrun: bool,
+    /// Launcher mode (`torchrun`, `direct`, or `none`); `--launcher torchrun` is an alias for `--torchrun`.
+    #[arg(long, value_parser = ["torchrun", "direct", "none"])]
+    pub(crate) launcher: Option<String>,
+    /// Apply a reusable `[profiles.<NAME>]` task template from `ml-exp.toml`.
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
+    /// Lightweight experiment batch / campaign label within the Project (also reads `ML_EXP_GROUP`).
+    #[arg(long, visible_alias = "campaign")]
+    pub(crate) group: Option<String>,
+    /// Single seed (0 unless given).
+    #[arg(long, conflicts_with = "seeds")]
+    pub(crate) seed: Option<i64>,
+    /// Submit multiple seeds from one source pack, e.g. `--seeds 0,1,2`.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) seeds: Vec<i64>,
+    /// Explicit Run name (compatible with `--run NAME`; positional `ml-exp submit NAME` also works).
+    #[arg(long)]
+    pub(crate) run: Option<String>,
+    /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
+    #[arg(long)]
+    pub(crate) dockerfile: Option<String>,
+    /// Prebuilt runtime alias or `runtime.<hash>` for bare-metal executors (no Dockerfile needed).
+    #[arg(long)]
+    pub(crate) runtime: Option<String>,
+    /// Optional experiment JSON file; CLI options win.
+    #[arg(long)]
+    pub(crate) file: Option<PathBuf>,
+    /// Follow build and job status until completion (default submits and returns once dispatched).
+    #[arg(long, short = 'w')]
+    pub(crate) wait: bool,
+    /// Validate config, Dockerfile, executor limits and backend capacity without uploading or submitting.
+    #[arg(long, alias = "dry-run")]
+    pub(crate) preflight: bool,
+    /// Ask interactive confirmation before submitting.
+    #[arg(long)]
+    pub(crate) confirm: bool,
+    /// Accepted for backwards compatibility (non-interactive is now default).
+    #[arg(long, hide = true)]
+    pub(crate) yes: bool,
+    /// Accepted for backwards compatibility (async return is now default).
+    #[arg(long, hide = true)]
+    pub(crate) detach: bool,
+    /// The command to run in the image, after `--`.
+    #[arg(last = true)]
+    pub(crate) command: Vec<String>,
+}

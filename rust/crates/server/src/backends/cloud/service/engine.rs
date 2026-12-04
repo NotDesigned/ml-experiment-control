@@ -74,6 +74,10 @@ pub struct Service {
     /// Preparation `.setup.json` IDs already submitted (and auto-submit settled);
     /// skipped on subsequent `pending_preparations` and auto-submit scans without touching disk.
     pub(super) settled_setups: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Cached immutable Attempt metadata + terminal PURGED state keyed by slot filename,
+    /// speeding up `storage_inventory` and `count_unpurged_keep_state`.
+    storage_slot_cache:
+        std::sync::Mutex<std::collections::HashMap<String, state_purge::CachedSlotMeta>>,
     /// Slot filenames that can never trigger an automatic preemption retry.
     pub(super) settled_preempt_slots: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Actions whose automatic retry/fallback failed with a permanent evidence
@@ -290,6 +294,7 @@ impl Service {
             archive: config.checkpoint_archive,
             settled_slots: Default::default(),
             settled_setups: Default::default(),
+            storage_slot_cache: Default::default(),
             settled_preempt_slots: Default::default(),
             failed_auto_retries: Default::default(),
         })

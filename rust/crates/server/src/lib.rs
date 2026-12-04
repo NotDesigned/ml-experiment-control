@@ -1152,5 +1152,27 @@ mod schema_tests {
                 .any(|v| v == "project-lifecycle.v1")
         );
         assert_eq!(lifecycle["scheduler_mutations"], false);
+
+        // Guard against OpenAPI drift for newly added Run / W&B / storage endpoints.
+        assert!(paths.contains_key("/api/storage"));
+        let run_props = &paths["/api/projects/{project}/runs"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["properties"];
+        for key in [
+            "keep_state",
+            "checkpoint_glob",
+            "no_checkpoints",
+            "retry_on_preempt",
+            "resume_state_from",
+        ] {
+            assert!(
+                run_props.get(key).is_some(),
+                "OpenAPI Run schema missing field `{key}`"
+            );
+        }
+        assert!(
+            run_props["wandb"]["properties"]
+                .get("resume_from")
+                .is_some()
+        );
     }
 }
