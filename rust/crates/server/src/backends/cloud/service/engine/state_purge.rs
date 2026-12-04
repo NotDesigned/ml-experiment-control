@@ -41,9 +41,9 @@ pub(super) struct Purge {
     #[serde(default, skip_serializing_if = "is_zero")]
     job_attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    receipt: Option<Value>,
+    pub(super) receipt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    completed_at: Option<String>,
+    pub(super) completed_at: Option<String>,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0

@@ -428,10 +428,11 @@ impl Service {
                         == 0;
                 let exchange_known = obs_state != "FAILED"
                     || self.exchange_saved(&prepared).ok().flatten().is_some();
-                if (no_auto_policy || exchange_known)
-                    && let Ok(mut guard) = self.settled_preempt_slots.lock()
-                {
-                    guard.insert(name.to_owned());
+                if no_auto_policy || exchange_known {
+                    let _ = self
+                        .settled_preempt_slots
+                        .lock()
+                        .map(|mut guard| guard.insert(name.to_owned()));
                 }
                 continue;
             };
