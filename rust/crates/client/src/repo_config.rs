@@ -22,6 +22,9 @@ pub struct RepoConfig {
     pub tracking: Option<submit::Tracking>,
     pub allocation: Option<String>,
     pub retry_on_preempt: Option<u32>,
+    pub max_continuations: Option<u32>,
+    pub drain_grace_seconds: Option<u64>,
+    pub stall_timeout_seconds: Option<u64>,
     pub keep_state: Option<bool>,
     pub checkpoint_glob: Option<String>,
     pub no_checkpoints: Option<bool>,
@@ -78,6 +81,15 @@ impl RepoConfig {
         }
         if ov.retry_on_preempt.is_some() {
             self.retry_on_preempt = ov.retry_on_preempt;
+        }
+        if ov.max_continuations.is_some() {
+            self.max_continuations = ov.max_continuations;
+        }
+        if ov.drain_grace_seconds.is_some() {
+            self.drain_grace_seconds = ov.drain_grace_seconds;
+        }
+        if ov.stall_timeout_seconds.is_some() {
+            self.stall_timeout_seconds = ov.stall_timeout_seconds;
         }
         if ov.keep_state.is_some() {
             self.keep_state = ov.keep_state;
@@ -511,6 +523,38 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                 rhs.parse::<u32>()
                     .map_err(|_| parse_err(line, "retry_on_preempt must be integer 0..=20"))?,
             );
+        }
+        "max_continuations" => {
+            cfg.max_continuations = Some(
+                rhs.parse::<u32>()
+                    .map_err(|_| parse_err(line, "max_continuations must be integer 0..=50"))?,
+            );
+        }
+        "drain_grace" | "drain_grace_seconds" => {
+            let secs = if let Some(s) = parse_string(rhs) {
+                crate::submit::parse_time(&s).map_err(|e| parse_err(line, &e))?
+            } else {
+                rhs.parse::<u64>().map_err(|_| {
+                    parse_err(
+                        line,
+                        "drain_grace must be duration string (e.g. \"4m\") or seconds",
+                    )
+                })?
+            };
+            cfg.drain_grace_seconds = Some(secs);
+        }
+        "stall_timeout" | "stall_timeout_seconds" => {
+            let secs = if let Some(s) = parse_string(rhs) {
+                crate::submit::parse_time(&s).map_err(|e| parse_err(line, &e))?
+            } else {
+                rhs.parse::<u64>().map_err(|_| {
+                    parse_err(
+                        line,
+                        "stall_timeout must be duration string (e.g. \"20m\") or seconds",
+                    )
+                })?
+            };
+            cfg.stall_timeout_seconds = Some(secs);
         }
         "keep_state" => {
             cfg.keep_state =

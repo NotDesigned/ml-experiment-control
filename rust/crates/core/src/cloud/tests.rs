@@ -398,6 +398,7 @@ fn compiled_with_worker(
                 created_at: "2026-10-31T00:00:03Z".into(),
                 fallback_resources: None,
                 fallback_allocation: None,
+                resume_state_from: None,
             },
             &Value::Null,
         )

@@ -303,12 +303,23 @@ impl Service {
             )?
         };
         drop(lock);
+        // Ensure the background observer never skips this slot while cancellation is settling.
+        if let Ok(slot_stem) = Self::attempt_slot(
+            &execution.job.project,
+            &execution.job.run_id,
+            &execution.job.attempt_id,
+        ) {
+            self.settled_slots
+                .lock()
+                .ok()
+                .map(|mut settled| settled.remove(&format!("{slot_stem}.json")));
+        }
         // PAI DLC commonly reports "Stopping" on the immediate post-stop GetJob
-        // and transitions to "Stopped" within a few seconds. Poll briefly
-        // without holding the global cloud-lock so `ml-exp cancel` settles to
-        // CANCELLED promptly when the container stops quickly.
+        // and transitions to "Stopped" within 5-15s while PyTorch/NCCL tears down.
+        // Poll briefly without holding the global cloud-lock so `ml-exp cancel`
+        // settles to CANCELLED instead of lingering in UNKNOWN.
         if outbox_state["termination_verified"] != true && outbox_state["diagnostic"].is_null() {
-            for _ in 0..12 {
+            for _ in 0..30 {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }

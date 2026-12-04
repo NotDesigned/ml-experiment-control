@@ -36,6 +36,10 @@ pub(crate) fn handle(
         checkpoint_glob,
         no_checkpoints,
         retry_on_preempt,
+        max_continuations,
+        total_time,
+        drain_grace,
+        stall_timeout,
         resume_from,
         fork_state,
         batch,
@@ -96,6 +100,8 @@ pub(crate) fn handle(
                 };
             let def_time = parse_opt_time(defs.time.as_deref())?;
             let def_qtimeout = parse_opt_time(defs.queue_timeout.as_deref())?;
+            let def_drain = parse_opt_time(defs.drain_grace.as_deref())?;
+            let def_stall = parse_opt_time(defs.stall_timeout.as_deref())?;
             let def_tracking = parse_opt_tracking(defs.tracking.as_deref())?;
 
             // Validate all specs up front before submitting any Run.
@@ -195,6 +201,20 @@ pub(crate) fn handle(
                     .or_else(|| resume_from.clone());
                 let item_time = parse_opt_time(item.time.as_deref())?;
                 let item_qtimeout = parse_opt_time(item.queue_timeout.as_deref())?;
+                let item_drain = parse_opt_time(item.drain_grace.as_deref())?;
+                let item_stall = parse_opt_time(item.stall_timeout.as_deref())?;
+                let eff_walltime = item_time
+                    .or(def_time)
+                    .or(time)
+                    .or(repo_cfg.walltime_seconds);
+                let eff_max_continuations = resolve_max_continuations(
+                    item.max_continuations
+                        .or(defs.max_continuations)
+                        .or(max_continuations),
+                    total_time,
+                    eff_walltime,
+                    repo_cfg.max_continuations,
+                )?;
                 let spec = ml_exp_client::submit::spec(
                     ml_exp_client::submit::Options {
                         project: inline_proj
@@ -216,10 +236,7 @@ pub(crate) fn handle(
                         gpus: item.gpus.or(defs.gpus).or(gpus).or(repo_cfg.gpus),
                         cpus: item.cpus.or(defs.cpus).or(cpus).or(repo_cfg.cpus),
                         memory_gb: item.memory.or(defs.memory).or(memory).or(repo_cfg.memory),
-                        walltime_seconds: item_time
-                            .or(def_time)
-                            .or(time)
-                            .or(repo_cfg.walltime_seconds),
+                        walltime_seconds: eff_walltime,
                         seed: item.seed.or(seed),
                         run_id: Some(bare_run.to_owned()),
                         data: merged_data,
@@ -258,6 +275,15 @@ pub(crate) fn handle(
                             .or(defs.retry_on_preempt)
                             .or(retry_on_preempt)
                             .or(repo_cfg.retry_on_preempt),
+                        max_continuations: eff_max_continuations,
+                        drain_grace_seconds: item_drain
+                            .or(def_drain)
+                            .or(drain_grace)
+                            .or(repo_cfg.drain_grace_seconds),
+                        stall_timeout_seconds: item_stall
+                            .or(def_stall)
+                            .or(stall_timeout)
+                            .or(repo_cfg.stall_timeout_seconds),
                         resume_from: eff_resume,
                         mount_runs: mount_runs.clone(),
                         torchrun: eff_torchrun,
@@ -456,6 +482,13 @@ pub(crate) fn handle(
                 _ => torchrun || repo_cfg.torchrun == Some(true),
             };
             let effective_resume = fork_state.map(|s| format!("state:{s}")).or(resume_from);
+            let effective_walltime = time.or(repo_cfg.walltime_seconds);
+            let effective_max_continuations = resolve_max_continuations(
+                max_continuations,
+                total_time,
+                effective_walltime,
+                repo_cfg.max_continuations,
+            )?;
             let spec = ml_exp_client::submit::spec(
                 ml_exp_client::submit::Options {
                     project: inline_proj.or(project).or(repo_cfg.project),
@@ -467,7 +500,7 @@ pub(crate) fn handle(
                     gpus: gpus.or(repo_cfg.gpus),
                     cpus: cpus.or(repo_cfg.cpus),
                     memory_gb: memory.or(repo_cfg.memory),
-                    walltime_seconds: time.or(repo_cfg.walltime_seconds),
+                    walltime_seconds: effective_walltime,
                     seed,
                     run_id,
                     data: merged_data,
@@ -482,6 +515,9 @@ pub(crate) fn handle(
                     checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
                     no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
+                    max_continuations: effective_max_continuations,
+                    drain_grace_seconds: drain_grace.or(repo_cfg.drain_grace_seconds),
+                    stall_timeout_seconds: stall_timeout.or(repo_cfg.stall_timeout_seconds),
                     resume_from: effective_resume,
                     mount_runs,
                     torchrun: effective_torchrun,
@@ -533,4 +569,35 @@ pub(crate) fn handle(
         }
     };
     Ok(out)
+}
+
+fn resolve_max_continuations(
+    explicit: Option<u32>,
+    total_time: Option<u64>,
+    per_attempt_walltime: Option<u64>,
+    repo_default: Option<u32>,
+) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    if let Some(n) = explicit {
+        return Ok(Some(n));
+    }
+    if let Some(total) = total_time {
+        if total == 0 {
+            return Err("--total-time must be greater than 0".into());
+        }
+        let Some(per) = per_attempt_walltime.filter(|&w| w > 0) else {
+            return Err(
+                "--total-time requires per-attempt --time (e.g. `--time 24h --total-time 72h`)"
+                    .into(),
+            );
+        };
+        let needed = (total.saturating_sub(1)) / per;
+        if needed > 50 {
+            return Err(format!(
+                "--total-time requires {needed} continuations (maximum 50); increase per-attempt --time"
+            )
+            .into());
+        }
+        return Ok(Some(needed as u32));
+    }
+    Ok(repo_default)
 }

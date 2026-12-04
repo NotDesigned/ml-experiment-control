@@ -340,6 +340,21 @@ Repeating the same command finds the same job and sends nothing new."
         /// Override automatic preemption retry count (`0..=20`).
         #[arg(long)]
         retry_on_preempt: Option<u32>,
+        /// Override automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
+        #[arg(long)]
+        max_continuations: Option<u32>,
+        /// Override pre-expiry `SIGUSR1` drain lead time (e.g. `4m`, `10s..=1h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        drain_grace: Option<u64>,
+        /// Override training stall watchdog timeout (e.g. `20m`, `1m..=24h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        stall_timeout: Option<u64>,
+        /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
+        #[arg(long)]
+        reupload_code: bool,
+        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        #[arg(long, requires = "reupload_code")]
+        dir: Option<PathBuf>,
         /// Explicit Run name for the continuation Run when overriding shape/time.
         #[arg(long)]
         new_run: Option<String>,
@@ -387,6 +402,21 @@ Repeating the same command finds the same job and sends nothing new."
         /// New automatic preemption retry count (`0..=20`).
         #[arg(long)]
         retry_on_preempt: Option<u32>,
+        /// New automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
+        #[arg(long)]
+        max_continuations: Option<u32>,
+        /// New pre-expiry `SIGUSR1` drain lead time (e.g. `4m`, `10s..=1h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        drain_grace: Option<u64>,
+        /// New training stall watchdog timeout (e.g. `20m`, `1m..=24h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        stall_timeout: Option<u64>,
+        /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
+        #[arg(long)]
+        reupload_code: bool,
+        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        #[arg(long, requires = "reupload_code")]
+        dir: Option<PathBuf>,
         /// Explicit checkpoint ID to resume from.
         #[arg(long)]
         checkpoint: Option<String>,
@@ -1307,6 +1337,18 @@ pub(crate) struct SubmitArgs {
     /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
     #[arg(long)]
     pub(crate) retry_on_preempt: Option<u32>,
+    /// Automatically continue under the SAME Run ID up to N times (`0..=50`) on walltime expiry, clean drain (`exit 99`/`SIGUSR1`), or stall watchdog.
+    #[arg(long)]
+    pub(crate) max_continuations: Option<u32>,
+    /// Desired total training time across walltime continuations (e.g. `--total-time 72h --time 24h` auto-sets `--max-continuations 2`).
+    #[arg(long, value_parser = ml_exp_client::submit::parse_time, conflicts_with = "max_continuations")]
+    pub(crate) total_time: Option<u64>,
+    /// Send `SIGUSR1` to the training process group this long before `--time` expiry for clean checkpoint + `exit 99` (e.g. `4m`, `10s..=1h`).
+    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+    pub(crate) drain_grace: Option<u64>,
+    /// Terminate and auto-continue the attempt if stdout/stderr, `METRICS_PATH`, and `$ML_EXP_HEARTBEAT_PATH` all stop updating (e.g. `20m`, `1m..=24h`).
+    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+    pub(crate) stall_timeout: Option<u64>,
     /// Resume weights/state (deep copy) from an existing Run (`RUN` or `RUN:CHECKPOINT`).
     #[arg(long, conflicts_with = "fork_state")]
     pub(crate) resume_from: Option<String>,

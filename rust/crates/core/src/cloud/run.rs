@@ -188,6 +188,15 @@ pub fn documents(
     if request.retry_on_preempt > 0 {
         run["native_cloud"]["retry_on_preempt"] = json!(request.retry_on_preempt);
     }
+    if request.max_continuations > 0 {
+        run["native_cloud"]["max_continuations"] = json!(request.max_continuations);
+    }
+    if let Some(drain) = request.drain_grace_seconds {
+        run["native_cloud"]["drain_grace_seconds"] = json!(drain);
+    }
+    if let Some(stall) = request.stall_timeout_seconds {
+        run["native_cloud"]["stall_timeout_seconds"] = json!(stall);
+    }
     if let Some(src) = &request.resume_state_from {
         run["native_cloud"]["resume_state_from"] = json!(src);
     }
@@ -403,40 +412,63 @@ pub fn execution(
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error("frozen cloud datasets"))?,
     };
+    if let Some(drain) = run["native_cloud"]
+        .get("drain_grace_seconds")
+        .and_then(Value::as_u64)
+    {
+        package
+            .manifest
+            .environment
+            .insert("ML_EXP_DRAIN_GRACE_SECONDS".into(), drain.to_string());
+        package.manifest.environment.insert(
+            "ML_EXP_WALLTIME_SECONDS".into(),
+            request.walltime_seconds.to_string(),
+        );
+    }
+    if let Some(stall) = run["native_cloud"]
+        .get("stall_timeout_seconds")
+        .and_then(Value::as_u64)
+    {
+        package
+            .manifest
+            .environment
+            .insert("ML_EXP_STALL_TIMEOUT_SECONDS".into(), stall.to_string());
+        package.manifest.environment.insert(
+            "ML_EXP_HEARTBEAT_PATH".into(),
+            format!("{root}/{project}/{run_id}/{attempt_id}/state/.heartbeat"),
+        );
+    }
+    let resolve_source_state = |src: &Value| -> Result<String> {
+        let src_proj = src
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or(project.as_str());
+        let src_run = src["run_id"]
+            .as_str()
+            .ok_or(Error("frozen resume_state_from"))?;
+        let src_att = src["attempt_id"]
+            .as_str()
+            .ok_or(Error("frozen resume_state_from"))?;
+        identity::validate_id(src_proj).map_err(|_| Error("frozen resume_state_from"))?;
+        identity::validate_id(src_run).map_err(|_| Error("frozen resume_state_from"))?;
+        identity::validate_attempt(src_att).map_err(|_| Error("frozen resume_state_from"))?;
+        Ok(format!("{root}/{src_proj}/{src_run}/{src_att}/state"))
+    };
     let resume_state_dir =
-        if attempt_id != "attempt-001" && run["native_cloud"].get("retry_on_preempt").is_some() {
+        if let Some(provenance) = attempt["native_cloud_retry"].get("resume_state_from") {
+            // Provenance-aware ancestor selected at retry creation time (skips empty/unstarted
+            // intermediate Attempts and cross-Run rescale placeholders).
+            Some(resolve_source_state(provenance)?)
+        } else if attempt_id != "attempt-001"
+            && (run["native_cloud"].get("retry_on_preempt").is_some()
+                || run["native_cloud"].get("max_continuations").is_some())
+        {
+            // Legacy same-Run retry without provenance field: inherit parent Attempt's state/.
             attempt["native_cloud_retry"]["parent_binding"]["attempt_id"]
                 .as_str()
                 .map(|parent_att| format!("{root}/{project}/{run_id}/{parent_att}/state"))
         } else if let Some(src) = run["native_cloud"].get("resume_state_from") {
-            let src_proj = src
-                .get("project")
-                .and_then(Value::as_str)
-                .unwrap_or(project.as_str());
-            let src_run = src["run_id"]
-                .as_str()
-                .ok_or(Error("frozen resume_state_from"))?;
-            let src_att = src["attempt_id"]
-                .as_str()
-                .ok_or(Error("frozen resume_state_from"))?;
-            identity::validate_id(src_proj).map_err(|_| Error("frozen resume_state_from"))?;
-            identity::validate_id(src_run).map_err(|_| Error("frozen resume_state_from"))?;
-            identity::validate_attempt(src_att).map_err(|_| Error("frozen resume_state_from"))?;
-            let target_att = if attempt_id != "attempt-001" {
-                attempt["native_cloud_retry"]["parent_binding"]["attempt_id"]
-                    .as_str()
-                    .unwrap_or(src_att)
-            } else {
-                src_att
-            };
-            let (target_proj, target_run) = if attempt_id != "attempt-001" {
-                (project.as_str(), run_id.as_str())
-            } else {
-                (src_proj, src_run)
-            };
-            Some(format!(
-                "{root}/{target_proj}/{target_run}/{target_att}/state"
-            ))
+            Some(resolve_source_state(src)?)
         } else {
             None
         };
