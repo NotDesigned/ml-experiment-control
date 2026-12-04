@@ -195,6 +195,150 @@ impl Batch {
         Ok(requests)
     }
 }
+/// Age threshold (5 minutes) after which an idle client-driven preparation
+/// (`auto_submit == false`, no active build/conversion) is classified as `NOT_SUBMITTED`
+/// instead of `PREPARING_IMAGE` so abandoned historical preparations never pollute
+/// `ml-exp list --active` or GPU resource totals.
+pub const IDLE_PREPARATION_GRACE_SECONDS: i64 = 300;
+
+/// Single source of truth for classifying an unsubmitted preparation (`submission == null`)
+/// across both `ml-exp list` (`server/src/api.rs`) and `ml-exp status` (`client/src/presentation.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingStatus {
+    pub state: &'static str,
+    pub note: String,
+    pub phase_label: Option<&'static str>,
+    pub image_error_code: Option<String>,
+    pub image_error_detail: Option<String>,
+}
+
+/// Classify a preparation view (`setup_view`) when no scheduler submission exists yet.
+/// `age_seconds` is `Some(now - mtime)` when known (e.g. from `.setup.json` on disk).
+pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus {
+    let runtime = &prep["runtime"];
+    let rt_status = runtime["status"].as_str().unwrap_or("");
+    let rt_phase = runtime["phase"]
+        .as_str()
+        .or_else(|| runtime["progress"]["phase"].as_str());
+    let build_error = &runtime["build_error"];
+    let err_code = build_error["code"].as_str();
+    let build_failure = &build_error["build_failure"];
+    let err_phase = build_error["phase"]
+        .as_str()
+        .or_else(|| build_failure["details"]["phase"].as_str())
+        .or(rt_phase);
+    let is_executing = rt_status == "EXECUTING"
+        || matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"));
+    if is_executing {
+        let phase_label =
+            if err_phase == Some("OCI_TO_SIF") || err_code == Some("OCI_TO_SIF_EXECUTING") {
+                "converting OCI -> SIF"
+            } else {
+                "building image on DSW"
+            };
+        return PendingStatus {
+            state: "PREPARING_IMAGE",
+            note: phase_label.to_owned(),
+            phase_label: Some(phase_label),
+            image_error_code: None,
+            image_error_detail: None,
+        };
+    }
+
+    let is_not_dispatched = err_code == Some("NATIVE_BUILD_NOT_DISPATCHED");
+    let has_terminal_failure = !is_not_dispatched
+        && ((rt_status == "RECONCILE_REQUIRED" && err_code.is_some())
+            || build_failure.is_object()
+            || matches!(
+                err_code,
+                Some(
+                    "BUILD_RECEIPT_MISSING"
+                        | "PAI_DSW_BUILD_FAILED"
+                        | "OCI_TO_SIF_FAILED"
+                        | "OCI_TO_SIF_UNCONFIRMED"
+                )
+            ));
+    if has_terminal_failure {
+        let effective_code = if err_code == Some("BUILD_RECEIPT_MISSING") {
+            build_failure["code"].as_str().or(err_code)
+        } else {
+            err_code.or_else(|| build_failure["code"].as_str())
+        };
+        let reason = build_error["stderr"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                build_error["details"]["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                build_failure["details"]["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| build_failure["stderr"].as_str().filter(|s| !s.is_empty()));
+        let phase_label = if err_phase == Some("OCI_TO_SIF") {
+            "OCI -> SIF failed"
+        } else {
+            "image build failed"
+        };
+        let detail = reason.or(effective_code).unwrap_or("image error");
+        return PendingStatus {
+            state: "FAILED",
+            note: format!("{phase_label}: {detail}"),
+            phase_label: Some(phase_label),
+            image_error_code: effective_code.map(str::to_owned),
+            image_error_detail: reason.map(str::to_owned),
+        };
+    }
+
+    if prep["phase"] == "DATA_PREPARATION" {
+        return PendingStatus {
+            state: "PREPARING_IMAGE",
+            note: "materializing dataset".to_owned(),
+            phase_label: Some("materializing dataset"),
+            image_error_code: None,
+            image_error_detail: None,
+        };
+    }
+
+    if prep["auto_submit"] == true && prep["auto_submitted"] != true {
+        return PendingStatus {
+            state: "PREPARING_IMAGE",
+            note: "awaiting auto-submit".to_owned(),
+            phase_label: Some("awaiting auto-submit"),
+            image_error_code: None,
+            image_error_detail: None,
+        };
+    }
+
+    if age_seconds.is_some_and(|age| age <= IDLE_PREPARATION_GRACE_SECONDS) {
+        return PendingStatus {
+            state: "PREPARING_IMAGE",
+            note: "preparing environment".to_owned(),
+            phase_label: None,
+            image_error_code: None,
+            image_error_detail: None,
+        };
+    }
+
+    let idle_note = if is_not_dispatched {
+        "build not dispatched"
+    } else if matches!(rt_status, "READY" | "EXISTING") {
+        "prepared; not submitted"
+    } else {
+        "preparation incomplete"
+    };
+    PendingStatus {
+        state: "NOT_SUBMITTED",
+        note: idle_note.to_owned(),
+        phase_label: Some(idle_note),
+        image_error_code: None,
+        image_error_detail: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +418,86 @@ mod tests {
                 &json!({"submission":{"status":"VERIFIED","execution":{"result":{"observation":{"status":{"state":terminal}}}}}})
             ));
         }
+    }
+
+    #[test]
+    fn classify_pending_separates_active_builds_failures_and_abandoned_preparations() {
+        // Active OCI -> SIF conversion stays PREPARING_IMAGE regardless of age.
+        let converting = json!({
+            "status": "PREPARING",
+            "phase": "ENVIRONMENT_PREPARATION",
+            "auto_submit": false,
+            "runtime": {
+                "status": "EXECUTING",
+                "build_error": {"code": "OCI_TO_SIF_EXECUTING", "phase": "OCI_TO_SIF"}
+            }
+        });
+        let s = classify_pending(&converting, Some(3600));
+        assert_eq!(s.state, "PREPARING_IMAGE");
+        assert_eq!(s.note, "converting OCI -> SIF");
+
+        // Reconciled-back-to-PREPARED DSW failure (like df-step-v1) is FAILED, never PREPARING_IMAGE.
+        let reconciled_fail = json!({
+            "status": "PREPARING",
+            "phase": "ENVIRONMENT_PREPARATION",
+            "auto_submit": false,
+            "runtime": {
+                "status": "PREPARED",
+                "phase": "PREPARED",
+                "build_error": {
+                    "code": "BUILD_RECEIPT_MISSING",
+                    "retry_safe": true,
+                    "build_failure": {
+                        "code": "PAI_DSW_BUILD_FAILED",
+                        "details": {"phase": "BUILDING_ON_DSW", "reason": "DSW_WORKER_FAILED"}
+                    }
+                }
+            }
+        });
+        let s = classify_pending(&reconciled_fail, Some(500_000));
+        assert_eq!(s.state, "FAILED");
+        assert_eq!(s.note, "image build failed: DSW_WORKER_FAILED");
+        assert_eq!(s.image_error_code.as_deref(), Some("PAI_DSW_BUILD_FAILED"));
+
+        // Ready image whose client abandoned before execute is NOT_SUBMITTED after grace window.
+        let ready_abandoned = json!({
+            "status": "PREPARING",
+            "phase": "ENVIRONMENT_PREPARATION",
+            "auto_submit": false,
+            "runtime": {"status": "READY", "phase": "READY", "build_error": null}
+        });
+        assert_eq!(
+            classify_pending(&ready_abandoned, Some(60)).state,
+            "PREPARING_IMAGE"
+        );
+        let stale = classify_pending(&ready_abandoned, Some(3600));
+        assert_eq!(stale.state, "NOT_SUBMITTED");
+        assert_eq!(stale.note, "prepared; not submitted");
+
+        // Never-dispatched build without auto_submit is NOT_SUBMITTED after grace window.
+        let not_dispatched = json!({
+            "status": "PREPARING",
+            "phase": "ENVIRONMENT_PREPARATION",
+            "auto_submit": false,
+            "runtime": {
+                "status": "PREPARED",
+                "build_error": {"code": "NATIVE_BUILD_NOT_DISPATCHED"}
+            }
+        });
+        let nd = classify_pending(&not_dispatched, Some(900));
+        assert_eq!(nd.state, "NOT_SUBMITTED");
+        assert_eq!(nd.note, "build not dispatched");
+
+        // Server-side auto_submit armed stays PREPARING_IMAGE until settled.
+        let armed = json!({
+            "status": "PREPARING",
+            "phase": "ENVIRONMENT_PREPARATION",
+            "auto_submit": true,
+            "auto_submitted": false,
+            "runtime": {"status": "READY"}
+        });
+        let armed_s = classify_pending(&armed, Some(3600));
+        assert_eq!(armed_s.state, "PREPARING_IMAGE");
+        assert_eq!(armed_s.note, "awaiting auto-submit");
     }
 }

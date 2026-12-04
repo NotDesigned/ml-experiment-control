@@ -268,6 +268,19 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
             let Ok(view) = cloud.experiment_status(&project, &prep_id) else {
                 continue;
             };
+            // If the Run was already materialized (e.g. via a baremetal/external path or
+            // prior attempt), stop retrying this preparation slot so it never loops forever.
+            if view["run_id"]
+                .as_str()
+                .is_some_and(|run_id| api.run_exists(&project, run_id))
+            {
+                let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                continue;
+            }
+            if ml_exp_core::preparation::classify_pending(&view, None).state == "FAILED" {
+                let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                continue;
+            }
             let runtime = &view["runtime"];
             let rt_status = runtime["status"].as_str().unwrap_or("");
             let rt_id = runtime["runtime_id"].as_str().unwrap_or("");

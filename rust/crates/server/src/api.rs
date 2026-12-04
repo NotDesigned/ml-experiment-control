@@ -530,6 +530,14 @@ impl Api {
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
+    /// O(1) check whether a Run directory already exists on disk for `(project, run_id)`.
+    pub fn run_exists(&self, project: &str, run_id: &str) -> bool {
+        self.store
+            .locate_direct(project, run_id)
+            .ok()
+            .flatten()
+            .is_some()
+    }
     /// Retained progress evidence for an exact Submission; never contacts a provider.
     pub fn submission_progress(&self, id: &str, now_unix: f64) -> Result<Value, Error> {
         let submission = self.submission(id, now_unix)?;
@@ -1452,54 +1460,16 @@ impl Api {
                         continue;
                     }
                     let runtime = &prep["runtime"];
-                    let rt_status = runtime["status"].as_str().unwrap_or("");
-                    let rt_phase = runtime["phase"]
-                        .as_str()
-                        .or_else(|| runtime["progress"]["phase"].as_str());
                     let build_error = &runtime["build_error"];
-                    let err_code = build_error["code"].as_str();
-                    let err_phase = build_error["phase"].as_str().or(rt_phase);
                     let started_at = runtime["progress"]["started_at"]
                         .as_str()
                         .or_else(|| build_error["started_at"].as_str())
                         .map(str::to_owned);
-                    let (state, note) = if rt_status == "EXECUTING"
-                        || matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"))
-                    {
-                        let desc = if err_phase == Some("OCI_TO_SIF")
-                            || err_code == Some("OCI_TO_SIF_EXECUTING")
-                        {
-                            "converting OCI -> SIF".to_owned()
-                        } else {
-                            "building image on DSW".to_owned()
-                        };
-                        ("PREPARING_IMAGE".to_owned(), desc)
-                    } else if rt_status == "RECONCILE_REQUIRED"
-                        && err_code.is_some()
-                        && !matches!(err_code, Some("OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING"))
-                    {
-                        let detail = build_error["stderr"]
-                            .as_str()
-                            .or_else(|| build_error["details"]["reason"].as_str())
-                            .or(err_code)
-                            .unwrap_or("image error");
-                        let prefix = if err_phase == Some("OCI_TO_SIF") {
-                            "OCI -> SIF failed"
-                        } else {
-                            "image build failed"
-                        };
-                        ("FAILED".to_owned(), format!("{prefix}: {detail}"))
-                    } else if prep["phase"] == "DATA_PREPARATION" {
-                        (
-                            "PREPARING_IMAGE".to_owned(),
-                            "materializing dataset".to_owned(),
-                        )
-                    } else {
-                        (
-                            "PREPARING_IMAGE".to_owned(),
-                            "preparing environment".to_owned(),
-                        )
-                    };
+                    let age_seconds = (mtime_unix > 0)
+                        .then(|| (now_unix as i64).saturating_sub(mtime_unix).max(0));
+                    let classified = ml_exp_core::preparation::classify_pending(&prep, age_seconds);
+                    let state = classified.state.to_owned();
+                    let note = classified.note;
                     if states.is_some_and(|wanted| !wanted.contains(&state.to_ascii_lowercase())) {
                         continue;
                     }
