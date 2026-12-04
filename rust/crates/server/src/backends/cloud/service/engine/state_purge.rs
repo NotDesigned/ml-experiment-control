@@ -87,6 +87,22 @@ fn ended(state: Option<Value>) -> cloud::Result<Option<RunState>> {
     })
 }
 
+/// Immutable Attempt metadata + terminal PURGED status cached in memory per slot
+/// filename so `ml-exp storage` and `count_unpurged_keep_state` avoid re-parsing
+/// full `Prepared` packages or re-validating already-purged slots on every request.
+#[derive(Clone)]
+pub(super) struct CachedSlotMeta {
+    pub project: String,
+    pub run_id: String,
+    pub attempt_id: String,
+    pub executor: String,
+    pub checkpoint_glob: Option<String>,
+    pub manifest_keep_state: bool,
+    pub job: ml_exp_core::cloud::Job,
+    /// `(job_attempt, completed_at, submitted_at)` once confirmed terminal `PURGED`.
+    pub purged: Option<(u32, Option<String>, Option<String>)>,
+}
+
 /// What a purge decision reads, gathered from local evidence only.
 #[derive(Clone, Copy, Debug)]
 struct Evidence {
@@ -1099,35 +1115,161 @@ impl Service {
         Ok(())
     }
 
+    fn load_slot_meta(&self, slot_name: &str) -> Option<CachedSlotMeta> {
+        if let Some(cached) = self
+            .storage_slot_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(slot_name).cloned())
+        {
+            return Some(cached);
+        }
+        let prepared = read(&self.slots, slot_name)
+            .and_then(|v| serde_json::from_value::<Prepared>(v).map_err(io_json))
+            .ok()?;
+        let job = prepared.execution.job.clone();
+        let checkpoint_glob = prepared
+            .execution
+            .package()
+            .ok()
+            .and_then(|p| p.checkpoint_glob);
+        let manifest_keep_state = self
+            .authority(&job.project, &job.run_id)
+            .ok()
+            .filter(|root| root.entry_exists(OsStr::new(&job.run_id)).unwrap_or(false))
+            .and_then(|root| root.child(OsStr::new(&job.run_id), false).ok())
+            .and_then(|dir| read(&dir, "manifest.json").ok())
+            .is_some_and(|m| m["native_cloud"]["keep_state"] == true);
+        let purged = self.read_purge_raw(slot_name).and_then(|p| {
+            (p.completed_at.is_some() || p.receipt.is_some()).then_some((
+                p.job_attempt,
+                p.completed_at,
+                p.submitted_at,
+            ))
+        });
+        let meta = CachedSlotMeta {
+            project: job.project.clone(),
+            run_id: job.run_id.clone(),
+            attempt_id: job.attempt_id.clone(),
+            executor: prepared.execution.backend_id,
+            checkpoint_glob,
+            manifest_keep_state,
+            job,
+            purged,
+        };
+        if let Ok(mut guard) = self.storage_slot_cache.lock() {
+            guard.insert(slot_name.to_owned(), meta.clone());
+        }
+        Some(meta)
+    }
+
+    fn read_purge_raw(&self, slot_name: &str) -> Option<Purge> {
+        let purge_file = format!("{slot_name}.state-purge.json");
+        if !self.slots.entry_exists(OsStr::new(&purge_file)).ok()? {
+            return None;
+        }
+        serde_json::from_value(read(&self.slots, &purge_file).ok()?).ok()
+    }
+
+    fn cache_purged(
+        &self,
+        slot_name: &str,
+        attempts: u32,
+        completed_at: Option<String>,
+        submitted_at: Option<String>,
+    ) {
+        let Ok(mut guard) = self.storage_slot_cache.lock() else {
+            return;
+        };
+        if let Some(entry) = guard.get_mut(slot_name) {
+            entry.purged = Some((attempts, completed_at, submitted_at));
+        }
+    }
+
+    fn keep_state_fast(&self, slot_name: &str, manifest_keep_state: bool) -> bool {
+        let override_file = format!("{slot_name}.keep-state.json");
+        if self
+            .slots
+            .entry_exists(OsStr::new(&override_file))
+            .unwrap_or(false)
+        {
+            return read(&self.slots, &override_file)
+                .ok()
+                .is_some_and(|v| v["keep_state"] == true);
+        }
+        let mount_pin = format!("{slot_name}.mounted-by.json");
+        if self
+            .slots
+            .entry_exists(OsStr::new(&mount_pin))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        manifest_keep_state
+    }
+
+    fn active_mount_consumers_for(&self, slot_name: &str, project: &str) -> Vec<String> {
+        let pin_file = format!("{slot_name}.mounted-by.json");
+        if !self
+            .slots
+            .entry_exists(OsStr::new(&pin_file))
+            .unwrap_or(false)
+        {
+            return Vec::new();
+        }
+        let Ok(raw) = read(&self.slots, &pin_file) else {
+            return Vec::new();
+        };
+        let consumers: Vec<String> =
+            serde_json::from_value(raw["consumers"].clone()).unwrap_or_default();
+        let mut active = Vec::new();
+        for entry in consumers {
+            let (c_proj, c_run) = match entry.split_once('/') {
+                Some((p, r)) => (p, r),
+                None => (project, entry.as_str()),
+            };
+            let Ok(Some(consumer_prepared)) = self.saved(c_proj, c_run) else {
+                continue;
+            };
+            if self
+                .outbox
+                .optional_status(&consumer_prepared.execution.job)
+                .ok()
+                .and_then(|s| ended(s).ok().flatten())
+                .is_none()
+            {
+                active.push(entry);
+            }
+        }
+        active
+    }
+
     fn count_unpurged_keep_state(&self, project: &str) -> u32 {
         let Ok(names) = self.slots.entry_names() else {
             return 0;
         };
         let mut count = 0u32;
         for name in names {
-            let Some(name) = name.to_str() else {
+            let Some(slot_name) = name.to_str() else {
                 continue;
             };
-            if !super::super::observer::preparation_slot(name) {
+            if !super::super::observer::preparation_slot(slot_name) {
                 continue;
             }
-            let Ok(prepared) = read(&self.slots, name)
-                .and_then(|v| serde_json::from_value::<Prepared>(v).map_err(io_json))
-            else {
+            let Some(meta) = self.load_slot_meta(slot_name) else {
                 continue;
             };
-            if prepared.execution.job.project != project {
+            if meta.project != project || meta.purged.is_some() {
                 continue;
             }
-            if self
-                .purge_saved(&prepared)
-                .ok()
-                .flatten()
-                .is_some_and(|saved| saved.completed_at.is_some() || saved.receipt.is_some())
+            if let Some(p) = self
+                .read_purge_raw(slot_name)
+                .filter(|p| p.completed_at.is_some() || p.receipt.is_some())
             {
+                self.cache_purged(slot_name, p.job_attempt, p.completed_at, p.submitted_at);
                 continue;
             }
-            if self.keep_state_enabled(&prepared).unwrap_or(false) {
+            if self.keep_state_fast(slot_name, meta.manifest_keep_state) {
                 count = count.saturating_add(1);
             }
         }
@@ -1159,54 +1301,80 @@ impl Service {
         let mut by_project: BTreeMap<String, ProjStats> = BTreeMap::new();
         let mut attempts: Vec<Value> = Vec::new();
         for name in self.slots.entry_names().map_err(io)? {
-            let Some(name) = name.to_str() else {
+            let Some(slot_name) = name.to_str() else {
                 continue;
             };
-            if !super::super::observer::preparation_slot(name) {
+            if !super::super::observer::preparation_slot(slot_name) {
                 continue;
             }
-            let Ok(prepared) = read(&self.slots, name)
-                .and_then(|v| serde_json::from_value::<Prepared>(v).map_err(io_json))
-            else {
+            let Some(meta) = self.load_slot_meta(slot_name) else {
                 continue;
             };
-            let job = &prepared.execution.job;
-            if project_filter.is_some_and(|filter| job.project != filter) {
+            if project_filter.is_some_and(|filter| meta.project != filter) {
                 continue;
             }
-            let purge = self.purge_saved(&prepared).ok().flatten();
-            let (state_storage, purge_attempts, purged_at, purge_submitted_at) = match purge {
-                Some(ref p) if p.completed_at.is_some() || p.receipt.is_some() => (
-                    "PURGED",
-                    p.job_attempt,
-                    p.completed_at.clone(),
-                    p.submitted_at.clone(),
-                ),
-                Some(ref p) => ("PURGE_PENDING", p.job_attempt, None, p.submitted_at.clone()),
-                None => {
-                    let is_terminal = self
-                        .outbox
-                        .optional_status(job)
-                        .ok()
-                        .and_then(|s| ended(s).ok().flatten())
-                        .is_some();
-                    let label = if is_terminal { "LIVE" } else { "ACTIVE" };
-                    (label, 0, None, None)
-                }
-            };
-            let keep_state = self.keep_state_enabled(&prepared).unwrap_or(false);
-            let exchange = self.exchange_saved(&prepared).ok().flatten();
-            let state_bytes = exchange
-                .as_ref()
-                .and_then(|e| e.evidence.worker.state_bytes);
-            let state_files = exchange
-                .as_ref()
-                .and_then(|e| e.evidence.worker.state_files);
-            let worker_phase = exchange
-                .as_ref()
-                .map(|e| format!("{:?}", e.evidence.worker.phase).to_ascii_uppercase());
+            let (state_storage, purge_attempts, purged_at, purge_submitted_at) =
+                if let Some((att, comp, sub)) = meta.purged {
+                    ("PURGED", att, comp, sub)
+                } else {
+                    match self.read_purge_raw(slot_name) {
+                        Some(p) if p.completed_at.is_some() || p.receipt.is_some() => {
+                            self.cache_purged(
+                                slot_name,
+                                p.job_attempt,
+                                p.completed_at.clone(),
+                                p.submitted_at.clone(),
+                            );
+                            ("PURGED", p.job_attempt, p.completed_at, p.submitted_at)
+                        }
+                        Some(p) => ("PURGE_PENDING", p.job_attempt, None, p.submitted_at),
+                        None => {
+                            let is_terminal = self
+                                .outbox
+                                .optional_status(&meta.job)
+                                .ok()
+                                .and_then(|s| ended(s).ok().flatten())
+                                .is_some();
+                            let label = if is_terminal { "LIVE" } else { "ACTIVE" };
+                            (label, 0, None, None)
+                        }
+                    }
+                };
 
-            let stats = by_project.entry(job.project.clone()).or_default();
+            let (state_bytes, state_files, worker_phase) = if state_storage == "PURGED" {
+                (None, None, None)
+            } else {
+                let exchange_file = format!("{slot_name}.exchange.json");
+                let raw = self
+                    .slots
+                    .entry_exists(OsStr::new(&exchange_file))
+                    .ok()
+                    .filter(|&ok| ok)
+                    .and_then(|_| read(&self.slots, &exchange_file).ok());
+                let worker = raw
+                    .as_ref()
+                    .and_then(|v| v.get("evidence"))
+                    .and_then(|v| v.get("worker"));
+                (
+                    worker
+                        .and_then(|w| w.get("state_bytes"))
+                        .and_then(Value::as_u64),
+                    worker
+                        .and_then(|w| w.get("state_files"))
+                        .and_then(Value::as_u64),
+                    worker
+                        .and_then(|w| w.get("phase"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+            };
+            let keep_state = if state_storage == "PURGED" {
+                false
+            } else {
+                self.keep_state_fast(slot_name, meta.manifest_keep_state)
+            };
+
+            let stats = by_project.entry(meta.project.clone()).or_default();
             stats.total += 1;
             match state_storage {
                 "ACTIVE" => stats.active += 1,
@@ -1230,24 +1398,19 @@ impl Service {
             let active_dependents = if state_storage == "PURGED" {
                 Vec::new()
             } else {
-                self.active_mount_consumers(&prepared).unwrap_or_default()
+                self.active_mount_consumers_for(slot_name, &meta.project)
             };
-            let checkpoint_glob = prepared
-                .execution
-                .package()
-                .ok()
-                .and_then(|p| p.checkpoint_glob);
             attempts.push(json!({
-                "project": job.project,
-                "run_id": job.run_id,
-                "attempt_id": job.attempt_id,
-                "executor": prepared.execution.backend_id,
+                "project": meta.project,
+                "run_id": meta.run_id,
+                "attempt_id": meta.attempt_id,
+                "executor": meta.executor,
                 "state_storage": state_storage,
                 "state_bytes": state_bytes,
                 "state_files": state_files,
                 "worker_phase": worker_phase,
                 "keep_state": keep_state,
-                "checkpoint_glob": checkpoint_glob,
+                "checkpoint_glob": meta.checkpoint_glob,
                 "active_dependents": active_dependents,
                 "purge_attempts": purge_attempts,
                 "purge_submitted_at": purge_submitted_at,
