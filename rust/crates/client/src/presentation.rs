@@ -1869,18 +1869,8 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let raw_sched = get(scheduler, "state").as_str().unwrap_or("");
     let prep_status = get(preparation, "status").as_str().unwrap_or("");
     let prep_runtime = object(get(preparation, "runtime"));
-    let rt_status = get(prep_runtime, "status").as_str().unwrap_or("");
     let rt_progress = object(get(prep_runtime, "progress"));
-    let rt_phase = get(prep_runtime, "phase")
-        .as_str()
-        .or_else(|| get(rt_progress, "phase").as_str())
-        .unwrap_or("");
     let rt_error = object(get(prep_runtime, "build_error"));
-    let rt_err_code = get(rt_error, "code").as_str().unwrap_or("");
-    let rt_err_phase = get(rt_error, "phase")
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(rt_phase);
     let mut prep_detail: Option<String> = None;
     let mut image_error_line: Option<String> = None;
 
@@ -1894,6 +1884,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             .or_else(|| get(object(get(value, "worker")), "state").as_str()),
         Some("STARTED" | "RUNNING" | "FINISHED")
     );
+    let has_pending_prep = matches!(
+        prep_status,
+        "PREPARED" | "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
+    ) || get(value, "preparation_id").is_string();
     let state = if is_stopping && matches!(raw_sched, "RUNNING" | "UNKNOWN" | "") {
         "STOPPING".to_owned()
     } else if !raw_sched.is_empty()
@@ -1906,58 +1900,44 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         } else {
             raw_sched.to_owned()
         }
-    } else if rt_status == "EXECUTING"
-        || matches!(rt_err_code, "OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
-    {
-        let phase_label = if rt_err_phase == "OCI_TO_SIF" || rt_err_code == "OCI_TO_SIF_EXECUTING" {
-            "converting OCI -> SIF"
-        } else {
-            "building image on DSW"
-        };
-        let elapsed_suffix = get(rt_progress, "started_at")
-            .as_str()
-            .or_else(|| get(rt_error, "started_at").as_str())
-            .and_then(|s| {
-                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-            })
-            .and_then(|start| {
-                let diff = (time::OffsetDateTime::now_utc() - start).whole_seconds();
-                (diff >= 0).then_some(format_duration_short(Some(diff as u64)))
-            })
-            .filter(|d| d != "-")
-            .map(|d| format!(", {d} elapsed"))
-            .unwrap_or_default();
-        prep_detail = Some(format!("{phase_label}{elapsed_suffix}"));
-        "PREPARING_IMAGE".into()
-    } else if rt_status == "RECONCILE_REQUIRED"
-        && !rt_err_code.is_empty()
-        && !matches!(rt_err_code, "OCI_TO_SIF_EXECUTING" | "BUILD_EXECUTING")
-    {
-        let reason = get(rt_error, "stderr")
-            .as_str()
-            .or_else(|| get(object(get(rt_error, "details")), "reason").as_str())
-            .unwrap_or("");
-        let phase_label = if rt_err_phase == "OCI_TO_SIF" {
-            "OCI -> SIF failed"
-        } else {
-            "image build failed"
-        };
-        prep_detail = Some(phase_label.to_owned());
-        if reason.is_empty() {
-            image_error_line = Some(format!("Image Error: {rt_err_code}"));
-        } else {
-            image_error_line = Some(format!(
-                "Image Error: {rt_err_code} — {}",
-                truncate_cell(reason, 240)
-            ));
+    } else if has_pending_prep {
+        let classified = ml_exp_core::preparation::classify_pending(preparation, None);
+        if classified.state == "PREPARING_IMAGE" {
+            if let Some(phase_label) = classified.phase_label {
+                let elapsed_suffix = get(rt_progress, "started_at")
+                    .as_str()
+                    .or_else(|| get(rt_error, "started_at").as_str())
+                    .and_then(|s| {
+                        time::OffsetDateTime::parse(
+                            s,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .and_then(|start| {
+                        let diff = (time::OffsetDateTime::now_utc() - start).whole_seconds();
+                        (diff >= 0).then_some(format_duration_short(Some(diff as u64)))
+                    })
+                    .filter(|d| d != "-")
+                    .map(|d| format!(", {d} elapsed"))
+                    .unwrap_or_default();
+                prep_detail = Some(format!("{phase_label}{elapsed_suffix}"));
+            }
+        } else if classified.state == "FAILED" {
+            prep_detail = classified.phase_label.map(str::to_owned);
+            if let Some(code) = classified.image_error_code {
+                image_error_line = match classified.image_error_detail {
+                    Some(reason) if !reason.is_empty() => Some(format!(
+                        "Image Error: {code} — {}",
+                        truncate_cell(&reason, 240)
+                    )),
+                    _ => Some(format!("Image Error: {code}")),
+                };
+            }
+        } else if let Some(label) = classified.phase_label {
+            prep_detail = Some(label.to_owned());
         }
-        "FAILED".into()
-    } else if matches!(
-        prep_status,
-        "PREPARED" | "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
-    ) || get(value, "preparation_id").is_string()
-    {
-        "PREPARING_IMAGE".into()
+        classified.state.to_owned()
     } else if !raw_sched.is_empty() {
         raw_sched.to_owned()
     } else {
