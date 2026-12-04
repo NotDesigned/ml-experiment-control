@@ -22,6 +22,7 @@ pub mod sources;
 pub mod status;
 pub mod submissions;
 pub mod submit;
+pub mod toml_lite;
 pub mod transport;
 pub mod update;
 pub mod wait;

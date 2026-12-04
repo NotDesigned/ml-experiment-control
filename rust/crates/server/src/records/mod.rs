@@ -7,7 +7,7 @@ mod store;
 pub use layout::{PREDATES_COMPACT_LAYOUT, predates_compact_layout};
 pub use store::{
     DerivedBatch, EventRow, ImportSummary, LineageTarget, RecordGuard, Store, WandbRebuild,
-    resolve_wandb_lineage,
+    resolve_tracking_route, resolve_wandb_lineage,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

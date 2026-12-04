@@ -87,10 +87,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::canonical::valid_hex_sha256(value)
 }
 /// Any relative path inside OUTPUT_DIR. A hidden name or one called `outputs` is an
 /// ordinary result; an archive member is always `outputs/` plus exactly this path.

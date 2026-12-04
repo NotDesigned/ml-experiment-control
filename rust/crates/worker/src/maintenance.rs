@@ -78,21 +78,33 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
     };
     let root = Directory::open(&plan.storage_root(), false)?;
     // The phase ledger: it is never created here, because a recreated ledger
-    // reads as unstarted and could re-run training.
-    let _lock = worker.lock(
+    // reads as unstarted and could re-run training. If an Attempt died during
+    // startup (e.g. QuotaExceeded or cancellation before `managed::initialize`),
+    // neither `.managed-launch.lock` nor `launch-manifest.json` exists yet; allow
+    // cleanup of any partial targets so quota recovery cannot deadlock.
+    let _lock = match worker.lock(
         OsStr::new(".managed-launch.lock"),
         LockOptions {
             write: true,
             ..Default::default()
         },
-    )?;
-    let manifest = worker.read_regular(
+    ) {
+        Ok(lock) => Some(lock),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    match worker.read_regular(
         OsStr::new("launch-manifest.json"),
         ml_exp_core::launch::MAX_BYTES as u64,
-    )?;
-    // The file is created by managed::initialize, not client-authored metadata.
-    let binding = plan.config.binding().map_err(|_| invalid())?;
-    ml_exp_core::launch::verify_binding(&manifest, &binding).map_err(|_| invalid())?;
+    ) {
+        Ok(manifest) => {
+            // The file is created by managed::initialize, not client-authored metadata.
+            let binding = plan.config.binding().map_err(|_| invalid())?;
+            ml_exp_core::launch::verify_binding(&manifest, &binding).map_err(|_| invalid())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let id = plan.id().map_err(|_| invalid())?;
     let name = format!("{id}.json");
     let store = if worker.entry_exists(OsStr::new(".storage-maintenance"))? {
@@ -530,5 +542,21 @@ mod tests {
         assert_eq!(receipt["status"], "REMOVED");
         assert_eq!(receipt["paths"], json!(["state"]));
         assert!(!attempt.exists());
+    }
+
+    #[test]
+    fn half_initialized_attempt_without_lock_or_manifest_is_cleaned_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let attempt = temp.path().join("runs/demo/train/attempts/attempt-001");
+        let cfg = config(&attempt);
+        fs::remove_file(attempt.join("worker/.managed-launch.lock")).unwrap();
+        fs::remove_file(attempt.join("worker/launch-manifest.json")).unwrap();
+        fs::create_dir_all(attempt.join("state/partial")).unwrap();
+        fs::write(attempt.join("state/partial/tmp.bin"), b"partial").unwrap();
+
+        let receipt = run(&plan(&cfg, Selection::State, 'd')).unwrap();
+        assert_eq!(receipt["status"], "REMOVED");
+        assert_eq!(receipt["paths"], json!(["state"]));
+        assert!(!attempt.join("state").exists());
     }
 }

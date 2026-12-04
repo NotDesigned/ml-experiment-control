@@ -26,6 +26,7 @@ pub struct BatchDefaults {
     pub allocation: Option<String>,
     pub keep_state: Option<bool>,
     pub checkpoint_glob: Option<String>,
+    pub no_checkpoints: Option<bool>,
     pub retry_on_preempt: Option<u32>,
     pub torchrun: Option<bool>,
     pub launcher: Option<String>,
@@ -59,6 +60,7 @@ pub struct BatchRun {
     pub allocation: Option<String>,
     pub keep_state: Option<bool>,
     pub checkpoint_glob: Option<String>,
+    pub no_checkpoints: Option<bool>,
     pub retry_on_preempt: Option<u32>,
     pub torchrun: Option<bool>,
     pub launcher: Option<String>,
@@ -147,203 +149,28 @@ impl BatchSpec {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..i],
-                _ => {}
-            }
-        }
-    }
-    line
+    crate::toml_lite::strip_comment(line)
 }
 
 fn parse_string(raw: &str) -> Result<String, Error> {
-    let s = raw.trim();
-    if let Some(inner) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        Ok(out)
-    } else if let Some(inner) = s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
-        Ok(inner.to_owned())
-    } else {
-        Err(Error::Submit(format!("expected quoted string, got `{s}`")))
-    }
+    crate::toml_lite::parse_string(raw)
+        .ok_or_else(|| Error::Submit(format!("expected quoted string, got `{}`", raw.trim())))
 }
 
 fn parse_string_list(raw: &str) -> Result<Vec<String>, Error> {
-    let inner = raw
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| Error::Submit(format!("expected `[...]` string array, got `{raw}`")))?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            cur.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => {
-                    in_double = true;
-                    cur.push(ch);
-                }
-                '\'' => {
-                    in_single = true;
-                    cur.push(ch);
-                }
-                ',' => {
-                    let t = cur.trim();
-                    if !t.is_empty() {
-                        items.push(parse_string(t)?);
-                    }
-                    cur.clear();
-                }
-                _ => cur.push(ch),
-            }
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        items.push(parse_string(t)?);
-    }
-    Ok(items)
+    crate::toml_lite::parse_string_list(raw)
+        .ok_or_else(|| Error::Submit(format!("expected `[...]` string array, got `{raw}`")))
 }
 
 fn parse_inline_table(raw: &str) -> Result<BTreeMap<String, String>, Error> {
-    let inner = raw
-        .trim()
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| Error::Submit(format!("expected `{{ ... }}` table, got `{raw}`")))?
-        .trim();
-    let mut map = BTreeMap::new();
-    if inner.is_empty() {
-        return Ok(map);
-    }
-    let mut entries = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            cur.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => {
-                    in_double = true;
-                    cur.push(ch);
-                }
-                '\'' => {
-                    in_single = true;
-                    cur.push(ch);
-                }
-                ',' => {
-                    if !cur.trim().is_empty() {
-                        entries.push(std::mem::take(&mut cur));
-                    }
-                }
-                _ => cur.push(ch),
-            }
-        }
-    }
-    if !cur.trim().is_empty() {
-        entries.push(cur);
-    }
-    for entry in entries {
-        let Some((k, v)) = entry.split_once('=') else {
-            return Err(Error::Submit(format!(
-                "invalid inline table entry `{entry}`"
-            )));
-        };
-        let key = k.trim().trim_matches('"').trim_matches('\'').to_owned();
-        let val = parse_string(v)?;
-        map.insert(key, val);
-    }
-    Ok(map)
+    crate::toml_lite::parse_inline_table(raw, false)
+        .map(|entries| entries.into_iter().collect())
+        .ok_or_else(|| Error::Submit(format!("expected `{{ ... }}` table, got `{raw}`")))
 }
 
 fn parse_bool(raw: &str) -> Result<bool, Error> {
-    match raw.trim() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(Error::Submit(format!("expected boolean, got `{other}`"))),
-    }
+    crate::toml_lite::parse_bool(raw)
+        .ok_or_else(|| Error::Submit(format!("expected boolean, got `{}`", raw.trim())))
 }
 
 fn parse_u32(raw: &str, key: &str) -> Result<u32, Error> {
@@ -373,6 +200,7 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
         "allocation" => d.allocation = Some(parse_string(val)?),
         "keep_state" => d.keep_state = Some(parse_bool(val)?),
         "checkpoint_glob" => d.checkpoint_glob = Some(parse_string(val)?),
+        "no_checkpoints" => d.no_checkpoints = Some(parse_bool(val)?),
         "retry_on_preempt" => d.retry_on_preempt = Some(parse_u32(val, key)?),
         "torchrun" => d.torchrun = Some(parse_bool(val)?),
         "launcher" => d.launcher = Some(parse_string(val)?),
@@ -412,6 +240,7 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "allocation" => r.allocation = Some(parse_string(val)?),
         "keep_state" => r.keep_state = Some(parse_bool(val)?),
         "checkpoint_glob" => r.checkpoint_glob = Some(parse_string(val)?),
+        "no_checkpoints" => r.no_checkpoints = Some(parse_bool(val)?),
         "retry_on_preempt" => r.retry_on_preempt = Some(parse_u32(val, key)?),
         "torchrun" => r.torchrun = Some(parse_bool(val)?),
         "launcher" => r.launcher = Some(parse_string(val)?),

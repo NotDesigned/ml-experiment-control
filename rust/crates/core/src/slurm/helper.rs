@@ -34,12 +34,9 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 pub fn valid_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|suffix| {
-        suffix.len() == 64
-            && suffix
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    })
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(canonical::valid_hex_sha256)
 }
 fn digest<T: Serialize>(value: &T) -> Result<String> {
     let value = serde_json::to_value(value).map_err(|_| Error::Metadata)?;

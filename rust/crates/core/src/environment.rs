@@ -52,6 +52,22 @@ pub fn mount_env_key(alias: &str) -> String {
     out
 }
 
+/// Export `ML_EXP_MOUNT_<ALIAS>` and `MOUNTED_RUNS_JSON` into `env` for every mounted run.
+/// No-ops and returns `Ok(false)` when `mounts` is empty.
+pub fn inject_mount_env(
+    env: &mut BTreeMap<String, String>,
+    mounts: &BTreeMap<String, String>,
+) -> serde_json::Result<bool> {
+    if mounts.is_empty() {
+        return Ok(false);
+    }
+    for (alias, state_path) in mounts {
+        env.insert(mount_env_key(alias), state_path.clone());
+    }
+    env.insert("MOUNTED_RUNS_JSON".into(), serde_json::to_string(mounts)?);
+    Ok(true)
+}
+
 /// Missing fields retain the old empty-environment encoding and identity.
 pub fn from_document(document: &serde_json::Value) -> Result<BTreeMap<String, String>, Error> {
     let values = document

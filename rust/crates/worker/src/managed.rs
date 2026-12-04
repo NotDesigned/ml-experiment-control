@@ -368,6 +368,20 @@ impl Held {
         } else {
             None
         };
+        let (state_bytes, state_files) = if record.phase == Phase::Prepared {
+            (None, None)
+        } else {
+            let state_dir = config
+                .attempt_root
+                .parent()
+                .map(|p| p.join("state"))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| config.attempt_root.join("state"));
+            match measure_state_usage(&state_dir) {
+                Some((bytes, files)) => (Some(bytes), Some(files)),
+                None => (None, None),
+            }
+        };
         Ok(Observation {
             contract: CONTRACT.into(),
             identity: target.identity,
@@ -376,8 +390,49 @@ impl Held {
             safe_to_retry: false,
             receipt,
             runtime_environment_sha256: record.runtime_environment_sha256,
+            state_bytes,
+            state_files,
         })
     }
+}
+
+/// Fast, bounded recursive walk of `state/` (<= 100ms, <= 200k entries, never follows symlinks)
+/// so the worker can report live backend storage usage without ever stalling training.
+fn measure_state_usage(root: &Path) -> Option<(u64, u64)> {
+    if !root.is_dir() {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let mut stack = vec![root.to_path_buf()];
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    const MAX_ENTRIES: u64 = 200_000;
+    while let Some(dir) = stack.pop() {
+        if files >= MAX_ENTRIES || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            files = files.saturating_add(1);
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            }
+            if files >= MAX_ENTRIES {
+                break;
+            }
+        }
+    }
+    Some((bytes, files))
 }
 
 /// The launch lock, for work that must not overlap a start: nothing may have started,

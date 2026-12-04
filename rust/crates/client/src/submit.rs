@@ -81,6 +81,7 @@ pub struct Options {
     pub wandb_resume_from: Option<String>,
     pub keep_state: bool,
     pub checkpoint_glob: Option<String>,
+    pub no_checkpoints: bool,
     pub retry_on_preempt: Option<u32>,
     pub resume_from: Option<String>,
     pub mount_runs: Vec<String>,
@@ -282,8 +283,16 @@ pub fn spec(
             .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
             .insert("resume_from".into(), json!(resume_run));
     }
+    if options.no_checkpoints && (options.keep_state || options.checkpoint_glob.is_some()) {
+        return Err(Error::Submit(
+            "--no-checkpoints cannot be combined with --keep-state or --checkpoint-glob".into(),
+        ));
+    }
     if options.keep_state {
         extra.insert("keep_state".into(), json!(true));
+    }
+    if options.no_checkpoints {
+        extra.insert("no_checkpoints".into(), json!(true));
     }
     if let Some(glob) = options.checkpoint_glob {
         let trimmed = glob.trim();

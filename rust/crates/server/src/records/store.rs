@@ -944,3 +944,47 @@ pub fn resolve_wandb_lineage(
     }
     Ok(None)
 }
+
+/// Resolve a new Run's frozen `tracking_route` (W&B + MLflow), including optional
+/// W&B lineage continuation (`wandb.resume_from`). Returns `Ok(None)` if W&B is
+/// enabled and `wandb.resume_from` was requested, but the parent Run has no
+/// enabled W&B tracking route to resume.
+pub fn resolve_tracking_route<F>(
+    registry_root: &Path,
+    settings: &ml_exp_core::tracking::RoutingSettings,
+    project: &str,
+    wandb: Option<&ml_exp_core::tracking::WandbOptions>,
+    mlflow: Option<&ml_exp_core::tracking::MlflowOptions>,
+    load_parent_manifest: F,
+) -> Result<Option<Value>>
+where
+    F: FnOnce(&str) -> Option<Value>,
+{
+    let mut resolved = ml_exp_core::tracking::resolve_routes(wandb, mlflow, settings, project);
+    let lineage_parent = (resolved["enabled"] == true)
+        .then(|| wandb.and_then(|w| w.resume_from.as_deref()))
+        .flatten();
+    if let Some(parent_run) = lineage_parent {
+        let parent_manifest = load_parent_manifest(parent_run);
+        let Some(target) =
+            resolve_wandb_lineage(registry_root, project, parent_run, parent_manifest.as_ref())?
+        else {
+            return Ok(None);
+        };
+        if let Some(entity) = target
+            .entity
+            .filter(|_| wandb.and_then(|w| w.entity.as_ref()).is_none())
+        {
+            resolved["entity"] = json!(entity);
+        }
+        if let Some(proj) = target
+            .project
+            .filter(|_| wandb.and_then(|w| w.project.as_ref()).is_none())
+        {
+            resolved["project"] = json!(proj);
+        }
+        resolved["resume_wandb_id"] = json!(target.wandb_id);
+        resolved["resume_from_run"] = json!(parent_run);
+    }
+    Ok(Some(resolved))
+}

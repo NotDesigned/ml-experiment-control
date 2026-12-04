@@ -81,8 +81,10 @@ pub fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             println!("{value}");
             ExitCode::SUCCESS
         }
-        Err(_) => {
-            eprintln!("native storage maintenance is unconfirmed; reconcile the original plan");
+        Err(err) => {
+            eprintln!(
+                "native storage maintenance is unconfirmed ({err}); reconcile the original plan"
+            );
             ExitCode::FAILURE
         }
     }

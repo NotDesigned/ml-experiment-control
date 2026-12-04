@@ -75,6 +75,7 @@ impl Service {
             .resolve(project, frozen)
             .map_err(why!(cloud::Error::configuration()))?;
         if let Some(backend) = self.backends.get(&run.executor) {
+            self.enforce_checkpoint_policy(project, &run)?;
             if let Some(code) = &run.code_source_id {
                 self.check_code(project, code)?;
             }
@@ -360,14 +361,10 @@ impl Service {
         }
         Ok(found)
     }
-    /// List in-flight or unsubmitted `.setup.json` preparations for `project` so
-    /// `ml-exp list` and `ml-exp list --active` can surface `PREPARING_IMAGE` Runs
-    /// before scheduler submission.
-    pub fn pending_preparations(&self, project: &str) -> cloud::Result<Vec<(i64, Value)>> {
-        ml_exp_core::identity::validate_id(project).map_err(why!(cloud::Error::configuration()))?;
-        self.project_hash(project)?;
-        let slots_dir = self.slots.path();
-        let mut results = Vec::new();
+    /// Read all `.setup.json` slots that have not yet settled (submitted + auto-submit
+    /// finished), caching settled IDs in memory so repeated scans skip disk I/O.
+    fn unsettled_setups(&self) -> cloud::Result<Vec<(String, std::ffi::OsString, Saved)>> {
+        let mut out = Vec::new();
         for slot in self.slots.entry_names().map_err(io)? {
             let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
@@ -394,6 +391,19 @@ impl Service {
                 }
                 continue;
             }
+            out.push((id.to_owned(), slot, saved));
+        }
+        Ok(out)
+    }
+    /// List in-flight or unsubmitted `.setup.json` preparations for `project` so
+    /// `ml-exp list` and `ml-exp list --active` can surface `PREPARING_IMAGE` Runs
+    /// before scheduler submission.
+    pub fn pending_preparations(&self, project: &str) -> cloud::Result<Vec<(i64, Value)>> {
+        ml_exp_core::identity::validate_id(project).map_err(why!(cloud::Error::configuration()))?;
+        self.project_hash(project)?;
+        let slots_dir = self.slots.path();
+        let mut results = Vec::new();
+        for (_, slot, saved) in self.unsettled_setups()? {
             if saved.submission.is_some() || saved.project != project {
                 continue;
             }
@@ -589,36 +599,11 @@ impl Service {
     /// Return `(project, preparation_id, existing_submission_id)` for all preparations
     /// armed for server-side auto-submit that have not yet settled.
     pub fn pending_auto_submit_preparations(&self) -> Vec<(String, String, Option<String>)> {
-        let Ok(entries) = self.slots.entry_names() else {
+        let Ok(setups) = self.unsettled_setups() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for slot in entries {
-            let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
-                continue;
-            };
-            if self
-                .settled_setups
-                .lock()
-                .is_ok_and(|guard| guard.contains(id))
-            {
-                continue;
-            }
-            let Ok(slot_name) = name(id) else {
-                continue;
-            };
-            let Ok(raw) = read(&self.slots, &slot_name) else {
-                continue;
-            };
-            let Ok(saved) = serde_json::from_value::<Saved>(raw) else {
-                continue;
-            };
-            if saved.is_settled() {
-                if let Ok(mut guard) = self.settled_setups.lock() {
-                    guard.insert(id.to_owned());
-                }
-                continue;
-            }
+        for (id, _, saved) in setups {
             if saved.auto_submit && !saved.auto_submitted {
                 let sub_id = saved
                     .submission
@@ -626,7 +611,7 @@ impl Service {
                     .and_then(|s| s.get("submission_id"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                out.push((saved.project, id.to_owned(), sub_id));
+                out.push((saved.project, id, sub_id));
             }
         }
         out

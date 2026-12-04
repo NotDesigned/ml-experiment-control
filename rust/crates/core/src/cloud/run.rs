@@ -346,16 +346,10 @@ pub fn execution(
                     .map_err(|_| Error("frozen mount_runs"))?;
                 let src_proj = m.project.as_deref().unwrap_or(project.as_str());
                 let state_path = format!("{root}/{src_proj}/{}/{}/state", m.run_id, m.attempt_id);
-                package.manifest.environment.insert(
-                    crate::environment::mount_env_key(&m.name),
-                    state_path.clone(),
-                );
                 map.insert(m.name, state_path);
             }
-            package.manifest.environment.insert(
-                "MOUNTED_RUNS_JSON".into(),
-                serde_json::to_string(&map).map_err(|_| Error("frozen mount_runs"))?,
-            );
+            crate::environment::inject_mount_env(&mut package.manifest.environment, &map)
+                .map_err(|_| Error("frozen mount_runs"))?;
         }
     }
     if let Some(code) = code {

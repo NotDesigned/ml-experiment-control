@@ -209,6 +209,34 @@ pub struct Settings {
     #[serde(default)]
     pub checkpoint_archive: CheckpointArchive,
 }
+/// Admission-time checkpoint lifecycle governance for cloud executors.
+/// Disabled by default (`enforce: false`) so existing setups keep working until opted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckpointPolicy {
+    /// Enforce checkpoint management rules when authoring new cloud Runs.
+    pub enforce: bool,
+    /// Minimum GPU count subject to checkpoint management enforcement (default: 1).
+    pub min_gpus: u32,
+    /// Minimum walltime in seconds subject to enforcement (default: 1800 = 30m).
+    pub min_walltime_seconds: u64,
+    /// Reject `keep_state = true` when `checkpoint_glob` is unset (default: true).
+    pub require_glob_for_keep_state: bool,
+    /// Maximum simultaneous unpurged `keep_state` Attempts allowed per Project (`0` = unlimited).
+    pub max_keep_state_per_project: u32,
+}
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            enforce: false,
+            min_gpus: 1,
+            min_walltime_seconds: 1800,
+            require_glob_for_keep_state: true,
+            max_keep_state_per_project: 0,
+        }
+    }
+}
+
 /// Object-store copies of registered checkpoints, and the purge of an ended Attempt's
 /// `state/` once every copy is verified. Copies need `artifacts` and `exchange`; the
 /// purge also needs the backend's `collector`.
@@ -226,6 +254,8 @@ pub struct CheckpointArchive {
     /// Seconds after a terminal Attempt whose worker never reported its end is
     /// automatically synced once to OSS and purged. `None` disables unfinished TTL purge.
     pub unfinished_purge_delay_seconds: Option<u64>,
+    /// Admission-time checkpoint lifecycle governance policy.
+    pub policy: CheckpointPolicy,
 }
 impl Default for CheckpointArchive {
     fn default() -> Self {
@@ -234,6 +264,7 @@ impl Default for CheckpointArchive {
             automatic_purge: true,
             upload_bytes_per_second: 64 * 1024 * 1024,
             unfinished_purge_delay_seconds: Some(48 * 3600),
+            policy: CheckpointPolicy::default(),
         }
     }
 }

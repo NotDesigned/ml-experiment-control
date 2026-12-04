@@ -309,18 +309,12 @@ pub fn plan_for_document(
                 if let Some(state_path) =
                     resolve_slurm_state(m.project.as_deref(), &m.run_id, &m.attempt_id)
                 {
-                    package.manifest.environment.insert(
-                        crate::environment::mount_env_key(&m.name),
-                        state_path.clone(),
-                    );
                     map.insert(m.name, state_path);
                 }
             }
-            if !map.is_empty() {
-                package.manifest.environment.insert(
-                    "MOUNTED_RUNS_JSON".into(),
-                    serde_json::to_string(&map).map_err(|_| helper::Error::Metadata)?,
-                );
+            if crate::environment::inject_mount_env(&mut package.manifest.environment, &map)
+                .map_err(|_| helper::Error::Metadata)?
+            {
                 env_mutated = true;
             }
         }
