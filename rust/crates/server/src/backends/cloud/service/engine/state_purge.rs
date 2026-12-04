@@ -1055,6 +1055,259 @@ impl Service {
         }
         Ok(Some(json!({"plan_id": id, "status": "RECEIVED"})))
     }
+    /// Enforce server-configured checkpoint lifecycle governance at Run creation /
+    /// preflight time so GPU training jobs cannot silently accumulate unbounded
+    /// unarchived `state/` on shared storage.
+    pub(super) fn enforce_checkpoint_policy(
+        &self,
+        project: &str,
+        request: &run::Create,
+    ) -> cloud::Result<()> {
+        let policy = &self.archive.policy;
+        if !policy.enforce {
+            return Ok(());
+        }
+        if policy.require_glob_for_keep_state
+            && request.keep_state
+            && request.checkpoint_glob.is_none()
+        {
+            return Err(cloud::Error {
+                code: "CHECKPOINT_MANAGEMENT_REQUIRED".into(),
+                http_status: Some(422),
+                uncertain: false,
+            });
+        }
+        let requires_mgmt = request.resources.gpus >= policy.min_gpus
+            && request.walltime_seconds >= policy.min_walltime_seconds;
+        if requires_mgmt && request.checkpoint_glob.is_none() && !request.no_checkpoints {
+            return Err(cloud::Error {
+                code: "CHECKPOINT_MANAGEMENT_REQUIRED".into(),
+                http_status: Some(422),
+                uncertain: false,
+            });
+        }
+        if request.keep_state && policy.max_keep_state_per_project > 0 {
+            let unpurged_pinned = self.count_unpurged_keep_state(project);
+            if unpurged_pinned >= policy.max_keep_state_per_project {
+                return Err(cloud::Error {
+                    code: "KEEP_STATE_QUOTA_EXCEEDED".into(),
+                    http_status: Some(422),
+                    uncertain: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn count_unpurged_keep_state(&self, project: &str) -> u32 {
+        let Ok(names) = self.slots.entry_names() else {
+            return 0;
+        };
+        let mut count = 0u32;
+        for name in names {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !super::super::observer::preparation_slot(name) {
+                continue;
+            }
+            let Ok(prepared) = read(&self.slots, name)
+                .and_then(|v| serde_json::from_value::<Prepared>(v).map_err(io_json))
+            else {
+                continue;
+            };
+            if prepared.execution.job.project != project {
+                continue;
+            }
+            if self
+                .purge_saved(&prepared)
+                .ok()
+                .flatten()
+                .is_some_and(|saved| saved.completed_at.is_some() || saved.receipt.is_some())
+            {
+                continue;
+            }
+            if self.keep_state_enabled(&prepared).unwrap_or(false) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Summarize backend `state/` storage status across Projects and Attempts from
+    /// local server evidence (zero scheduler calls): distinguishes `ACTIVE`, `LIVE`
+    /// (ended, still occupying shared storage), `PURGE_PENDING` (with retry count),
+    /// and `PURGED`, along with worker-reported `state_bytes`, pins, and `checkpoint_glob`.
+    pub fn storage_inventory(
+        &self,
+        project_filter: Option<&str>,
+        live_only: bool,
+    ) -> cloud::Result<Value> {
+        if let Some(p) = project_filter {
+            ml_exp_core::identity::validate_id(p).map_err(why!(cloud::Error::configuration()))?;
+        }
+        #[derive(Default)]
+        struct ProjStats {
+            total: u64,
+            active: u64,
+            live: u64,
+            purge_pending: u64,
+            purged: u64,
+            pinned: u64,
+            known_state_bytes: u64,
+        }
+        let mut by_project: BTreeMap<String, ProjStats> = BTreeMap::new();
+        let mut attempts: Vec<Value> = Vec::new();
+        for name in self.slots.entry_names().map_err(io)? {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !super::super::observer::preparation_slot(name) {
+                continue;
+            }
+            let Ok(prepared) = read(&self.slots, name)
+                .and_then(|v| serde_json::from_value::<Prepared>(v).map_err(io_json))
+            else {
+                continue;
+            };
+            let job = &prepared.execution.job;
+            if project_filter.is_some_and(|filter| job.project != filter) {
+                continue;
+            }
+            let purge = self.purge_saved(&prepared).ok().flatten();
+            let (state_storage, purge_attempts, purged_at, purge_submitted_at) = match purge {
+                Some(ref p) if p.completed_at.is_some() || p.receipt.is_some() => (
+                    "PURGED",
+                    p.job_attempt,
+                    p.completed_at.clone(),
+                    p.submitted_at.clone(),
+                ),
+                Some(ref p) => ("PURGE_PENDING", p.job_attempt, None, p.submitted_at.clone()),
+                None => {
+                    let is_terminal = self
+                        .outbox
+                        .optional_status(job)
+                        .ok()
+                        .and_then(|s| ended(s).ok().flatten())
+                        .is_some();
+                    let label = if is_terminal { "LIVE" } else { "ACTIVE" };
+                    (label, 0, None, None)
+                }
+            };
+            let keep_state = self.keep_state_enabled(&prepared).unwrap_or(false);
+            let exchange = self.exchange_saved(&prepared).ok().flatten();
+            let state_bytes = exchange
+                .as_ref()
+                .and_then(|e| e.evidence.worker.state_bytes);
+            let state_files = exchange
+                .as_ref()
+                .and_then(|e| e.evidence.worker.state_files);
+            let worker_phase = exchange
+                .as_ref()
+                .map(|e| format!("{:?}", e.evidence.worker.phase).to_ascii_uppercase());
+
+            let stats = by_project.entry(job.project.clone()).or_default();
+            stats.total += 1;
+            match state_storage {
+                "ACTIVE" => stats.active += 1,
+                "LIVE" => stats.live += 1,
+                "PURGE_PENDING" => stats.purge_pending += 1,
+                "PURGED" => stats.purged += 1,
+                _ => {}
+            }
+            if state_storage != "PURGED" {
+                if keep_state {
+                    stats.pinned += 1;
+                }
+                if let Some(bytes) = state_bytes {
+                    stats.known_state_bytes = stats.known_state_bytes.saturating_add(bytes);
+                }
+            }
+
+            if live_only && state_storage == "PURGED" {
+                continue;
+            }
+            let active_dependents = if state_storage == "PURGED" {
+                Vec::new()
+            } else {
+                self.active_mount_consumers(&prepared).unwrap_or_default()
+            };
+            let checkpoint_glob = prepared
+                .execution
+                .package()
+                .ok()
+                .and_then(|p| p.checkpoint_glob);
+            attempts.push(json!({
+                "project": job.project,
+                "run_id": job.run_id,
+                "attempt_id": job.attempt_id,
+                "executor": prepared.execution.backend_id,
+                "state_storage": state_storage,
+                "state_bytes": state_bytes,
+                "state_files": state_files,
+                "worker_phase": worker_phase,
+                "keep_state": keep_state,
+                "checkpoint_glob": checkpoint_glob,
+                "active_dependents": active_dependents,
+                "purge_attempts": purge_attempts,
+                "purge_submitted_at": purge_submitted_at,
+                "purged_at": purged_at,
+            }));
+        }
+
+        // Order attempts: LIVE first, then PURGE_PENDING, ACTIVE, PURGED; largest known bytes first.
+        let rank = |s: &str| match s {
+            "LIVE" => 0u8,
+            "PURGE_PENDING" => 1,
+            "ACTIVE" => 2,
+            _ => 3,
+        };
+        attempts.sort_by(|a, b| {
+            let ra = rank(a["state_storage"].as_str().unwrap_or(""));
+            let rb = rank(b["state_storage"].as_str().unwrap_or(""));
+            let ba = a["state_bytes"].as_u64().unwrap_or(0);
+            let bb = b["state_bytes"].as_u64().unwrap_or(0);
+            ra.cmp(&rb)
+                .then_with(|| bb.cmp(&ba))
+                .then_with(|| a["project"].as_str().cmp(&b["project"].as_str()))
+                .then_with(|| a["run_id"].as_str().cmp(&b["run_id"].as_str()))
+                .then_with(|| a["attempt_id"].as_str().cmp(&b["attempt_id"].as_str()))
+        });
+
+        let mut projects: Vec<Value> = by_project
+            .into_iter()
+            .map(|(project, s)| {
+                json!({
+                    "project": project,
+                    "total_attempts": s.total,
+                    "active": s.active,
+                    "live": s.live,
+                    "purge_pending": s.purge_pending,
+                    "purged": s.purged,
+                    "pinned": s.pinned,
+                    "known_state_bytes": s.known_state_bytes,
+                })
+            })
+            .collect();
+        projects.sort_by(|a, b| {
+            let ua = a["live"].as_u64().unwrap_or(0) + a["purge_pending"].as_u64().unwrap_or(0);
+            let ub = b["live"].as_u64().unwrap_or(0) + b["purge_pending"].as_u64().unwrap_or(0);
+            ub.cmp(&ua)
+                .then_with(|| a["project"].as_str().cmp(&b["project"].as_str()))
+        });
+
+        Ok(json!({
+            "projects": projects,
+            "attempts": attempts,
+            "archive": {
+                "automatic_purge": self.archive.automatic_purge,
+                "purge_delay_seconds": self.archive.purge_delay_seconds,
+                "unfinished_purge_delay_seconds": self.archive.unfinished_purge_delay_seconds,
+                "policy": self.archive.policy,
+            }
+        }))
+    }
+
     /// One thread that looks for eligible Attempts, when the automatic purge is on. The
     /// leader lock is tried on every pass, so a second server takes over when the first
     /// stops, and only the holder purges.

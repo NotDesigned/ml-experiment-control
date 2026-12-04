@@ -234,6 +234,9 @@ impl Service {
         let _lock = self.lock("authorship.author_run")?;
         let root = self.authority(project, &request.run_id)?;
         let exists = root.entry_exists(OsStr::new(&request.run_id)).map_err(io)?;
+        if !exists {
+            self.enforce_checkpoint_policy(project, &request)?;
+        }
         let route = if exists {
             read(
                 &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
@@ -241,63 +244,26 @@ impl Service {
             )?["tracking_route"]
                 .clone()
         } else {
-            let mut resolved = ml_exp_core::tracking::resolve_routes(
-                request.wandb.as_ref(),
-                request.mlflow.as_ref(),
+            crate::records::resolve_tracking_route(
+                &self.settings.registry_root,
                 &self.tracking,
                 project,
-            );
-            let lineage_parent = (resolved["enabled"] == true)
-                .then(|| {
-                    request
-                        .wandb
-                        .as_ref()
-                        .and_then(|w| w.resume_from.as_deref())
-                })
-                .flatten();
-            if let Some(parent_run) = lineage_parent {
-                let parent_manifest = if root.entry_exists(OsStr::new(parent_run)).unwrap_or(false)
-                {
-                    root.child(OsStr::new(parent_run), false)
+                request.wandb.as_ref(),
+                request.mlflow.as_ref(),
+                |parent_run| {
+                    root.entry_exists(OsStr::new(parent_run))
                         .ok()
+                        .filter(|&found| found)
+                        .and_then(|_| root.child(OsStr::new(parent_run), false).ok())
                         .and_then(|dir| read(&dir, "manifest.json").ok())
-                } else {
-                    None
-                };
-                let target = crate::records::resolve_wandb_lineage(
-                    &self.settings.registry_root,
-                    project,
-                    parent_run,
-                    parent_manifest.as_ref(),
-                )
-                .map_err(why!(cloud::Error::evidence()))?
-                .ok_or_else(|| cloud::Error {
-                    code: "WANDB_LINEAGE_UNAVAILABLE".into(),
-                    http_status: Some(404),
-                    uncertain: false,
-                })?;
-                if let Some(entity) = target.entity.filter(|_| {
-                    request
-                        .wandb
-                        .as_ref()
-                        .and_then(|w| w.entity.as_ref())
-                        .is_none()
-                }) {
-                    resolved["entity"] = json!(entity);
-                }
-                if let Some(proj) = target.project.filter(|_| {
-                    request
-                        .wandb
-                        .as_ref()
-                        .and_then(|w| w.project.as_ref())
-                        .is_none()
-                }) {
-                    resolved["project"] = json!(proj);
-                }
-                resolved["resume_wandb_id"] = json!(target.wandb_id);
-                resolved["resume_from_run"] = json!(parent_run);
-            }
-            resolved
+                },
+            )
+            .map_err(why!(cloud::Error::evidence()))?
+            .ok_or_else(|| cloud::Error {
+                code: "WANDB_LINEAGE_UNAVAILABLE".into(),
+                http_status: Some(404),
+                uncertain: false,
+            })?
         };
         let docs = self.documents(project, &request, &route, now)?;
         let checked = |directory: &Directory, reused: bool| -> cloud::Result<Value> {

@@ -88,6 +88,12 @@ pub struct Observation {
     pub receipt: Option<Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_environment_sha256: Option<String>,
+    /// Best-effort byte size of `$STATE_DIR` observed by the worker on backend storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_bytes: Option<u64>,
+    /// Best-effort entry count inside `$STATE_DIR` observed by the worker on backend storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_files: Option<u64>,
 }
 impl Observation {
     /// What a launch command exits with, on every backend. No receipt, no success.

@@ -206,10 +206,7 @@ fn string<'a>(fields: &'a Map<String, Value>, key: &str, maximum: usize) -> Resu
 }
 
 fn sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::canonical::valid_hex_sha256(value)
 }
 
 fn generation(value: &str) -> bool {

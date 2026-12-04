@@ -24,6 +24,7 @@ pub struct RepoConfig {
     pub retry_on_preempt: Option<u32>,
     pub keep_state: Option<bool>,
     pub checkpoint_glob: Option<String>,
+    pub no_checkpoints: Option<bool>,
     pub torchrun: Option<bool>,
     pub auto_update: Option<bool>,
     pub gpus: Option<u32>,
@@ -83,6 +84,9 @@ impl RepoConfig {
         }
         if ov.checkpoint_glob.is_some() {
             self.checkpoint_glob = ov.checkpoint_glob.clone();
+        }
+        if ov.no_checkpoints.is_some() {
+            self.no_checkpoints = ov.no_checkpoints;
         }
         if ov.torchrun.is_some() {
             self.torchrun = ov.torchrun;
@@ -523,6 +527,11 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             })?;
             cfg.checkpoint_glob = Some(s);
         }
+        "no_checkpoints" => {
+            cfg.no_checkpoints = Some(
+                parse_bool(rhs).ok_or_else(|| parse_err(line, "no_checkpoints must be boolean"))?,
+            );
+        }
         "torchrun" => {
             cfg.torchrun =
                 Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "torchrun must be boolean"))?);
@@ -646,62 +655,23 @@ fn parse_err(line: usize, msg: &str) -> Error {
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-        } else if !in_double && ch == '\'' {
-            in_single = !in_single;
-        } else if !in_double && !in_single && ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
+    crate::toml_lite::strip_comment(line)
 }
 
 fn unquote_key(raw: &str) -> String {
-    parse_string(raw).unwrap_or_else(|| raw.to_owned())
+    crate::toml_lite::unquote_key(raw)
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
-    match raw.trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    crate::toml_lite::parse_bool(raw)
 }
 
 fn parse_string(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        serde_json::from_str::<String>(s).ok()
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        Some(s[1..s.len() - 1].to_owned())
-    } else {
-        None
-    }
+    crate::toml_lite::parse_string(raw)
 }
 
 fn parse_scalar_as_string(raw: &str) -> Option<String> {
-    if let Some(s) = parse_string(raw) {
-        return Some(s);
-    }
-    let t = raw.trim();
-    if matches!(t, "true" | "false") || t.parse::<i64>().is_ok() || t.parse::<f64>().is_ok() {
-        Some(t.to_owned())
-    } else {
-        None
-    }
+    crate::toml_lite::parse_scalar_as_string(raw)
 }
 
 fn parse_string_array(raw: &str) -> Option<Vec<String>> {
@@ -715,72 +685,11 @@ fn parse_string_array(raw: &str) -> Option<Vec<String>> {
                 .collect(),
         );
     }
-    let s = raw.trim();
-    if !s.starts_with('[') || !s.ends_with(']') {
-        return None;
-    }
-    let inner = s[1..s.len() - 1].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for item in split_top_level(inner, ',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(parse_string(trimmed)?);
-    }
-    Some(out)
+    crate::toml_lite::parse_string_list(raw)
 }
 
 fn parse_inline_table(raw: &str) -> Option<Vec<(String, String)>> {
-    let s = raw.trim();
-    if !s.starts_with('{') || !s.ends_with('}') {
-        return None;
-    }
-    let inner = s[1..s.len() - 1].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for entry in split_top_level(inner, ',') {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (k, v) = trimmed.split_once('=')?;
-        out.push((unquote_key(k.trim()), parse_scalar_as_string(v.trim())?));
-    }
-    Some(out)
-}
-
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    let mut start = 0;
-    for (idx, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-        } else if !in_double && ch == '\'' {
-            in_single = !in_single;
-        } else if !in_double && !in_single && ch == sep {
-            parts.push(&s[start..idx]);
-            start = idx + ch.len_utf8();
-        }
-    }
-    parts.push(&s[start..]);
-    parts
+    crate::toml_lite::parse_inline_table(raw, true)
 }
 
 #[cfg(test)]

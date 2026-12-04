@@ -27,6 +27,14 @@ pub fn protocol_identity(value: &Value) -> Result<String, CanonicalError> {
     Ok(format!("sha256:{}", digest(value)?))
 }
 
+/// True iff `value` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn valid_hex_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Own records and identities compare by canonical bytes. Under exact number
 /// text `1.5` and `1.50` are unequal `Value`s, and here they are one value; `1.0`
 /// and `1` stay two. A value with no canonical form equals nothing.

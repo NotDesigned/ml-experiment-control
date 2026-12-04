@@ -484,6 +484,12 @@ pub(crate) fn extend(document: &mut Value) {
         )),
     );
     insert(
+        "/api/storage",
+        "get",
+        "Summarize backend state/ storage inventory across Projects and Attempts (LIVE, ACTIVE, PURGE_PENDING, PURGED), worker-reported state bytes, pins, and checkpoint archive policy",
+        None,
+    );
+    insert(
         "/api/runs/{project}/{run}/continue-run",
         "post",
         "Author an idempotent continuation Run from a terminal cloud Run with updated GPU/walltime/allocation overrides, reusing its built Runtime and inheriting state/",

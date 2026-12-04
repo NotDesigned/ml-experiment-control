@@ -90,6 +90,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
         #[arg(long)]
         checkpoint_glob: Option<String>,
+        /// Declare that this Run writes no checkpoints (e.g. eval/benchmark/diagnostic jobs) when server enforces checkpoint management.
+        #[arg(long, conflicts_with_all = ["keep_state", "checkpoint_glob"])]
+        no_checkpoints: bool,
         /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
         #[arg(long)]
         retry_on_preempt: Option<u32>,
@@ -400,6 +403,20 @@ Repeating the same command finds the same job and sends nothing new."
         /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim CPFS quota (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
         #[arg(long, alias = "discard")]
         force: bool,
+    },
+    /// Inspect backend CPFS `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
+    Storage {
+        #[arg(long)]
+        project: Option<String>,
+        /// Summarize across all Projects instead of only the current default Project.
+        #[arg(long, short = 'A')]
+        all_projects: bool,
+        /// Only list unpurged Attempts (`LIVE`, `ACTIVE`, `PURGE_PENDING`); this is the default.
+        #[arg(long, conflicts_with = "all")]
+        live: bool,
+        /// Include already-`PURGED` Attempts in the detailed table (by default only unpurged Attempts are listed).
+        #[arg(long)]
+        all: bool,
     },
     /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger.
     Reconcile {
@@ -1600,6 +1617,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::State { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
+                | Command::Storage { .. }
                 | Command::Backend { .. }
                 | Command::Data { .. }
                 | Command::Environment { .. }
@@ -2077,6 +2095,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     wandb_resume_from,
                     keep_state,
                     checkpoint_glob,
+                    no_checkpoints,
                     retry_on_preempt,
                     resume_from,
                     fork_state,
@@ -2303,6 +2322,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .or_else(|| defs.checkpoint_glob.clone())
                                         .or_else(|| checkpoint_glob.clone())
                                         .or(repo_cfg.checkpoint_glob),
+                                    no_checkpoints: item
+                                        .no_checkpoints
+                                        .or(defs.no_checkpoints)
+                                        .unwrap_or(
+                                            no_checkpoints || repo_cfg.no_checkpoints == Some(true),
+                                        ),
                                     retry_on_preempt: item
                                         .retry_on_preempt
                                         .or(defs.retry_on_preempt)
@@ -2537,6 +2562,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 wandb_resume_from,
                                 keep_state: keep_state || repo_cfg.keep_state == Some(true),
                                 checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
+                                no_checkpoints: no_checkpoints
+                                    || repo_cfg.no_checkpoints == Some(true),
                                 retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                                 resume_from: effective_resume,
                                 mount_runs,
@@ -3388,6 +3415,35 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
                         }
                         Output::Text(text)
+                    }
+                }
+                Command::Storage {
+                    project,
+                    all_projects,
+                    live: _,
+                    all,
+                } => {
+                    let target_project = if all_projects {
+                        None
+                    } else {
+                        let repo_project = ml_exp_client::repo_config::RepoConfig::discover(
+                            std::path::Path::new("."),
+                        )
+                        .ok()
+                        .and_then(|c| c.project);
+                        project
+                            .or(repo_project)
+                            .or_else(|| settings.project.clone())
+                    };
+                    let doc = ml_exp_client::purge_state::storage(
+                        &client,
+                        target_project.as_deref(),
+                        !all,
+                    )?;
+                    if args.json {
+                        Output::Json(doc)
+                    } else {
+                        Output::Text(ml_exp_client::purge_state::render_storage(&doc, all))
                     }
                 }
                 Command::Retry {

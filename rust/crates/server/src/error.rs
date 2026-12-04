@@ -300,6 +300,16 @@ impl From<crate::backends::cloud::Error> for Error {
                     "CODE_SOURCE_TOO_LARGE",
                     "the code exceeds 64 MiB, 20000 entries or the length of its listing; move large files to data with `ml-exp data upload`",
                 ),
+                ("CHECKPOINT_MANAGEMENT_REQUIRED", _) => (
+                    422,
+                    "CHECKPOINT_MANAGEMENT_REQUIRED",
+                    "cloud training Runs require checkpoint lifecycle management: set `--checkpoint-glob <pattern>` (in CLI or `ml-exp.toml`, e.g. `work/train/checkpoints/step_*.pt`) so checkpoints archive to OSS and CPFS `state/` can auto-purge, or pass `--no-checkpoints` for eval/diagnostic jobs that produce no checkpoints",
+                ),
+                ("KEEP_STATE_QUOTA_EXCEEDED", _) => (
+                    422,
+                    "KEEP_STATE_QUOTA_EXCEEDED",
+                    "this Project has reached its limit of unpurged `--keep-state` Attempts on shared storage; inspect with `ml-exp storage --live` and purge old Runs before pinning new ones",
+                ),
                 ("CODE_DELIVERY_WORKER_OUTDATED", _) => (
                     422,
                     "CODE_DELIVERY_WORKER_OUTDATED",

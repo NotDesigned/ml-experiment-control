@@ -99,3 +99,126 @@ pub fn set_keep_state_for_submission(
         &json!({"keep_state": keep_state}),
     )
 }
+
+pub fn storage(client: &Client, project: Option<&str>, live_only: bool) -> Result<Value, Error> {
+    let mut qs = Vec::new();
+    if let Some(p) = project {
+        qs.push(format!("project={}", observation::segment(p)?));
+    }
+    if live_only {
+        qs.push("live=true".into());
+    }
+    let path = if qs.is_empty() {
+        "/api/storage".to_owned()
+    } else {
+        format!("/api/storage?{}", qs.join("&"))
+    };
+    client.get(&path)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn render_storage(doc: &Value, show_all: bool) -> String {
+    let mut lines = Vec::new();
+    let projects = doc["projects"].as_array().cloned().unwrap_or_default();
+    if projects.is_empty() {
+        lines.push("No cloud Attempts recorded.".into());
+    } else {
+        lines.push(format!(
+            "{:<30} {:>6} {:>6} {:>8} {:>7} {:>6} {:>12}",
+            "PROJECT", "ACTIVE", "LIVE", "PENDING", "PURGED", "PINNED", "KNOWN_SIZE"
+        ));
+        for p in &projects {
+            let proj = p["project"].as_str().unwrap_or("-");
+            let active = p["active"].as_u64().unwrap_or(0);
+            let live = p["live"].as_u64().unwrap_or(0);
+            let pending = p["purge_pending"].as_u64().unwrap_or(0);
+            let purged = p["purged"].as_u64().unwrap_or(0);
+            let pinned = p["pinned"].as_u64().unwrap_or(0);
+            let known = p["known_state_bytes"].as_u64().unwrap_or(0);
+            let size_col = if known > 0 {
+                format_bytes(known)
+            } else {
+                "-".into()
+            };
+            lines.push(format!(
+                "{:<30} {:>6} {:>6} {:>8} {:>7} {:>6} {:>12}",
+                proj, active, live, pending, purged, pinned, size_col
+            ));
+        }
+    }
+
+    let attempts = doc["attempts"].as_array().cloned().unwrap_or_default();
+    if !attempts.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Attempts ({}):",
+            if show_all {
+                "all"
+            } else {
+                "unpurged only; pass --all to include PURGED"
+            }
+        ));
+        lines.push(format!(
+            "{:<22} {:<38} {:<11} {:<14} {:>10} {:<16} {}",
+            "PROJECT", "RUN", "ATTEMPT", "STORAGE", "SIZE", "PIN/DEP", "CKPT_GLOB"
+        ));
+        for a in &attempts {
+            let proj = a["project"].as_str().unwrap_or("-");
+            let run = a["run_id"].as_str().unwrap_or("-");
+            let att = a["attempt_id"].as_str().unwrap_or("-");
+            let st = a["state_storage"].as_str().unwrap_or("-");
+            let st_label = if st == "PURGE_PENDING" {
+                let tries = a["purge_attempts"].as_u64().unwrap_or(0);
+                format!("PENDING(#{tries})")
+            } else {
+                st.to_owned()
+            };
+            let size = a["state_bytes"]
+                .as_u64()
+                .map(format_bytes)
+                .unwrap_or_else(|| "-".into());
+            let deps: Vec<&str> = a["active_dependents"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let pin = if !deps.is_empty() {
+                format!("dep:{}", deps.len())
+            } else if a["keep_state"].as_bool() == Some(true) {
+                "keep_state".into()
+            } else {
+                "-".into()
+            };
+            let glob = a["checkpoint_glob"].as_str().unwrap_or("-");
+            lines.push(format!(
+                "{:<22} {:<38} {:<11} {:<14} {:>10} {:<16} {}",
+                proj, run, att, st_label, size, pin, glob
+            ));
+        }
+    }
+
+    if let Some(arch) = doc.get("archive") {
+        let auto = arch["automatic_purge"].as_bool().unwrap_or(false);
+        let delay_h = arch["purge_delay_seconds"].as_u64().unwrap_or(0) / 3600;
+        let enforced = arch["policy"]["enforce"].as_bool().unwrap_or(false);
+        lines.push(String::new());
+        lines.push(format!(
+            "Policy: automatic_purge={auto} (delay={delay_h}h), enforce_checkpoint_management={enforced}"
+        ));
+    }
+    lines.join("\n")
+}

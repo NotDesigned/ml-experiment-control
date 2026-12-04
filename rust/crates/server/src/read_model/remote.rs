@@ -268,6 +268,8 @@ mod tests {
                     runtime_environment_sha256: None,
                 }),
                 runtime_environment_sha256: None,
+                state_bytes: None,
+                state_files: None,
             },
             stdout: Window::unavailable(Problem::Missing),
             stderr: Window::unavailable(Problem::Missing),
