@@ -12,6 +12,7 @@ pub struct WandbOptions {
     pub preparation_enabled: Option<bool>,
     pub entity: Option<String>,
     pub project: Option<String>,
+    pub resume_from: Option<String>,
 }
 impl Default for WandbOptions {
     fn default() -> Self {
@@ -20,6 +21,7 @@ impl Default for WandbOptions {
             preparation_enabled: None,
             entity: None,
             project: None,
+            resume_from: None,
         }
     }
 }
@@ -75,7 +77,14 @@ impl WandbOptions {
     pub fn from_value(value: &Value) -> Result<Self> {
         let object = value.as_object().ok_or(Error::Contract("options object"))?;
         if object.keys().any(|key| {
-            !["enabled", "preparation_enabled", "entity", "project"].contains(&key.as_str())
+            ![
+                "enabled",
+                "preparation_enabled",
+                "entity",
+                "project",
+                "resume_from",
+            ]
+            .contains(&key.as_str())
         }) {
             return Err(Error::Contract("unknown option"));
         }
@@ -87,6 +96,15 @@ impl WandbOptions {
                     .ok_or(Error::Contract("strict preparation boolean"))
             })
             .transpose()?;
+        let resume_from = match object.get("resume_from") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(run)) => {
+                crate::identity::validate_id(run)
+                    .map_err(|_| Error::Contract("resume_from run identifier"))?;
+                Some(run.clone())
+            }
+            _ => return Err(Error::Contract("resume_from run identifier")),
+        };
         Ok(Self {
             enabled: object
                 .get("enabled")
@@ -96,12 +114,16 @@ impl WandbOptions {
             preparation_enabled,
             entity: target(object.get("entity"))?,
             project: target(object.get("project"))?,
+            resume_from,
         })
     }
     pub fn to_value(&self) -> Value {
         let mut value = json!({"enabled":self.enabled,"entity":self.entity,"project":self.project});
         if let Some(preparation) = self.preparation_enabled {
             value["preparation_enabled"] = json!(preparation);
+        }
+        if let Some(ref resume_from) = self.resume_from {
+            value["resume_from"] = json!(resume_from);
         }
         value
     }
@@ -362,6 +384,7 @@ pub fn resolve_preparation(
         preparation_enabled: None,
         entity: options.and_then(|v| v.entity.clone()),
         project: options.and_then(|v| v.project.clone()),
+        resume_from: None,
     };
     // A preparation Run is build and data progress, never an MLflow run.
     let mut route = resolve(Some(&selected), settings, project);

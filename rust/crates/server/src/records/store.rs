@@ -834,3 +834,113 @@ impl Store {
         Ok(value)
     }
 }
+
+/// Resolved W&B lineage destination for `--wandb-resume-from` / `--lineage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageTarget {
+    pub wandb_id: String,
+    pub entity: Option<String>,
+    pub project: Option<String>,
+}
+
+/// Resolve the W&B Run ID (plus entity/project) that a continuation Run should
+/// append to when resuming `parent_run` within `project`.
+///
+/// Lookup order:
+/// 1. If `parent_manifest` already carries a frozen `tracking_route.resume_wandb_id`,
+///    reuse it directly so multi-hop chains (`root -> cont1 -> cont2`) work even
+///    before `cont1` has logged any metrics.
+/// 2. Otherwise query the tracking journal (`outbox.sqlite`) for `parent_run`'s
+///    latest W&B scope ID (which also reflects any W&B rebuilds).
+/// 3. If `parent_run` has not opened a tracking scope yet, deterministically derive
+///    its `attempt-001` W&B ID using the store's workspace seed and `parent_manifest`'s
+///    frozen `tracking_route` (when `tracking_route.enabled == true`).
+pub fn resolve_wandb_lineage(
+    registry_root: &Path,
+    project: &str,
+    parent_run: &str,
+    parent_manifest: Option<&Value>,
+) -> Result<Option<LineageTarget>> {
+    let manifest_route = parent_manifest.and_then(|m| m.get("tracking_route"));
+    if let Some(route) = manifest_route {
+        if route.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        if let Some(wid) = route
+            .get("resume_wandb_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(LineageTarget {
+                wandb_id: wid.to_owned(),
+                entity: route
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                project: route
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }));
+        }
+    }
+
+    let store = Store::read_only(registry_root);
+    if store.path().exists() {
+        let from_db: Option<(String, Option<String>)> =
+            store.database.read_only(|connection| -> Result<_> {
+                let row: Option<(String, Option<String>)> = connection
+                    .query_row(
+                        "SELECT s.wandb_id, r.route \
+                         FROM scopes s \
+                         LEFT JOIN runs r ON r.project=s.project AND r.run=s.run \
+                         WHERE s.project=? AND s.run=? \
+                         ORDER BY s.attempt DESC LIMIT 1",
+                        params![project, parent_run],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                Ok(row)
+            })?;
+        if let Some((wid, route_raw)) = from_db {
+            let route: Option<Value> = route_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            if route
+                .as_ref()
+                .is_some_and(|r| r.get("enabled").and_then(Value::as_bool) != Some(true))
+            {
+                return Ok(None);
+            }
+            let r = route.as_ref().or(manifest_route);
+            return Ok(Some(LineageTarget {
+                wandb_id: wid,
+                entity: r
+                    .and_then(|v| v.get("entity"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                project: r
+                    .and_then(|v| v.get("project"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }));
+        }
+        if let Some(route) = manifest_route {
+            let workspace = store.workspace()?;
+            let scope = Scope::new(project, parent_run, "attempt-001").encoded()?;
+            let wid = records::wandb_id(&workspace, &scope, route)?;
+            return Ok(Some(LineageTarget {
+                wandb_id: wid,
+                entity: route
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                project: route
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }));
+        }
+    }
+    Ok(None)
+}

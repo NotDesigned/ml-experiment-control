@@ -78,6 +78,7 @@ pub struct Options {
     pub tracking: Option<Tracking>,
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
+    pub wandb_resume_from: Option<String>,
     pub keep_state: bool,
     pub checkpoint_glob: Option<String>,
     pub retry_on_preempt: Option<u32>,
@@ -218,6 +219,11 @@ pub fn spec(
             "--wandb-project cannot be used when --tracking excludes wandb".into(),
         ));
     }
+    if options.wandb_resume_from.is_some() && options.tracking.is_some_and(|t| !t.wandb) {
+        return Err(Error::Submit(
+            "--wandb-resume-from / --lineage cannot be used when --tracking excludes wandb".into(),
+        ));
+    }
     if let Some(tracking) = options.tracking {
         extra
             .entry("mlflow")
@@ -260,6 +266,21 @@ pub fn spec(
             .as_object_mut()
             .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
             .insert("project".into(), json!(project));
+    }
+    if let Some(resume_run) = options.wandb_resume_from {
+        ml_exp_core::tracking::WandbOptions::from_value(&json!({"resume_from": &resume_run}))
+            .map_err(|_| {
+                Error::Submit(
+                    "--wandb-resume-from / --lineage must be a valid Run ID in the same Project"
+                        .into(),
+                )
+            })?;
+        extra
+            .entry("wandb")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
+            .insert("resume_from".into(), json!(resume_run));
     }
     if options.keep_state {
         extra.insert("keep_state".into(), json!(true));

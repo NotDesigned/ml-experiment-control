@@ -308,6 +308,8 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                         if let Some(rest) = other
                             .strip_prefix("tool.ml-exp.executors.")
                             .or_else(|| other.strip_prefix("tool.ml_exp.executors."))
+                            .or_else(|| other.strip_prefix("tool.ml-exp.executor."))
+                            .or_else(|| other.strip_prefix("tool.ml_exp.executor."))
                         {
                             let s = parse_named_section(rest, false);
                             if s != Section::Ignored {
@@ -317,6 +319,8 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                         } else if let Some(rest) = other
                             .strip_prefix("tool.ml-exp.profiles.")
                             .or_else(|| other.strip_prefix("tool.ml_exp.profiles."))
+                            .or_else(|| other.strip_prefix("tool.ml-exp.profile."))
+                            .or_else(|| other.strip_prefix("tool.ml_exp.profile."))
                         {
                             let s = parse_named_section(rest, true);
                             if s != Section::Ignored {
@@ -336,14 +340,20 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                     other => {
                         if let Some(rest) = other
                             .strip_prefix("executors.")
+                            .or_else(|| other.strip_prefix("executor."))
                             .or_else(|| other.strip_prefix("ml-exp.executors."))
                             .or_else(|| other.strip_prefix("ml_exp.executors."))
+                            .or_else(|| other.strip_prefix("ml-exp.executor."))
+                            .or_else(|| other.strip_prefix("ml_exp.executor."))
                         {
                             parse_named_section(rest, false)
                         } else if let Some(rest) = other
                             .strip_prefix("profiles.")
+                            .or_else(|| other.strip_prefix("profile."))
                             .or_else(|| other.strip_prefix("ml-exp.profiles."))
                             .or_else(|| other.strip_prefix("ml_exp.profiles."))
+                            .or_else(|| other.strip_prefix("ml-exp.profile."))
+                            .or_else(|| other.strip_prefix("ml_exp.profile."))
                         {
                             parse_named_section(rest, true)
                         } else {
@@ -899,5 +909,27 @@ HF_HUB_OFFLINE = "1"
         );
         assert_eq!(prof.env["HF_HUB_OFFLINE"], "1");
         assert!(base.with_profile("missing").is_err());
+
+        // Singular `[executor.<name>]` alias works identically to `[executors.<name>]`.
+        let singular = r#"
+project = "demo"
+gpus = 2
+
+[executor.pai-h200]
+allocation = "guaranteed"
+
+[executor.pai-h200.env]
+PAI_FLAG = "1"
+
+[executor.wyd-h200]
+gpus = 4
+"#;
+        let s_cfg = RepoConfig::parse_ml_exp_toml(singular).unwrap();
+        let s_pai = s_cfg.for_executor(Some("pai-h200"));
+        assert_eq!(s_pai.allocation.as_deref(), Some("guaranteed"));
+        assert_eq!(s_pai.env.get("PAI_FLAG").map(String::as_str), Some("1"));
+        let s_wyd = s_cfg.for_executor(Some("wyd-h200"));
+        assert_eq!(s_wyd.allocation, None);
+        assert_eq!(s_wyd.gpus, Some(4));
     }
 }

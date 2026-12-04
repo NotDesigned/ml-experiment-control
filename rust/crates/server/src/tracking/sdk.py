@@ -74,32 +74,45 @@ def session(sdk, api, job):
             close(next(iter(sessions)))
     route = job["route"]
     scope = job["scope"]
+    lineage_resume = bool(job.get("lineage_resume"))
     floor = 0
-    if job["resume"] == "must":
+    remote_exists = False
+    if job["resume"] == "must" or lineage_resume:
         # One read per opened session: a Run this scope created before and a
-        # person deleted is never recreated under the same name.
-        remote = request('REMOTE_READ', lambda: api.run(
-            f'{route["entity"]}/{route["project"]}/{identity}'))
-        if (remote.id, remote.entity, remote.project) != (
-                identity, route["entity"], route["project"]):
-            raise ValueError("remote identity differs")
-        last = getattr(remote, "lastHistoryStep", None)
-        if isinstance(last, int) and last >= 0:
-            floor = last + 1
+        # person deleted is never recreated under the same name. For a lineage
+        # continuation on its first open (resume == "allow"), tolerate a parent
+        # Run that has not flushed its first row to W&B yet.
+        try:
+            remote = request('REMOTE_READ', lambda: api.run(
+                f'{route["entity"]}/{route["project"]}/{identity}'))
+        except RequestFailed as exc:
+            if lineage_resume and job["resume"] == "allow" and exc.code == 'WANDB_REMOTE_RUN_MISSING':
+                remote = None
+            else:
+                raise
+        if remote is not None:
+            if (remote.id, remote.entity, remote.project) != (
+                    identity, route["entity"], route["project"]):
+                raise ValueError("remote identity differs")
+            remote_exists = True
+            last = getattr(remote, "lastHistoryStep", None)
+            if isinstance(last, int) and last >= 0:
+                floor = last + 1
     cfg_ml_expd = (job.get("config") or {}).get("ml_expd") if isinstance(job.get("config"), dict) else None
     wandb_group = (
         cfg_ml_expd.get("group")
         if isinstance(cfg_ml_expd, dict) and isinstance(cfg_ml_expd.get("group"), str) and cfg_ml_expd.get("group")
         else scope["project"] + "/" + scope["run"]
     )
+    preserve_remote = lineage_resume and remote_exists
     directory = tempfile.TemporaryDirectory(prefix="ml-exp-wandb-")
     try:
         handle = request('INIT', lambda: sdk.init(
             entity=route["entity"], project=route["project"], id=identity,
-            name=scope["run"] + "/" + scope["attempt"],
+            name=None if preserve_remote else scope["run"] + "/" + scope["attempt"],
             group=wandb_group,
             job_type="attempt", resume=job["resume"], reinit="create_new",
-            config=job["config"], settings=sdk.Settings(
+            config=None if preserve_remote else job["config"], settings=sdk.Settings(
                 api_key=job["api_key"], base_url="https://api.wandb.ai",
                 root_dir=directory.name, disable_git=True, disable_code=True,
                 x_disable_stats=True, x_disable_meta=True,

@@ -39,6 +39,19 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Canonical environment variable name for a mounted run alias (e.g. `gdn2-base` -> `ML_EXP_MOUNT_GDN2_BASE`).
+pub fn mount_env_key(alias: &str) -> String {
+    let mut out = String::from("ML_EXP_MOUNT_");
+    for ch in alias.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
 /// Missing fields retain the old empty-environment encoding and identity.
 pub fn from_document(document: &serde_json::Value) -> Result<BTreeMap<String, String>, Error> {
     let values = document

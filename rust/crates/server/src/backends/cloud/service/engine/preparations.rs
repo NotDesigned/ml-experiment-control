@@ -25,6 +25,11 @@ impl Saved {
             .as_deref()
             .unwrap_or(&self.worker_sha256)
     }
+    /// True once the preparation has been submitted and any server-side auto-submit
+    /// has finished; immutable thereafter so listing/auto-submit scans can skip it.
+    fn is_settled(&self) -> bool {
+        self.submission.is_some() && (!self.auto_submit || self.auto_submitted)
+    }
 }
 /// The executors this service does not run. The caller supplies them; refusing here,
 /// before a build or a copy, is the only reason this service looks.
@@ -367,10 +372,29 @@ impl Service {
             let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
             };
-            let Ok(saved) = self.setup_load(project, id) else {
+            if self
+                .settled_setups
+                .lock()
+                .is_ok_and(|guard| guard.contains(id))
+            {
+                continue;
+            }
+            let Ok(slot_name) = name(id) else {
                 continue;
             };
-            if saved.submission.is_some() {
+            let Ok(raw) = read(&self.slots, &slot_name) else {
+                continue;
+            };
+            let Ok(saved) = serde_json::from_value::<Saved>(raw) else {
+                continue;
+            };
+            if saved.is_settled() {
+                if let Ok(mut guard) = self.settled_setups.lock() {
+                    guard.insert(id.to_owned());
+                }
+                continue;
+            }
+            if saved.submission.is_some() || saved.project != project {
                 continue;
             }
             let mtime = std::fs::metadata(slots_dir.join(&slot))
@@ -573,6 +597,13 @@ impl Service {
             let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
             };
+            if self
+                .settled_setups
+                .lock()
+                .is_ok_and(|guard| guard.contains(id))
+            {
+                continue;
+            }
             let Ok(slot_name) = name(id) else {
                 continue;
             };
@@ -582,6 +613,12 @@ impl Service {
             let Ok(saved) = serde_json::from_value::<Saved>(raw) else {
                 continue;
             };
+            if saved.is_settled() {
+                if let Ok(mut guard) = self.settled_setups.lock() {
+                    guard.insert(id.to_owned());
+                }
+                continue;
+            }
             if saved.auto_submit && !saved.auto_submitted {
                 let sub_id = saved
                     .submission

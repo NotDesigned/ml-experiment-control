@@ -548,6 +548,24 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
     if !ml_exp_core::managed::environment(&environment) {
         return Err(Error::Configuration);
     }
+    // Isolate Triton/TorchInductor JIT caches on local `/tmp` by default so tens of
+    // thousands of tiny JIT files never exhaust shared CPFS inode/directory quotas.
+    // Explicit user-supplied values always win.
+    let local_cache_root = format!(
+        "/tmp/ml-exp-cache/{}-{}-{}",
+        target.identity.project, target.identity.run_id, target.identity.attempt_id
+    );
+    for (var, sub) in [
+        ("TRITON_CACHE_DIR", "triton"),
+        ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ] {
+        let dir = environment
+            .entry(var.into())
+            .or_insert_with(|| format!("{local_cache_root}/{sub}"));
+        if !dir.is_empty() {
+            let _ = std::fs::create_dir_all(dir.as_str());
+        }
+    }
     if let Some(cache_dir) = environment.get("PROJECT_CACHE_DIR") {
         let cache_path = std::path::Path::new(cache_dir);
         if !ml_exp_core::managed::absolute(cache_path) {
@@ -684,17 +702,33 @@ fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>)
                     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m | 0o200));
             }
         }
-        for (name, target) in map {
+        for (name, target) in &map {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 continue;
             }
-            let dst = parent.join(&name);
+            let dst = parent.join(name);
             if dst.symlink_metadata().is_err() {
                 let _ = std::os::unix::fs::symlink(target, dst);
             }
         }
         let restore_sub = orig_sub_mode.unwrap_or(orig_work_mode & 0o777 & !0o222);
         let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(restore_sub));
+        // Inside containers where `/` is writable, also expose mounted runs at fixed
+        // `/ml-exp/mounts/<alias>` so scripts never need to parse `MOUNTED_RUNS_JSON`
+        // or depend on cwd. Silently skipped on non-root hosts where `/` is read-only.
+        if subdir == "mounted_runs" && std::fs::create_dir_all("/ml-exp/mounts").is_ok() {
+            let fixed_root = Path::new("/ml-exp/mounts");
+            for (name, target) in &map {
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    continue;
+                }
+                let dst = fixed_root.join(name);
+                if dst.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                let _ = std::os::unix::fs::symlink(target, dst);
+            }
+        }
     }
     let _ = std::fs::set_permissions(workdir, std::fs::Permissions::from_mode(orig_work_mode));
 }
