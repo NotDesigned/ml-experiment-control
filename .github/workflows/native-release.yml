@@ -294,6 +294,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: rust
       - uses: actions/download-artifact@v4
         with:
           name: native-dist
@@ -303,9 +306,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          native_version="${GITHUB_REF_NAME#native-v}"
+          python3 - "$native_version" "$RUNNER_TEMP/release-notes.md" <<'PY'
+          import pathlib, sys
+          version, out_path = sys.argv[1], pathlib.Path(sys.argv[2])
+          changelog = pathlib.Path("rust/CHANGELOG.md").read_text(encoding="utf-8")
+          lines, collecting = [], False
+          for line in changelog.splitlines():
+              if line.startswith("## "):
+                  hdr = line[3:].strip().split("(", 1)[0].strip().lstrip("vV")
+                  if collecting:
+                      break
+                  if hdr == version:
+                      collecting = True
+                      continue
+              elif collecting:
+                  lines.append(line)
+          body = "\n".join(lines).strip()
+          footer = (
+              "---\n"
+              "Native `ml-exp` clients for Linux x86_64/ARM64, macOS Intel/Apple Silicon and Windows x86_64; "
+              "Linux x86_64 API/worker bundle. Includes SHA256 manifests and POSIX/PowerShell installers. "
+              "Run `ml-exp changelog` anytime for offline release notes."
+          )
+          out_path.write_text((body + "\n\n" + footer + "\n") if body else (footer + "\n"), encoding="utf-8")
+          PY
           cd native-dist
           sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --title "ML-Expd native ${GITHUB_REF_NAME#native-v}" --notes 'Native ml-exp clients for Linux x86_64/ARM64, macOS Intel/Apple Silicon and Windows x86_64; Linux x86_64 API/worker bundle. Includes SHA256 manifests and POSIX/PowerShell installers. Clients through 0.1.15 require the new installer once for the ml-exp rename; saved configuration is retained. See the bundled usage and acceptance guides.'
+          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --title "ML-Expd native $native_version" --notes-file "$RUNNER_TEMP/release-notes.md"
 
   installer-smoke:
     if: startsWith(github.ref, 'refs/tags/native-v')

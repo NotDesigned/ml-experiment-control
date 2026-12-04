@@ -474,6 +474,22 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         check: bool,
     },
+    /// Show offline release notes embedded in `ml-exp` (defaults to the 3 most recent releases).
+    #[command(visible_alias = "whatsnew")]
+    Changelog {
+        /// Show release notes for one exact version (e.g. `0.23.0` or `v0.23.0`).
+        #[arg(long, conflicts_with_all = ["since", "all"])]
+        version: Option<String>,
+        /// Show all release notes strictly newer than this version (e.g. `0.22.0`).
+        #[arg(long, conflicts_with = "all")]
+        since: Option<String>,
+        /// Number of most recent releases to show when neither `--version`, `--since`, nor `--all` is given.
+        #[arg(short = 'n', long, default_value_t = 3)]
+        limit: usize,
+        /// Show the complete embedded changelog history.
+        #[arg(long)]
+        all: bool,
+    },
     /// Upload or inspect immutable datasets and `@ALIAS` bindings.
     Data {
         #[command(subcommand)]

@@ -3,6 +3,7 @@
 
 pub mod batch;
 pub mod batch_submit;
+pub mod changelog;
 pub mod config;
 pub mod credentials;
 pub mod datasets;
