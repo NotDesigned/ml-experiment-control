@@ -334,7 +334,13 @@ impl Service {
                 }
             }
         }
-        if obs_state == "TIMEOUT" && max_cont > 0 {
+        let provider_state = outbox_state["observation"]["provider_state"]
+            .as_str()
+            .unwrap_or("");
+        if max_cont > 0
+            && (obs_state == "TIMEOUT"
+                || matches!(provider_state, "Timeout" | "TimedOut" | "TIMEOUT"))
+        {
             return Some(("walltime", max_cont));
         }
         None

@@ -837,8 +837,7 @@ pub fn normalize(value: &str) -> RunState {
         "Running" | "Restarting" | "Stopping" | "Terminating" | "Cancelling" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
         "Preempted" | "Evicted" => RunState::Preempted,
-        "Timeout" | "TimedOut" => RunState::Timeout,
-        "FailedReserving" | "Failed" => RunState::Failed,
+        "FailedReserving" | "Failed" | "Timeout" | "TimedOut" => RunState::Failed,
         "Stopped" | "StoppedReserving" | "Terminated" | "Canceled" | "Cancelled"
         | "UserStopped" | "Killed" | "Deleted" => RunState::Cancelled,
         _ => RunState::Unknown,
