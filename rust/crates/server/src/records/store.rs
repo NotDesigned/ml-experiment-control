@@ -906,10 +906,11 @@ pub fn resolve_wandb_lineage(
             let route: Option<Value> = route_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
-            if let Some(ref r) = route {
-                if r.get("enabled").and_then(Value::as_bool) != Some(true) {
-                    return Ok(None);
-                }
+            if route
+                .as_ref()
+                .is_some_and(|r| r.get("enabled").and_then(Value::as_bool) != Some(true))
+            {
+                return Ok(None);
             }
             let r = route.as_ref().or(manifest_route);
             return Ok(Some(LineageTarget {

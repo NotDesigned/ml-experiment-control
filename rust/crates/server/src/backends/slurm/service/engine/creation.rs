@@ -149,53 +149,53 @@ impl Service {
                 &self.tracking,
                 project,
             );
-            if resolved["enabled"] == true {
-                if let Some(parent_run) = request
-                    .wandb
-                    .as_ref()
-                    .and_then(|w| w.resume_from.as_deref())
+            let lineage_parent = (resolved["enabled"] == true)
+                .then(|| {
+                    request
+                        .wandb
+                        .as_ref()
+                        .and_then(|w| w.resume_from.as_deref())
+                })
+                .flatten();
+            if let Some(parent_run) = lineage_parent {
+                let parent_manifest = if root.entry_exists(OsStr::new(parent_run)).unwrap_or(false)
                 {
-                    let parent_manifest =
-                        if root.entry_exists(OsStr::new(parent_run)).unwrap_or(false) {
-                            root.child(OsStr::new(parent_run), false)
-                                .ok()
-                                .and_then(|dir| read_json(&dir, "manifest.json").ok())
-                        } else {
-                            None
-                        };
-                    let target = crate::records::resolve_wandb_lineage(
-                        &self.settings.registry_root,
-                        project,
-                        parent_run,
-                        parent_manifest.as_ref(),
-                    )
-                    .map_err(why!(Error::Authority))?
-                    .ok_or(Error::Admission(native::Error(
-                        "wandb resume_from target run has no enabled W&B tracking route",
-                    )))?;
-                    if request
+                    root.child(OsStr::new(parent_run), false)
+                        .ok()
+                        .and_then(|dir| read_json(&dir, "manifest.json").ok())
+                } else {
+                    None
+                };
+                let target = crate::records::resolve_wandb_lineage(
+                    &self.settings.registry_root,
+                    project,
+                    parent_run,
+                    parent_manifest.as_ref(),
+                )
+                .map_err(why!(Error::Authority))?
+                .ok_or(Error::Admission(native::Error(
+                    "wandb resume_from target run has no enabled W&B tracking route",
+                )))?;
+                if let Some(entity) = target.entity.filter(|_| {
+                    request
                         .wandb
                         .as_ref()
                         .and_then(|w| w.entity.as_ref())
                         .is_none()
-                    {
-                        if let Some(entity) = target.entity {
-                            resolved["entity"] = json!(entity);
-                        }
-                    }
-                    if request
+                }) {
+                    resolved["entity"] = json!(entity);
+                }
+                if let Some(proj) = target.project.filter(|_| {
+                    request
                         .wandb
                         .as_ref()
                         .and_then(|w| w.project.as_ref())
                         .is_none()
-                    {
-                        if let Some(proj) = target.project {
-                            resolved["project"] = json!(proj);
-                        }
-                    }
-                    resolved["resume_wandb_id"] = json!(target.wandb_id);
-                    resolved["resume_from_run"] = json!(parent_run);
+                }) {
+                    resolved["project"] = json!(proj);
                 }
+                resolved["resume_wandb_id"] = json!(target.wandb_id);
+                resolved["resume_from_run"] = json!(parent_run);
             }
             (
                 Some(resolved),

@@ -702,11 +702,11 @@ fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>)
                     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(m | 0o200));
             }
         }
-        for (name, target) in map {
+        for (name, target) in &map {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 continue;
             }
-            let dst = parent.join(&name);
+            let dst = parent.join(name);
             if dst.symlink_metadata().is_err() {
                 let _ = std::os::unix::fs::symlink(target, dst);
             }
@@ -718,11 +718,11 @@ fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>)
         // or depend on cwd. Silently skipped on non-root hosts where `/` is read-only.
         if subdir == "mounted_runs" && std::fs::create_dir_all("/ml-exp/mounts").is_ok() {
             let fixed_root = Path::new("/ml-exp/mounts");
-            for (name, target) in map {
+            for (name, target) in &map {
                 if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                     continue;
                 }
-                let dst = fixed_root.join(&name);
+                let dst = fixed_root.join(name);
                 if dst.symlink_metadata().is_ok() {
                     let _ = std::fs::remove_file(&dst);
                 }
