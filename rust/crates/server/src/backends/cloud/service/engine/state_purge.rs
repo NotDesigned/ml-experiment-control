@@ -169,7 +169,7 @@ fn blocked_by_mode(e: &Evidence, explicit: bool, mode: PurgeMode) -> Vec<&'stati
     if !e.training_ended {
         blocked.push("ATTEMPT_NOT_TERMINAL");
     }
-    if !discard && e.sync_running {
+    if e.sync_running {
         blocked.push("SYNC_IN_PROGRESS");
     }
     if !discard && e.active_dependent {
@@ -510,13 +510,18 @@ impl Service {
             saved.job_attempt,
         )?)
     }
-    fn sync_job_active(&self, job: &Job) -> cloud::Result<bool> {
+    fn sync_job_active(&self, job: &Job, discard: bool) -> cloud::Result<bool> {
         let Some(status) = self.sync_outbox.optional_status(job)? else {
             return Ok(false);
         };
         if ended(Some(status.clone()))?.is_some() {
             return Ok(false);
         }
+        let stale_limit = if discard && status["observation"].is_null() {
+            60
+        } else {
+            SYNC_LEASE_STALE_SECONDS
+        };
         if let Some(slot) = status["slot"].as_str() {
             let effect_path = self
                 .directory
@@ -526,7 +531,7 @@ impl Service {
             if std::fs::metadata(&effect_path)
                 .and_then(|m| m.modified())
                 .and_then(|mtime| mtime.elapsed().map_err(|_| std::io::Error::other("clock")))
-                .is_ok_and(|age| age.as_secs() >= SYNC_LEASE_STALE_SECONDS)
+                .is_ok_and(|age| age.as_secs() >= stale_limit)
             {
                 return Ok(false);
             }
@@ -575,8 +580,9 @@ impl Service {
         // lease expired with no status updates for >10m).
         let syncs = self.syncs_saved(prepared)?;
         let mut sync_running = false;
+        let is_discard = explicit && mode == PurgeMode::Discard;
         for job in &syncs.jobs {
-            if self.sync_job_active(job)? {
+            if self.sync_job_active(job, is_discard)? {
                 sync_running = true;
                 break;
             }

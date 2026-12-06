@@ -106,4 +106,16 @@ impl Observation {
     pub fn succeeded(&self) -> bool {
         self.receipt.as_ref().is_some_and(Receipt::succeeded)
     }
+    /// Immutable terminal worker identity & receipt equality (ignores live storage
+    /// telemetry like `state_bytes`, `state_files`, `fs_avail_bytes`, `fs_total_bytes`
+    /// which naturally fluctuate across repeated reads of a finished job).
+    pub fn same_terminal_evidence(&self, other: &Self) -> bool {
+        self.contract == other.contract
+            && self.identity == other.identity
+            && self.manifest_sha256 == other.manifest_sha256
+            && self.phase == other.phase
+            && self.safe_to_retry == other.safe_to_retry
+            && self.receipt == other.receipt
+            && self.runtime_environment_sha256 == other.runtime_environment_sha256
+    }
 }
