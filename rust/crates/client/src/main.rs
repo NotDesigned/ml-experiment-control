@@ -489,7 +489,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     return Err("invalid data materialization Runtime identity".into());
                 }
             }
-            Data::List { project, executor } => {
+            Data::List {
+                project, executor, ..
+            } => {
                 for id in [project.as_deref(), executor.as_deref()]
                     .into_iter()
                     .flatten()
