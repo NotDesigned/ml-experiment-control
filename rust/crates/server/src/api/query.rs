@@ -222,7 +222,6 @@ pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
     let mut all_states = false;
     let mut group: Option<String> = None;
     let mut executor: Option<String> = None;
-    let mut active_first = false;
     let mut project: Option<String> = None;
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {

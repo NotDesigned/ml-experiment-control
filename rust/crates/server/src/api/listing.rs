@@ -747,21 +747,18 @@ fn is_throughput_metric(name: &str) -> bool {
         || lower.ends_with("/tokens_per_sec")
 }
 
-fn extract_total_steps(metadata: &Value) -> Option<u64> {
+fn extract_total_steps(metadata: &serde_json::Map<String, Value>) -> Option<u64> {
     let parse_pos = |s: &str| s.trim().parse::<u64>().ok().filter(|&n| n > 0);
-    for ptr in [
-        "/parameters/max_steps",
-        "/parameters/total_steps",
-        "/parameters/num_steps",
-        "/parameters/steps",
-    ] {
-        let found = metadata.pointer(ptr).and_then(|v| {
-            v.as_u64()
-                .filter(|&n| n > 0)
-                .or_else(|| v.as_str().and_then(parse_pos))
-        });
-        if found.is_some() {
-            return found;
+    if let Some(params) = metadata.get("parameters").and_then(Value::as_object) {
+        for key in ["max_steps", "total_steps", "num_steps", "steps"] {
+            let found = params.get(key).and_then(|v| {
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .or_else(|| v.as_str().and_then(parse_pos))
+            });
+            if found.is_some() {
+                return found;
+            }
         }
     }
     let cmd = metadata.get("command")?.as_array()?;

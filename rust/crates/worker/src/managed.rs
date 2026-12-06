@@ -406,6 +406,7 @@ impl Held {
 /// Fast O(1) `statvfs` sample of available and total bytes on the backing filesystem
 /// (e.g. CPFS `/mnt/workspace`), reported to the control plane so `ml-exp backend`
 /// can display live CPFS free space and low-water warnings.
+#[allow(clippy::unnecessary_cast)]
 fn measure_fs_capacity(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

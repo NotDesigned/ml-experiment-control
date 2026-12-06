@@ -3154,7 +3154,7 @@ pub fn pause(
     let mut current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
 
     let keep_state_pinned =
-        crate::purge_state::set_keep_state_for_submission(client, chosen_directory, true).is_ok();
+        crate::purge_state::set_keep_state_for_submission(client, &parent, true).is_ok();
 
     let prev_state = job_state(&current).unwrap_or("UNKNOWN").to_owned();
     if !over(&current) {

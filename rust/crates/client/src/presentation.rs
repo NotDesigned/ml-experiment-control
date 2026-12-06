@@ -2602,10 +2602,12 @@ pub fn backend_multi_table(results: &[Value]) -> String {
             ]);
             continue;
         }
-        let is_slurm = get(data, "source").as_str() == Some("slurm-allocation")
-            || (get(data, "nodes").is_array() && get(data, "resources").is_null());
+        let is_slurm = matches!(get(data, "source").as_str(), Some("slurm" | "baremetal"))
+            || get(data, "nodes").is_array();
         let computed_slurm = if is_slurm && get(data, "queue_summary").is_null() {
-            ml_exp_core::slurm::summarize_allocation(data).ok()
+            serde_json::from_value::<ml_exp_core::slurm::AllocationSnapshot>(data.clone())
+                .ok()
+                .map(|snap| ml_exp_core::slurm::summarize_allocation(&snap))
         } else {
             None
         };
