@@ -187,6 +187,7 @@ pub fn execute(client: &Client, plan: Plan, health: &Value) -> Result<Value, Err
 /// Decoupled one-command runtime pre-warming: upload source, build OCI image, and
 /// (for Slurm executors with `oci_to_sif`) materialize the `.sif` with live log streaming,
 /// without authoring or submitting any training job.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     client: &Client,
     health: &Value,
