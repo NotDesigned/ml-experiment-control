@@ -37,6 +37,7 @@ pub struct Spec {
     pub seed: i64,
     pub run_id: Option<String>,
     pub data: Vec<(String, String)>,
+    pub shared_datasets: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Further Run fields from a configuration file, such as `metrics_schema`.
     pub extra: Map<String, Value>,
@@ -70,16 +71,20 @@ pub struct Options {
     pub seed: Option<i64>,
     pub run_id: Option<String>,
     pub data: Vec<(String, String)>,
+    pub shared_datasets: Vec<String>,
     pub env: Vec<(String, String)>,
     /// `--allocation`, as a name clap has already checked.
     pub allocation: Option<String>,
     /// True when `allocation` was inherited from `ml-exp.toml` rather than explicit CLI `--allocation`.
     pub allocation_from_config: bool,
+    /// Optional PAI job priority (`1..=9`, default `5`).
+    pub priority: Option<u8>,
     pub tracking: Option<Tracking>,
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
     pub wandb_resume_from: Option<String>,
     pub keep_state: bool,
+    pub auto_purge_state_on_success: bool,
     pub checkpoint_glob: Option<String>,
     pub no_checkpoints: bool,
     pub retry_on_preempt: Option<u32>,
@@ -213,6 +218,17 @@ pub fn spec(
             .ok_or_else(|| Error::Submit("run.scheduling in the file is not an object".into()))?
             .insert("allocation".into(), json!(allocation));
     }
+    if let Some(priority) = options.priority {
+        if !(1..=9).contains(&priority) {
+            return Err(Error::Submit("--priority must be between 1 and 9".into()));
+        }
+        extra
+            .entry("scheduling")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| Error::Submit("run.scheduling in the file is not an object".into()))?
+            .insert("priority".into(), json!(priority));
+    }
     if options.mlflow_experiment.is_some() && options.tracking.is_some_and(|t| !t.mlflow) {
         return Err(Error::Submit(
             "--mlflow-experiment cannot be used when --tracking excludes mlflow".into(),
@@ -292,7 +308,15 @@ pub fn spec(
         ));
     }
     if options.keep_state {
+        if options.auto_purge_state_on_success {
+            return Err(Error::Submit(
+                "--keep-state cannot be combined with --auto-purge-state".into(),
+            ));
+        }
         extra.insert("keep_state".into(), json!(true));
+    }
+    if options.auto_purge_state_on_success {
+        extra.insert("auto_purge_state_on_success".into(), json!(true));
     }
     if options.no_checkpoints {
         extra.insert("no_checkpoints".into(), json!(true));
@@ -535,6 +559,7 @@ pub fn spec(
         seed: options.seed.or(file.run.seed).unwrap_or(0),
         run_id: options.run_id.or(file.run.run_id),
         data,
+        shared_datasets: options.shared_datasets,
         env,
         extra,
         max_gpu_hours: file.approval.max_gpu_hours,
@@ -2322,12 +2347,48 @@ pub fn preflight_with_seeds(
     let backend = client
         .get(&format!("/api/backends/{chosen_id}/capacity"))
         .ok();
-    let warnings = backend
+    let mut warnings = backend
         .as_ref()
         .map(|cap_doc| {
             preflight_capacity_warnings(&chosen_id, allocation.as_deref(), gpus, cap_doc)
         })
         .unwrap_or_default();
+    let available_shared = chosen
+        .pointer("/capabilities/shared_datasets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut resolved_shared = Vec::new();
+    for wanted in &spec.shared_datasets {
+        if let Some(found) = available_shared
+            .iter()
+            .find(|d| d["name"].as_str().is_some_and(|n| n == wanted))
+        {
+            resolved_shared.push(json!({
+                "name": wanted,
+                "path": found["path"],
+                "available": true,
+            }));
+        } else {
+            let names: Vec<&str> = available_shared
+                .iter()
+                .filter_map(|d| d["name"].as_str())
+                .collect();
+            let avail_note = if names.is_empty() {
+                "none registered on this executor".to_owned()
+            } else {
+                format!("available: {}", names.join(", "))
+            };
+            warnings.push(format!(
+                "shared dataset `{wanted}` is not registered on {chosen_id} ({avail_note}; run `ml-exp data ls --shared`)"
+            ));
+            resolved_shared.push(json!({
+                "name": wanted,
+                "path": Value::Null,
+                "available": false,
+            }));
+        }
+    }
     let is_torchrun = spec.extra.get("torchrun") == Some(&json!(true));
     let resolved_command = if is_torchrun {
         ml_exp_core::cloud::run::wrap_torchrun(&spec.command, gpus.max(1))
@@ -2352,7 +2413,7 @@ pub fn preflight_with_seeds(
         .collect();
     let status_label = if warnings
         .iter()
-        .any(|w| w.contains("exceeds your personal guaranteed cap"))
+        .any(|w| w.contains("exceeds your personal guaranteed cap") || w.contains("shared dataset"))
     {
         "WARNING"
     } else {
@@ -2390,6 +2451,9 @@ pub fn preflight_with_seeds(
     }
     if let Some(mounts) = spec.extra.get("mount_runs") {
         doc["mount_runs"] = mounts.clone();
+    }
+    if !resolved_shared.is_empty() {
+        doc["shared_datasets"] = json!(resolved_shared);
     }
     Ok(doc)
 }
@@ -2925,6 +2989,7 @@ pub struct RetryOverrides {
     pub memory_gb: Option<u32>,
     pub walltime_seconds: Option<u64>,
     pub allocation: Option<String>,
+    pub priority: Option<u8>,
     pub retry_on_preempt: Option<u32>,
     pub max_continuations: Option<u32>,
     pub drain_grace_seconds: Option<u64>,
@@ -2944,6 +3009,7 @@ impl RetryOverrides {
             || self.memory_gb.is_some()
             || self.walltime_seconds.is_some()
             || self.allocation.is_some()
+            || self.priority.is_some()
             || self.retry_on_preempt.is_some()
             || self.max_continuations.is_some()
             || self.drain_grace_seconds.is_some()
@@ -2995,6 +3061,7 @@ pub fn continue_with_overrides(
         "memory_gb": overrides.memory_gb,
         "walltime_seconds": overrides.walltime_seconds,
         "allocation": overrides.allocation,
+        "priority": overrides.priority,
         "retry_on_preempt": overrides.retry_on_preempt,
         "max_continuations": overrides.max_continuations,
         "drain_grace_seconds": overrides.drain_grace_seconds,
@@ -3068,6 +3135,74 @@ pub fn continue_with_overrides(
         &mut hooks,
     );
     Ok(retried(&final_rec, &id, &watched, false))
+}
+
+/// Pause an active Run by pinning `keep_state = true` (so backend `state/` is never
+/// auto-purged while paused), cancelling the active Attempt, and waiting until stopped.
+/// Resume anytime with `ml-exp resume <RUN>`.
+pub fn pause(
+    client: &Client,
+    chosen_directory: &Path,
+    cancel_timeout: Duration,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let health = client.health()?;
+    let latest_rec = latest(chosen_directory)?;
+    let parent = sent(&latest_rec)?.to_owned();
+    let current = show(client, &parent, &health)?;
+    let current = observe(client, &parent, current, &health)?;
+    let mut current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
+
+    let keep_state_pinned =
+        crate::purge_state::set_keep_state_for_submission(client, chosen_directory, true).is_ok();
+
+    let prev_state = job_state(&current).unwrap_or("UNKNOWN").to_owned();
+    if !over(&current) {
+        let question = format!(
+            "Pause {} (currently {prev_state}): pin state/ and cancel active job",
+            latest_rec.run_id
+        );
+        if !(hooks.confirm)(&question)? {
+            return Err(Error::Observation("not paused; nothing was changed"));
+        }
+        (hooks.progress)(&format!(
+            "Pausing {} ({prev_state}) — pinning state/ and stopping job...",
+            latest_rec.run_id
+        ));
+        let cancel_plan = submissions::plan(submissions::Command::Cancel {
+            submission: &parent,
+            confirmation: &format!("CANCEL {parent}"),
+        })?;
+        submissions::execute(client, &cancel_plan, &health)?;
+
+        let deadline = Instant::now() + cancel_timeout;
+        let poll_interval = Duration::from_secs(3);
+        loop {
+            let shown = show(client, &parent, &health)?;
+            let shown = observe(client, &parent, shown, &health)?;
+            current = refreshed(client, &parent, shown.clone(), &health).unwrap_or(shown);
+            if over(&current) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Submit(format!(
+                    "timed out waiting for {} to stop after cancel (last state: {})",
+                    latest_rec.run_id,
+                    job_state(&current).unwrap_or("unknown")
+                )));
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+    Ok(json!({
+        "paused": true,
+        "project": latest_rec.project,
+        "run_id": latest_rec.run_id,
+        "submission_id": parent,
+        "previous_state": prev_state,
+        "state": job_state(&current).unwrap_or("CANCELLED"),
+        "keep_state_pinned": keep_state_pinned,
+    }))
 }
 
 /// Gracefully cancel an active Run (if still running/queued), wait until it reaches a

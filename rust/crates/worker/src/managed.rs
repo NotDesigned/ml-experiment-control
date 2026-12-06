@@ -368,20 +368,25 @@ impl Held {
         } else {
             None
         };
-        let (state_bytes, state_files) = if record.phase == Phase::Prepared {
-            (None, None)
-        } else {
-            let state_dir = config
-                .attempt_root
-                .parent()
-                .map(|p| p.join("state"))
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| config.attempt_root.join("state"));
-            match measure_state_usage(&state_dir) {
-                Some((bytes, files)) => (Some(bytes), Some(files)),
-                None => (None, None),
-            }
-        };
+        let (state_bytes, state_files, fs_avail_bytes, fs_total_bytes) =
+            if record.phase == Phase::Prepared {
+                (None, None, None, None)
+            } else {
+                let state_dir = config
+                    .attempt_root
+                    .parent()
+                    .map(|p| p.join("state"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| config.attempt_root.join("state"));
+                let (sb, sf) = match measure_state_usage(&state_dir) {
+                    Some((bytes, files)) => (Some(bytes), Some(files)),
+                    None => (None, None),
+                };
+                let (fa, ft) = measure_fs_capacity(&state_dir)
+                    .or_else(|| measure_fs_capacity(&config.attempt_root))
+                    .map_or((None, None), |(a, t)| (Some(a), Some(t)));
+                (sb, sf, fa, ft)
+            };
         Ok(Observation {
             contract: CONTRACT.into(),
             identity: target.identity,
@@ -392,8 +397,32 @@ impl Held {
             runtime_environment_sha256: record.runtime_environment_sha256,
             state_bytes,
             state_files,
+            fs_avail_bytes,
+            fs_total_bytes,
         })
     }
+}
+
+/// Fast O(1) `statvfs` sample of available and total bytes on the backing filesystem
+/// (e.g. CPFS `/mnt/workspace`), reported to the control plane so `ml-exp backend`
+/// can display live CPFS free space and low-water warnings.
+fn measure_fs_capacity(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `stat` is a valid writable `statvfs` buffer.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let avail = (stat.f_bavail as u64).saturating_mul(unit);
+    let total = (stat.f_blocks as u64).saturating_mul(unit);
+    (total > 0).then_some((avail, total))
 }
 
 /// Fast, bounded recursive walk of `state/` (<= 100ms, <= 200k entries, never follows symlinks)

@@ -14,8 +14,9 @@ impl Api {
         let prefix = query.prefix.as_deref();
         let group_filter = query.group.as_deref();
         let executor_filter = query.executor.as_deref();
+        let active_first = query.active_first;
         let has_post_filter =
-            states.is_some() || group_filter.is_some() || executor_filter.is_some();
+            states.is_some() || group_filter.is_some() || executor_filter.is_some() || active_first;
         validate_id(project).map_err(|_| invalid_query())?;
         if !now_unix.is_finite() {
             return Err(error(
@@ -373,15 +374,65 @@ impl Api {
             }
         }
 
-        candidates.sort_by(|a, b| {
-            let ka = a.sort_key();
-            let kb = b.sort_key();
-            kb.0.cmp(&ka.0).then_with(|| kb.1.cmp(ka.1))
-        });
         let total_matched = candidates.len();
+        let selected_candidates: Vec<Candidate<'_>> = if active_first {
+            let state_rank = |state: &str| -> u8 {
+                match state {
+                    "RUNNING" => 0,
+                    "STARTING" => 1,
+                    "PREPARING_IMAGE" => 2,
+                    "BUILDING" => 3,
+                    "QUEUED" => 4,
+                    _ => 5,
+                }
+            };
+            let cand_rank = |c: &Candidate<'_>| -> u8 {
+                match c {
+                    Candidate::Cached(boxed, _) => state_rank(&boxed.0.state),
+                    Candidate::PendingPrep(_, _, row) => {
+                        state_rank(row["state"].as_str().unwrap_or(""))
+                    }
+                    Candidate::Deferred(_, _, _) => 5,
+                }
+            };
+            let mut active_cands = Vec::new();
+            let mut terminal_cands = Vec::new();
+            for c in candidates {
+                if cand_rank(&c) < 5 {
+                    active_cands.push(c);
+                } else {
+                    terminal_cands.push(c);
+                }
+            }
+            active_cands.sort_by(|a, b| {
+                cand_rank(a)
+                    .cmp(&cand_rank(b))
+                    .then_with(|| b.sort_key().0.cmp(&a.sort_key().0))
+                    .then_with(|| b.sort_key().1.cmp(a.sort_key().1))
+            });
+            terminal_cands.sort_by(|a, b| {
+                b.sort_key()
+                    .0
+                    .cmp(&a.sort_key().0)
+                    .then_with(|| b.sort_key().1.cmp(a.sort_key().1))
+            });
+            let term_cap = 5usize;
+            let active_cap = limit.max(active_cands.len()).min(200);
+            active_cands.truncate(active_cap);
+            terminal_cands.truncate(term_cap);
+            active_cands.extend(terminal_cands);
+            active_cands
+        } else {
+            candidates.sort_by(|a, b| {
+                let ka = a.sort_key();
+                let kb = b.sort_key();
+                kb.0.cmp(&ka.0).then_with(|| kb.1.cmp(ka.1))
+            });
+            candidates.into_iter().take(limit).collect()
+        };
         let mut rows = Vec::new();
         let mut row_bytes = 2;
-        for candidate in candidates.into_iter().take(limit) {
+        for candidate in selected_candidates {
             let (mut row_meta, reference, snapshot_opt) = match candidate {
                 Candidate::PendingPrep(_, _, row) => {
                     row_bytes = read_model::array_size(row_bytes, &row)?;
@@ -473,7 +524,9 @@ impl Api {
                 }
             }
             let mut selected_metrics = serde_json::Map::new();
-            if !metric_columns.is_empty() {
+            let mut tok_per_sec: Option<f64> = None;
+            let total_steps = extract_total_steps(&snapshot.run.metadata);
+            if !metric_columns.is_empty() || is_active {
                 if let Ok(records) = self.live_metrics(&snapshot, row_meta.attempt_id.as_deref()) {
                     for record in records.iter().rev() {
                         if step.is_null() {
@@ -482,22 +535,28 @@ impl Api {
                             }
                         }
                         if let Some(name) = record.get("name").and_then(Value::as_str) {
-                            if metric_columns.iter().any(|wanted| wanted == name)
+                            if tok_per_sec.is_none() && is_throughput_metric(name) {
+                                tok_per_sec = record.get("value").and_then(Value::as_f64);
+                            }
+                            if !metric_columns.is_empty()
+                                && metric_columns.iter().any(|wanted| wanted == name)
                                 && !selected_metrics.contains_key(name)
                             {
                                 selected_metrics.insert(
                                     name.to_owned(),
                                     record.get("value").cloned().unwrap_or(Value::Null),
                                 );
-                                if selected_metrics.len() == metric_columns.len() {
-                                    break;
-                                }
                             }
+                        }
+                        if selected_metrics.len() == metric_columns.len()
+                            && (!is_active || tok_per_sec.is_some())
+                        {
+                            break;
                         }
                     }
                 }
             }
-            let row = experiment_redact::redact_json(serde_json::json!({
+            let mut row_obj = serde_json::json!({
                 "project": project,
                 "run_id": snapshot.run_id,
                 "attempt_id": row_meta.attempt_id,
@@ -512,7 +571,14 @@ impl Api {
                 "created_at": row_meta.created_at,
                 "elapsed_seconds": elapsed_seconds,
                 "queue_reason": row_meta.note,
-            }));
+            });
+            if let Some(ts) = total_steps {
+                row_obj["total_steps"] = serde_json::json!(ts);
+            }
+            if let Some(tps) = tok_per_sec {
+                row_obj["tok_per_sec"] = serde_json::json!(tps);
+            }
+            let row = experiment_redact::redact_json(row_obj);
             row_bytes = read_model::array_size(row_bytes, &row)?;
             rows.push(row);
         }
@@ -584,6 +650,7 @@ impl Api {
             prefix: None,
             group: query.group.clone(),
             executor: query.executor.clone(),
+            active_first: false,
         };
 
         let mut all_rows: Vec<Value> = Vec::new();
@@ -661,4 +728,62 @@ impl Api {
         read_model::encoded_size(&payload)?;
         Ok(payload)
     }
+}
+
+fn is_throughput_metric(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "perf/tok_per_sec"
+            | "perf/tokens_per_sec"
+            | "perf/tps"
+            | "train/tok_per_sec"
+            | "train/tokens_per_sec"
+            | "tok_per_sec"
+            | "tokens_per_sec"
+            | "throughput"
+            | "tps"
+    ) || lower.ends_with("/tok_per_sec")
+        || lower.ends_with("/tokens_per_sec")
+}
+
+fn extract_total_steps(metadata: &Value) -> Option<u64> {
+    let parse_pos = |s: &str| s.trim().parse::<u64>().ok().filter(|&n| n > 0);
+    for ptr in [
+        "/parameters/max_steps",
+        "/parameters/total_steps",
+        "/parameters/num_steps",
+        "/parameters/steps",
+    ] {
+        let found = metadata.pointer(ptr).and_then(|v| {
+            v.as_u64()
+                .filter(|&n| n > 0)
+                .or_else(|| v.as_str().and_then(parse_pos))
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    let cmd = metadata.get("command")?.as_array()?;
+    let is_step_flag = |f: &str| {
+        matches!(
+            f,
+            "--max-steps" | "--max_steps" | "--total-steps" | "--total_steps" | "--steps"
+        )
+    };
+    let mut iter = cmd.iter().filter_map(Value::as_str);
+    while let Some(arg) = iter.next() {
+        let lower = arg.to_ascii_lowercase();
+        let found = if let Some((flag, val)) = lower.split_once('=') {
+            is_step_flag(flag).then(|| parse_pos(val)).flatten()
+        } else if is_step_flag(&lower) {
+            iter.next().and_then(parse_pos)
+        } else {
+            None
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }

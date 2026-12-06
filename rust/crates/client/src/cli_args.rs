@@ -82,6 +82,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Show only active Runs (`running,starting,queued,building,preparing_image`).
         #[arg(long, conflicts_with = "state")]
         active: bool,
+        /// Put all active Runs first (`RUNNING > STARTING > PREPARING_IMAGE > QUEUED`), followed by 5 most recent terminal Runs.
+        #[arg(long, conflicts_with = "active")]
+        active_first: bool,
         /// Pin specific metric column(s), e.g. `--cols val/loss,eval/recall6_f1_mean`.
         #[arg(long, visible_alias = "cols", value_delimiter = ',')]
         metric: Vec<String>,
@@ -331,6 +334,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Override PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
         #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
         allocation: Option<String>,
+        /// Override PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+        priority: Option<u8>,
         /// Override minimum acceptable GPU floor for elastic step-down.
         #[arg(long)]
         min_gpus: Option<u32>,
@@ -399,6 +405,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// New PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
         #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
         allocation: Option<String>,
+        /// New PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+        priority: Option<u8>,
         /// New automatic preemption retry count (`0..=20`).
         #[arg(long)]
         retry_on_preempt: Option<u32>,
@@ -435,15 +444,72 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, hide = true)]
         yes: bool,
     },
+    /// Pause an active Run: pin `state/` (`keep_state = true`) and cancel cleanly so it can be resumed anytime with `ml-exp resume <RUN>`.
+    Pause {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum time to wait for the active Run to stop after cancel (e.g. `5m`, `300`).
+        #[arg(long, default_value = "5m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
+        /// Ask interactive confirmation before pausing.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+    },
+    /// Resume a paused or ended Run inheriting its provenance-resolved `state/` (optionally bumping `--priority` or changing shape/code).
+    Resume {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+        priority: Option<u8>,
+        /// Optional new GPU count.
+        #[arg(long)]
+        gpus: Option<u32>,
+        /// Optional new walltime (e.g. `12h`, `24h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        time: Option<u64>,
+        /// Optional new PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
+        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        allocation: Option<String>,
+        /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
+        #[arg(long)]
+        reupload_code: bool,
+        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        #[arg(long, requires = "reupload_code")]
+        dir: Option<PathBuf>,
+        /// Explicit Run name when overriding shape/priority/code.
+        #[arg(long)]
+        new_run: Option<String>,
+        /// Follow the resumed job until completion (async return by default).
+        #[arg(long, short = 'w')]
+        wait: bool,
+        /// Ask interactive confirmation before resuming.
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        yes: bool,
+    },
     /// List or pull lightweight small files (JSON/logs/summaries) from a Run's collected outputs & `state/` (including `CANCELLED` Runs).
     State {
         #[command(subcommand)]
         command: StateCmd,
     },
-    /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query).
+    /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query; accepts multiple executors for parallel summary table).
     Backend {
-        /// Executor name (`ml-exp.toml` or saved executor when `--refresh` is passed without one).
-        executor: Option<String>,
+        /// Zero, one, or multiple executor names (e.g. `ml-exp backend --refresh pai-h200 wyd-h200 wyd-h100 wyd-l40s`).
+        executors: Vec<String>,
         #[arg(long)]
         refresh: bool,
     },
@@ -459,8 +525,8 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: ml_exp_client::debug::Command,
     },
-    /// Build, inspect and reconcile a reusable Dockerfile environment.
-    #[command(name = "env")]
+    /// Build, inspect and reconcile a reusable Dockerfile environment (alias: `runtime`).
+    #[command(name = "env", visible_alias = "runtime")]
     Environment {
         #[command(subcommand)]
         command: ml_exp_client::runtime::Command,
@@ -611,13 +677,16 @@ pub(crate) enum Data {
         #[arg(long)]
         alias: Option<String>,
     },
-    /// List retained dataset identities and delivery readiness; no backend query.
+    /// List retained dataset identities and delivery readiness; `--shared` lists pre-staged shared datasets across executors.
     #[command(visible_alias = "ls")]
     List {
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
         executor: Option<String>,
+        /// List operator-registered read-only shared datasets available across executors (zero backend query).
+        #[arg(long)]
+        shared: bool,
     },
     /// Bind or delete a project-scoped dataset short alias (`--data name=@ALIAS`).
     Alias {
@@ -1323,12 +1392,18 @@ pub(crate) struct SubmitArgs {
     /// Dataset as `NAME=asset.HASH` or `NAME=@ALIAS` (also symlinked at `./data/NAME`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_data)]
     pub(crate) data: Vec<(String, String)>,
+    /// Required pre-staged read-only shared dataset name to validate during `--preflight` (e.g. `--shared-data fineweb-10BT`).
+    #[arg(long = "shared-data")]
+    pub(crate) shared_datasets: Vec<String>,
     /// Environment variable for the job, as `KEY=VALUE`.
     #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
     pub(crate) env: Vec<(String, String)>,
     /// PAI allocation: `auto`, `allow_idle`, `idle_only`, or `guaranteed`.
     #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
     pub(crate) allocation: Option<String>,
+    /// PAI queue priority (`1..=9`, default `5`; higher schedules earlier within quota).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+    pub(crate) priority: Option<u8>,
     /// Where the server publishes metrics: `mlflow,wandb`, `mlflow`, `wandb` or `none`.
     #[arg(long, value_parser = ml_exp_client::submit::parse_tracking)]
     pub(crate) tracking: Option<ml_exp_client::submit::Tracking>,
@@ -1342,8 +1417,15 @@ pub(crate) struct SubmitArgs {
     #[arg(long = "wandb-resume-from", visible_alias = "lineage")]
     pub(crate) wandb_resume_from: Option<String>,
     /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "auto_purge_state_on_success")]
     pub(crate) keep_state: bool,
+    /// Immediately auto-purge backend `state/` once a `SUCCEEDED` Run's artifacts & checkpoints are verified (bypasses purge delay).
+    #[arg(
+        long = "auto-purge-state",
+        visible_alias = "purge-on-success",
+        conflicts_with = "keep_state"
+    )]
+    pub(crate) auto_purge_state_on_success: bool,
     /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
     #[arg(long)]
     pub(crate) checkpoint_glob: Option<String>,

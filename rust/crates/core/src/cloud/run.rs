@@ -182,6 +182,9 @@ pub fn documents(
     if request.keep_state {
         run["native_cloud"]["keep_state"] = json!(true);
     }
+    if request.auto_purge_state_on_success {
+        run["native_cloud"]["auto_purge_state_on_success"] = json!(true);
+    }
     if let Some(glob) = &request.checkpoint_glob {
         run["native_cloud"]["checkpoint_glob"] = json!(glob);
     }

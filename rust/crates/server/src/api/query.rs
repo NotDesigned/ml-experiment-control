@@ -122,6 +122,7 @@ pub struct ProjectRunsQuery {
     pub prefix: Option<String>,
     pub group: Option<String>,
     pub executor: Option<String>,
+    pub active_first: bool,
 }
 
 pub struct ActiveRunsQuery {
@@ -140,6 +141,7 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
     let mut prefix: Option<String> = None;
     let mut group: Option<String> = None;
     let mut executor: Option<String> = None;
+    let mut active_first = false;
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {
         if key != "metric" && !seen.insert(key.clone()) {
@@ -197,6 +199,9 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
                 validate_id(&value).map_err(|_| invalid_query())?;
                 executor = Some(value);
             }
+            "active_first" => {
+                active_first = matches!(value.as_str(), "1" | "true" | "TRUE" | "yes");
+            }
             _ => return Err(invalid_query()),
         }
     }
@@ -207,6 +212,7 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
         prefix,
         group,
         executor,
+        active_first,
     })
 }
 
@@ -216,6 +222,7 @@ pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
     let mut all_states = false;
     let mut group: Option<String> = None;
     let mut executor: Option<String> = None;
+    let mut active_first = false;
     let mut project: Option<String> = None;
     let mut seen = BTreeSet::new();
     for (key, value) in parameters(raw)? {

@@ -12,6 +12,16 @@ pub const CONTRACT: &str = "native-dataset.v1";
 pub mod import;
 pub mod oss;
 pub const MAX_METADATA: usize = 8 * 1024 * 1024;
+/// Operator-registered read-only shared dataset pre-staged on an executor's
+/// shared filesystem (e.g. CPFS or `/datapool`), advertised in `/api/executors`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedDataset {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid dataset identity, delivery state or input binding")]
 pub struct Error;

@@ -192,6 +192,7 @@ impl Fixture {
                 accelerator: None,
                 device_model: None,
                 default_runtime: None,
+                shared_datasets: Vec::new(),
             }],
             enabled,
         )
@@ -2147,6 +2148,7 @@ impl Delivering {
                 accelerator: None,
                 device_model: None,
                 default_runtime: None,
+                shared_datasets: Vec::new(),
             }],
             true,
         )
@@ -2465,6 +2467,7 @@ fn without_a_delivery_root_or_a_worker_store_code_stays_in_the_image() {
             accelerator: None,
             device_model: None,
             default_runtime: None,
+            shared_datasets: Vec::new(),
         }],
         true,
     )

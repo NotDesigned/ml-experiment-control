@@ -16,6 +16,8 @@ pub struct ContinueRequest {
     #[serde(default)]
     pub allocation: Option<ml_exp_core::cloud::pai::Allocation>,
     #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
     pub retry_on_preempt: Option<u32>,
     #[serde(default)]
     pub max_continuations: Option<u32>,
@@ -102,6 +104,20 @@ impl Service {
                     req.scheduling = Some(creation::Scheduling {
                         allocation: alloc,
                         priority: 5,
+                    });
+                }
+            }
+        }
+        if let Some(prio) = overrides.priority {
+            if !(1..=9).contains(&prio) {
+                return Err(cloud::Error::configuration());
+            }
+            match req.scheduling.as_mut() {
+                Some(sched) => sched.priority = prio,
+                None => {
+                    req.scheduling = Some(creation::Scheduling {
+                        allocation: backend.definition.allocation,
+                        priority: prio,
                     });
                 }
             }

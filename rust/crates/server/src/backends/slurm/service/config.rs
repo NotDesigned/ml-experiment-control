@@ -51,6 +51,9 @@ pub struct Definition {
     pub device_model: Option<String>,
     #[serde(default)]
     pub default_runtime: Option<String>,
+    /// Pre-staged read-only shared datasets available on this executor (surfaced in `ml-exp data ls --shared` and `--preflight`).
+    #[serde(default)]
+    pub shared_datasets: Vec<ml_exp_core::datasets::SharedDataset>,
 }
 impl Settings {
     pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
@@ -109,6 +112,7 @@ impl Settings {
                     accelerator: definition.accelerator,
                     device_model: definition.device_model,
                     default_runtime: definition.default_runtime,
+                    shared_datasets: definition.shared_datasets,
                 };
                 backend.validate()?;
                 Ok(backend)

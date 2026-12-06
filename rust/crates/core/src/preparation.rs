@@ -215,6 +215,19 @@ pub struct PendingStatus {
 /// Classify a preparation view (`setup_view`) when no scheduler submission exists yet.
 /// `age_seconds` is `Some(now - mtime)` when known (e.g. from `.setup.json` on disk).
 pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus {
+    if prep["abandoned"] == true || prep["status"] == "ABANDONED" {
+        let reason = prep["abandoned_reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("preparation failed or cancelled");
+        return PendingStatus {
+            state: "FAILED",
+            note: reason.to_owned(),
+            phase_label: Some("abandoned"),
+            image_error_code: Some("PREPARATION_ABANDONED".into()),
+            image_error_detail: Some(reason.to_owned()),
+        };
+    }
     let runtime = &prep["runtime"];
     let rt_status = runtime["status"].as_str().unwrap_or("");
     let rt_phase = runtime["phase"]

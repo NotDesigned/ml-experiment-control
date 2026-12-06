@@ -141,9 +141,10 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     group,
                     all_groups,
                     executor: None,
-                    limit: if all { 50 } else { 10 },
+                    limit: 50,
                     state: None,
                     active: false,
+                    active_first: !all,
                     metric: Vec::new(),
                     all,
                 });
@@ -257,6 +258,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Reconcile { .. }
                 | Command::Retry { .. }
                 | Command::Rescale { .. }
+                | Command::Pause { .. }
+                | Command::Resume { .. }
                 | Command::State { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
@@ -268,12 +271,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     ml_exp_client::update::set_banner_suppressed(!is_human_layer1);
     args.command = expand(args.command, &config_path(args.config.clone()))?;
     let results = |value: serde_json::Value| Output::Json(value);
-    if let Command::Backend {
-        executor: Some(executor),
-        ..
-    } = &args.command
-    {
-        ml_exp_core::identity::validate_id(executor)?;
+    if let Command::Backend { executors, .. } = &args.command {
+        for ex in executors {
+            ml_exp_core::identity::validate_id(ex)?;
+        }
     }
     let batch = match &args.command {
         Command::Run {
@@ -410,7 +411,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let runtime_plan = if let Command::Environment { command } = &args.command {
-        Some(command.plan_with_default(default_proj_pre)?)
+        if matches!(command, ml_exp_client::runtime::Command::Build { .. }) {
+            None
+        } else {
+            Some(command.plan_with_default(default_proj_pre)?)
+        }
     } else {
         None
     };
@@ -1601,6 +1606,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     memory,
                     time,
                     allocation,
+                    priority,
                     min_gpus,
                     queue_timeout,
                     retry_on_preempt,
@@ -1629,6 +1635,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         memory_gb: memory,
                         walltime_seconds: time,
                         allocation,
+                        priority,
                         retry_on_preempt,
                         max_continuations,
                         drain_grace_seconds: drain_grace,
@@ -1688,6 +1695,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     memory,
                     time,
                     allocation,
+                    priority,
                     retry_on_preempt,
                     max_continuations,
                     drain_grace,
@@ -1714,6 +1722,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         memory_gb: memory,
                         walltime_seconds: time,
                         allocation,
+                        priority,
                         retry_on_preempt,
                         max_continuations,
                         drain_grace_seconds: drain_grace,
@@ -1755,6 +1764,136 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             wait,
                         ),
                     )?;
+                    report(value, args.json)?
+                }
+                Command::Pause {
+                    run_pos,
+                    run,
+                    project,
+                    timeout,
+                    confirm: ask_confirm,
+                    yes: _,
+                } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run to pause: `ml-exp pause <RUN>`")?;
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
+                    let auto_yes = !ask_confirm;
+                    let value = ml_exp_client::submit::pause(
+                        &client,
+                        &chosen_dir,
+                        std::time::Duration::from_secs(timeout),
+                        hooks(
+                            &mut |summary| confirm(summary, auto_yes),
+                            &mut printed,
+                            false,
+                        ),
+                    )?;
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        let proj = value["project"].as_str().unwrap_or("-");
+                        let run_name = value["run_id"].as_str().unwrap_or("-");
+                        let pinned = if value["keep_state_pinned"] == true {
+                            "state/ pinned"
+                        } else {
+                            "state/ retained"
+                        };
+                        Output::Text(format!(
+                            "Paused {proj}/{run_name} ({pinned}; resume anytime with `ml-exp resume {run_name}`)."
+                        ))
+                    }
+                }
+                Command::Resume {
+                    run_pos,
+                    run,
+                    project,
+                    priority,
+                    gpus,
+                    time,
+                    allocation,
+                    reupload_code,
+                    dir,
+                    new_run,
+                    wait,
+                    confirm: ask_confirm,
+                    yes: _,
+                } => {
+                    if run_pos.is_some() && run.is_some() {
+                        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+                    }
+                    let raw_target = run_pos
+                        .or(run)
+                        .ok_or("specify which Run to resume: `ml-exp resume <RUN>`")?;
+                    let repo_cfg =
+                        ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
+                            .unwrap_or_default();
+                    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+                    let state_dir = submissions_directory(&config);
+                    let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        &client,
+                        &state_dir,
+                        project.as_deref(),
+                        default_proj,
+                        &raw_target,
+                    )?;
+                    let overrides = ml_exp_client::submit::RetryOverrides {
+                        new_run_id: new_run,
+                        gpus,
+                        cpus: None,
+                        memory_gb: None,
+                        walltime_seconds: time,
+                        allocation,
+                        priority,
+                        retry_on_preempt: None,
+                        max_continuations: None,
+                        drain_grace_seconds: None,
+                        stall_timeout_seconds: None,
+                        min_gpus: None,
+                        fallback_timeout_seconds: None,
+                        checkpoint: None,
+                        reupload_code_dir: reupload_code
+                            .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                    };
+                    let auto_yes = !ask_confirm;
+                    let value = if overrides.has_shape_changes() {
+                        ml_exp_client::submit::continue_with_overrides(
+                            &client,
+                            &state_dir,
+                            &chosen_dir,
+                            overrides,
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
+                        )?
+                    } else {
+                        ml_exp_client::submit::retry(
+                            &client,
+                            &chosen_dir,
+                            None,
+                            hooks(
+                                &mut |summary| confirm(summary, auto_yes),
+                                &mut printed,
+                                wait,
+                            ),
+                        )?
+                    };
                     report(value, args.json)?
                 }
                 Command::State { command } => {
@@ -1958,6 +2097,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     limit,
                     state,
                     active,
+                    active_first,
                     metric,
                     all,
                 } => {
@@ -2040,6 +2180,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ref ex) = executor {
                             path.push_str(&format!("&executor={}", observation::segment(ex)?));
                         }
+                        if active_first {
+                            path.push_str("&active_first=true");
+                        }
                         let explicit_cols = !metric.is_empty();
                         let wanted_metrics = if metric.is_empty() {
                             repo_cfg.metrics
@@ -2091,41 +2234,88 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Command::Backend { executor, refresh } => {
+                Command::Backend { executors, refresh } => {
                     client.health()?;
-                    let resolved_executor = executor.or_else(|| {
-                        if refresh {
-                            ambient_repo_cfg
-                                .executor
-                                .clone()
-                                .or_else(|| settings.executor.clone())
+                    let mut targets = executors;
+                    if targets.is_empty() && refresh {
+                        if let Some(ex) = ambient_repo_cfg
+                            .executor
+                            .clone()
+                            .or_else(|| settings.executor.clone())
+                        {
+                            targets.push(ex);
                         } else {
-                            None
+                            return Err(
+                                "specify `<EXECUTOR>...` to refresh, or set `executor` in ml-exp.toml"
+                                    .into(),
+                            );
                         }
-                    });
-                    if refresh && resolved_executor.is_none() {
-                        return Err(
-                            "specify `<EXECUTOR>` to refresh, or set `executor` in ml-exp.toml"
-                                .into(),
-                        );
                     }
-                    if let Some(ref ex) = resolved_executor {
+                    for ex in &targets {
                         ml_exp_core::identity::validate_id(ex)?;
                     }
-                    let value = if let Some(executor) = resolved_executor {
+                    if targets.is_empty() {
+                        let value = client.get("/api/executors")?;
+                        if args.json {
+                            Output::Json(value)
+                        } else {
+                            Output::Text(presentation::backend_summary(&value))
+                        }
+                    } else if targets.len() == 1 {
+                        let executor = &targets[0];
                         let path = format!("/api/backends/{executor}/capacity");
-                        if refresh {
+                        let value = if refresh {
                             client.post(&format!("{path}/refresh"), &serde_json::json!({}))?
                         } else {
                             client.get(&path)?
+                        };
+                        if args.json {
+                            Output::Json(value)
+                        } else {
+                            Output::Text(presentation::backend_summary(&value))
                         }
                     } else {
-                        client.get("/api/executors")?
-                    };
-                    if args.json {
-                        Output::Json(value)
-                    } else {
-                        Output::Text(presentation::backend_summary(&value))
+                        let results: Vec<serde_json::Value> = std::thread::scope(|scope| {
+                            let handles: Vec<_> = targets
+                                .iter()
+                                .map(|ex| {
+                                    let ex_name = ex.clone();
+                                    let cli = &client;
+                                    scope.spawn(move || {
+                                        let path = format!("/api/backends/{ex_name}/capacity");
+                                        let res = if refresh {
+                                            cli.post(
+                                                &format!("{path}/refresh"),
+                                                &serde_json::json!({}),
+                                            )
+                                        } else {
+                                            cli.get(&path)
+                                        };
+                                        match res {
+                                            Ok(v) => v,
+                                            Err(err) => serde_json::json!({
+                                                "executor_id": ex_name,
+                                                "status": "ERROR",
+                                                "diagnostic": err.to_string(),
+                                            }),
+                                        }
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| {
+                                    h.join().unwrap_or_else(|_| {
+                                        serde_json::json!({"status": "ERROR", "diagnostic": "worker panicked"})
+                                    })
+                                })
+                                .collect()
+                        });
+                        if args.json {
+                            Output::Json(serde_json::json!({"backends": results}))
+                        } else {
+                            Output::Text(presentation::backend_multi_table(&results))
+                        }
                     }
                 }
                 Command::Admin { .. } => {
@@ -2144,13 +2334,57 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         &health,
                     )?)
                 }
-                Command::Environment { .. } => {
+                Command::Environment { command } => {
                     let health = client.health()?;
-                    let value = ml_exp_client::runtime::execute(
-                        &client,
-                        runtime_plan.ok_or("runtime plan unavailable")?,
-                        &health,
-                    )?;
+                    let value = if let ml_exp_client::runtime::Command::Build {
+                        dir,
+                        executor,
+                        project,
+                        dockerfile,
+                        no_wait,
+                    } = command
+                    {
+                        let directory = dir.unwrap_or_else(|| PathBuf::from("."));
+                        let raw_cfg = ml_exp_client::repo_config::RepoConfig::discover(&directory)
+                            .unwrap_or_default();
+                        let exec = executor
+                            .or(raw_cfg.executor.clone())
+                            .or_else(|| settings.executor.clone())
+                            .ok_or(
+                                "pass --executor, set `executor` in ml-exp.toml, or run `ml-exp config set --executor E`",
+                            )?;
+                        let repo_cfg = raw_cfg.for_executor(Some(&exec));
+                        let proj = project
+                            .or(repo_cfg.project)
+                            .or_else(|| settings.project.clone())
+                            .ok_or(
+                                "pass --project, set `project` in ml-exp.toml, or run `ml-exp config set --project P`",
+                            )?;
+                        let df = dockerfile
+                            .or(repo_cfg.dockerfile)
+                            .unwrap_or_else(|| "Dockerfile".into());
+                        let quiet = args.json;
+                        ml_exp_client::runtime::build(
+                            &client,
+                            &health,
+                            &directory,
+                            &proj,
+                            &exec,
+                            &df,
+                            !no_wait,
+                            |msg| {
+                                if !quiet {
+                                    eprintln!("{msg}");
+                                }
+                            },
+                        )?
+                    } else {
+                        ml_exp_client::runtime::execute(
+                            &client,
+                            runtime_plan.ok_or("runtime plan unavailable")?,
+                            &health,
+                        )?
+                    };
                     if args.json {
                         Output::Json(value)
                     } else {
@@ -2213,20 +2447,59 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 Output::Text(presentation::dataset_upload(&value))
                             }
                         }
-                        Data::List { project, executor } => {
-                            let project = match project { Some(p) => p, None => default_p()? };
-                            let executor = match executor { Some(e) => e, None => default_e()? };
-                            datasets::validate(&project, &executor, None)?;
-                            let mut list_val = datasets::list(&client, &project, &executor, &health)?;
-                            if let Ok(aliases_doc) = datasets::aliases(&client, &project) {
-                                if let Some(obj) = list_val.as_object_mut() {
-                                    obj.insert("aliases".into(), aliases_doc["aliases"].clone());
+                        Data::List { project, executor, shared } => {
+                            if shared {
+                                let execs = client.get("/api/executors")?;
+                                if let Some(ref ex) = executor {
+                                    ml_exp_core::identity::validate_id(ex)?;
                                 }
-                            }
-                            if args.json {
-                                Output::Json(list_val)
+                                if args.json {
+                                    let rows: Vec<serde_json::Value> = execs["executors"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|e| {
+                                            executor.as_deref().is_none_or(|want| e["executor_id"] == want)
+                                        })
+                                        .flat_map(|e| {
+                                            let eid = e["executor_id"].as_str().unwrap_or("-").to_owned();
+                                            e.pointer("/capabilities/shared_datasets")
+                                                .and_then(|v| v.as_array())
+                                                .into_iter()
+                                                .flatten()
+                                                .map(move |d| {
+                                                    serde_json::json!({
+                                                        "executor": eid,
+                                                        "name": d["name"],
+                                                        "path": d["path"],
+                                                        "description": d["description"],
+                                                    })
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .collect();
+                                    Output::Json(serde_json::json!({"shared_datasets": rows}))
+                                } else {
+                                    Output::Text(presentation::shared_datasets_table(
+                                        &execs,
+                                        executor.as_deref(),
+                                    ))
+                                }
                             } else {
-                                Output::Text(presentation::dataset_list(&list_val))
+                                let project = match project { Some(p) => p, None => default_p()? };
+                                let executor = match executor { Some(e) => e, None => default_e()? };
+                                datasets::validate(&project, &executor, None)?;
+                                let mut list_val = datasets::list(&client, &project, &executor, &health)?;
+                                if let Ok(aliases_doc) = datasets::aliases(&client, &project) {
+                                    if let Some(obj) = list_val.as_object_mut() {
+                                        obj.insert("aliases".into(), aliases_doc["aliases"].clone());
+                                    }
+                                }
+                                if args.json {
+                                    Output::Json(list_val)
+                                } else {
+                                    Output::Text(presentation::dataset_list(&list_val))
+                                }
                             }
                         }
                         Data::Alias {

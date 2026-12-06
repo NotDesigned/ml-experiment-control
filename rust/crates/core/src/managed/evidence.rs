@@ -94,6 +94,12 @@ pub struct Observation {
     /// Best-effort entry count inside `$STATE_DIR` observed by the worker on backend storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_files: Option<u64>,
+    /// Best-effort free bytes on the filesystem backing `$STATE_DIR` (e.g. CPFS `/mnt/workspace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_avail_bytes: Option<u64>,
+    /// Best-effort total bytes on the filesystem backing `$STATE_DIR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_total_bytes: Option<u64>,
 }
 impl Observation {
     /// What a launch command exits with, on every backend. No receipt, no success.

@@ -48,6 +48,9 @@ impl Service {
             if !prebuilt.is_empty() {
                 value["capabilities"]["prebuilt_runtimes"] = json!(prebuilt);
             }
+            if !b.shared_datasets.is_empty() {
+                value["capabilities"]["shared_datasets"] = json!(b.shared_datasets);
+            }
             // What a client needs to name the Runtime before it uploads anything: when
             // delivery is configured, the worker is delivered to shared storage, so the
             // Runtime identity stays decoupled from `worker_sha256` upgrades.

@@ -100,6 +100,7 @@ pub struct Backend {
     pub accelerator: Option<String>,
     pub device_model: Option<String>,
     pub default_runtime: Option<String>,
+    pub shared_datasets: Vec<ml_exp_core::datasets::SharedDataset>,
 }
 pub use crate::runs::Context;
 pub struct Service {

@@ -21,11 +21,13 @@ pub struct RepoConfig {
     pub mlflow_experiment: Option<String>,
     pub tracking: Option<submit::Tracking>,
     pub allocation: Option<String>,
+    pub priority: Option<u8>,
     pub retry_on_preempt: Option<u32>,
     pub max_continuations: Option<u32>,
     pub drain_grace_seconds: Option<u64>,
     pub stall_timeout_seconds: Option<u64>,
     pub keep_state: Option<bool>,
+    pub auto_purge_state_on_success: Option<bool>,
     pub checkpoint_glob: Option<String>,
     pub no_checkpoints: Option<bool>,
     pub torchrun: Option<bool>,
@@ -42,6 +44,7 @@ pub struct RepoConfig {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub data: Vec<(String, String)>,
+    pub shared_datasets: Vec<String>,
     /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
     /// `[tool.ml-exp.executors.<name>]` in `pyproject.toml`).
     pub executors: BTreeMap<String, RepoConfig>,
@@ -79,6 +82,9 @@ impl RepoConfig {
         if ov.allocation.is_some() {
             self.allocation = ov.allocation.clone();
         }
+        if ov.priority.is_some() {
+            self.priority = ov.priority;
+        }
         if ov.retry_on_preempt.is_some() {
             self.retry_on_preempt = ov.retry_on_preempt;
         }
@@ -93,6 +99,9 @@ impl RepoConfig {
         }
         if ov.keep_state.is_some() {
             self.keep_state = ov.keep_state;
+        }
+        if ov.auto_purge_state_on_success.is_some() {
+            self.auto_purge_state_on_success = ov.auto_purge_state_on_success;
         }
         if ov.checkpoint_glob.is_some() {
             self.checkpoint_glob = ov.checkpoint_glob.clone();
@@ -142,6 +151,11 @@ impl RepoConfig {
         for (k, v) in &ov.data {
             self.data.retain(|(existing, _)| existing != k);
             self.data.push((k.clone(), v.clone()));
+        }
+        for name in &ov.shared_datasets {
+            if !self.shared_datasets.iter().any(|n| n == name) {
+                self.shared_datasets.push(name.clone());
+            }
         }
     }
 
@@ -560,6 +574,21 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.keep_state =
                 Some(parse_bool(rhs).ok_or_else(|| parse_err(line, "keep_state must be boolean"))?);
         }
+        "auto_purge_state_on_success" => {
+            cfg.auto_purge_state_on_success =
+                Some(parse_bool(rhs).ok_or_else(|| {
+                    parse_err(line, "auto_purge_state_on_success must be boolean")
+                })?);
+        }
+        "priority" => {
+            let p = rhs
+                .parse::<u8>()
+                .map_err(|_| parse_err(line, "priority must be integer 1..=9"))?;
+            if !(1..=9).contains(&p) {
+                return Err(parse_err(line, "priority must be integer 1..=9"));
+            }
+            cfg.priority = Some(p);
+        }
         "checkpoint_glob" => {
             let s = parse_string(rhs)
                 .ok_or_else(|| parse_err(line, "checkpoint_glob must be string"))?;
@@ -584,6 +613,10 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.auto_update = Some(
                 parse_bool(rhs).ok_or_else(|| parse_err(line, "auto_update must be boolean"))?,
             );
+        }
+        "shared_datasets" => {
+            cfg.shared_datasets = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "shared_datasets must be array of strings"))?;
         }
         "gpus" => {
             cfg.gpus = Some(

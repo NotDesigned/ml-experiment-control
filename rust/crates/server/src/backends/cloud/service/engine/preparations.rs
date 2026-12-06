@@ -18,6 +18,16 @@ struct Saved {
     auto_submit: bool,
     #[serde(default)]
     auto_submitted: bool,
+    /// Permanently settled as failed/cancelled without ever creating a scheduler submission;
+    /// prevents historical failed preparations from resurrecting if a later Run rebuilds the
+    /// same shared `runtime_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    abandoned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    abandoned_reason: Option<String>,
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 impl Saved {
     fn frozen(&self) -> &str {
@@ -25,10 +35,17 @@ impl Saved {
             .as_deref()
             .unwrap_or(&self.worker_sha256)
     }
+    /// True once this preparation terminated before creating a scheduler submission
+    /// (including legacy records where auto-submit gave up with `submission == None`).
+    fn is_abandoned(&self) -> bool {
+        self.abandoned || (self.auto_submit && self.auto_submitted && self.submission.is_none())
+    }
     /// True once the preparation has been submitted and any server-side auto-submit
-    /// has finished; immutable thereafter so listing/auto-submit scans can skip it.
+    /// has finished, OR permanently abandoned; immutable thereafter so listing/auto-submit
+    /// scans skip it and never resurrect terminal Runs when a shared runtime is rebuilt.
     fn is_settled(&self) -> bool {
-        self.submission.is_some() && (!self.auto_submit || self.auto_submitted)
+        self.is_abandoned()
+            || (self.submission.is_some() && (!self.auto_submit || self.auto_submitted))
     }
 }
 /// The executors this service does not run. The caller supplies them; refusing here,
@@ -245,10 +262,14 @@ impl Service {
         } else {
             json!({"runtime_id":run.runtime_id,"status":"EXISTING"})
         };
+        let abandoned = saved.is_abandoned();
         let mut value = json!({"project":saved.project,"preparation_id":id,"run_id":run.run_id,"attempt_id":if saved.submission.is_some(){Some("attempt-001")}else{None},"runtime":runtime,
-            "status":if saved.submission.is_some(){"READY"}else if saved.started{"PREPARING"}else{"PREPARED"},"phase":if saved.submission.is_some(){"SUBMISSION_PREPARED"}else{"ENVIRONMENT_PREPARATION"},
-            "confirmation":format!("PREPARE {id}"),"submission":saved.submission,"training_authorized":false,"scheduler_submitted":false,"auto_submit":saved.auto_submit,"auto_submitted":saved.auto_submitted,
+            "status":if abandoned{"ABANDONED"}else if saved.submission.is_some(){"READY"}else if saved.started{"PREPARING"}else{"PREPARED"},"phase":if saved.submission.is_some(){"SUBMISSION_PREPARED"}else{"ENVIRONMENT_PREPARATION"},
+            "confirmation":format!("PREPARE {id}"),"submission":saved.submission,"training_authorized":false,"scheduler_submitted":false,"auto_submit":saved.auto_submit,"auto_submitted":saved.auto_submitted,"abandoned":abandoned,
             "frozen":{"executor":run.executor,"gpus":run.resources.gpus,"cpus":run.resources.cpus,"memory_gb":run.resources.memory_gb,"max_gpu_hours":saved.request.approval.max_gpu_hours}});
+        if let Some(reason) = &saved.abandoned_reason {
+            value["abandoned_reason"] = json!(reason);
+        }
         if let Some(code) = &run.code_source_id {
             value["frozen"]["code_source_id"] = json!(code);
         }
@@ -328,6 +349,8 @@ impl Service {
             submission: None,
             auto_submit: false,
             auto_submitted: false,
+            abandoned: false,
+            abandoned_reason: None,
         };
         write(&self.slots, &name(&id)?, &saved)?;
         self.setup_view(&saved)
@@ -404,7 +427,7 @@ impl Service {
         let slots_dir = self.slots.path();
         let mut results = Vec::new();
         for (_, slot, saved) in self.unsettled_setups()? {
-            if saved.submission.is_some() || saved.project != project {
+            if saved.submission.is_some() || saved.is_abandoned() || saved.project != project {
                 continue;
             }
             let mtime = std::fs::metadata(slots_dir.join(&slot))
@@ -440,7 +463,7 @@ impl Service {
         let needed = {
             let _lock = self.lock("preparations.experiment_continue#1")?;
             let mut saved = self.setup_load(project, id)?;
-            if saved.submission.is_some() {
+            if saved.submission.is_some() || saved.is_abandoned() {
                 return self.setup_view(&saved).map(Continue::View);
             }
             if self.follow_current_worker(&mut saved)? {
@@ -604,7 +627,7 @@ impl Service {
         };
         let mut out = Vec::new();
         for (id, _, saved) in setups {
-            if saved.auto_submit && !saved.auto_submitted {
+            if saved.auto_submit && !saved.auto_submitted && !saved.is_abandoned() {
                 let sub_id = saved
                     .submission
                     .as_ref()
@@ -621,9 +644,41 @@ impl Service {
         let _lock = self.lock("preparations.mark_auto_submitted")?;
         let mut saved = self.setup_load(project, id)?;
         saved.auto_submitted = true;
+        if saved.submission.is_none() {
+            saved.abandoned = true;
+        }
         self.slots
             .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
             .map_err(io)?;
+        if saved.is_settled() {
+            let _ = self
+                .settled_setups
+                .lock()
+                .map(|mut guard| guard.insert(id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Permanently mark a preparation as abandoned so a subsequent rebuild of its shared
+    /// `runtime_id` can never resurrect it back into `PREPARING_IMAGE` or auto-submit.
+    pub fn abandon_preparation(&self, project: &str, id: &str, reason: &str) -> cloud::Result<()> {
+        let _lock = self.lock("preparations.abandon")?;
+        let mut saved = self.setup_load(project, id)?;
+        if saved.submission.is_some() {
+            return Ok(());
+        }
+        saved.auto_submitted = true;
+        saved.abandoned = true;
+        if !reason.is_empty() {
+            saved.abandoned_reason = Some(reason.chars().take(240).collect());
+        }
+        self.slots
+            .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
+            .map_err(io)?;
+        let _ = self
+            .settled_setups
+            .lock()
+            .map(|mut guard| guard.insert(id.to_owned()));
         Ok(())
     }
 }
