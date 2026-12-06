@@ -382,6 +382,7 @@ exec "$@"
             accelerator: Some("npu".into()),
             device_model: Some("Ascend950DT".into()),
             default_runtime: Some(runtime_id.clone()),
+            shared_datasets: Vec::new(),
         }],
         true,
     )

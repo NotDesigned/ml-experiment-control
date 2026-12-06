@@ -87,7 +87,7 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
     }
     let root = Directory::open(&config.root, false)?;
     if request.operation == "logs" {
-        return read_logs(&root, &request.runtime.runtime_id);
+        return read_logs(&root, &config, &request.runtime.runtime_id);
     }
     let _lock = root
         .lock(
@@ -209,6 +209,7 @@ pub fn run(config: Config, mut request: Request) -> std::io::Result<serde_json::
             "APPTAINER_CACHEDIR".into(),
             cache_path.to_string_lossy().into_owned(),
         ),
+        ("APPTAINER_VERBOSE".into(), "true".into()),
     ]);
     let mut argv = vec![
         config.apptainer.to_str().ok_or_else(invalid)?.to_owned(),
@@ -342,7 +343,37 @@ fn tail_log_lines(path: &std::path::Path, max_bytes: usize, max_lines: usize) ->
     lines
 }
 
-fn read_logs(root: &Directory, runtime_id: &str) -> std::io::Result<serde_json::Value> {
+fn bounded_dir_bytes(path: &std::path::Path, max_entries: usize) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > max_entries {
+                return total;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
+}
+
+fn read_logs(
+    root: &Directory,
+    config: &Config,
+    runtime_id: &str,
+) -> std::io::Result<serde_json::Value> {
     let lock_held = root
         .lock(
             OsStr::new(".materializer.lock"),
@@ -372,6 +403,24 @@ fn read_logs(root: &Directory, runtime_id: &str) -> std::io::Result<serde_json::
     let sif_bytes = std::fs::metadata(directory.path().join("image.sif"))
         .map(|m| m.len())
         .unwrap_or(0);
+    let cache_path = config
+        .cachedir
+        .clone()
+        .unwrap_or_else(|| config.root.join(".apptainer-cache"));
+    let cache_bytes = if !ready && lock_held {
+        bounded_dir_bytes(&cache_path, 4096)
+    } else {
+        0
+    };
+    let tmpdir_bytes = if !ready && lock_held {
+        config
+            .tmpdir
+            .as_deref()
+            .map(|base| bounded_dir_bytes(base, 4096))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let lines = tail_log_lines(&directory.path().join("materialize.log"), 65536, 200);
     let status = if ready {
         "READY"
@@ -387,6 +436,8 @@ fn read_logs(root: &Directory, runtime_id: &str) -> std::io::Result<serde_json::
         "lock_held": lock_held,
         "partial_bytes": partial_bytes,
         "sif_bytes": sif_bytes,
+        "cache_bytes": cache_bytes,
+        "tmpdir_bytes": tmpdir_bytes,
         "lines": lines,
     }))
 }

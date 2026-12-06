@@ -3,6 +3,16 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.24.0 (2026-12-06)
+
+- **Stop terminal preparation resurrection & decoupled `ml-exp runtime build`**: abandoned/failed preparations are permanently marked settled so rebuilding a shared `runtime_id` can never pull historical `FAILED` Runs back into `PREPARING_IMAGE` or auto-submit; added `ml-exp runtime build [DIR] --executor <EXEC>` (alias `ml-exp env build`), verbose Apptainer OCI -> SIF progress (`APPTAINER_VERBOSE=true` + live `partial_bytes`/`cache_bytes`/`tmpdir_bytes`), and clearer `read_private` permission diagnostics.
+- **`SYNC_IN_PROGRESS` lease expiry & `auto_purge_state_on_success`**: stale unobserved sync locks expire after 10 minutes and never block `ml-exp purge --force` (`PURGE DISCARD`) on ended Runs; added `--auto-purge-state` / `auto_purge_state_on_success = true` in `ml-exp.toml` to reclaim `state/` immediately after a `SUCCEEDED` Run's artifacts & checkpoints are verified.
+- **`ml-exp backend` Self CPU/Mem quota & live CPFS free space**: parses personal CPU/Memory usage and PAI role CPU limits (`Current Limit is CPU: 200 ...` + optional `self_cpu_cap`), plus live worker-reported `statvfs` CPFS free space with low-water warnings.
+- **Active-first `ml-exp status` dashboard**: bare `ml-exp status` (and `ml-exp list --active-first`) pins all active Runs (`RUNNING > STARTING > PREPARING_IMAGE > BUILDING > QUEUED`) at the top followed by the 5 most recent terminal Runs.
+- **Lightweight queue control (`ml-exp pause`, `ml-exp resume`, `--priority 1..=9`)**: `pause` pins `keep_state = true` and stops cleanly without discarding `state/`; `resume` restarts inheriting provenance `$RESUME_STATE_DIR` with optional `--priority`, shape, or `--reupload-code` overrides.
+- **First-class shared read-only datasets (`ml-exp data ls --shared` & `--preflight`)**: executors advertise pre-staged read-only datasets in `capabilities.shared_datasets`; `ml-exp submit --preflight` validates `--shared-data` / `ml-exp.toml` `shared_datasets` against the target executor.
+- **Multi-executor parallel `ml-exp backend` & active progress/ETA**: `ml-exp backend --refresh pai-h200 wyd-h200 wyd-h100 wyd-l40s` probes all executors in parallel into one compact table; `ml-exp list --active` / `ml-exp ps` display `step/total_steps (pct%, ~ETA)` and live `tok/s` when available.
+
 ## 0.23.1 (2026-12-04)
 
 - **CLI `ml-exp changelog` (alias `whatsnew`)**: offline, zero-latency release notes viewer embedded in the binary (`--version`, `--since`, `--limit`, `--all`, and structured `--json` output).

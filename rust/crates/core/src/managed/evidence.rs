@@ -76,7 +76,7 @@ impl Receipt {
             && self.process.stderr_sha256.is_some()
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
     pub contract: String,
@@ -94,10 +94,39 @@ pub struct Observation {
     /// Best-effort entry count inside `$STATE_DIR` observed by the worker on backend storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_files: Option<u64>,
+    /// Best-effort free bytes on the filesystem backing `$STATE_DIR` (e.g. CPFS `/mnt/workspace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_avail_bytes: Option<u64>,
+    /// Best-effort total bytes on the filesystem backing `$STATE_DIR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_total_bytes: Option<u64>,
 }
 impl Observation {
     /// What a launch command exits with, on every backend. No receipt, no success.
     pub fn succeeded(&self) -> bool {
         self.receipt.as_ref().is_some_and(Receipt::succeeded)
+    }
+    /// Immutable terminal worker identity & receipt equality (ignores live storage
+    /// telemetry like `state_bytes`, `state_files`, `fs_avail_bytes`, `fs_total_bytes`
+    /// which naturally fluctuate across repeated reads of a finished job).
+    pub fn same_terminal_evidence(&self, other: &Self) -> bool {
+        self.contract == other.contract
+            && self.identity == other.identity
+            && self.manifest_sha256 == other.manifest_sha256
+            && self.phase == other.phase
+            && self.safe_to_retry == other.safe_to_retry
+            && self.receipt == other.receipt
+            && self.runtime_environment_sha256 == other.runtime_environment_sha256
+    }
+}
+
+impl PartialEq for Observation {
+    /// Compare attempt-owned worker evidence (excludes host-wide `statvfs` free-space
+    /// telemetry `fs_avail_bytes`/`fs_total_bytes`, which fluctuates concurrently with
+    /// unrelated jobs sharing the same filesystem).
+    fn eq(&self, other: &Self) -> bool {
+        self.same_terminal_evidence(other)
+            && self.state_bytes == other.state_bytes
+            && self.state_files == other.state_files
     }
 }

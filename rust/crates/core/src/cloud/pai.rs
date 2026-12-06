@@ -109,20 +109,21 @@ pub fn quota_view(profile: &Profile, quota: &Value) -> Result<Value> {
     )
 }
 
-/// Extract per-user / role GPU cap from PAI `CheckSelfQuotaFailed` messages such as
+/// Extract per-user / role resource cap (e.g. `"gpu:"` or `"cpu:"`) from PAI
+/// `CheckSelfQuotaFailed` messages such as:
 /// `Current Limit is CPU: 200 limited by Role PAI.AlgoDeveloper.GPU: 8 limited by Role PAI.AlgoDeveloper.`
-fn extract_role_gpu_cap(reason_lower: &str) -> Option<u64> {
+fn extract_role_resource_cap(reason_lower: &str, token: &str) -> Option<u64> {
     let mut rest = reason_lower;
-    while let Some(idx) = rest.find("gpu:") {
-        let after = rest[idx + 4..].trim_start();
+    while let Some(idx) = rest.find(token) {
+        let after = rest[idx + token.len()..].trim_start();
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         if let Ok(n) = digits.parse::<u64>() {
             let tail = after[digits.len()..].trim_start();
-            if tail.starts_with("limited by") && n > 0 {
+            if (tail.starts_with("limited by") || tail.starts_with("limit")) && n > 0 {
                 return Some(n);
             }
         }
-        rest = &rest[idx + 4..];
+        rest = &rest[idx + token.len()..];
     }
     None
 }
@@ -133,10 +134,58 @@ fn parse_u64_field(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
+fn parse_memory_gb_field(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    let s = value.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(v) = lower
+        .strip_suffix("gi")
+        .or_else(|| lower.strip_suffix("gib"))
+        .or_else(|| lower.strip_suffix("gb"))
+        .or_else(|| lower.strip_suffix('g'))
+    {
+        return v.trim().parse::<u64>().ok();
+    }
+    if let Some(v) = lower
+        .strip_suffix("mi")
+        .or_else(|| lower.strip_suffix("mib"))
+        .or_else(|| lower.strip_suffix("mb"))
+        .or_else(|| lower.strip_suffix('m'))
+    {
+        return v.trim().parse::<u64>().ok().map(|m| m.div_ceil(1024));
+    }
+    if let Some(v) = lower
+        .strip_suffix("ti")
+        .or_else(|| lower.strip_suffix("tib"))
+        .or_else(|| lower.strip_suffix("tb"))
+        .or_else(|| lower.strip_suffix('t'))
+    {
+        return v.trim().parse::<u64>().ok().map(|t| t.saturating_mul(1024));
+    }
+    lower.parse::<u64>().ok()
+}
+
 fn workload_gpus(row: &Value) -> Option<u64> {
     parse_u64_field(&row["Resource"]["GPU"])
         .or_else(|| parse_u64_field(&row["GPU"]))
         .or_else(|| parse_u64_field(&row["ResourceConfig"]["GPU"]))
+}
+
+fn workload_cpus(row: &Value) -> Option<u64> {
+    parse_u64_field(&row["Resource"]["CPU"])
+        .or_else(|| parse_u64_field(&row["CPU"]))
+        .or_else(|| parse_u64_field(&row["ResourceConfig"]["CPU"]))
+}
+
+fn workload_memory_gb(row: &Value) -> Option<u64> {
+    parse_memory_gb_field(&row["Resource"]["Memory"])
+        .or_else(|| parse_memory_gb_field(&row["Memory"]))
+        .or_else(|| parse_memory_gb_field(&row["ResourceConfig"]["Memory"]))
 }
 
 fn workload_is_queued(row: &Value) -> bool {
@@ -167,6 +216,30 @@ pub fn quota_capacity_summary(
     free_gpus: u64,
     configured_user_id: Option<&str>,
     configured_self_cap: Option<u64>,
+    tracked_job_ids: &[String],
+) -> Value {
+    quota_capacity_summary_with_caps(
+        dequeued,
+        enqueued,
+        nodes,
+        free_gpus,
+        configured_user_id,
+        configured_self_cap,
+        None,
+        tracked_job_ids,
+    )
+}
+
+/// Same as [`quota_capacity_summary`], with an optional configured per-user CPU role cap.
+#[allow(clippy::too_many_arguments)]
+pub fn quota_capacity_summary_with_caps(
+    dequeued: Option<&Value>,
+    enqueued: Option<&Value>,
+    nodes: Option<&Value>,
+    free_gpus: u64,
+    configured_user_id: Option<&str>,
+    configured_self_cap: Option<u64>,
+    configured_self_cpu_cap: Option<u64>,
     tracked_job_ids: &[String],
 ) -> Value {
     let dequeued_rows: &[Value] = dequeued
@@ -203,7 +276,9 @@ pub fn quota_capacity_summary(
     let mut max_position: u64 = 0;
     let mut self_queued = 0u64;
     let mut self_quota_blocked = false;
+    let mut self_cpu_quota_blocked = false;
     let mut inferred_role_gpu_cap: Option<u64> = None;
+    let mut inferred_role_cpu_cap: Option<u64> = None;
     let mut seen_queued_ids = std::collections::BTreeSet::new();
 
     for row in enqueued_rows.iter().chain(dequeued_rows.iter()) {
@@ -237,12 +312,21 @@ pub fn quota_capacity_summary(
             self_queued += 1;
             if reason_blob.contains("checkselfquotafailed")
                 || reason_blob.contains("guaranteedcheckselffail")
+                || reason_blob.contains("current limit is cpu:")
             {
                 self_quota_blocked = true;
-                if let Some(parsed_cap) = extract_role_gpu_cap(&reason_blob) {
+                if let Some(parsed_cap) = extract_role_resource_cap(&reason_blob, "gpu:") {
                     inferred_role_gpu_cap = Some(
                         inferred_role_gpu_cap.map_or(parsed_cap, |cur: u64| cur.min(parsed_cap)),
                     );
+                }
+                if let Some(parsed_cpu) = extract_role_resource_cap(&reason_blob, "cpu:") {
+                    inferred_role_cpu_cap = Some(
+                        inferred_role_cpu_cap.map_or(parsed_cpu, |cur: u64| cur.min(parsed_cpu)),
+                    );
+                    if reason_blob.contains("cpu:") {
+                        self_cpu_quota_blocked = true;
+                    }
                 }
             }
         }
@@ -262,12 +346,16 @@ pub fn quota_capacity_summary(
     let mut workspace_guaranteed_gpus = 0u64;
     let mut self_guaranteed_running_gpus = 0u64;
     let mut self_idle_running_gpus = 0u64;
+    let mut self_running_cpus = 0u64;
+    let mut self_running_memory_gb = 0u64;
     let mut self_running_jobs = 0u64;
     for row in dequeued_rows {
         if !workload_is_running(row) {
             continue;
         }
         let g = workload_gpus(row).unwrap_or(0);
+        let c = workload_cpus(row).unwrap_or(0);
+        let m = workload_memory_gb(row).unwrap_or(0);
         let oversold = row["UseOversoldResource"].as_bool().unwrap_or(false);
         if oversold {
             workspace_idle_gpus += g;
@@ -279,6 +367,8 @@ pub fn quota_capacity_summary(
             .is_some_and(|uid| row["UserId"].as_str() == Some(uid))
         {
             self_running_jobs += 1;
+            self_running_cpus = self_running_cpus.saturating_add(c);
+            self_running_memory_gb = self_running_memory_gb.saturating_add(m);
             if oversold {
                 self_idle_running_gpus += g;
             } else {
@@ -351,15 +441,29 @@ pub fn quota_capacity_summary(
             None
         });
     let effective_self_cap = configured_self_cap.or(inferred_self_cap);
-    let self_quota = if inferred_user_id.is_some() || effective_self_cap.is_some() {
+    let effective_self_cpu_cap = configured_self_cpu_cap.or(inferred_role_cpu_cap);
+    if effective_self_cpu_cap.is_some_and(|cap| self_running_cpus >= cap) {
+        self_cpu_quota_blocked = true;
+    }
+    let self_quota = if inferred_user_id.is_some()
+        || effective_self_cap.is_some()
+        || effective_self_cpu_cap.is_some()
+    {
         let self_free =
             effective_self_cap.map(|cap| cap.saturating_sub(self_guaranteed_running_gpus));
+        let self_free_cpus =
+            effective_self_cpu_cap.map(|cap| cap.saturating_sub(self_running_cpus));
         json!({
             "user_id": inferred_user_id,
             "guaranteed_cap_gpus": effective_self_cap,
             "guaranteed_running_gpus": self_guaranteed_running_gpus,
             "free_gpus": self_free,
             "idle_running_gpus": self_idle_running_gpus,
+            "cpu_cap": effective_self_cpu_cap,
+            "running_cpus": self_running_cpus,
+            "free_cpus": self_free_cpus,
+            "cpu_quota_blocked": self_cpu_quota_blocked,
+            "running_memory_gb": self_running_memory_gb,
             "running_jobs": self_running_jobs,
             "queued_workloads": self_queued,
             "self_quota_blocked": self_quota_blocked,
@@ -369,7 +473,17 @@ pub fn quota_capacity_summary(
     };
 
     let effective_free = if has_nodes { usable_free } else { free_gpus };
-    let hint = if self_quota_blocked {
+    let hint = if self_cpu_quota_blocked {
+        if let Some(cap) = effective_self_cpu_cap {
+            format!(
+                "self CPU cap reached ({self_running_cpus}/{cap} CPUs across {self_running_jobs} running jobs); lower --cpus or wait before submitting ({queued} total queued)"
+            )
+        } else {
+            format!(
+                "self CPU cap reached ({self_running_cpus} CPUs running); lower --cpus or wait ({queued} total queued)"
+            )
+        }
+    } else if self_quota_blocked {
         format!(
             "self guaranteed cap reached ({self_guaranteed_running_gpus}g running); use --allocation allow_idle or --allocation auto ({queued} total queued)"
         )

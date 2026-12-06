@@ -17,6 +17,9 @@ const CONTRACT: &str = "native-state-purge.v1";
 const LEADER: &str = ".state-purge.lock";
 /// How often the automatic purge looks for Attempts that became eligible.
 const PASS_SECONDS: u64 = 60;
+/// Lease timeout (seconds) after which an unobserved/unupdated sync job no longer
+/// deadlocks `SYNC_IN_PROGRESS` on an ended Attempt.
+const SYNC_LEASE_STALE_SECONDS: u64 = 600;
 /// Jobs the automatic purge runs for one plan; an explicit request may run more.
 const AUTOMATIC_JOBS: u32 = 3;
 const EXPLICIT_JOBS: u32 = 10;
@@ -507,6 +510,42 @@ impl Service {
             saved.job_attempt,
         )?)
     }
+    fn sync_job_active(&self, job: &Job, discard: bool) -> cloud::Result<bool> {
+        let Some(status) = self.sync_outbox.optional_status(job)? else {
+            return Ok(false);
+        };
+        if ended(Some(status.clone()))?.is_some() {
+            return Ok(false);
+        }
+        let stale_limit = if discard && status["observation"].is_null() {
+            60
+        } else {
+            SYNC_LEASE_STALE_SECONDS
+        };
+        if let Some(slot) = status["slot"].as_str() {
+            let effect_path = self
+                .directory
+                .path()
+                .join("sync-effects")
+                .join(format!("{slot}.json"));
+            if std::fs::metadata(&effect_path)
+                .and_then(|m| m.modified())
+                .and_then(|mtime| mtime.elapsed().map_err(|_| std::io::Error::other("clock")))
+                .is_ok_and(|age| age.as_secs() >= stale_limit)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn auto_purge_on_success_enabled(&self, prepared: &Prepared) -> bool {
+        let b = &prepared.execution.binding;
+        self.authority(&b.project, &b.run_id)
+            .ok()
+            .and_then(|root| root.child(OsStr::new(&b.run_id), false).ok())
+            .and_then(|dir| read(&dir, "manifest.json").ok())
+            .is_some_and(|m| m["native_cloud"]["auto_purge_state_on_success"] == true)
+    }
     /// Everything that still stands in the way, and the checkpoints whose verified
     /// copies the purge relies on. Only local evidence is read. The automatic purge
     /// stops at the first obstacle, so an Attempt still training costs one read.
@@ -537,11 +576,13 @@ impl Service {
         if !explicit && !first.is_empty() {
             return Ok((first, Vec::new()));
         }
-        // A sync may still register and copy the last ready generation.
+        // A sync may still register and copy the last ready generation (unless its
+        // lease expired with no status updates for >10m).
         let syncs = self.syncs_saved(prepared)?;
         let mut sync_running = false;
+        let is_discard = explicit && mode == PurgeMode::Discard;
         for job in &syncs.jobs {
-            if ended(self.sync_outbox.optional_status(job)?)?.is_none() {
+            if self.sync_job_active(job, is_discard)? {
                 sync_running = true;
                 break;
             }
@@ -795,11 +836,16 @@ impl Service {
             .and_then(|s| s.eligible_at.as_deref())
             .map(seconds)
             .transpose()?;
+        let effective_delay = if self.auto_purge_on_success_enabled(prepared) {
+            0
+        } else {
+            self.archive.purge_delay_seconds
+        };
         match automatic(
             !blocked.is_empty(),
             eligible_at,
             seconds(now)?,
-            self.archive.purge_delay_seconds,
+            effective_delay,
         ) {
             Automatic::Nothing => {
                 if let Some(delay) = self.archive.unfinished_purge_delay_seconds {

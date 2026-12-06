@@ -89,6 +89,10 @@ pub struct Request {
     /// Keep backend `state/` from automatic purge until an explicit `purge-state` request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_state: bool,
+    /// Immediately auto-purge backend `state/` once a `SUCCEEDED` Run's artifacts and
+    /// checkpoints are verified (bypasses server `purge_delay_seconds`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_purge_state_on_success: bool,
     /// Optional `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`)
     /// watched by the worker's background sidecar thread to hash, register, and archive
     /// checkpoints to OSS off the training thread.
@@ -150,6 +154,11 @@ impl Request {
         if let Some(glob) = &self.checkpoint_glob {
             crate::checkpoints::validate_glob(glob)
                 .map_err(|_| Error("checkpoint_glob must be a safe $STATE_DIR-relative pattern"))?;
+        }
+        if self.keep_state && self.auto_purge_state_on_success {
+            return Err(Error(
+                "keep_state and auto_purge_state_on_success cannot both be true",
+            ));
         }
         if self.no_checkpoints && (self.keep_state || self.checkpoint_glob.is_some()) {
             return Err(Error(

@@ -202,7 +202,8 @@ impl Evidence {
             || self.worker.identity != previous.worker.identity
             || self.worker.runtime_environment_sha256 != previous.worker.runtime_environment_sha256
             || rank(self.worker.phase) < rank(previous.worker.phase)
-            || previous.worker.phase == Phase::Finished && self.worker != previous.worker
+            || previous.worker.phase == Phase::Finished
+                && !self.worker.same_terminal_evidence(&previous.worker)
         {
             return Err(helper::Error::Content);
         }

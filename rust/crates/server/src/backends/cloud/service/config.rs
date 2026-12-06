@@ -36,6 +36,12 @@ pub struct Definition {
     /// Optional per-user guaranteed GPU cap on this PAI quota (used for `backend` and `--allocation auto`).
     #[serde(default)]
     pub self_guaranteed_gpu_cap: Option<u64>,
+    /// Optional per-user CPU role cap on this PAI quota (e.g. `200`, shown in `backend`).
+    #[serde(default)]
+    pub self_cpu_cap: Option<u64>,
+    /// Pre-staged read-only shared datasets available on this executor (surfaced in `ml-exp data ls --shared` and `--preflight`).
+    #[serde(default)]
+    pub shared_datasets: Vec<ml_exp_core::datasets::SharedDataset>,
     #[serde(default = "timeout")]
     pub timeout_seconds: u32,
 }

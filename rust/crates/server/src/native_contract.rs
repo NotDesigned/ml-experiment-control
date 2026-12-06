@@ -502,6 +502,7 @@ pub(crate) fn extend(document: &mut Value) {
                 "memory_gb":{"type":["integer","null"],"minimum":1},
                 "walltime_seconds":{"type":["integer","null"],"minimum":1},
                 "allocation":{"type":["string","null"],"enum":["auto","guaranteed","allow_idle","idle_only",null]},
+                "priority":{"type":["integer","null"],"minimum":1,"maximum":9},
                 "retry_on_preempt":{"type":["integer","null"],"minimum":0,"maximum":20},
                 "max_continuations":{"type":["integer","null"],"minimum":0,"maximum":50},
                 "drain_grace_seconds":{"type":["integer","null"],"minimum":10,"maximum":3600},

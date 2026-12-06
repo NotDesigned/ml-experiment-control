@@ -65,10 +65,12 @@ pub fn read_private(path: &Path, limit: u64, require_owner: bool) -> io::Result<
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions and does not access Rust memory.
         let uid = unsafe { libc::geteuid() };
-        if meta.mode() & 0o077 != 0 || require_owner && meta.uid() != uid {
-            return Err(io::Error::other(
-                "private file ownership or permissions invalid",
-            ));
+        let mode = meta.mode() & 0o777;
+        if mode & 0o077 != 0 || (require_owner && meta.uid() != uid) {
+            return Err(io::Error::other(format!(
+                "private file ownership or permissions invalid (mode={mode:04o}, uid={}, expected_uid={uid}; run `chmod 600`)",
+                meta.uid()
+            )));
         }
     }
     let mut bytes = Vec::new();

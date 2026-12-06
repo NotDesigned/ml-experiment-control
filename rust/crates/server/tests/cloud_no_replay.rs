@@ -1372,6 +1372,7 @@ fn slurm_open(
             accelerator: None,
             device_model: None,
             default_runtime: None,
+            shared_datasets: Vec::new(),
         }],
         true,
     )

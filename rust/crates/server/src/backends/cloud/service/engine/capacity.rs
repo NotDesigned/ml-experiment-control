@@ -21,8 +21,12 @@ impl Service {
         self.backends.iter().map(|(id,backend)|{
             let p=backend.adapter.profile.pai();
             let (kind,limits,allocation)=("pai-dlc",json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),json!(["auto","guaranteed","allow_idle","idle_only"]));
+            let mut caps = json!({"code_delivery":self.code_delivery(id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true});
+            if !backend.definition.shared_datasets.is_empty() {
+                caps["shared_datasets"] = json!(backend.definition.shared_datasets);
+            }
             Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
-                "capabilities":{"code_delivery":self.code_delivery(id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true},"live_availability_checked":false}))
+                "capabilities":caps,"live_availability_checked":false}))
         }).collect()
     }
     fn tracked_active_job_ids(&self, executor: &str) -> Vec<String> {
@@ -60,6 +64,54 @@ impl Service {
         }
         ids
     }
+    /// Return the freshest worker-reported filesystem free/total bytes (e.g. CPFS `/mnt/workspace`)
+    /// observed on `executor` by checking the most recently updated exchange files.
+    fn latest_executor_fs_capacity(&self, executor: &str) -> Option<Value> {
+        let slots_dir = self.slots.path();
+        let mut recent: Vec<(std::time::SystemTime, String)> = self
+            .slots
+            .entry_names()
+            .ok()?
+            .into_iter()
+            .filter_map(|os| {
+                let name = os.to_str()?.to_owned();
+                if !name.ends_with(".exchange.json") {
+                    return None;
+                }
+                let mtime = std::fs::metadata(slots_dir.join(&name))
+                    .ok()?
+                    .modified()
+                    .ok()?;
+                Some((mtime, name))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, ex_name) in recent.into_iter().take(24) {
+            let slot_name = ex_name.strip_suffix(".exchange.json")?;
+            let Ok(prep_val) = read(&self.slots, slot_name) else {
+                continue;
+            };
+            if prep_val["execution"]["backend_id"].as_str() != Some(executor) {
+                continue;
+            }
+            let Ok(ex_val) = read(&self.slots, &ex_name) else {
+                continue;
+            };
+            let worker = &ex_val["evidence"]["worker"];
+            let Some(avail) = worker["fs_avail_bytes"].as_u64() else {
+                continue;
+            };
+            let total = worker["fs_total_bytes"].as_u64();
+            let observed_at = ex_val["observed_at"].as_str();
+            return Some(json!({
+                "fs_avail_bytes": avail,
+                "fs_total_bytes": total,
+                "observed_at": observed_at,
+            }));
+        }
+        None
+    }
+
     pub fn capacity(&self, executor: &str, refresh: bool, now: &str) -> cloud::Result<Value> {
         let backend = self
             .backends
@@ -91,9 +143,14 @@ impl Service {
             return Err(cloud::Error::evidence());
         }
         if !refresh {
-            return Ok(json!(
-                capacity::view(old, now).map_err(why!(cloud::Error::evidence()))?
-            ));
+            let mut out = json!(capacity::view(old, now).map_err(why!(cloud::Error::evidence()))?);
+            if let (Some(storage), Some(data_obj)) = (
+                self.latest_executor_fs_capacity(executor),
+                out["data"].as_object_mut(),
+            ) {
+                data_obj.insert("storage".into(), storage);
+            }
+            return Ok(out);
         }
         let cancelled = AtomicBool::new(false);
         let tracked = self.tracked_active_job_ids(executor);
@@ -113,13 +170,14 @@ impl Service {
                 .ok()
                 .or_else(|| backend.adapter.pai_quota_workloads(&cancelled).ok());
             let nodes = backend.adapter.pai_quota_nodes(&cancelled).ok();
-            let summary = ml_exp_core::cloud::pai::quota_capacity_summary(
+            let summary = ml_exp_core::cloud::pai::quota_capacity_summary_with_caps(
                 dequeued.as_ref(),
                 enqueued.as_ref(),
                 nodes.as_ref(),
                 free_gpus,
                 backend.definition.self_user_id.as_deref(),
                 backend.definition.self_guaranteed_gpu_cap,
+                backend.definition.self_cpu_cap,
                 &tracked,
             );
             if !summary.is_null() {
@@ -127,6 +185,9 @@ impl Service {
                     view["pending_queue_entries"] = json!(q_cnt);
                 }
                 view["queue_summary"] = summary;
+            }
+            if let Some(storage) = self.latest_executor_fs_capacity(executor) {
+                view["storage"] = storage;
             }
             Ok(view)
         });

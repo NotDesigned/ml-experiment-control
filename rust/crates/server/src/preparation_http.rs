@@ -277,8 +277,9 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
                 let _ = cloud.mark_auto_submitted(&project, &prep_id);
                 continue;
             }
-            if ml_exp_core::preparation::classify_pending(&view, None).state == "FAILED" {
-                let _ = cloud.mark_auto_submitted(&project, &prep_id);
+            let classified = ml_exp_core::preparation::classify_pending(&view, None);
+            if classified.state == "FAILED" {
+                let _ = cloud.abandon_preparation(&project, &prep_id, &classified.note);
                 continue;
             }
             let runtime = &view["runtime"];
@@ -286,8 +287,12 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
             let rt_id = runtime["runtime_id"].as_str().unwrap_or("");
             if rt_status == "RECONCILE_REQUIRED" {
                 if !runtime["build_error"].is_null() {
-                    // Build/conversion failed terminally; stop auto-submitting until user retries.
-                    let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                    // Build/conversion failed terminally; abandon so shared runtime rebuilds never resurrect it.
+                    let reason = runtime["build_error"]["stderr"]
+                        .as_str()
+                        .or_else(|| runtime["build_error"]["code"].as_str())
+                        .unwrap_or("image build/conversion failed");
+                    let _ = cloud.abandon_preparation(&project, &prep_id, reason);
                     continue;
                 }
                 if !rt_id.is_empty() {

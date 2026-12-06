@@ -129,6 +129,8 @@ fn evidence_requires_exact_sealed_identity_and_immutable_terminal_receipt() {
             runtime_environment_sha256: None,
             state_bytes: None,
             state_files: None,
+            fs_avail_bytes: None,
+            fs_total_bytes: None,
         },
         stdout: empty.clone(),
         stderr: empty.clone(),

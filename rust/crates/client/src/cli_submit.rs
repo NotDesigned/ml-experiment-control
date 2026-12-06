@@ -26,13 +26,16 @@ pub(crate) fn handle(
         cpus,
         memory,
         data,
+        shared_datasets,
         env,
         allocation,
+        priority,
         tracking,
         mlflow_experiment,
         wandb_project,
         wandb_resume_from,
         keep_state,
+        auto_purge_state_on_success,
         checkpoint_glob,
         no_checkpoints,
         retry_on_preempt,
@@ -240,9 +243,23 @@ pub(crate) fn handle(
                         seed: item.seed.or(seed),
                         run_id: Some(bare_run.to_owned()),
                         data: merged_data,
+                        shared_datasets: {
+                            let mut sd = repo_cfg.shared_datasets.clone();
+                            for name in &shared_datasets {
+                                if !sd.iter().any(|x| x == name) {
+                                    sd.push(name.clone());
+                                }
+                            }
+                            sd
+                        },
                         env: merged_env,
                         allocation: eff_alloc.or(repo_cfg.allocation),
                         allocation_from_config,
+                        priority: item
+                            .priority
+                            .or(defs.priority)
+                            .or(priority)
+                            .or(repo_cfg.priority),
                         tracking: tracking.or(def_tracking).or(repo_cfg.tracking),
                         mlflow_experiment: mlflow_experiment
                             .clone()
@@ -260,6 +277,13 @@ pub(crate) fn handle(
                             .keep_state
                             .or(defs.keep_state)
                             .unwrap_or(keep_state || repo_cfg.keep_state == Some(true)),
+                        auto_purge_state_on_success: item
+                            .auto_purge_state_on_success
+                            .or(defs.auto_purge_state_on_success)
+                            .unwrap_or(
+                                auto_purge_state_on_success
+                                    || repo_cfg.auto_purge_state_on_success == Some(true),
+                            ),
                         checkpoint_glob: item
                             .checkpoint_glob
                             .clone()
@@ -504,14 +528,26 @@ pub(crate) fn handle(
                     seed,
                     run_id,
                     data: merged_data,
+                    shared_datasets: {
+                        let mut sd = repo_cfg.shared_datasets.clone();
+                        for name in shared_datasets {
+                            if !sd.iter().any(|x| x == &name) {
+                                sd.push(name);
+                            }
+                        }
+                        sd
+                    },
                     env: merged_env,
                     allocation: allocation.or(repo_cfg.allocation),
                     allocation_from_config,
+                    priority: priority.or(repo_cfg.priority),
                     tracking: tracking.or(repo_cfg.tracking),
                     mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
                     wandb_project: wandb_project.or(repo_cfg.wandb_project),
                     wandb_resume_from,
                     keep_state: keep_state || repo_cfg.keep_state == Some(true),
+                    auto_purge_state_on_success: auto_purge_state_on_success
+                        || repo_cfg.auto_purge_state_on_success == Some(true),
                     checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
                     no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),

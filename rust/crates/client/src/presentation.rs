@@ -1493,25 +1493,7 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
         cells.push(state);
         cells.push(gpus);
         if custom_cols.is_empty() {
-            let step = get(row, "step")
-                .as_i64()
-                .map(|s| format!("s={s}"))
-                .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
-            let m = get(row, "latest_metric");
-            let m_str = if m.is_object() && m["name"].is_string() {
-                let name = text(&m["name"], "");
-                let val = fmt_metric_number(&m["value"]);
-                Some(format!("{name}={val}"))
-            } else {
-                None
-            };
-            let metric_col = match (step, m_str) {
-                (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 28),
-                (Some(s), None) => s,
-                (None, Some(ms)) => truncate_cell(&ms, 28),
-                (None, None) => "-".into(),
-            };
-            cells.push(metric_col);
+            cells.push(format_progress_metric_cell(row, 34));
         } else {
             let step = get(row, "step")
                 .as_i64()
@@ -1589,24 +1571,7 @@ pub fn active_runs(value: &Value) -> String {
             (Some(g), None) => g.to_string(),
             _ => "-".into(),
         };
-        let step = get(row, "step")
-            .as_i64()
-            .map(|s| format!("s={s}"))
-            .or_else(|| get(row, "step").as_u64().map(|s| format!("s={s}")));
-        let m = get(row, "latest_metric");
-        let m_str = if m.is_object() && m["name"].is_string() {
-            let name = text(&m["name"], "");
-            let val = fmt_metric_number(&m["value"]);
-            Some(format!("{name}={val}"))
-        } else {
-            None
-        };
-        let metric_col = match (step, m_str) {
-            (Some(s), Some(ms)) => truncate_cell(&format!("{s} {ms}"), 26),
-            (Some(s), None) => s,
-            (None, Some(ms)) => truncate_cell(&ms, 26),
-            (None, None) => "-".into(),
-        };
+        let metric_col = format_progress_metric_cell(row, 32);
         let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
         let note = truncate_cell(&text(get(row, "queue_reason"), "-"), 26);
         let mut cells = vec![proj, run_id];
@@ -2279,6 +2244,35 @@ pub fn backend_summary(value: &Value) -> String {
                         self_line.push(')');
                     }
                     lines.push(self_line);
+                    let run_cpus = sq.get("running_cpus").and_then(Value::as_u64);
+                    let cpu_cap = sq.get("cpu_cap").and_then(Value::as_u64);
+                    let cpu_blocked = sq
+                        .get("cpu_quota_blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let run_mem = sq.get("running_memory_gb").and_then(Value::as_u64);
+                    if run_cpus.is_some() || cpu_cap.is_some() {
+                        let used = run_cpus.unwrap_or(0);
+                        let mut cpu_line = if let Some(cap) = cpu_cap {
+                            let free = sq
+                                .get("free_cpus")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| cap.saturating_sub(used));
+                            format!("Self CPU: {used} / {cap} running ({free} free")
+                        } else {
+                            format!("Self CPU: {used} running")
+                        };
+                        if cpu_blocked {
+                            cpu_line.push_str(", CPU-cap blocked");
+                        }
+                        if cpu_cap.is_some() {
+                            cpu_line.push(')');
+                        }
+                        if let Some(mem) = run_mem.filter(|&m| m > 0) {
+                            cpu_line.push_str(&format!(" | Self Mem: {mem} GiB"));
+                        }
+                        lines.push(cpu_line);
+                    }
                 }
                 let label = if queue_summary_val.get("self_quota").is_some() {
                     "Workspace Pool"
@@ -2316,6 +2310,37 @@ pub fn backend_summary(value: &Value) -> String {
                 "Quota Memory Free: {} GiB",
                 mem_free / (1024 * 1024 * 1024)
             ));
+        }
+        if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
+            let total = get(get(data, "storage"), "fs_total_bytes").as_u64();
+            let fmt_sz = |b: u64| {
+                const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                if (b as f64) >= TIB {
+                    format!("{:.2} TiB", b as f64 / TIB)
+                } else {
+                    format!("{:.1} GiB", b as f64 / GIB)
+                }
+            };
+            let (pct_str, low_warn) = match total.filter(|&t| t > 0) {
+                Some(t) => {
+                    let pct = (avail as f64 * 100.0) / (t as f64);
+                    let low = pct < 15.0 || avail < 500 * 1024 * 1024 * 1024;
+                    (
+                        format!(" / {} ({pct:.0}% free)", fmt_sz(t)),
+                        if low { " [LOW SPACE WARNING]" } else { "" },
+                    )
+                }
+                None => (
+                    String::new(),
+                    if avail < 500 * 1024 * 1024 * 1024 {
+                        " [LOW SPACE WARNING]"
+                    } else {
+                        ""
+                    },
+                ),
+            };
+            lines.push(format!("CPFS Free: {}{pct_str}{low_warn}", fmt_sz(avail)));
         }
         if let Some(queue_summary) = queue_summary_val.as_object() {
             if let Some(slots) = queue_summary
@@ -2475,6 +2500,247 @@ pub fn backend_summary(value: &Value) -> String {
         lines.push(format!("Checked: {checked}"));
     }
     lines.join("\n")
+}
+
+/// Format compact `STEP / LATEST_METRIC` cell for `list` and `ps`, appending
+/// `/total_steps (pct%, ~ETA)` and `tok/s` when available on active Runs.
+fn format_progress_metric_cell(row: &Value, max_width: usize) -> String {
+    let step_num = get(row, "step").as_u64().or_else(|| {
+        get(row, "step")
+            .as_i64()
+            .filter(|&s| s >= 0)
+            .map(|s| s as u64)
+    });
+    let total_steps = get(row, "total_steps").as_u64().filter(|&t| t > 0);
+    let elapsed = get(row, "elapsed_seconds").as_u64();
+    let is_active = matches!(
+        get(row, "state").as_str().unwrap_or(""),
+        "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE"
+    );
+    let step_part = match (step_num, total_steps) {
+        (Some(s), Some(tot)) if tot >= s => {
+            let pct = (s.saturating_mul(100)) / tot;
+            let eta = if is_active && s > 0 && tot > s {
+                elapsed.filter(|&e| e >= 60).map(|e| {
+                    let rem = (e as f64) * ((tot - s) as f64) / (s as f64);
+                    format!(" ~{}", format_duration_short(Some(rem as u64)))
+                })
+            } else {
+                None
+            };
+            format!("s={s}/{tot}({pct}%{})", eta.unwrap_or_default())
+        }
+        (Some(s), _) => format!("s={s}"),
+        (None, _) => String::new(),
+    };
+    let tps_part = if is_active {
+        get(row, "tok_per_sec")
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|tps| {
+                if tps >= 1_000_000.0 {
+                    format!("{:.2}M/s", tps / 1_000_000.0)
+                } else if tps >= 1_000.0 {
+                    format!("{:.0}k/s", tps / 1_000.0)
+                } else {
+                    format!("{:.0}/s", tps)
+                }
+            })
+    } else {
+        None
+    };
+    let m = get(row, "latest_metric");
+    let m_str = if m.is_object() && m["name"].is_string() {
+        let name = text(&m["name"], "");
+        let val = fmt_metric_number(&m["value"]);
+        Some(format!("{name}={val}"))
+    } else {
+        None
+    };
+    let mut parts = Vec::new();
+    if !step_part.is_empty() {
+        parts.push(step_part);
+    }
+    if let Some(tps) = tps_part {
+        parts.push(tps);
+    } else if let Some(ms) = m_str {
+        parts.push(ms);
+    }
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        truncate_cell(&parts.join(" "), max_width)
+    }
+}
+
+/// Compact multi-executor capacity table for `ml-exp backend [--refresh] e1 e2 e3 ...`.
+pub fn backend_multi_table(results: &[Value]) -> String {
+    let headers = vec![
+        "EXECUTOR".to_owned(),
+        "GPUS(FREE/TOT)".to_owned(),
+        "SLOTS(8/4/2/1)".to_owned(),
+        "SELF(GPU|CPU)".to_owned(),
+        "Q".to_owned(),
+        "CPFS".to_owned(),
+        "NOTE".to_owned(),
+    ];
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(results.len());
+    for doc in results {
+        let exec = text(get(doc, "executor_id"), "-");
+        let status = text(get(doc, "status"), "");
+        let data = get(doc, "data");
+        if status == "ERROR" || data.is_null() {
+            let diag = truncate_cell(&text(get(doc, "diagnostic"), "unavailable"), 36);
+            rows.push(vec![
+                exec,
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                diag,
+            ]);
+            continue;
+        }
+        let is_slurm = matches!(get(data, "source").as_str(), Some("slurm" | "baremetal"))
+            || get(data, "nodes").is_array();
+        let computed_slurm = if is_slurm && get(data, "queue_summary").is_null() {
+            serde_json::from_value::<ml_exp_core::slurm::AllocationSnapshot>(data.clone())
+                .ok()
+                .map(|snap| ml_exp_core::slurm::summarize_allocation(&snap))
+        } else {
+            None
+        };
+        let qs = computed_slurm
+            .as_ref()
+            .unwrap_or_else(|| get(data, "queue_summary"));
+        let gpus_cell = if is_slurm {
+            let free = qs["usable_gpus_free"]
+                .as_u64()
+                .or_else(|| get(data, "summary")["gpus_free"].as_u64());
+            let total = get(data, "summary")["gpus_total"].as_u64();
+            match (free, total) {
+                (Some(f), Some(t)) => format!("{f}/{t}"),
+                _ => "-".into(),
+            }
+        } else {
+            let g = get(get(data, "resources"), "gpus");
+            let free = qs["usable_gpus_free"]
+                .as_u64()
+                .or_else(|| g["unallocated"].as_u64());
+            let total = g["total"].as_u64();
+            match (free, total) {
+                (Some(f), Some(t)) => format!("{f}/{t}"),
+                _ => "-".into(),
+            }
+        };
+        let slots_cell = if let Some(s) = qs.get("slots_by_gpus").and_then(Value::as_object) {
+            format!(
+                "{}/{}/{}/{}",
+                s.get("8").and_then(Value::as_u64).unwrap_or(0),
+                s.get("4").and_then(Value::as_u64).unwrap_or(0),
+                s.get("2").and_then(Value::as_u64).unwrap_or(0),
+                s.get("1").and_then(Value::as_u64).unwrap_or(0),
+            )
+        } else {
+            "-".into()
+        };
+        let self_cell = if let Some(sq) = qs.get("self_quota").and_then(Value::as_object) {
+            let gr = sq
+                .get("guaranteed_running_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let gc = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64);
+            let g_part = match gc {
+                Some(c) => format!("{gr}/{c}g"),
+                None => format!("{gr}g"),
+            };
+            let cr = sq.get("running_cpus").and_then(Value::as_u64);
+            let cc = sq.get("cpu_cap").and_then(Value::as_u64);
+            match (cr, cc) {
+                (Some(u), Some(c)) => format!("{g_part}|{u}/{c}c"),
+                (Some(u), None) if u > 0 => format!("{g_part}|{u}c"),
+                _ => g_part,
+            }
+        } else {
+            "-".into()
+        };
+        let q_cell = qs["queued_workloads"]
+            .as_u64()
+            .or_else(|| get(data, "pending_queue_entries").as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".into());
+        let cpfs_cell = if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
+            const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            if (avail as f64) >= TIB {
+                format!("{:.1}T", avail as f64 / TIB)
+            } else {
+                format!("{:.0}G", avail as f64 / GIB)
+            }
+        } else {
+            "-".into()
+        };
+        let hint = qs["dispatch_hint"]
+            .as_str()
+            .or_else(|| get(doc, "diagnostic").as_str())
+            .unwrap_or("-");
+        rows.push(vec![
+            exec,
+            gpus_cell,
+            slots_cell,
+            self_cell,
+            q_cell,
+            cpfs_cell,
+            truncate_cell(hint, 42),
+        ]);
+    }
+    fmt_table(&headers, &rows)
+}
+
+/// Render operator-registered read-only shared datasets across executors (`ml-exp data ls --shared`).
+pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str>) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for ex in get(executors_doc, "executors")
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let eid = text(get(ex, "executor_id"), "-");
+        if filter_executor.is_some_and(|want| want != eid) {
+            continue;
+        }
+        for ds in ex
+            .pointer("/capabilities/shared_datasets")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            rows.push(vec![
+                eid.clone(),
+                text(get(ds, "name"), "-"),
+                text(get(ds, "path"), "-"),
+                truncate_cell(&text(get(ds, "description"), "-"), 40),
+            ]);
+        }
+    }
+    if rows.is_empty() {
+        return match filter_executor {
+            Some(ex) => format!("No shared read-only datasets registered on executor `{ex}`."),
+            None => "No shared read-only datasets registered on any executor.".into(),
+        };
+    }
+    let headers = vec![
+        "EXECUTOR".to_owned(),
+        "DATASET".to_owned(),
+        "PATH".to_owned(),
+        "DESCRIPTION".to_owned(),
+    ];
+    format!(
+        "Shared read-only datasets ({} entry/entries)\n{}",
+        rows.len(),
+        fmt_table(&headers, &rows)
+    )
 }
 
 pub fn dataset_aliases(value: &Value) -> String {
@@ -2748,6 +3014,25 @@ pub fn preflight_summary(value: &Value) -> String {
             .collect();
         if !names.is_empty() {
             lines.push(format!("Data: {}", names.join(", ")));
+        }
+    }
+    if let Some(shared) = get(value, "shared_datasets")
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let items: Vec<String> = shared
+            .iter()
+            .filter_map(|d| {
+                let name = d["name"].as_str()?;
+                if d["available"] == true {
+                    Some(format!("{name}={} (OK)", d["path"].as_str().unwrap_or("-")))
+                } else {
+                    Some(format!("{name} (MISSING)"))
+                }
+            })
+            .collect();
+        if !items.is_empty() {
+            lines.push(format!("Shared Data: {}", items.join(", ")));
         }
     }
     if let Some(cmd) = get(value, "resolved_command")
