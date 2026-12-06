@@ -76,7 +76,7 @@ impl Receipt {
             && self.process.stderr_sha256.is_some()
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
     pub contract: String,
@@ -117,5 +117,16 @@ impl Observation {
             && self.safe_to_retry == other.safe_to_retry
             && self.receipt == other.receipt
             && self.runtime_environment_sha256 == other.runtime_environment_sha256
+    }
+}
+
+impl PartialEq for Observation {
+    /// Compare attempt-owned worker evidence (excludes host-wide `statvfs` free-space
+    /// telemetry `fs_avail_bytes`/`fs_total_bytes`, which fluctuates concurrently with
+    /// unrelated jobs sharing the same filesystem).
+    fn eq(&self, other: &Self) -> bool {
+        self.same_terminal_evidence(other)
+            && self.state_bytes == other.state_bytes
+            && self.state_files == other.state_files
     }
 }
