@@ -8,7 +8,7 @@ impl Service {
                 OsStr::new(LOCK),
                 LockOptions {
                     wait: ml_exp_io::directory::Wait::Until {
-                        deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                        deadline: std::time::Instant::now() + std::time::Duration::from_secs(25),
                         cancelled: None,
                     },
                     ..Default::default()
