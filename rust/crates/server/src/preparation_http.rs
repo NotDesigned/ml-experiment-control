@@ -362,6 +362,11 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
         };
         match sub_view["status"].as_str() {
             Some("PREPARED") => {
+                if sub_view["next_action"] == "REPREPARE" {
+                    // Gate expired or preparation became blocked; stop retrying forever.
+                    let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                    continue;
+                }
                 let Ok(owner) = api.action_owner(&sub_id) else {
                     continue;
                 };
@@ -369,8 +374,22 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
                     confirmation: format!("EXECUTE {sub_id}"),
                     reason: "auto-submitted by server when image became READY".into(),
                 };
-                if runs::apply(owner, &sub_id, op, context).is_ok() {
-                    let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                match runs::apply(owner, &sub_id, op, context) {
+                    Ok(_) => {
+                        let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                    }
+                    Err(err) if (400..500).contains(&err.status) => {
+                        // Permanent refusal (e.g. 409 SLURM_DELIVERY_REFUSED / expired gate /
+                        // conflict): never loop forever holding backend locks every 10s.
+                        eprintln!(
+                            "auto-submit stopped for {project}/{prep_id} ({sub_id}): HTTP {} {}",
+                            err.status, err.code
+                        );
+                        let _ = cloud.mark_auto_submitted(&project, &prep_id);
+                    }
+                    Err(_) => {
+                        // Transient 5xx (e.g. 503 SUBMISSION_BUSY / gateway timeout): retry later.
+                    }
                 }
             }
             Some("EXECUTING") => {

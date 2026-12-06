@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.24.1 (2026-12-06)
+
+- **Fix Slurm `HTTP 503 SUBMISSION_BUSY` & `action-... is still PREPARED` stalls**:
+  - Moved idempotent Slurm worker/code SSH delivery (`deliver()`) out of the global `.submissions.lock` into a per-backend delivery mutex and extended the submission lock wait budget from 10s to 25s, so a slow code upload or SSH stall on one cluster never blocks submissions on other Slurm clusters (e.g., `wyd-l40s`).
+  - Stopped `native-auto-submit` from infinitely retrying expired (`next_action == "REPREPARE"`) or permanently refused (`4xx`, e.g. `409 SLURM_DELIVERY_REFUSED`) `PREPARED` submissions every 10s.
+  - Stopped `native-observer` from endlessly polling already-terminal Slurm jobs whose worker failed before reaching `FINISHED` (e.g., 1s container launch crashes with repeated `History`/`Worker` failures).
+  - Added automatic bounded retry with backoff in `ml-exp submit` (`dispatch`) on transient `HTTP 503 SUBMISSION_BUSY`, re-checking server status before each retry.
+
 ## 0.24.0 (2026-12-06)
 
 - **Stop terminal preparation resurrection & decoupled `ml-exp runtime build`**: abandoned/failed preparations are permanently marked settled so rebuilding a shared `runtime_id` can never pull historical `FAILED` Runs back into `PREPARING_IMAGE` or auto-submit; added `ml-exp runtime build [DIR] --executor <EXEC>` (alias `ml-exp env build`), verbose Apptainer OCI -> SIF progress (`APPTAINER_VERBOSE=true` + live `partial_bytes`/`cache_bytes`/`tmpdir_bytes`), and clearer `read_private` permission diagnostics.

@@ -270,10 +270,11 @@ impl Service {
                             == ml_exp_core::managed::evidence::Phase::Finished
                     });
                     if terminal
-                        && finished
-                        && self.history_complete(&prepared)?
-                        && self.journal_terminal_recorded(&prepared)
-                        && self.results_settled(&prepared)?
+                        && ((finished
+                            && self.history_complete(&prepared)?
+                            && self.journal_terminal_recorded(&prepared)
+                            && self.results_settled(&prepared)?)
+                            || self.terminal_unrecoverable(&prepared)?)
                     {
                         if let Ok(mut guard) = self.settled_attempts.lock() {
                             guard.insert(key);
@@ -351,6 +352,13 @@ impl Service {
             .get("History")
             .is_some_and(|sample| sample.failures >= COLLECT_TRIES))
     }
+    /// A job that already terminated in Slurm (e.g. failed in 1s before launching
+    /// the container) may never produce a worker receipt or metrics history. After
+    /// repeated History/Worker polling failures on a terminal job, settle it so the
+    /// background observer stops hammering SSH and holding `.submissions.lock` forever.
+    fn terminal_unrecoverable(&self, prepared: &Prepared) -> Result<bool> {
+        Ok(self.polling_samples(prepared)?.is_terminal_unrecoverable())
+    }
     fn background_admitted(prepared: &Prepared) -> Result<()> {
         let (manifest, _) = prepared
             .request
@@ -373,5 +381,47 @@ impl Service {
                 .min(ssh.budget.timeout.as_secs().max(1) as u32);
         }
         ssh
+    }
+}
+
+impl Samples {
+    const TERMINAL_POLL_TRIES: u32 = 5;
+
+    fn is_terminal_unrecoverable(&self) -> bool {
+        self.phases
+            .get("History")
+            .is_some_and(|s| s.failures >= Self::TERMINAL_POLL_TRIES)
+            || self
+                .phases
+                .get("Worker")
+                .is_some_and(|s| s.failures >= Self::TERMINAL_POLL_TRIES)
+    }
+}
+
+#[cfg(test)]
+mod terminal_settle_tests {
+    use super::*;
+
+    fn sample(failures: u32) -> Sample {
+        Sample {
+            at: "2026-12-06T17:00:00Z".into(),
+            error: (failures > 0).then(|| "OBSERVATION_UNAVAILABLE".into()),
+            failures,
+            last_success_at: None,
+        }
+    }
+
+    #[test]
+    fn terminal_attempt_with_repeated_history_or_worker_failures_settles() {
+        let mut s = Samples::default();
+        assert!(!s.is_terminal_unrecoverable());
+        s.phases.insert("History".into(), sample(4));
+        assert!(!s.is_terminal_unrecoverable());
+        s.phases.insert("History".into(), sample(5));
+        assert!(s.is_terminal_unrecoverable());
+
+        let mut w = Samples::default();
+        w.phases.insert("Worker".into(), sample(5));
+        assert!(w.is_terminal_unrecoverable());
     }
 }

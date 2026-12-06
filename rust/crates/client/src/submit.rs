@@ -1589,29 +1589,43 @@ fn may_exist(status: &Value) -> bool {
 /// The one request that can start a job. Repeating it is safe: the server claims an
 /// Action once, and refuses or answers from the record after that.
 fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
-    let current = show(client, id, health)?;
-    if current["next_action"] == "REPREPARE" {
-        return Err(Error::Submit(format!(
-            "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
-             see `ml-exp run renew --help`"
-        )));
+    for attempt in 0..4u64 {
+        let current = show(client, id, health)?;
+        if current["next_action"] == "REPREPARE" {
+            return Err(Error::Submit(format!(
+                "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
+                 see `ml-exp run renew --help`"
+            )));
+        }
+        if !unsent(&current["status"]) {
+            return Ok(current);
+        }
+        let confirmation = current["confirmation"]
+            .as_str()
+            .ok_or(Error::Response)?
+            .to_owned();
+        match submissions::execute(
+            client,
+            &submissions::plan(submissions::Command::Execute {
+                submission: id,
+                confirmation: &confirmation,
+                reason: REASON,
+            })?,
+            health,
+        ) {
+            Ok(done) => return Ok(done),
+            Err(Error::Http(ref failure))
+                if failure.status == 503
+                    && failure.error_code == "SUBMISSION_BUSY"
+                    && attempt < 3 =>
+            {
+                std::thread::sleep(std::time::Duration::from_secs((attempt + 1) * 3));
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    if !unsent(&current["status"]) {
-        return Ok(current);
-    }
-    let confirmation = current["confirmation"]
-        .as_str()
-        .ok_or(Error::Response)?
-        .to_owned();
-    submissions::execute(
-        client,
-        &submissions::plan(submissions::Command::Execute {
-            submission: id,
-            confirmation: &confirmation,
-            reason: REASON,
-        })?,
-        health,
-    )
+    show(client, id, health)
 }
 
 /// A reply was lost after the claim: find out what happened to the original job.

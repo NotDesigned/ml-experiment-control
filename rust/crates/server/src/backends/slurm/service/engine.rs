@@ -122,6 +122,9 @@ pub struct Service {
     /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
     /// Slurm background discovery passes.
     settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
+    /// per cluster without holding the global `.submissions.lock` across slow transfers.
+    delivery_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
 }
 /// A Runtime this backend does not list in its configuration but may have had
 /// built for it, and the workers those builds keep. This is all Slurm asks of
@@ -393,7 +396,18 @@ impl Service {
             tracking: ml_exp_core::tracking::RoutingSettings::default(),
             runtime_builder: None,
             settled_attempts: Default::default(),
+            delivery_locks: Default::default(),
         })
+    }
+    fn delivery_lock(&self, backend_id: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut map = self
+            .delivery_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(backend_id.to_owned())
+                .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
+        )
     }
     fn public(&self, snapshot: Value, now: &str) -> Result<Value> {
         let view = ml_exp_core::operations::submission_view(&snapshot, now)
@@ -430,6 +444,33 @@ impl Service {
         if !self.enabled {
             return Err(Error::Disabled);
         }
+        // Idempotent preparation, before acquiring the global submission lock or reaching
+        // the scheduler: the worker and code this Attempt froze, placed and proven on shared
+        // storage. Serialized per backend so slow SSH transfers on one cluster never cause
+        // 503 SUBMISSION_BUSY on other clusters or concurrent polling/prep requests.
+        if confirmation == format!("EXECUTE {action}")
+            && self.actions.observe(action)?["execution"]["status"] == "PREPARED"
+        {
+            let prepared = self.load(action)?;
+            let facts = self.facts(&prepared.binding.project, &prepared.binding.run_id)?;
+            if facts.binding != prepared.binding
+                || facts.scheduler_state != "NOT_SUBMITTED"
+                || facts.submitted
+            {
+                return Err(Error::Authority);
+            }
+            let backend = self
+                .backends
+                .values()
+                .find(|b| b.profile.target == prepared.request.intent().target)
+                .ok_or(Error::Authority)?;
+            self.check(&prepared)?;
+            let lock = self.delivery_lock(&backend.profile.target.backend_id);
+            let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
+                self.deliver(backend, &prepared, cancelled)?;
+            }
+        }
         // Held through the provider call and durable finish. A later explicit
         // reconcile can distinguish a dead claimant from an executor in flight.
         let _execution_lock = self.lock()?;
@@ -457,14 +498,6 @@ impl Service {
             execution_manifest_sha256: Some(prepared.request.intent().manifest_sha256.clone()),
         };
         self.check(&prepared)?;
-        // Idempotent preparation, before the one submission: the worker and code this
-        // Attempt froze, placed and proven on shared storage. Nothing here reaches the
-        // scheduler, and a failure leaves the Action as it was.
-        if confirmation == format!("EXECUTE {action}")
-            && self.actions.observe(action)?["execution"]["status"] == "PREPARED"
-        {
-            self.deliver(backend, &prepared, cancelled)?;
-        }
         let check = || {
             self.still_live(&guard, &prepared.binding.project, &prepared.binding.run_id)
                 .map_err(why!(crate::backends::slurm::action::Error::Guard))
