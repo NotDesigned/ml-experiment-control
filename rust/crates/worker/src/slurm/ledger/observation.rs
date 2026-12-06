@@ -96,7 +96,7 @@ impl Helper {
             // during sampling. A natural phase transition is retried by refresh.
             self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let after = crate::managed::sample(&package.config).map_err(|_| Error::Metadata)?;
-            if worker != after {
+            if !worker.same_terminal_evidence(&after) {
                 return Err(Error::Metadata);
             }
             if let Some(receipt) = &worker.receipt {
