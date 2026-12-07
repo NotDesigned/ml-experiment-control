@@ -76,7 +76,7 @@ impl Service {
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;
-        let job = self.maintenance_job(execution, plan, attempt)?;
+        let (job, _) = self.maintenance_job_resolved(execution, plan, attempt)?;
         let check = || self.maintenance_original(action, plan).map(|_| ());
         self.submit_once_or_reconcile(
             collector,
@@ -86,13 +86,40 @@ impl Service {
             &AtomicBool::new(false),
         )
     }
-    /// The CPU job that runs one plan with the Attempt's own worker and capability.
-    pub(super) fn maintenance_job(
+    /// Resolves the maintenance job for `attempt`, preferring the current-worker bootstrap
+    /// when a worker store is configured while preserving compatibility with pre-existing
+    /// legacy outbox slots created before bootstrap was introduced. Returns `(job, is_legacy)`.
+    pub(super) fn maintenance_job_resolved(
         &self,
         execution: &Execution,
         plan: &Plan,
         attempt: u32,
-    ) -> cloud::Result<ml_exp_core::cloud::Job> {
+    ) -> cloud::Result<(ml_exp_core::cloud::Job, bool)> {
+        let has_worker_store = self
+            .builds
+            .as_ref()
+            .and_then(|b| b.worker_store.as_ref())
+            .is_some();
+        if !has_worker_store {
+            return Ok((self.maintenance_job_legacy(execution, plan, attempt)?, true));
+        }
+        let bootstrapped = self.maintenance_job_bootstrapped(execution, plan, attempt)?;
+        match self.sync_outbox.optional_status(&bootstrapped) {
+            Ok(_) => Ok((bootstrapped, false)),
+            Err(_) => Ok((self.maintenance_job_legacy(execution, plan, attempt)?, true)),
+        }
+    }
+    fn maintenance_job_base(
+        &self,
+        execution: &Execution,
+        plan: &Plan,
+        attempt: u32,
+    ) -> cloud::Result<(
+        ml_exp_core::cloud::Job,
+        ml_exp_core::cloud::exchange::Channel,
+        String,
+        String,
+    )> {
         let package = execution
             .package()
             .map_err(why!(cloud::Error::evidence()))?;
@@ -112,6 +139,20 @@ impl Service {
         }
         job.gpus = 0;
         job.priority = 5;
+        let plan_json = String::from_utf8(encode(plan)?).map_err(why!(cloud::Error::evidence()))?;
+        let channel_json =
+            String::from_utf8(encode(&channel)?).map_err(why!(cloud::Error::evidence()))?;
+        Ok((job, channel, plan_json, channel_json))
+    }
+    /// Legacy CPU job invoking the image's baked-in worker binary directly.
+    pub(super) fn maintenance_job_legacy(
+        &self,
+        execution: &Execution,
+        plan: &Plan,
+        attempt: u32,
+    ) -> cloud::Result<ml_exp_core::cloud::Job> {
+        let (mut job, _, plan_json, channel_json) =
+            self.maintenance_job_base(execution, plan, attempt)?;
         let worker = execution
             .job
             .command
@@ -121,11 +162,64 @@ impl Service {
             worker.into(),
             "storage-maintain".into(),
             "--plan-json".into(),
-            String::from_utf8(encode(plan)?).map_err(why!(cloud::Error::evidence()))?,
+            plan_json,
             "--channel-json".into(),
-            String::from_utf8(encode(&channel)?).map_err(why!(cloud::Error::evidence()))?,
+            channel_json,
         ];
         self.with_result_limits(&execution.backend_id, job)
+    }
+    /// Bootstrapped CPU job that fetches the current server worker into container-local
+    /// `/tmp` (requiring zero CPFS bytes) before running `storage-maintain`. The command
+    /// stays deterministic across server upgrades because no mutable hash is embedded.
+    fn maintenance_job_bootstrapped(
+        &self,
+        execution: &Execution,
+        plan: &Plan,
+        attempt: u32,
+    ) -> cloud::Result<ml_exp_core::cloud::Job> {
+        let (mut job, channel, plan_json, channel_json) =
+            self.maintenance_job_base(execution, plan, attempt)?;
+        let fallback_worker = execution
+            .job
+            .command
+            .first()
+            .ok_or_else(cloud::Error::evidence)?
+            .clone();
+        const SCRIPT: &str = "set -eu; w=/tmp/ml-exp-worker-maint; \
+            if command -v curl >/dev/null 2>&1; then \
+              curl -fsSL --noproxy '*' --retry 2 --connect-timeout 15 --max-time 180 \
+                -H \"Authorization: Bearer $2\" \
+                -H \"X-ML-Exp-Worker-Role: maintenance\" \
+                \"$1/worker\" -o \"$w\"; \
+            elif command -v python3 >/dev/null 2>&1; then \
+              python3 -c 'import sys,urllib.request; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); r=urllib.request.Request(sys.argv[1]+\"/worker\",headers={\"Authorization\":\"Bearer \"+sys.argv[2],\"X-ML-Exp-Worker-Role\":\"maintenance\"}); open(sys.argv[3],\"wb\").write(op.open(r,timeout=180).read())' \"$1\" \"$2\" \"$w\"; \
+            else \
+              exec \"$5\" storage-maintain --plan-json \"$3\" --channel-json \"$4\"; \
+            fi; \
+            chmod 700 \"$w\"; \
+            exec \"$w\" storage-maintain --plan-json \"$3\" --channel-json \"$4\"";
+        job.command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            SCRIPT.into(),
+            "ml-exp-maint-bootstrap".into(),
+            channel.url,
+            channel.token,
+            plan_json,
+            channel_json,
+            fallback_worker,
+        ];
+        self.with_result_limits(&execution.backend_id, job)
+    }
+    /// The CPU job that runs one plan with the Attempt's own worker and capability.
+    pub(super) fn maintenance_job(
+        &self,
+        execution: &Execution,
+        plan: &Plan,
+        attempt: u32,
+    ) -> cloud::Result<ml_exp_core::cloud::Job> {
+        self.maintenance_job_resolved(execution, plan, attempt)
+            .map(|(job, _)| job)
     }
     pub fn maintenance_auth(&self, action: &str, plan: &Plan, token: &str) -> cloud::Result<()> {
         use subtle::ConstantTimeEq;

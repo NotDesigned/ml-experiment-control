@@ -353,6 +353,24 @@ impl Service {
                 .worker_sha256,
         })
     }
+    /// Proof that this token may read the server's current worker for storage maintenance.
+    /// Uses the same Attempt capability token, but resolves to `builds.worker_sha256` so
+    /// quota-recovery fixes apply even to Attempts launched from older base images.
+    pub fn maintenance_worker_binary_grant(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        token: &str,
+    ) -> cloud::Result<WorkerGrant> {
+        let package = self.worker_authorized(project, run, attempt, token)?;
+        let worker = self
+            .builds
+            .as_ref()
+            .map(|b| b.worker_sha256.clone())
+            .unwrap_or(package.worker_sha256);
+        Ok(WorkerGrant { worker })
+    }
     /// From the configured store only, with a name that is a validated hash, and refused
     /// unless the file really has that hash.
     pub fn worker_binary(&self, grant: &WorkerGrant) -> cloud::Result<WorkerContent> {

@@ -826,8 +826,27 @@ impl Service {
     /// unfinished Attempt is permanently settled and needs no further pass.
     fn purge_automatically(&self, prepared: &Prepared, now: &str) -> cloud::Result<bool> {
         let saved = self.purge_saved(prepared)?;
-        if saved.as_ref().is_some_and(|s| s.submitted_at.is_some()) {
-            self.purge_follow_up(prepared, AUTOMATIC_JOBS)?;
+        if let Some(saved) = saved.as_ref().filter(|s| s.submitted_at.is_some()) {
+            // If prior attempts failed using the legacy baked-in image worker (before
+            // worker bootstrap existed), grant one automatic bootstrapped follow-up job
+            // so quota-deadlocked PENDING purges self-heal without manual intervention.
+            let has_worker_store = self
+                .builds
+                .as_ref()
+                .and_then(|b| b.worker_store.as_ref())
+                .is_some();
+            let is_legacy = has_worker_store
+                && self
+                    .maintenance_job_resolved(&prepared.execution, &saved.plan, saved.job_attempt)
+                    .is_ok_and(|(_, legacy)| legacy);
+            let limit = if is_legacy {
+                AUTOMATIC_JOBS
+                    .max(saved.job_attempt.saturating_add(2))
+                    .min(EXPLICIT_JOBS)
+            } else {
+                AUTOMATIC_JOBS
+            };
+            self.purge_follow_up(prepared, limit)?;
             return Ok(false);
         }
         let (blocked, checkpoints) = self.purge_blocked(prepared, false, PurgeMode::Standard)?;

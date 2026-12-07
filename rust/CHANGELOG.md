@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.24.2 (2026-12-07)
+
+- **Break PAI CPFS `ENOSPC` / `QuotaExceeded` purge deadlock**:
+  - PAI `storage-maintain` purge jobs now bootstrap the current server worker into container-local `/tmp` (via `GET /api/worker-exchange/.../worker` with `X-ML-Exp-Worker-Role: maintenance`) instead of running the outdated worker binary baked into older container images, so quota-safe unlinking (delete `state/` before writing `.storage-maintenance/` and defer local receipt writes on `ENOSPC`/`EDQUOT`) applies to every historical Run.
+  - Preserves full compatibility with existing outbox slots created before bootstrap and automatically grants one bootstrapped follow-up attempt to stuck legacy-failed `PENDING` purges so CPFS space recovers automatically.
+  - Also guards resumed maintenance receipt updates against `ENOSPC`/`EDQUOT` after all targets are unlinked.
+
 ## 0.24.1 (2026-12-06)
 
 - **Fix Slurm `HTTP 503 SUBMISSION_BUSY` & `action-... is still PREPARED` stalls**:

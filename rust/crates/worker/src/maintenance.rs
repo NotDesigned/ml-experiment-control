@@ -151,7 +151,18 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
                 saved.targets[index].done = true;
             }
             saved.complete = true;
-            store.replace_regular(OsStr::new(&name), &serde_json::to_vec(&saved)?)?;
+            if let Err(error) =
+                store.replace_regular(OsStr::new(&name), &serde_json::to_vec(&saved)?)
+            {
+                if is_quota_or_space_full(&error) {
+                    eprintln!(
+                        "ML_EXPD_MAINTENANCE=LOCAL_RECEIPT_DEFERRED_QUOTA errno={:?}; all targets unlinked",
+                        error.raw_os_error()
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
             return plan.receipt().map_err(|_| invalid());
         }
     }
