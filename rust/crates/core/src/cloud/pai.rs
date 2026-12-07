@@ -484,9 +484,21 @@ pub fn quota_capacity_summary_with_caps(
             )
         }
     } else if self_quota_blocked {
-        format!(
-            "self guaranteed cap reached ({self_guaranteed_running_gpus}g running); use --allocation allow_idle or --allocation auto ({queued} total queued)"
-        )
+        if self_guaranteed_running_gpus == 0 {
+            format!(
+                "shared sub-quota guaranteed pool full (you: 0g running; quota using {workspace_guaranteed_gpus}g); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+            )
+        } else if let Some(cap) =
+            effective_self_cap.filter(|&cap| self_guaranteed_running_gpus < cap)
+        {
+            format!(
+                "shared sub-quota guaranteed pool full (you: {self_guaranteed_running_gpus}/{cap}g running; quota using {workspace_guaranteed_gpus}g); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+            )
+        } else {
+            format!(
+                "guaranteed quota reached (you: {self_guaranteed_running_gpus}g running); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+            )
+        }
     } else if has_nodes
         && effective_free >= 4
         && max_node_free < effective_free

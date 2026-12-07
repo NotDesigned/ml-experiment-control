@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.24.3 (2026-12-07)
+
+- **Clarify PAI shared sub-quota full messaging in `ml-exp backend`**: when PAI's leaf sub-quota guaranteed pool is occupied by teammates while your own guaranteed usage is `0g` (or below your personal cap), report `shared sub-quota guaranteed pool full (you: 0g running; quota using Ng)` and `, sub-quota full` instead of the misleading `self guaranteed cap reached (0g running)`.
+
 ## 0.24.2 (2026-12-07)
 
 - **Break PAI CPFS `ENOSPC` / `QuotaExceeded` purge deadlock**:

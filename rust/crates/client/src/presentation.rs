@@ -2238,7 +2238,11 @@ pub fn backend_summary(value: &Value) -> String {
                         self_line.push_str(&format!(", +{idle_running} allow_idle"));
                     }
                     if blocked {
-                        self_line.push_str(", self-quota blocked");
+                        if running == 0 || cap_opt.is_some_and(|cap| running < cap) {
+                            self_line.push_str(", sub-quota full");
+                        } else {
+                            self_line.push_str(", self-quota blocked");
+                        }
                     }
                     if cap_opt.is_some() {
                         self_line.push(')');
