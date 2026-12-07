@@ -174,6 +174,10 @@ async fn worker_binary(
     raw: RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    let maintenance = headers
+        .get("x-ml-exp-worker-role")
+        .and_then(|v| v.to_str().ok())
+        == Some("maintenance");
     attempt_transfer(
         state,
         path,
@@ -182,8 +186,14 @@ async fn worker_binary(
         Transfer {
             busy: "WORKER_TRANSFER_BUSY",
             unavailable: "WORKER_STREAM_UNAVAILABLE",
-            authorize: |cloud, project, run, attempt, token| {
-                cloud.worker_binary_grant(project, run, attempt, token)
+            authorize: if maintenance {
+                |cloud, project, run, attempt, token| {
+                    cloud.maintenance_worker_binary_grant(project, run, attempt, token)
+                }
+            } else {
+                |cloud, project, run, attempt, token| {
+                    cloud.worker_binary_grant(project, run, attempt, token)
+                }
             },
             open: |cloud, grant| cloud.worker_binary(grant),
             bytes: |content| content.bytes,
