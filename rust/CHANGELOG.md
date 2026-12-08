@@ -3,6 +3,18 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.28.0 (2026-12-08)
+
+- **First-class Google Colab & Cloud TPU support (`v5e1` / `v6e1` / `v5p` / `v4` / `v2`)**:
+  - `ml-exp-worker-rs agent` now natively detects Google TPUs via PCI vendor `0x1ae0` (`/sys/bus/pci/devices`), `/dev/accel*` / `/dev/vfio/*`, TPU environment variables, and `--tpu-model`, auto-enrolling `colab-tpu-v5e1` / `colab-tpu-v6e1` (plus `colab-h100` / `colab-g4`) with the same `--executor-prefix colab-` token.
+  - Added safe TPU runtime environment forwarding (`PJRT_DEVICE`, `TPU_NAME`, `TPU_ACCELERATOR_TYPE`, `TPU_LIBRARY_PATH`, `TPU_CHIPS_PER_HOST_BOUNDS`, `TPU_HOST_BOUNDS`, `TPU_VISIBLE_CHIPS`, `COLAB_TPU_ADDR`, `XRT_TPU_CONFIG`, `JAX_PLATFORMS`, `LIBTPU_INIT_ARGS`, `TF_PLUGGABLE_DEVICE_LIBRARY_PATH`) and `--tpus` CLI alias alongside `--gpus` / `--npus`.
+  - On TPU hosts, the agent automatically sets `PJRT_DEVICE=TPU`, `JAX_PLATFORMS=tpu,cpu`, and `TPU_VISIBLE_CHIPS` instead of `CUDA_VISIBLE_DEVICES`, and `ml-exp backend` renders `TPU Model(s)` / `TPUs:`.
+- **Official `google-colab-cli` Headless Provisioner & Queue-Driven Auto-Scaler (`ml-exp agent colab ...`)**:
+  - New `ml-exp agent colab usage`, `ls`, `up`, `down`, and `autoscale` commands integrate Google's official Apache-2.0 `google-colab-cli` (`uv tool install google-colab-cli`) with zero browser tabs and zero custom auth hacks.
+  - `ml-exp agent colab up --gpu A100 --high-mem` or `--tpu v5e1` automatically provisions 1..N headless Colab VMs (even auto-minting and revoking an ephemeral `colab-*` token when `$ML_EXP_AGENT_TOKEN` is unset), connects them to `ml-exp`, and guarantees `colab stop` on exit or idle timeout.
+  - `ml-exp agent colab autoscale --executors colab-t4,colab-a100,colab-tpu-v5e1 --max-vms 2 --min-balance-cu 5` sends `POST /api/agents/provisioner/heartbeat` so watched executors appear as **`STANDBY`** (with live Compute Units balance & burn rate in `ml-exp backend` and `ml-exp agent ls`), accept `ml-exp submit` immediately without `ML_EXP_ALLOW_OFFLINE=1`, spin up Colab GPU/TPU VMs on demand when jobs queue, and tear them down when idle.
+- **Agent local-SSD storage thresholds**: Lowered pre-submit storage warning/fail thresholds for `kind == "agent"` hosts from shared-CPFS `200/50 GiB` to local-SSD `20/5 GiB` so 40–150 GiB Colab and workstation disks submit cleanly without spurious CPFS warnings.
+
 ## 0.27.0 (2026-12-08)
 
 - **Worker Agent Phase 2 — `ml-exp exec`, `uv` Delta Venvs, Cross-Executor OSS Checkpoint Resume & `install-systemd`**:

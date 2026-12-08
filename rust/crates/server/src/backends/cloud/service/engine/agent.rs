@@ -10,7 +10,8 @@ use ml_exp_core::{
             self, AgentJobState, AgentRuntimeSpec, ClaimRequest, ClaimResponse, ClaimedExec,
             ClaimedJob, CreateAgentTokenRequest, DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecStateReport,
             ExecStateResponse, GpuHeartbeat, GpuInventory, HeartbeatRequest, HeartbeatResponse,
-            JobStateReport, JobStateResponse, RegisterRequest, RegisterResponse, TOKEN_PREFIX,
+            JobStateReport, JobStateResponse, ProvisionerHeartbeatRequest,
+            ProvisionerHeartbeatResponse, RegisterRequest, RegisterResponse, TOKEN_PREFIX,
         },
     },
     datasets::SharedDataset,
@@ -286,6 +287,17 @@ impl LiveSession {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ProvisionerLease {
+    pub provider: String,
+    pub balance_cu: Option<f64>,
+    pub usage_rate_hr: Option<f64>,
+    pub active_vms: u32,
+    pub max_vms: u32,
+    pub expires_unix: i64,
+    pub updated_at: String,
+}
+
 #[derive(Default)]
 struct BrokerState {
     tokens: Vec<SavedToken>,
@@ -293,6 +305,7 @@ struct BrokerState {
     jobs: BTreeMap<String, AgentJobRecord>,
     sessions: BTreeMap<String, LiveSession>,
     execs: BTreeMap<String, AgentExecRecord>,
+    provisioners: BTreeMap<String, ProvisionerLease>,
 }
 
 /// Extracted attempt package details returned to an Agent claiming a job.
@@ -324,6 +337,8 @@ pub struct ExecutorSnapshot {
     pub queued_jobs: usize,
     pub running_jobs: usize,
     pub sessions_view: Vec<Value>,
+    pub autoscale_ready: bool,
+    pub provisioner: Option<Value>,
 }
 
 pub struct AgentBroker {
@@ -466,6 +481,9 @@ impl AgentBroker {
                 expired_sessions.push((sid.clone(), ttl));
             }
         }
+        state
+            .provisioners
+            .retain(|_, lease| lease.expires_unix > now_unix);
         if expired_sessions.is_empty() {
             return false;
         }
@@ -1520,6 +1538,8 @@ impl AgentBroker {
                 queued_jobs: 0,
                 running_jobs: 0,
                 sessions_view: Vec::new(),
+                autoscale_ready: false,
+                provisioner: None,
             };
         };
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
@@ -1656,6 +1676,22 @@ impl AgentBroker {
             }
         }
 
+        let provisioner = guard
+            .provisioners
+            .get(executor)
+            .filter(|p| p.expires_unix > now_unix)
+            .map(|p| {
+                json!({
+                    "provider": p.provider,
+                    "balance_cu": p.balance_cu,
+                    "usage_rate_hr": p.usage_rate_hr,
+                    "active_vms": p.active_vms,
+                    "max_vms": p.max_vms,
+                    "updated_at": p.updated_at,
+                })
+            });
+        let autoscale_ready = provisioner.is_some();
+
         ExecutorSnapshot {
             online: !sessions.is_empty(),
             draining,
@@ -1676,6 +1712,8 @@ impl AgentBroker {
             queued_jobs,
             running_jobs,
             sessions_view,
+            autoscale_ready,
+            provisioner,
         }
     }
 
@@ -1752,11 +1790,109 @@ impl AgentBroker {
                 "queued_jobs": snap.queued_jobs,
                 "running_jobs": snap.running_jobs,
                 "last_heartbeat_at": snap.last_heartbeat_at,
+                "autoscale_ready": snap.autoscale_ready,
+                "provisioner": snap.provisioner,
                 "sessions": snap.sessions_view,
                 "created_at": saved.created_at,
             }));
         }
         json!({ "agents": items })
+    }
+
+    pub fn provisioner_heartbeat(
+        &self,
+        req: ProvisionerHeartbeatRequest,
+        existing_non_agent_executor: impl Fn(&str) -> bool,
+    ) -> cloud::Result<(ProvisionerHeartbeatResponse, Vec<agent::Profile>)> {
+        if req.provider.trim().is_empty()
+            || req.provider.len() > 64
+            || req.executors.is_empty()
+            || req.executors.len() > 32
+        {
+            return Err(agent_err(422, "INVALID_PROVISIONER_HEARTBEAT"));
+        }
+        let (now_unix, now_rfc) = now_utc();
+        let ttl = req.ttl_secs.clamp(15, 300) as i64;
+        let expires_unix = now_unix + ttl;
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        let mut enrolled_executors = Vec::with_capacity(req.executors.len());
+        let mut created_profiles = Vec::new();
+        let mut executors_dirty = false;
+
+        for raw_ex in &req.executors {
+            let ex = raw_ex.trim();
+            ml_exp_core::identity::validate_id(ex)
+                .map_err(why!(agent_err(422, "INVALID_AGENT_EXECUTOR")))?;
+            if existing_non_agent_executor(ex) {
+                return Err(agent_err(409, "EXECUTOR_ALREADY_EXISTS"));
+            }
+            if !guard.executors.contains_key(ex) {
+                // Inherit template from any active matching prefix token (e.g. `colab-*`),
+                // or synthesize a standard ephemeral agent profile.
+                let matched_tpl = guard
+                    .tokens
+                    .iter()
+                    .find(|t| {
+                        t.revoked_at.is_none()
+                            && t.executor_prefix
+                                .as_deref()
+                                .is_some_and(|p| ex.starts_with(p))
+                    })
+                    .map(|t| t.template.clone())
+                    .unwrap_or_else(|| AgentExecutorTemplate {
+                        work_root: req
+                            .work_root
+                            .clone()
+                            .unwrap_or_else(|| "/content/ml-exp".into()),
+                        max_gpus: 1,
+                        max_cpus: 16,
+                        max_memory_gb: 128,
+                        max_walltime_seconds: agent::DEFAULT_MAX_WALLTIME_SECONDS,
+                        ephemeral: true,
+                        require_gpu_model: None,
+                        max_sessions: 4,
+                        lease_ttl_secs: agent::DEFAULT_LEASE_TTL_SECS,
+                    });
+                let profile = matched_tpl.to_profile(ex)?;
+                guard.executors.insert(
+                    ex.to_owned(),
+                    SavedAgentExecutor {
+                        profile: profile.clone(),
+                        draining: false,
+                        known_runtime_names: vec!["host".into()],
+                        created_at: now_rfc.clone(),
+                    },
+                );
+                created_profiles.push(profile);
+                executors_dirty = true;
+            }
+            guard.provisioners.insert(
+                ex.to_owned(),
+                ProvisionerLease {
+                    provider: req.provider.trim().to_owned(),
+                    balance_cu: req.balance_cu,
+                    usage_rate_hr: req.usage_rate_hr,
+                    active_vms: req.active_vms,
+                    max_vms: req.max_vms.max(1),
+                    expires_unix,
+                    updated_at: now_rfc.clone(),
+                },
+            );
+            enrolled_executors.push(ex.to_owned());
+        }
+        if executors_dirty {
+            self.save_executors_locked(&guard)?;
+        }
+        Ok((
+            ProvisionerHeartbeatResponse {
+                ok: true,
+                enrolled_executors,
+                expires_at_unix: expires_unix,
+            },
+            created_profiles,
+        ))
     }
 
     fn job_row_locked(state: &BrokerState, job: &AgentJobRecord) -> Value {
@@ -2031,6 +2167,21 @@ impl Service {
 
     pub fn agent_set_draining(&self, executor: &str, draining: bool) -> cloud::Result<Value> {
         self.agent_broker.set_executor_draining(executor, draining)
+    }
+
+    pub fn agent_provisioner_heartbeat(
+        &self,
+        req: ProvisionerHeartbeatRequest,
+    ) -> cloud::Result<ProvisionerHeartbeatResponse> {
+        let (resp, new_profiles) = self.agent_broker.provisioner_heartbeat(req, |ex| {
+            self.backend(ex)
+                .ok()
+                .is_some_and(|b| !b.adapter.profile.is_agent())
+        })?;
+        for profile in &new_profiles {
+            self.register_dynamic_agent_backend(profile)?;
+        }
+        Ok(resp)
     }
 
     pub fn agent_authenticate(&self, bearer: &str) -> cloud::Result<AuthorizedToken> {

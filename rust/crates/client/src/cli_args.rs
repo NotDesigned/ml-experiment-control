@@ -383,8 +383,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional target runtime ID or prebuilt alias (e.g. `host` or `runtime.<hash>`) when switching executors.
         #[arg(long)]
         runtime: Option<String>,
-        /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
-        #[arg(long, visible_alias = "npus")]
+        /// Override GPU/TPU/NPU count (creates an idempotent continuation Run reusing the built image and state/).
+        #[arg(long, visible_aliases = ["npus", "tpus"])]
         gpus: Option<u32>,
         /// Override CPU count when continuing with new resources.
         #[arg(long)]
@@ -454,8 +454,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional target runtime ID or prebuilt alias when switching executors.
         #[arg(long)]
         runtime: Option<String>,
-        /// New GPU count for the continuation Run.
-        #[arg(long)]
+        /// New GPU/TPU/NPU count for the continuation Run.
+        #[arg(long, visible_aliases = ["npus", "tpus"])]
         gpus: Option<u32>,
         /// New minimum GPU floor for elastic step-down.
         #[arg(long)]
@@ -550,8 +550,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional target runtime ID or prebuilt alias when switching executors.
         #[arg(long)]
         runtime: Option<String>,
-        /// Optional new GPU count.
-        #[arg(long)]
+        /// Optional new GPU/TPU/NPU count.
+        #[arg(long, visible_aliases = ["npus", "tpus"])]
         gpus: Option<u32>,
         /// Optional new walltime (e.g. `12h`, `24h`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
@@ -954,12 +954,133 @@ pub(crate) enum AgentCmd {
         /// Canonical local work root on Colab.
         #[arg(long, default_value = "/content/ml-exp")]
         work_root: String,
-        /// Optional GPU model guard (e.g. `A100`, `L4`, `T4`).
+        /// Optional GPU/TPU model guard (e.g. `A100`, `L4`, `T4`, `H100`, `TPU v5e1`, `TPU v6e1`).
         #[arg(long)]
         require_gpu_model: Option<String>,
         /// Override control-plane server URL (defaults to saved `ml-exp config` URL).
         #[arg(long)]
         server: Option<String>,
+    },
+    /// Headless Google Colab GPU & TPU provisioner and queue-driven auto-scaler via official `google-colab-cli`.
+    Colab {
+        #[command(subcommand)]
+        command: AgentColabCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentColabCmd {
+    /// Show Google Colab Compute Units balance, burn rate, and active assignments via `colab usage`.
+    Usage {
+        /// Path to official `colab` CLI binary (default `colab` or `COLAB_CLI_BIN`).
+        #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
+        colab_bin: String,
+    },
+    /// List active `colab sessions` alongside `ml-exp` agent pools.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Path to official `colab` CLI binary.
+        #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
+        colab_bin: String,
+    },
+    /// Provision 1..N headless Google Colab GPU/TPU VMs (`colab new` + `colab exec` + auto `colab stop` on exit).
+    Up {
+        /// Colab GPU model (`T4`, `L4`, `G4`, `A100`, `H100`).
+        #[arg(long, conflicts_with = "tpu")]
+        gpu: Option<String>,
+        /// Colab TPU model (`v5e1`, `v6e1`).
+        #[arg(long, conflicts_with = "gpu")]
+        tpu: Option<String>,
+        /// Request Colab Pro/Pro+ high-RAM machine shape (`--high-mem`).
+        #[arg(long)]
+        high_mem: bool,
+        /// Number of concurrent Colab VMs to spin up into the pool (1..=8, default `1`).
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// Custom `colab` session name prefix (defaults to `ml-exp-<accel>`).
+        #[arg(long)]
+        session_prefix: Option<String>,
+        /// Target executor ID or `auto` (resolves `colab-a100`, `colab-tpu-v5e1`, etc.).
+        #[arg(long, default_value = "auto")]
+        executor: String,
+        /// Canonical local work root on Colab.
+        #[arg(long, default_value = "/content/ml-exp")]
+        work_root: String,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes an ephemeral `colab-*` token if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Proactive session deadline drain in hours (default `11.0`).
+        #[arg(long, default_value_t = 11.0)]
+        max_session_hours: f64,
+        /// Auto-exit and stop Colab VM after this many idle minutes (default `15`).
+        #[arg(long, default_value_t = 15)]
+        idle_shutdown_minutes: u64,
+        /// Keep the Colab VM running after exit instead of calling `colab stop`.
+        #[arg(long)]
+        keep: bool,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Path to official `colab` CLI binary.
+        #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
+        colab_bin: String,
+    },
+    /// Stop one or more Colab CLI sessions (`--all` stops all `ml-exp-*` sessions).
+    Down {
+        /// Session names to stop (from `ml-exp agent colab ls`).
+        sessions: Vec<String>,
+        /// Stop all active `ml-exp-*` Colab CLI sessions.
+        #[arg(long)]
+        all: bool,
+        /// Path to official `colab` CLI binary.
+        #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
+        colab_bin: String,
+    },
+    /// Run a queue-driven headless Colab auto-scaler: advertises `STANDBY`, spins up GPU/TPU VMs when jobs queue, and tears them down when idle.
+    Autoscale {
+        /// Comma-separated `colab-*` executors to auto-scale (e.g. `colab-t4,colab-l4,colab-a100,colab-tpu-v5e1,colab-tpu-v6e1`).
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "colab-t4,colab-l4,colab-a100,colab-tpu-v5e1"
+        )]
+        executors: Vec<String>,
+        /// Request Colab Pro/Pro+ high-RAM machine shape (`--high-mem`).
+        #[arg(long)]
+        high_mem: bool,
+        /// Maximum concurrent Colab VMs managed by this autoscaler (default `2`).
+        #[arg(long, default_value_t = 2)]
+        max_vms: u32,
+        /// Refuse scaling up new VMs if `colab usage` balance drops below this Compute Units floor.
+        #[arg(long)]
+        min_balance_cu: Option<f64>,
+        /// Canonical local work root on Colab.
+        #[arg(long, default_value = "/content/ml-exp")]
+        work_root: String,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Proactive session deadline drain in hours (default `11.0`).
+        #[arg(long, default_value_t = 11.0)]
+        max_session_hours: f64,
+        /// Auto-exit and stop Colab VM after this many idle minutes (default `10`).
+        #[arg(long, default_value_t = 10)]
+        idle_shutdown_minutes: u64,
+        /// Queue poll & STANDBY heartbeat interval in seconds (5..=60, default `10`).
+        #[arg(long, default_value_t = 10)]
+        poll_secs: u64,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Path to official `colab` CLI binary.
+        #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
+        colab_bin: String,
     },
 }
 
@@ -976,8 +1097,8 @@ pub(crate) enum AgentTokenCmd {
         /// Canonical absolute workspace root on the agent host (default `/content/ml-exp` ephemeral, `/var/lib/ml-exp-agent` persistent).
         #[arg(long)]
         work_root: Option<String>,
-        /// Max GPUs accepted per job on this executor (default `1`).
-        #[arg(long, default_value_t = 1)]
+        /// Max GPUs/TPUs accepted per job on this executor (default `1`).
+        #[arg(long, visible_alias = "max-tpus", default_value_t = 1)]
         max_gpus: u32,
         /// Max CPUs accepted per job (default `16`).
         #[arg(long, default_value_t = 16)]
@@ -1556,7 +1677,7 @@ impl Run {
 pub(crate) struct SubmitArgs {
     /// Run name (`my-run`) or source directory (`.` when omitted).
     pub(crate) target: Option<String>,
-    #[arg(long, visible_alias = "npus")]
+    #[arg(long, visible_aliases = ["npus", "tpus"])]
     pub(crate) gpus: Option<u32>,
     /// Minimum acceptable GPUs for automatic queue/fragmentation fallback (`1..gpus`).
     #[arg(long)]

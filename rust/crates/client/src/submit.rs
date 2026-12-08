@@ -2252,6 +2252,14 @@ pub fn run(
 }
 
 fn executor_offline_reason(executor_id: &str, executor: &Value) -> Option<String> {
+    if executor
+        .pointer("/health/autoscale_ready")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || executor.pointer("/health/status").and_then(Value::as_str) == Some("STANDBY")
+    {
+        return None;
+    }
     let is_offline = executor.get("online").and_then(Value::as_bool) == Some(false)
         || executor.pointer("/health/status").and_then(Value::as_str) == Some("OFFLINE");
     if !is_offline {
@@ -2259,7 +2267,7 @@ fn executor_offline_reason(executor_id: &str, executor: &Value) -> Option<String
     }
     if executor["kind"].as_str() == Some("agent") {
         return Some(format!(
-            "agent executor '{executor_id}' is currently OFFLINE (no active agent session connected) — start your Colab/workstation agent or set ML_EXP_ALLOW_OFFLINE=1 to pre-queue"
+            "agent executor '{executor_id}' is currently OFFLINE (no active agent session connected) — start your Colab/workstation agent (`ml-exp agent colab up` or `autoscale`), or set ML_EXP_ALLOW_OFFLINE=1 to pre-queue"
         ));
     }
     let since = executor
@@ -2651,6 +2659,7 @@ fn run_with_archive(
     if has_capacity {
         if let Ok(cap_doc) = client.get(&format!("/api/backends/{}/capacity", spec.executor)) {
             if std::env::var("ML_EXP_ALLOW_OFFLINE").as_deref() != Ok("1")
+                && cap_doc.pointer("/data/agent/autoscale_ready") != Some(&json!(true))
                 && (cap_doc["status"].as_str() == Some("OFFLINE")
                     || cap_doc["diagnostic"].as_str() == Some("BACKEND_OFFLINE"))
             {
@@ -2671,13 +2680,16 @@ fn run_with_archive(
                     .and_then(Value::as_u64)
                 {
                     const GIB: u64 = 1024 * 1024 * 1024;
+                    let is_agent =
+                        cap_doc.pointer("/data/kind").and_then(Value::as_str) == Some("agent");
+                    let (fail_gib, warn_gib) = if is_agent { (5, 20) } else { (50, 200) };
                     let avail_gib = avail as f64 / GIB as f64;
-                    if avail < 50 * GIB {
+                    if avail < fail_gib * GIB {
                         return Err(Error::Submit(format!(
                             "storage critically low on {} ({avail_gib:.1} GiB free) — package_publication is likely to fail with ENOSPC; run `ml-exp purge --failed --older-than 1d` or `ml-exp storage` first (set ML_EXP_ALLOW_LOW_STORAGE=1 to override)",
                             spec.executor
                         )));
-                    } else if avail < 200 * GIB {
+                    } else if avail < warn_gib * GIB {
                         (hooks.progress)(&format!(
                             "WARNING: {} storage low ({avail_gib:.1} GiB free); consider `ml-exp purge --failed --older-than 1d`",
                             spec.executor

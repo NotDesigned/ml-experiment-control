@@ -328,6 +328,50 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if let Command::Agent {
+        command: AgentCmd::Colab { command },
+    } = &args.command
+    {
+        match command {
+            AgentColabCmd::Usage { colab_bin } => {
+                let value = ml_exp_client::colab::usage_view(colab_bin)?;
+                if args.json {
+                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    write_stdout_line(&ml_exp_client::colab::format_usage(&value))?;
+                }
+                return Ok(());
+            }
+            AgentColabCmd::Down {
+                sessions,
+                all,
+                colab_bin,
+            } => {
+                if sessions.is_empty() && !*all {
+                    return Err("specify session name(s) or pass `--all`".into());
+                }
+                let value = ml_exp_client::colab::stop_sessions(colab_bin, sessions, *all)?;
+                if args.json {
+                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    let stopped: Vec<&str> = value["stopped"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    if stopped.is_empty() {
+                        write_stdout_line("No matching Colab sessions stopped.")?;
+                    } else {
+                        write_stdout_line(&format!(
+                            "Stopped Colab session(s): {}",
+                            stopped.join(", ")
+                        ))?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if let Command::Version = &args.command {
         if args.json {
             write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
@@ -2687,6 +2731,106 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     },
                     AgentCmd::ColabSnippet { .. } => unreachable!("handled before network setup"),
+                    AgentCmd::Colab { command } => match command {
+                        AgentColabCmd::Usage { .. } | AgentColabCmd::Down { .. } => {
+                            unreachable!("handled before network setup")
+                        }
+                        AgentColabCmd::Ls { colab_bin } => {
+                            let value =
+                                ml_exp_client::colab::list_sessions_view(&client, &colab_bin)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(ml_exp_client::colab::format_sessions_view(&value))
+                            }
+                        }
+                        AgentColabCmd::Up {
+                            gpu,
+                            tpu,
+                            high_mem,
+                            count,
+                            session_prefix,
+                            executor,
+                            work_root,
+                            token_env,
+                            token_file,
+                            max_session_hours,
+                            idle_shutdown_minutes,
+                            keep,
+                            server,
+                            colab_bin,
+                        } => {
+                            let hardware = ml_exp_client::colab::ColabHardware::from_flags(
+                                gpu.as_deref(),
+                                tpu.as_deref(),
+                            )?;
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            let value = ml_exp_client::colab::up(
+                                &client,
+                                ml_exp_client::colab::ColabUpOptions {
+                                    colab_bin,
+                                    server_url,
+                                    hardware,
+                                    high_mem,
+                                    count,
+                                    session_prefix,
+                                    executor,
+                                    work_root,
+                                    token_env,
+                                    token_file,
+                                    max_session_hours,
+                                    idle_shutdown_minutes,
+                                    keep,
+                                },
+                            )?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(format!(
+                                    "Colab session(s) finished cleanly ({}).",
+                                    value["hardware"].as_str().unwrap_or("-")
+                                ))
+                            }
+                        }
+                        AgentColabCmd::Autoscale {
+                            executors,
+                            high_mem,
+                            max_vms,
+                            min_balance_cu,
+                            work_root,
+                            token_env,
+                            token_file,
+                            max_session_hours,
+                            idle_shutdown_minutes,
+                            poll_secs,
+                            server,
+                            colab_bin,
+                        } => {
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            ml_exp_client::colab::autoscale(
+                                &client,
+                                ml_exp_client::colab::ColabAutoscaleOptions {
+                                    colab_bin,
+                                    server_url,
+                                    executors,
+                                    high_mem,
+                                    max_vms,
+                                    min_balance_cu,
+                                    work_root,
+                                    token_env,
+                                    token_file,
+                                    max_session_hours,
+                                    idle_shutdown_minutes,
+                                    poll_secs,
+                                },
+                            )?;
+                            Output::Text("Colab autoscaler stopped.".into())
+                        }
+                    },
                 },
                 Command::Backend { executors, refresh } => {
                     client.health()?;
