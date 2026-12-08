@@ -397,6 +397,11 @@ async fn main() -> std::process::ExitCode {
         },
         None => None,
     };
+    // Lightweight background Slurm SSH gateway health prober (auto OFFLINE/ONLINE).
+    let _slurm_gateway_health = reads
+        .as_ref()
+        .and_then(|api| api.submissions())
+        .map(|service| service.start_gateway_health_probe());
     let _cloud_observer = match reads
         .as_ref()
         .and_then(|api| api.cloud())

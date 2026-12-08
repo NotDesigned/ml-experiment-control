@@ -87,7 +87,7 @@ impl Service {
             if !merged_ds.is_empty() {
                 caps["shared_datasets"] = json!(merged_ds);
             }
-            Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
+            Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"online":true,"health":{"status":"ONLINE"},"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
                 "capabilities":caps,"live_availability_checked":false}))
         }).collect()
     }
