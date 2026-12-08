@@ -41,9 +41,12 @@ struct Args {
     /// Comma-separated GPU indices this agent is permitted to lease (e.g. `0,1`).
     #[arg(long)]
     allow_gpus: Option<String>,
-    /// Refuse to connect unless detected GPU name matches this case-insensitive substring (e.g. `A100`).
+    /// Refuse to connect unless detected GPU/TPU name matches this case-insensitive substring (e.g. `A100` or `v5e1`).
     #[arg(long)]
     require_gpu_model: Option<String>,
+    /// Explicit TPU model hint (e.g. `v5e1`, `v6e1`) when auto-provisioned on a Google Colab TPU VM.
+    #[arg(long, env = "ML_EXP_AGENT_TPU_MODEL")]
+    tpu_model: Option<String>,
     /// Treat any non-leased GPU using more than this MiB of VRAM as externally busy.
     #[arg(long, default_value_t = 1024)]
     external_vram_threshold_mb: u64,
@@ -367,6 +370,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         max_concurrent_jobs: args.max_concurrent_jobs,
         allow_gpus,
         require_gpu_model: args.require_gpu_model,
+        tpu_model: args.tpu_model,
         external_vram_threshold_mb: args.external_vram_threshold_mb,
         runtimes,
         shared_datasets,

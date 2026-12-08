@@ -2130,6 +2130,7 @@ pub fn backend_summary(value: &Value) -> String {
             let status_cell = match ex.pointer("/health/status").and_then(Value::as_str) {
                 Some("OFFLINE") => "OFFLINE".to_owned(),
                 Some("DRAINING") => "DRAINING".to_owned(),
+                Some("STANDBY") => "STANDBY".to_owned(),
                 Some("ONLINE") => "ONLINE".to_owned(),
                 _ if ex.get("online").and_then(Value::as_bool) == Some(false) => {
                     "OFFLINE".to_owned()
@@ -2201,6 +2202,20 @@ pub fn backend_summary(value: &Value) -> String {
                                 parts.push(format!("gpus={free_g}/{tot_g}"));
                             } else {
                                 parts.push(format!("gpus={free_g}/{tot_g} ({})", models.join(",")));
+                            }
+                        }
+                        if ex
+                            .pointer("/health/autoscale_ready")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            if let Some(cu) = ex
+                                .pointer("/health/provisioner/balance_cu")
+                                .and_then(Value::as_f64)
+                            {
+                                parts.push(format!("autoscale({cu:.1}CU)"));
+                            } else {
+                                parts.push("autoscale".to_owned());
                             }
                         }
                         if !prebuilt.is_empty() {
@@ -2327,14 +2342,60 @@ pub fn backend_summary(value: &Value) -> String {
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let is_tpu = models
+                .iter()
+                .any(|m| ml_exp_core::cloud::agent::is_tpu_model(m))
+                || executor.contains("tpu");
+            let autoscale_ready = agent_obj
+                .get("autoscale_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pool_suffix = if draining {
+                " (DRAINING)"
+            } else if sess_cnt == 0 && autoscale_ready {
+                " (STANDBY autoscaler ready)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "Agent Pool: {sess_cnt}/{max_sess} session(s) online{}",
-                if draining { " (DRAINING)" } else { "" }
+                "Agent Pool: {sess_cnt}/{max_sess} session(s) online{pool_suffix}"
             ));
-            if !models.is_empty() {
-                lines.push(format!("GPU Model(s): {}", models.join(", ")));
+            if let Some(prov) = agent_obj.get("provisioner").and_then(Value::as_object) {
+                let provider = prov
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("autoscaler");
+                let mut p_info = Vec::new();
+                if let Some(cu) = prov.get("balance_cu").and_then(Value::as_f64) {
+                    p_info.push(format!("{cu:.2} CU"));
+                }
+                if let Some(rate) = prov.get("usage_rate_hr").and_then(Value::as_f64) {
+                    p_info.push(format!("{rate:.2}/hr"));
+                }
+                if let (Some(act), Some(max)) = (
+                    prov.get("active_vms").and_then(Value::as_u64),
+                    prov.get("max_vms").and_then(Value::as_u64),
+                ) {
+                    p_info.push(format!("{act}/{max} VMs"));
+                }
+                let detail = if p_info.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", p_info.join(" · "))
+                };
+                lines.push(format!("Provisioner: {provider}{detail}"));
             }
-            let mut gpu_line = format!("GPUs: {free_g} free / {tot_g} total ({alloc_g} leased");
+            if !models.is_empty() {
+                let label = if is_tpu {
+                    "TPU Model(s)"
+                } else {
+                    "GPU Model(s)"
+                };
+                lines.push(format!("{label}: {}", models.join(", ")));
+            }
+            let unit_label = if is_tpu { "TPUs" } else { "GPUs" };
+            let mut gpu_line =
+                format!("{unit_label}: {free_g} free / {tot_g} total ({alloc_g} leased");
             if ext_g > 0 {
                 gpu_line.push_str(&format!(", {ext_g} externally busy"));
             }

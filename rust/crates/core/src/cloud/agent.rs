@@ -317,10 +317,31 @@ pub fn parse_agent_token(token: &str) -> Option<(&str, &str)> {
     Some((tid, secret))
 }
 
-/// Map a raw `nvidia-smi` GPU product name to a concise executor suffix slug
-/// (e.g. `"NVIDIA A100-SXM4-40GB"` -> `"a100"`, `"NVIDIA GeForce RTX 5090"` -> `"rtx5090"`).
+/// Map a raw `nvidia-smi` GPU or Cloud/Colab TPU product name to a concise executor suffix slug
+/// (e.g. `"NVIDIA A100-SXM4-40GB"` -> `"a100"`, `"Google TPU v5e1"` -> `"tpu-v5e1"`).
 pub fn gpu_model_slug(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
+    // TPU chips first (Colab v5e1/v6e1, Cloud TPU v2/v3/v4/v5p).
+    for (needle, slug) in [
+        ("V6E1", "tpu-v6e1"),
+        ("V6E-1", "tpu-v6e1"),
+        ("V6E", "tpu-v6e1"),
+        ("V5E1", "tpu-v5e1"),
+        ("V5E-1", "tpu-v5e1"),
+        ("V5LITEPOD-1", "tpu-v5e1"),
+        ("V5E", "tpu-v5e1"),
+        ("V5P", "tpu-v5p"),
+        ("TPU V4", "tpu-v4"),
+        ("TPU V3", "tpu-v3"),
+        ("TPU V2", "tpu-v2"),
+    ] {
+        if upper.contains(needle) {
+            return slug.to_owned();
+        }
+    }
+    if upper.contains("TPU") {
+        return "tpu".into();
+    }
     for (needle, slug) in [
         ("H200", "h200"),
         ("H100", "h100"),
@@ -336,11 +357,15 @@ pub fn gpu_model_slug(name: &str) -> String {
         ("5090", "rtx5090"),
         ("4090", "rtx4090"),
         ("3090", "rtx3090"),
+        ("RTX PRO 6000", "g4"),
         ("6000", "rtx6000"),
     ] {
         if upper.contains(needle) {
             return slug.to_owned();
         }
+    }
+    if upper == "G4" || upper.contains("NVIDIA G4") {
+        return "g4".into();
     }
     let cleaned: String = name
         .chars()
@@ -353,6 +378,16 @@ pub fn gpu_model_slug(name: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Whether a reported accelerator model name represents a Google TPU rather than a CUDA GPU.
+pub fn is_tpu_model(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("TPU")
+        || upper.contains("V5E")
+        || upper.contains("V6E")
+        || upper.contains("V5LITEPOD")
+        || upper.contains("V5P")
 }
 
 /// Case-insensitive substring check for `--require-gpu-model`.
@@ -631,6 +666,47 @@ pub struct JobStateResponse {
     pub provider_state: String,
 }
 
+/// Operator provisioner heartbeat (`POST /api/agents/provisioner/heartbeat`) advertising
+/// standby autoscaling capacity (e.g. official `google-colab-cli`) and live compute-unit balance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvisionerHeartbeatRequest {
+    /// Human provider identifier (e.g. `"google-colab-cli"`).
+    pub provider: String,
+    /// Executor IDs this provisioner can spin up on demand (e.g. `["colab-a100", "colab-tpu-v5e1"]`).
+    pub executors: Vec<String>,
+    /// Optional Colab Compute Units balance reported by `colab usage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_cu: Option<f64>,
+    /// Optional hourly burn rate reported by `colab usage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_rate_hr: Option<f64>,
+    /// Currently active VMs managed by this provisioner.
+    #[serde(default)]
+    pub active_vms: u32,
+    /// Max concurrent VMs allowed by this provisioner.
+    #[serde(default = "default_provisioner_max_vms")]
+    pub max_vms: u32,
+    /// Heartbeat TTL in seconds before standby executors revert to OFFLINE (default 45s).
+    #[serde(default = "default_lease_ttl_secs")]
+    pub ttl_secs: u64,
+    /// Optional work_root used if pre-enrolling an executor that has never registered yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_root: Option<String>,
+}
+
+fn default_provisioner_max_vms() -> u32 {
+    2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvisionerHeartbeatResponse {
+    pub ok: bool,
+    pub enrolled_executors: Vec<String>,
+    pub expires_at_unix: i64,
+}
+
 /// Admin request body for `POST /api/agents/tokens`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -747,6 +823,13 @@ mod tests {
         assert_eq!(gpu_model_slug("NVIDIA A100-SXM4-40GB"), "a100");
         assert_eq!(gpu_model_slug("NVIDIA GeForce RTX 5090"), "rtx5090");
         assert_eq!(gpu_model_slug("Tesla T4"), "t4");
+        assert_eq!(gpu_model_slug("Google TPU v5e1"), "tpu-v5e1");
+        assert_eq!(gpu_model_slug("v6e-1"), "tpu-v6e1");
+        assert_eq!(gpu_model_slug("v5litepod-1"), "tpu-v5e1");
+        assert_eq!(gpu_model_slug("NVIDIA RTX PRO 6000"), "g4");
+        assert!(is_tpu_model("Google TPU v5e1"));
+        assert!(is_tpu_model("v6e-1"));
+        assert!(!is_tpu_model("NVIDIA A100-SXM4-40GB"));
         assert!(gpu_matches_requirement("NVIDIA A100-SXM4-40GB", "a100"));
         assert!(!gpu_matches_requirement("Tesla T4", "A100"));
         assert!(validate_requirements_path("requirements-agent.txt").is_ok());

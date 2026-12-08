@@ -17,7 +17,7 @@ use axum::{
 };
 use ml_exp_core::cloud::agent::{
     ClaimRequest, CreateAgentTokenRequest, ExecStateReport, HeartbeatRequest, JobStateReport,
-    RegisterRequest,
+    ProvisionerHeartbeatRequest, RegisterRequest,
 };
 use serde::Deserialize;
 use std::{
@@ -47,6 +47,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/agents/tokens", post(create_token).get(list_tokens))
         .route("/api/agents/tokens/{token_id}", delete(revoke_token))
         .route("/api/agents/{executor}/drain", post(drain_executor))
+        .route(
+            "/api/agents/provisioner/heartbeat",
+            post(provisioner_heartbeat),
+        )
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<String, Error> {
@@ -472,6 +476,20 @@ async fn drain_executor(
         cloud
             .agent_set_draining(&executor, req.draining)
             .map_err(Into::into)
+    })
+    .await
+}
+
+async fn provisioner_heartbeat(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: ProvisionerHeartbeatRequest = match parse_body(&body) {
+        Ok(r) => r,
+        Err(e) => return http_effect::failure(e),
+    };
+    http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        let cloud = api.cloud_only()?;
+        let resp = cloud.agent_provisioner_heartbeat(req)?;
+        serde_json::to_value(resp)
+            .map_err(|_| error(500, "AGENT_INTERNAL", "failed to serialize response"))
     })
     .await
 }

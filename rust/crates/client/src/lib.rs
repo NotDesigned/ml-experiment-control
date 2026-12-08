@@ -5,6 +5,7 @@ pub mod agent;
 pub mod batch;
 pub mod batch_submit;
 pub mod changelog;
+pub mod colab;
 pub mod config;
 pub mod credentials;
 pub mod datasets;

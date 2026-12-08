@@ -276,6 +276,18 @@ impl Package {
             "TORCH_HOME",
             "PIP_CACHE_DIR",
             "XDG_CACHE_HOME",
+            "PJRT_DEVICE",
+            "TPU_NAME",
+            "TPU_ACCELERATOR_TYPE",
+            "TPU_LIBRARY_PATH",
+            "TPU_CHIPS_PER_HOST_BOUNDS",
+            "TPU_HOST_BOUNDS",
+            "TPU_VISIBLE_CHIPS",
+            "COLAB_TPU_ADDR",
+            "XRT_TPU_CONFIG",
+            "JAX_PLATFORMS",
+            "LIBTPU_INIT_ARGS",
+            "TF_PLUGGABLE_DEVICE_LIBRARY_PATH",
         ];
         self.config.runtime_environment = candidates
             .into_iter()

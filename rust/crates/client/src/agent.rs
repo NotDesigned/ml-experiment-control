@@ -27,8 +27,13 @@ pub fn format_agent_list(value: &Value) -> String {
         let ex = a["executor_id"].as_str().unwrap_or("-").to_owned();
         let online = a["online"].as_bool().unwrap_or(false);
         let draining = a["draining"].as_bool().unwrap_or(false);
+        let standby = a["autoscale_ready"].as_bool().unwrap_or(false);
         let status = if !online {
-            "OFFLINE".to_owned()
+            if standby {
+                "STANDBY".to_owned()
+            } else {
+                "OFFLINE".to_owned()
+            }
         } else if draining {
             "DRAINING".to_owned()
         } else {
@@ -75,6 +80,26 @@ pub fn format_agent_list(value: &Value) -> String {
         }
         if let Some(secs) = a["min_seconds_until_deadline"].as_u64() {
             notes.push(format!("{} left", format_hm(secs)));
+        }
+        if let Some(prov) = a["provisioner"].as_object() {
+            let mut p_parts = Vec::new();
+            if let Some(cu) = prov.get("balance_cu").and_then(Value::as_f64) {
+                p_parts.push(format!("{cu:.1} CU"));
+            }
+            if let Some(rate) = prov.get("usage_rate_hr").and_then(Value::as_f64) {
+                if rate > 0.0 {
+                    p_parts.push(format!("{rate:.2}/hr"));
+                }
+            }
+            if let (Some(act), Some(max)) = (
+                prov.get("active_vms").and_then(Value::as_u64),
+                prov.get("max_vms").and_then(Value::as_u64),
+            ) {
+                p_parts.push(format!("vms={act}/{max}"));
+            }
+            if !p_parts.is_empty() {
+                notes.push(p_parts.join(" "));
+            }
         }
         rows.push(vec![
             ex,
@@ -185,9 +210,9 @@ pub fn colab_bootstrap_snippet(
 ) -> String {
     let req_gpu = require_gpu_model.unwrap_or("");
     format!(
-        r#"#@title Connect this Colab GPU to ml-exp
+        r#"#@title Connect this Colab GPU/TPU to ml-exp
 EXECUTOR = "{executor}"          #@param {{type:"string"}}
-REQUIRE_GPU = "{req_gpu}"        #@param ["", "A100", "L4", "T4"]
+REQUIRE_GPU = "{req_gpu}"        #@param ["", "H100", "A100", "G4", "L4", "T4", "TPU v5e1", "TPU v6e1"]
 MAX_SESSION_HOURS = 11.0         #@param {{type:"number"}}
 IDLE_SHUTDOWN_MINS = 15          #@param {{type:"number"}}
 UNASSIGN_ON_EXIT = True          #@param {{type:"boolean"}}

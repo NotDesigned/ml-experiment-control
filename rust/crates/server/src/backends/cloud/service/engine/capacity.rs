@@ -166,12 +166,42 @@ impl Service {
                     }
                     let health = if snap.online {
                         if snap.draining {
-                            json!({"status": "DRAINING", "sessions": snap.session_count, "last_heartbeat_at": snap.last_heartbeat_at})
+                            json!({
+                                "status": "DRAINING",
+                                "sessions": snap.session_count,
+                                "free_gpus": snap.free_gpus,
+                                "total_gpus": snap.total_gpus,
+                                "gpu_models": snap.gpu_models,
+                                "last_heartbeat_at": snap.last_heartbeat_at,
+                                "autoscale_ready": snap.autoscale_ready,
+                                "provisioner": snap.provisioner,
+                            })
                         } else {
-                            json!({"status": "ONLINE", "sessions": snap.session_count, "last_heartbeat_at": snap.last_heartbeat_at})
+                            json!({
+                                "status": "ONLINE",
+                                "sessions": snap.session_count,
+                                "free_gpus": snap.free_gpus,
+                                "total_gpus": snap.total_gpus,
+                                "gpu_models": snap.gpu_models,
+                                "last_heartbeat_at": snap.last_heartbeat_at,
+                                "autoscale_ready": snap.autoscale_ready,
+                                "provisioner": snap.provisioner,
+                            })
                         }
+                    } else if snap.autoscale_ready {
+                        json!({
+                            "status": "STANDBY",
+                            "sessions": 0,
+                            "autoscale_ready": true,
+                            "provisioner": snap.provisioner,
+                        })
                     } else {
-                        json!({"status": "OFFLINE", "error": "no active agent session connected", "sessions": 0})
+                        json!({
+                            "status": "OFFLINE",
+                            "error": "no active agent session connected",
+                            "sessions": 0,
+                            "autoscale_ready": false,
+                        })
                     };
                     Ok(json!({
                         "executor_id": id,
@@ -311,6 +341,8 @@ impl Service {
                     "running_jobs": snap.running_jobs,
                     "min_seconds_until_deadline": snap.min_seconds_until_deadline,
                     "last_heartbeat_at": snap.last_heartbeat_at,
+                    "autoscale_ready": snap.autoscale_ready,
+                    "provisioner": snap.provisioner,
                     "sessions": snap.sessions_view,
                 }
             });
@@ -321,17 +353,17 @@ impl Service {
                     "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
                 });
             }
-            let status_str = if !snap.online {
-                "OFFLINE"
-            } else if snap.draining {
-                "DRAINING"
+            let status_str = if snap.online {
+                if snap.draining { "DRAINING" } else { "ONLINE" }
+            } else if snap.autoscale_ready {
+                "STANDBY"
             } else {
-                "ONLINE"
+                "OFFLINE"
             };
             return Ok(json!({
                 "executor_id": executor,
                 "status": status_str,
-                "availability": if snap.online { "available" } else { "offline" },
+                "availability": if snap.online || snap.autoscale_ready { "available" } else { "offline" },
                 "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
                 "stale": false,
                 "data": data,

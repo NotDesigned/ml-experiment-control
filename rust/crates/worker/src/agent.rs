@@ -43,6 +43,7 @@ pub struct AgentConfig {
     pub max_concurrent_jobs: Option<u32>,
     pub allow_gpus: Option<BTreeSet<u32>>,
     pub require_gpu_model: Option<String>,
+    pub tpu_model: Option<String>,
     pub external_vram_threshold_mb: u64,
     pub runtimes: Vec<(String, PathBuf)>,
     pub shared_datasets: Vec<SharedDataset>,
@@ -220,8 +221,155 @@ pub fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuSample> {
     out
 }
 
+/// Map a Google PCI device ID (vendor `0x1ae0`) to `(canonical_name, hbm_mib)`.
+pub fn tpu_pci_device_info(device_hex: &str) -> (&'static str, u64) {
+    let norm = device_hex
+        .trim()
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    match norm.as_str() {
+        "006f" => ("Google TPU v6e1", 32_768),
+        "0063" | "0062" => ("Google TPU v5e1", 16_384),
+        "005e" => ("Google TPU v5p", 98_304),
+        "0056" => ("Google TPU v4", 32_768),
+        "0027" => ("Google TPU v2", 8_192),
+        _ => ("Google TPU", 16_384),
+    }
+}
+
+/// Normalize an explicit or environment-provided TPU hint (e.g. `"v5e1"`, `"v6e-1"`,
+/// `"v5litepod-1"`) into `(canonical_name, hbm_mib)`.
+pub fn normalize_tpu_model(hint: Option<&str>, pci_fallback: Option<(&str, u64)>) -> (String, u64) {
+    if let Some(raw) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let upper = raw.to_ascii_uppercase();
+        if upper.contains("V6E") {
+            return ("Google TPU v6e1".into(), 32_768);
+        }
+        if upper.contains("V5E") || upper.contains("V5LITEPOD") {
+            return ("Google TPU v5e1".into(), 16_384);
+        }
+        if upper.contains("V5P") {
+            return ("Google TPU v5p".into(), 98_304);
+        }
+        if upper.contains("V4") {
+            return ("Google TPU v4".into(), 32_768);
+        }
+        if upper.contains("V3") {
+            return ("Google TPU v3".into(), 16_384);
+        }
+        if upper.contains("V2") {
+            return ("Google TPU v2".into(), 8_192);
+        }
+        let label = if upper.contains("TPU") {
+            raw.to_owned()
+        } else {
+            format!("Google TPU {raw}")
+        };
+        return (label, pci_fallback.map_or(16_384, |(_, m)| m));
+    }
+    match pci_fallback {
+        Some((name, hbm)) => (name.to_owned(), hbm),
+        None => ("Google TPU".into(), 16_384),
+    }
+}
+
+fn probe_tpus(allow_gpus: Option<&BTreeSet<u32>>, tpu_hint: Option<&str>) -> Vec<GpuSample> {
+    // 1. Scan /sys/bus/pci/devices for Google PCI vendor 0x1ae0 (TPU v2/v4/v5e/v5p/v6e).
+    let mut pci_count = 0u32;
+    let mut pci_info: Option<(&'static str, u64)> = None;
+    if let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(vendor) = fs::read_to_string(p.join("vendor")) else {
+                continue;
+            };
+            if vendor.trim().eq_ignore_ascii_case("0x1ae0") {
+                pci_count = pci_count.saturating_add(1);
+                if pci_info.is_none() {
+                    if let Ok(dev) = fs::read_to_string(p.join("device")) {
+                        pci_info = Some(tpu_pci_device_info(&dev));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check /dev/accel* and /dev/vfio/<group> passthrough character devices.
+    let mut dev_count = 0u32;
+    if let Ok(entries) = fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("accel"))
+            {
+                dev_count = dev_count.saturating_add(1);
+            }
+        }
+    }
+    if dev_count == 0 {
+        if let Ok(entries) = fs::read_dir("/dev/vfio") {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n != "vfio" && n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    dev_count = dev_count.saturating_add(1);
+                }
+            }
+        }
+    }
+    // 3. Check standard Colab / Cloud TPU runtime environment variables.
+    let env_type = std::env::var("TPU_ACCELERATOR_TYPE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_tpu_present = env_type.is_some()
+        || std::env::var("COLAB_TPU_ADDR").is_ok_and(|s| !s.trim().is_empty())
+        || std::env::var("TPU_NAME").is_ok_and(|s| !s.trim().is_empty())
+        || std::env::var("XRT_TPU_CONFIG").is_ok_and(|s| !s.trim().is_empty())
+        || std::env::var("PJRT_DEVICE")
+            .ok()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("TPU"));
+    let explicit_hint = tpu_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_type.as_deref());
+
+    if pci_count == 0 && dev_count == 0 && !env_tpu_present && explicit_hint.is_none() {
+        return Vec::new();
+    }
+
+    let (name, hbm_mb) = normalize_tpu_model(explicit_hint, pci_info);
+    let chip_count = pci_count.max(dev_count).max(1);
+    let mut samples = Vec::with_capacity(chip_count as usize);
+    for idx in 0..chip_count {
+        if let Some(allowed) = allow_gpus {
+            if !allowed.contains(&idx) {
+                continue;
+            }
+        }
+        samples.push(GpuSample {
+            index: idx,
+            uuid: format!("TPU-{idx}"),
+            name: name.clone(),
+            memory_total_mb: hbm_mb,
+            memory_used_mb: 0,
+            memory_free_mb: hbm_mb,
+            utilization_pct: None,
+        });
+    }
+    samples
+}
+
 pub fn probe_gpus(allow_gpus: Option<&BTreeSet<u32>>) -> Vec<GpuSample> {
-    let Ok(output) = Command::new("nvidia-smi")
+    probe_accelerators(allow_gpus, None)
+}
+
+pub fn probe_accelerators(
+    allow_gpus: Option<&BTreeSet<u32>>,
+    tpu_hint: Option<&str>,
+) -> Vec<GpuSample> {
+    if let Ok(output) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -229,18 +377,19 @@ pub fn probe_gpus(allow_gpus: Option<&BTreeSet<u32>>) -> Vec<GpuSample> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut gpus = parse_nvidia_smi_csv(&text);
+            if let Some(allowed) = allow_gpus {
+                gpus.retain(|g| allowed.contains(&g.index));
+            }
+            if !gpus.is_empty() {
+                return gpus;
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut gpus = parse_nvidia_smi_csv(&text);
-    if let Some(allowed) = allow_gpus {
-        gpus.retain(|g| allowed.contains(&g.index));
-    }
-    gpus
+    probe_tpus(allow_gpus, tpu_hint)
 }
 
 fn probe_hostname() -> String {
@@ -530,8 +679,18 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
     let self_exe = std::env::current_exe()
         .map_err(|e| format!("failed to locate current worker binary: {e}"))?;
 
-    // Probe GPUs & enforce local --require-gpu-model early before even registering.
-    let initial_gpus = probe_gpus(config.allow_gpus.as_ref());
+    // Probe accelerators (NVIDIA GPUs or Google Cloud/Colab TPUs) & enforce local guard.
+    let initial_gpus = probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
+    let is_tpu_host = initial_gpus
+        .first()
+        .is_some_and(|g| agent::is_tpu_model(&g.name));
+    let tpu_chip_count = if is_tpu_host { initial_gpus.len() } else { 0 };
+    let mut labels = config.labels.clone();
+    if is_tpu_host {
+        labels
+            .entry("accelerator".into())
+            .or_insert_with(|| "tpu".into());
+    }
     if let Some(req_model) = &config.require_gpu_model {
         if initial_gpus.is_empty()
             || !initial_gpus
@@ -587,7 +746,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
     }
 
     let register_once = |client: &reqwest::blocking::Client| -> Result<RegisterResponse, ApiError> {
-        let gpus_now = probe_gpus(config.allow_gpus.as_ref());
+        let gpus_now = probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
         let (mem_total_mb, _) = probe_meminfo_mb();
         let (disk_total_bytes, disk_avail_bytes) = probe_disk_bytes(&work_root);
         let req = RegisterRequest {
@@ -615,7 +774,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             runtimes: runtime_specs.clone(),
             shared_datasets: config.shared_datasets.clone(),
             session_deadline_unix,
-            labels: config.labels.clone(),
+            labels: labels.clone(),
         };
         let url = format!("{server}/api/agent/v1/register");
         post_json::<_, RegisterResponse>(client, &url, &config.token, &req)?
@@ -654,6 +813,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
     let hb_token = config.token.clone();
     let hb_work_root = work_root.clone();
     let hb_allow_gpus = config.allow_gpus.clone();
+    let hb_tpu_model = config.tpu_model.clone();
     let hb_vram_thresh = config
         .external_vram_threshold_mb
         .max(EXTERNAL_VRAM_DEFAULT_MB / 4);
@@ -678,7 +838,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             let secs_until_deadline =
                 session_deadline_unix.map(|d| d.saturating_sub(now_unix).max(0) as u64);
 
-            let gpu_samples = probe_gpus(hb_allow_gpus.as_ref());
+            let gpu_samples = probe_accelerators(hb_allow_gpus.as_ref(), hb_tpu_model.as_deref());
             let (_, disk_avail_bytes) = probe_disk_bytes(&hb_work_root);
 
             let (session_id, req, to_kill_sigkill) = {
@@ -943,8 +1103,9 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
 
         let at_job_capacity = running_count >= max_concurrent as usize;
 
-        // Compute currently free GPUs / CPUs / RAM.
-        let gpu_samples = probe_gpus(config.allow_gpus.as_ref());
+        // Compute currently free GPUs / TPUs / CPUs / RAM.
+        let gpu_samples =
+            probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
         let (leased_gpus, leased_cpus, leased_mem_mb) = {
             let Ok(st) = shared.lock() else {
                 break;
@@ -1039,6 +1200,8 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                     config.ephemeral,
                     config.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024),
                     config.use_proxy,
+                    is_tpu_host,
+                    tpu_chip_count,
                     &api_client,
                     &shared,
                 );
@@ -1101,6 +1264,8 @@ fn spawn_claimed_job(
     ephemeral: bool,
     min_free_bytes: u64,
     use_proxy: bool,
+    is_tpu_host: bool,
+    tpu_chip_count: usize,
     api_client: &reqwest::blocking::Client,
     shared: &Arc<Mutex<SharedState>>,
 ) {
@@ -1121,13 +1286,25 @@ fn spawn_claimed_job(
         &job.package_sha256,
     ]);
     cmd.env(PACKAGE_TOKEN_ENV, &job.package_token);
-    let cuda_visible = job
+    let assigned_csv = job
         .assigned_gpu_indices
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    cmd.env("CUDA_VISIBLE_DEVICES", &cuda_visible);
+    if is_tpu_host {
+        if std::env::var_os("PJRT_DEVICE").is_none() {
+            cmd.env("PJRT_DEVICE", "TPU");
+        }
+        if std::env::var_os("JAX_PLATFORMS").is_none() {
+            cmd.env("JAX_PLATFORMS", "tpu,cpu");
+        }
+        if tpu_chip_count > 1 && !assigned_csv.is_empty() {
+            cmd.env("TPU_VISIBLE_CHIPS", &assigned_csv);
+        }
+    } else {
+        cmd.env("CUDA_VISIBLE_DEVICES", &assigned_csv);
+    }
     if use_proxy {
         cmd.env("ML_EXP_USE_PROXY", "1");
     }
@@ -1153,9 +1330,10 @@ fn spawn_claimed_job(
         });
     }
 
+    let accel_kind = if is_tpu_host { "tpus" } else { "gpus" };
     eprintln!(
-        "ml-exp-agent: starting {}/{}/{} (job={} gpus=[{}] runtime={})",
-        job.project, job.run_id, job.attempt_id, job.job_id, cuda_visible, job.runtime_name
+        "ml-exp-agent: starting {}/{}/{} (job={} {accel_kind}=[{}] runtime={})",
+        job.project, job.run_id, job.attempt_id, job.job_id, assigned_csv, job.runtime_name
     );
 
     let mut child = match cmd.spawn() {
@@ -1673,5 +1851,23 @@ mod tests {
         assert!(validate_server_url("http://127.0.0.1:18765", false).is_ok());
         assert!(validate_server_url("http://example.com:18765", false).is_err());
         assert!(validate_server_url("http://example.com:18765", true).is_ok());
+    }
+
+    #[test]
+    fn normalizes_tpu_pci_and_hint_models() {
+        assert_eq!(tpu_pci_device_info("0x006f"), ("Google TPU v6e1", 32_768));
+        assert_eq!(tpu_pci_device_info("0x0063"), ("Google TPU v5e1", 16_384));
+        assert_eq!(
+            normalize_tpu_model(Some("v5e1"), None),
+            ("Google TPU v5e1".into(), 16_384)
+        );
+        assert_eq!(
+            normalize_tpu_model(Some("v6e-1"), None),
+            ("Google TPU v6e1".into(), 32_768)
+        );
+        assert_eq!(
+            normalize_tpu_model(Some("v5litepod-1"), None),
+            ("Google TPU v5e1".into(), 16_384)
+        );
     }
 }
