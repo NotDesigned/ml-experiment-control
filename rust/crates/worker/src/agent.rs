@@ -283,6 +283,7 @@ fn probe_meminfo_mb() -> (u64, u64) {
     (total_mb, avail_mb)
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn probe_disk_bytes(path: &Path) -> (u64, u64) {
     let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
         return (0, 0);
