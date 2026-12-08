@@ -53,7 +53,7 @@ impl Service {
     }
     pub fn dataset_list(&self, project: &str, executor: &str) -> cloud::Result<Value> {
         self.project_hash(project)?;
-        if !self.backends.contains_key(executor) {
+        if self.try_backend(executor).is_none() {
             return Err(cloud::Error::configuration());
         }
         let mut rows = Vec::new();
@@ -110,10 +110,7 @@ impl Service {
         executor: &str,
         asset: &str,
     ) -> cloud::Result<Option<Saved>> {
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         self.project_hash(project)?;
         let name = Self::data_name(project, executor, asset)?;
         if !self.slots.entry_exists(OsStr::new(&name)).map_err(io)? {
@@ -310,10 +307,7 @@ impl Service {
         if !self.has_datasets() {
             return Err(cloud::Error::configuration());
         }
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         self.project_hash(project)?;
         let asset = match &command {
             Command::Begin { definition } => definition.asset_id(),

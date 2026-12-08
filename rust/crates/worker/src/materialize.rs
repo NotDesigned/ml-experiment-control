@@ -479,6 +479,9 @@ mod tests {
                 source_dir: "/code".into(),
                 worker_path: "/bin/ml-exp-worker-rs".into(),
                 worker_sha256: format!("sha256:{}", "c".repeat(64)),
+                prebuilt: false,
+                name: None,
+                default: false,
             },
         };
         assert!(run(config(1), request("get", "1")).is_err());

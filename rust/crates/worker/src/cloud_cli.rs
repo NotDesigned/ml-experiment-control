@@ -14,7 +14,10 @@ struct Args {
     #[arg(long)]
     package_url: String,
     #[arg(long, hide = true)]
-    package_token: String,
+    package_token: Option<String>,
+    /// Read the Attempt exchange token from this environment variable (never exposed in argv).
+    #[arg(long, hide = true)]
+    package_token_env: Option<String>,
     #[arg(long)]
     package_sha256: String,
     #[arg(long)]
@@ -22,6 +25,10 @@ struct Args {
     /// Retry only retained metadata delivery; never start or initialize training.
     #[arg(long, conflicts_with = "inspect")]
     sync: bool,
+    /// Reverse-pull agent mode: skip rigid worker_sha256 self-bootstrap check and
+    /// preserve SIGUSR1 graceful drain window while keeping full package SHA256 verification.
+    #[arg(long, hide = true)]
+    agent_mode: bool,
 }
 pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args = match Args::try_parse_from(args) {
@@ -40,16 +47,36 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let package_token = match (&args.package_token, &args.package_token_env) {
+        (Some(t), _) => t.clone(),
+        (None, Some(var)) => {
+            let Ok(val) = std::env::var(var) else {
+                eprintln!("missing package token environment variable: {var}");
+                return ExitCode::from(2);
+            };
+            // SAFETY: single-threaded startup before spawning any worker threads.
+            unsafe {
+                std::env::remove_var(var);
+            }
+            val
+        }
+        (None, None) => {
+            eprintln!("either --package-token or --package-token-env is required");
+            return ExitCode::from(2);
+        }
+    };
     let work = || -> ml_exp_worker::managed::Result<_> {
         let bytes = ml_exp_worker::cloud::download_raw(
             &args.package_url,
-            &args.package_token,
+            &package_token,
             &args.package_sha256,
         )?;
-        // Before the package is decoded: a later server's may not decode in this worker.
-        ml_exp_worker::cloud_bootstrap::enter(&bytes, &args.package_url, &args.package_token)?;
-        let package = ml_exp_worker::cloud::scoped(&args.package_url, &args.package_token, &bytes)?;
-        if ml_exp_worker::cloud_bootstrap::running()? != package.worker_sha256 {
+        if !args.agent_mode {
+            // Before the package is decoded: a later server's may not decode in this worker.
+            ml_exp_worker::cloud_bootstrap::enter(&bytes, &args.package_url, &package_token)?;
+        }
+        let package = ml_exp_worker::cloud::scoped(&args.package_url, &package_token, &bytes)?;
+        if !args.agent_mode && ml_exp_worker::cloud_bootstrap::running()? != package.worker_sha256 {
             return Err(ml_exp_worker::managed::Error::Binding);
         }
         if args.inspect {
@@ -59,6 +86,12 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
             signal_hook::flag::register(signal, Arc::clone(&cancelled))
                 .map_err(|_| ml_exp_worker::managed::Error::Configuration)?;
+        }
+        if args.agent_mode {
+            // Keep cloud-launch alive on SIGUSR1 so the child training script can catch
+            // SIGUSR1, write its final checkpoint, and exit cleanly for OSS upload.
+            let drain_flag = Arc::new(AtomicBool::new(false));
+            let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR1, drain_flag);
         }
         if args.sync {
             if package.checkpoint_archive {
@@ -122,7 +155,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         // An inspection or a collector is not the launch, so neither reports one.
         Err(error) if args.inspect || args.sync => failed(&error, |_| None),
         Err(error) => failed(&error, |text| {
-            ml_exp_worker::cloud_startup::report(&args.package_url, &args.package_token, text)
+            ml_exp_worker::cloud_startup::report(&args.package_url, &package_token, text)
         }),
     }
 }

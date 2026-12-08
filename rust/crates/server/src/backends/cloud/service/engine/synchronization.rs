@@ -152,7 +152,8 @@ impl Service {
         if self.actions.observe(action).map_err(op)?["execution"]["status"] != "VERIFIED" {
             return Err(failed());
         }
-        let collector = self.backends[&prepared.execution.backend_id]
+        let backend = self.backend(&prepared.execution.backend_id)?;
+        let collector = backend
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;

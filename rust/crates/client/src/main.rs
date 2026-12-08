@@ -266,6 +266,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::Purge { .. }
                 | Command::Exec { .. }
                 | Command::Storage { .. }
+                | Command::Agent { .. }
                 | Command::Backend { .. }
                 | Command::Data { .. }
                 | Command::Environment { .. }
@@ -290,6 +291,43 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         } => Some(ml_exp_client::preparations::load(project, file)?),
         _ => None,
     };
+    if let Command::Agent {
+        command:
+            AgentCmd::ColabSnippet {
+                executor,
+                work_root,
+                require_gpu_model,
+                server,
+            },
+    } = &args.command
+    {
+        let resolved_server = server
+            .clone()
+            .or_else(|| {
+                credentials::load_settings(&config_path(args.config.clone()))
+                    .ok()
+                    .and_then(|s| s.url)
+            })
+            .unwrap_or_else(|| "https://ml-exp.adscn.dev".into());
+        let snippet = ml_exp_client::agent::colab_bootstrap_snippet(
+            resolved_server.trim_end_matches('/'),
+            executor,
+            work_root,
+            require_gpu_model.as_deref(),
+        );
+        if args.json {
+            write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                "server": resolved_server,
+                "executor": executor,
+                "work_root": work_root,
+                "require_gpu_model": require_gpu_model,
+                "snippet": snippet,
+            }))?)?;
+        } else {
+            write_stdout_line(&snippet)?;
+        }
+        return Ok(());
+    }
     if let Command::Version = &args.command {
         if args.json {
             write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
@@ -2531,6 +2569,104 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                Command::Agent { command } => match command {
+                    AgentCmd::Ls => {
+                        let value = client.get("/api/agents")?;
+                        if args.json {
+                            Output::Json(value)
+                        } else {
+                            Output::Text(ml_exp_client::agent::format_agent_list(&value))
+                        }
+                    }
+                    AgentCmd::Drain { executor, resume } => {
+                        ml_exp_core::identity::validate_id(&executor)?;
+                        let value = client.post(
+                            &format!("/api/agents/{executor}/drain"),
+                            &serde_json::json!({ "draining": !resume }),
+                        )?;
+                        if args.json {
+                            Output::Json(value)
+                        } else if resume {
+                            Output::Text(format!(
+                                "Agent executor '{executor}' resumed (draining=false)."
+                            ))
+                        } else {
+                            Output::Text(format!(
+                                "Agent executor '{executor}' is now draining (no new jobs will be claimed)."
+                            ))
+                        }
+                    }
+                    AgentCmd::Token { command } => match command {
+                        AgentTokenCmd::Create {
+                            executor,
+                            executor_prefix,
+                            work_root,
+                            max_gpus,
+                            max_cpus,
+                            max_memory_gb,
+                            walltime,
+                            ephemeral,
+                            persistent,
+                            require_gpu_model,
+                            max_sessions,
+                            lease_ttl,
+                            note,
+                        } => {
+                            if executor.is_none() && executor_prefix.is_none() {
+                                return Err(
+                                    "specify either --executor <ID> or --executor-prefix <PREFIX>"
+                                        .into(),
+                                );
+                            }
+                            let _ = ephemeral;
+                            let is_ephemeral = !persistent;
+                            let body = ml_exp_core::cloud::agent::CreateAgentTokenRequest {
+                                executor,
+                                executor_prefix,
+                                work_root,
+                                max_gpus,
+                                max_cpus,
+                                max_memory_gb,
+                                max_walltime_seconds: walltime,
+                                ephemeral: is_ephemeral,
+                                require_gpu_model,
+                                max_sessions,
+                                lease_ttl_secs: lease_ttl,
+                                note,
+                            };
+                            let value =
+                                client.post("/api/agents/tokens", &serde_json::to_value(&body)?)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(ml_exp_client::agent::format_token_created(
+                                    &value,
+                                    client.base_url(),
+                                ))
+                            }
+                        }
+                        AgentTokenCmd::Ls => {
+                            let value = client.get("/api/agents/tokens")?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(ml_exp_client::agent::format_token_list(&value))
+                            }
+                        }
+                        AgentTokenCmd::Revoke { token_id } => {
+                            let value = client.delete(&format!("/api/agents/tokens/{token_id}"))?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                let disc = value["disconnected_sessions"].as_u64().unwrap_or(0);
+                                Output::Text(format!(
+                                    "Revoked agent token {token_id} (disconnected {disc} live session(s))."
+                                ))
+                            }
+                        }
+                    },
+                    AgentCmd::ColabSnippet { .. } => unreachable!("handled before network setup"),
+                },
                 Command::Backend { executors, refresh } => {
                     client.health()?;
                     let mut targets = executors;

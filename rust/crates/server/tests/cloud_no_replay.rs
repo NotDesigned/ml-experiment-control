@@ -116,6 +116,7 @@ impl FakeProvider {
                 json!({"JobId":PAI_JOB_ID,"WorkspaceId":p.workspace_id,"ResourceId":p.quota_id,
                 "DisplayName":name,"Settings":{"Tags":job.tags(&p.scope().unwrap()).unwrap()},"Status":"Running"})
             }
+            Profile::Agent(_) => unreachable!("PAI fixture only"),
         };
         self.world().row = row;
     }
@@ -133,6 +134,7 @@ impl FakeProvider {
                     row["Settings"]["Tags"]["ml-expd.attempt"] = json!("attempt-999");
                 }
             }
+            Profile::Agent(_) => unreachable!("PAI fixture only"),
         }
         row
     }
@@ -156,6 +158,7 @@ impl Transport for FakeProvider {
             world.exists = true;
             return Ok(match &self.profile {
                 Profile::Pai(_) => json!({"JobId":PAI_JOB_ID}),
+                Profile::Agent(_) => unreachable!("PAI fixture only"),
             });
         }
         if action == "StopJob" {
@@ -299,6 +302,9 @@ impl Fixture {
             source_dir: "/workspace".into(),
             worker_path: "/opt/ml-expd/worker".into(),
             worker_sha256: format!("sha256:{}", "3".repeat(64)),
+            prebuilt: false,
+            name: None,
+            default: false,
         };
         let signing_key = temp.path().join("worker-signing-key");
         ml_exp_io::write_atomic(
@@ -1581,6 +1587,7 @@ impl CopyFixture {
             Profile::Pai(_) => {
                 config["backends"][0]["collector"] = json!(f.provider.profile);
             }
+            Profile::Agent(_) => unreachable!("PAI fixture only"),
         }
         let config = serde_json::to_vec(&config).unwrap();
         let settings = Settings::from_slice(&config).unwrap();

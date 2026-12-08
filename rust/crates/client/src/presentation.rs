@@ -1370,7 +1370,7 @@ fn fmt_metric_number(v: &Value) -> String {
     }
 }
 
-fn fmt_table(headers: &[String], rows: &[Vec<String>]) -> String {
+pub(crate) fn fmt_table(headers: &[String], rows: &[Vec<String>]) -> String {
     let ncols = headers.len();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for r in rows {
@@ -2095,13 +2095,17 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
 
 fn capacity_is_offline(doc: &Value) -> bool {
     let status = get(doc, "status").as_str().unwrap_or("");
+    let avail = get(doc, "availability").as_str().unwrap_or("");
     let diag = get(doc, "diagnostic").as_str().unwrap_or("");
     let gw_status = doc
         .pointer("/gateway_health/status")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let agent_offline = doc.pointer("/data/agent/online").and_then(Value::as_bool) == Some(false);
     status == "OFFLINE"
+        || avail == "offline"
         || gw_status == "OFFLINE"
+        || agent_offline
         || matches!(diag, "BACKEND_OFFLINE" | "SCHEDULER_QUERY_UNAVAILABLE")
 }
 
@@ -2125,6 +2129,7 @@ pub fn backend_summary(value: &Value) -> String {
             let id = text(get(ex, "executor_id"), "-");
             let status_cell = match ex.pointer("/health/status").and_then(Value::as_str) {
                 Some("OFFLINE") => "OFFLINE".to_owned(),
+                Some("DRAINING") => "DRAINING".to_owned(),
                 Some("ONLINE") => "ONLINE".to_owned(),
                 _ if ex.get("online").and_then(Value::as_bool) == Some(false) => {
                     "OFFLINE".to_owned()
@@ -2143,6 +2148,19 @@ pub fn backend_summary(value: &Value) -> String {
             let gpus = text(get(limits, "gpus"), "-");
             let cpus = text(get(limits, "cpus"), "-");
             let mem = text(get(limits, "memory_gb"), "-");
+            let prebuilt: Vec<&str> = get(ex, "capabilities")
+                .get("prebuilt_runtimes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            r.get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| r.get("runtime_id").and_then(Value::as_str))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let allocs = get(ex, "allocation_policies")
                 .as_array()
                 .map(|a| {
@@ -2153,25 +2171,36 @@ pub fn backend_summary(value: &Value) -> String {
                 })
                 .or_else(|| {
                     get(ex, "partition").as_str().map(|p| {
-                        let prebuilt: Vec<&str> = get(ex, "capabilities")
-                            .get("prebuilt_runtimes")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|r| {
-                                        r.get("name")
-                                            .and_then(Value::as_str)
-                                            .or_else(|| r.get("runtime_id").and_then(Value::as_str))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
                         if prebuilt.is_empty() {
                             format!("partition={p}")
                         } else {
                             format!("partition={p} runtimes={}", prebuilt.join(","))
                         }
                     })
+                })
+                .or_else(|| {
+                    if get(ex, "kind").as_str() == Some("agent") {
+                        let mut parts = Vec::new();
+                        if let Some(sess) = ex.pointer("/health/sessions").and_then(Value::as_u64) {
+                            let max_s = ex
+                                .pointer("/capabilities/agent/max_sessions")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1);
+                            parts.push(format!("sess={sess}/{max_s}"));
+                        }
+                        if !prebuilt.is_empty() {
+                            parts.push(format!("runtimes={}", prebuilt.join(",")));
+                        }
+                        if parts.is_empty() {
+                            None
+                        } else {
+                            Some(parts.join(" "))
+                        }
+                    } else if !prebuilt.is_empty() {
+                        Some(format!("runtimes={}", prebuilt.join(",")))
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or_else(|| "-".into());
             rows.push(vec![id, status_cell, kind, gpus, cpus, mem, allocs]);
@@ -2193,6 +2222,21 @@ pub fn backend_summary(value: &Value) -> String {
         .unwrap_or_default();
     let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
     if offline {
+        if get(data, "agent").is_object() || get(data, "kind").as_str() == Some("agent") {
+            let queued = data
+                .pointer("/agent/queued_jobs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let max_s = data
+                .pointer("/agent/max_sessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            lines.push(format!(
+                "Status: OFFLINE — no active agent session connected (0/{max_s} sessions; {queued} queued)"
+            ));
+            lines.push("Hint: Start the Colab cell or `ml-exp-worker-rs agent` to bring this executor ONLINE automatically.".into());
+            return lines.join("\n");
+        }
         let gw = value.get("gateway_health");
         let since = gw
             .and_then(|g| g.get("offline_since"))
@@ -2216,6 +2260,77 @@ pub fn backend_summary(value: &Value) -> String {
         return lines.join("\n");
     }
     if truth(data) {
+        if let Some(agent_obj) = get(data, "agent").as_object() {
+            let sess_cnt = agent_obj
+                .get("session_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let max_sess = agent_obj
+                .get("max_sessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let draining = agent_obj
+                .get("draining")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let free_g = agent_obj
+                .get("free_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tot_g = agent_obj
+                .get("total_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let alloc_g = agent_obj
+                .get("allocated_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ext_g = agent_obj
+                .get("external_busy_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let q = agent_obj
+                .get("queued_jobs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let r = agent_obj
+                .get("running_jobs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let models: Vec<&str> = agent_obj
+                .get("gpu_models")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            lines.push(format!(
+                "Agent Pool: {sess_cnt}/{max_sess} session(s) online{}",
+                if draining { " (DRAINING)" } else { "" }
+            ));
+            if !models.is_empty() {
+                lines.push(format!("GPU Model(s): {}", models.join(", ")));
+            }
+            let mut gpu_line = format!("GPUs: {free_g} free / {tot_g} total ({alloc_g} leased");
+            if ext_g > 0 {
+                gpu_line.push_str(&format!(", {ext_g} externally busy"));
+            }
+            gpu_line.push(')');
+            lines.push(gpu_line);
+            lines.push(format!("Queue: {q} queued, {r} running"));
+            if let Some(secs) = agent_obj
+                .get("min_seconds_until_deadline")
+                .and_then(Value::as_u64)
+            {
+                lines.push(format!(
+                    "Session Deadline: {} remaining (proactive SIGUSR1 drain armed)",
+                    format_duration_short(Some(secs))
+                ));
+            }
+            if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
+                let gib = avail as f64 / (1024.0 * 1024.0 * 1024.0);
+                lines.push(format!("Workspace Disk: {gib:.1} GiB free"));
+            }
+            return lines.join("\n");
+        }
         let computed_slurm_summary =
             if get(data, "queue_summary").is_null() && get(data, "nodes").is_array() {
                 serde_json::from_value::<ml_exp_core::slurm::AllocationSnapshot>(data.clone())
@@ -2644,11 +2759,16 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         let status = text(get(doc, "status"), "");
         let data = get(doc, "data");
         if capacity_is_offline(doc) {
-            let reason = doc
-                .pointer("/gateway_health/last_error")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("gateway unreachable");
+            let reason = if doc.pointer("/data/agent").is_some()
+                || doc.pointer("/data/kind").and_then(Value::as_str) == Some("agent")
+            {
+                "no active agent session"
+            } else {
+                doc.pointer("/gateway_health/last_error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gateway unreachable")
+            };
             rows.push(vec![
                 exec,
                 "OFFLINE".into(),
@@ -2757,10 +2877,28 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         } else {
             "-".into()
         };
-        let hint = qs["dispatch_hint"]
-            .as_str()
-            .or_else(|| get(doc, "diagnostic").as_str())
-            .unwrap_or("-");
+        let hint = if let Some(ag) = get(data, "agent").as_object() {
+            let sess = ag.get("session_count").and_then(Value::as_u64).unwrap_or(0);
+            let max_s = ag.get("max_sessions").and_then(Value::as_u64).unwrap_or(1);
+            let model = ag
+                .get("gpu_models")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("agent");
+            let dl = ag
+                .get("min_seconds_until_deadline")
+                .and_then(Value::as_u64)
+                .map(|s| format!(" {}", format_duration_short(Some(s))))
+                .unwrap_or_default();
+            format!("{model} ({sess}/{max_s}s{dl})")
+        } else {
+            qs["dispatch_hint"]
+                .as_str()
+                .or_else(|| get(doc, "diagnostic").as_str())
+                .unwrap_or("-")
+                .to_owned()
+        };
         rows.push(vec![
             exec,
             gpus_cell,
@@ -2768,7 +2906,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
             self_cell,
             q_cell,
             cpfs_cell,
-            truncate_cell(hint, 42),
+            truncate_cell(&hint, 42),
         ]);
     }
     fmt_table(&headers, &rows)

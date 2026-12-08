@@ -13,7 +13,8 @@ pub struct Definition {
     pub executor: String,
     pub profile: Profile,
     pub run_root: String,
-    pub credentials_file: PathBuf,
+    #[serde(default)]
+    pub credentials_file: Option<PathBuf>,
     pub registry_auth_file: Option<PathBuf>,
     pub runtimes: BTreeMap<String, Runtime>,
     pub data_root: Option<String>,
@@ -70,8 +71,12 @@ impl Definition {
         Ok(value)
     }
     pub fn storage_layout(&self) -> cloud::Result<domain::launch::StorageLayout> {
+        let mount: PathBuf = match &self.profile {
+            Profile::Pai(_) => "/mnt/workspace".into(),
+            Profile::Agent(p) => p.work_root.clone().into(),
+        };
         let storage = domain::launch::StorageLayout {
-            mount: "/mnt/workspace".into(),
+            mount,
             runs: self.run_root.clone().into(),
             datasets: self.data_root()?.into(),
         };
@@ -100,7 +105,7 @@ impl Definition {
             .map_err(why!(cloud::Error::configuration()))?;
         self.profile.validate()?;
         if let Some(image) = &self.oss_import_image {
-            let Some(collector) = self.collector.as_ref().map(Profile::pai) else {
+            let Some(collector) = self.collector.as_ref().and_then(Profile::try_pai) else {
                 return Err(cloud::Error::configuration());
             };
             if collector.max_cpus < 2 || collector.max_memory_gb < 4 {
@@ -129,17 +134,23 @@ impl Definition {
             || limits.memory_gb == 0
             || limits.max_time_seconds == 0
             || limits.max_time_seconds > 1000 * 3600
-            || self.collector.as_ref().map(Profile::pai).is_some_and(|p| {
-                limits.cpus > p.max_cpus
-                    || limits.memory_gb > p.max_memory_gb
-                    || limits.max_time_seconds > domain::pai::MAX_JOB_SECONDS
-            })
+            || self
+                .collector
+                .as_ref()
+                .and_then(Profile::try_pai)
+                .is_some_and(|p| {
+                    limits.cpus > p.max_cpus
+                        || limits.memory_gb > p.max_memory_gb
+                        || limits.max_time_seconds > domain::pai::MAX_JOB_SECONDS
+                })
         {
             return Err(cloud::Error::configuration());
         }
         if let Some(collector) = &self.collector {
             collector.validate()?;
-            let (training, copy) = (self.profile.pai(), collector.pai());
+            let (Some(training), Some(copy)) = (self.profile.try_pai(), collector.try_pai()) else {
+                return Err(cloud::Error::configuration());
+            };
             if training.region != copy.region
                 || training.workspace_id != copy.workspace_id
                 || training.storage != copy.storage
@@ -154,12 +165,28 @@ impl Definition {
         {
             return Err(cloud::Error::configuration());
         }
-        let p = self.profile.pai();
-        if p.storage.is_none() || !self.run_root.starts_with("/mnt/workspace/") {
-            return Err(cloud::Error::configuration());
-        }
         let data_root = self.data_root()?;
-        if !data_root.starts_with("/mnt/workspace/") || self.datasets.len() > 4096 {
+        match &self.profile {
+            Profile::Pai(p) => {
+                if self.credentials_file.is_none()
+                    || p.storage.is_none()
+                    || !self.run_root.starts_with("/mnt/workspace/")
+                    || !data_root.starts_with("/mnt/workspace/")
+                {
+                    return Err(cloud::Error::configuration());
+                }
+            }
+            Profile::Agent(p) => {
+                let prefix = format!("{}/", p.work_root);
+                if p.executor != self.executor
+                    || !self.run_root.starts_with(&prefix)
+                    || !data_root.starts_with(&prefix)
+                {
+                    return Err(cloud::Error::configuration());
+                }
+            }
+        }
+        if self.datasets.len() > 4096 {
             return Err(cloud::Error::configuration());
         }
         let target = self.target()?;
@@ -312,14 +339,14 @@ impl Settings {
         if settings.schema_version != 1
             || (settings.backends.is_empty()
                 && settings.builds.is_none()
-                && settings.debug.is_none())
+                && settings.debug.is_none()
+                && settings.exchange.is_none())
             || settings.backends.len() > 64
             || !settings.polling.validate()
             || (settings.builds.is_none()
-                && settings
-                    .backends
-                    .iter()
-                    .any(|b| b.runtimes.is_empty() && b.oss_import_image.is_none()))
+                && settings.backends.iter().any(|b| {
+                    !b.profile.is_agent() && b.runtimes.is_empty() && b.oss_import_image.is_none()
+                }))
         {
             return Err(cloud::Error::configuration());
         }

@@ -101,6 +101,10 @@ fn runtime_key(name: &str) -> bool {
             | "CONDA_PREFIX"
             | "CONDA_DEFAULT_ENV"
             | "VIRTUAL_ENV"
+            | "HF_HOME"
+            | "TORCH_HOME"
+            | "PIP_CACHE_DIR"
+            | "XDG_CACHE_HOME"
     )
 }
 pub fn environment_policy(base: &BTreeMap<String, String>, runtime: &[String]) -> bool {

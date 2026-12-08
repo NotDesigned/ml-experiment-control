@@ -1029,7 +1029,7 @@ pub fn select_prebuilt_runtime(
         let image = rt["image"].as_str().ok_or(Error::Response)?.to_owned();
         return Ok(Some((id, image)));
     }
-    if executor["kind"] == "baremetal" && !prebuilt.is_empty() {
+    if matches!(executor["kind"].as_str(), Some("baremetal" | "agent")) && !prebuilt.is_empty() {
         let picked = prebuilt
             .iter()
             .find(|rt| rt["default"] == true)
@@ -1197,7 +1197,7 @@ fn allocation(
                 .unwrap_or(Allocation::for_new_run(gpus).name())
                 .to_owned(),
         )),
-        Some("slurm" | "baremetal") if scheduling.is_some() => {
+        Some("slurm" | "baremetal" | "agent") if scheduling.is_some() => {
             let only_alloc = scheduling
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
@@ -1208,10 +1208,10 @@ fn allocation(
                 } else {
                     ""
                 };
-                let kind_label = if executor["kind"] == "baremetal" {
-                    "baremetal"
-                } else {
-                    "Slurm"
+                let kind_label = match executor["kind"].as_str() {
+                    Some("baremetal") => "baremetal",
+                    Some("agent") => "agent",
+                    _ => "Slurm",
                 };
                 eprintln!(
                     "note: ignoring PAI-only --allocation '{alloc_name}'{src} on {kind_label} executor {chosen}"
@@ -2237,6 +2237,11 @@ fn executor_offline_reason(executor_id: &str, executor: &Value) -> Option<String
     if !is_offline {
         return None;
     }
+    if executor["kind"].as_str() == Some("agent") {
+        return Some(format!(
+            "agent executor '{executor_id}' is currently OFFLINE (no active agent session connected) — start your Colab/workstation agent or set ML_EXP_ALLOW_OFFLINE=1 to pre-queue"
+        ));
+    }
     let since = executor
         .pointer("/health/offline_since")
         .and_then(Value::as_str)
@@ -2380,7 +2385,10 @@ pub fn preflight_with_seeds(
             "{chosen_id} requires --gpus >= 1 (or --npus >= 1); this executor does not run CPU-only jobs"
         )));
     }
-    let allocation = if matches!(chosen["kind"].as_str(), Some("slurm" | "baremetal")) {
+    let allocation = if matches!(
+        chosen["kind"].as_str(),
+        Some("slurm" | "baremetal" | "agent")
+    ) {
         if let Some(sched) = spec.extra.get("scheduling") {
             let only_alloc = sched
                 .as_object()
@@ -4612,6 +4620,39 @@ mod tests {
         assert!(req.runtime.is_none());
         assert_eq!(req.run["runtime_id"], rt_id);
         assert_eq!(req.run["code_source_id"], code_src);
+    }
+
+    #[test]
+    fn agent_executor_auto_selects_host_prebuilt_runtime_and_allows_zero_gpus() {
+        let rt_id = format!("runtime.{}", "f".repeat(64));
+        let executor = json!({
+            "executor_id": "colab-a100",
+            "kind": "agent",
+            "online": true,
+            "limits": {"gpus": 1, "cpus": 16, "memory_gb": 128, "walltime_seconds": 86400},
+            "capabilities": {
+                "oci_images": false,
+                "prebuilt_runtimes": [{
+                    "runtime_id": rt_id,
+                    "name": "host",
+                    "image": format!("agent/host@sha256:{}", "1".repeat(64)),
+                    "default": true
+                }]
+            }
+        });
+        let mut s = spec();
+        s.executor = "colab-a100".into();
+        s.gpus = 0;
+        s.extra
+            .insert("scheduling".into(), json!({"allocation": "auto"}));
+        let (picked_id, picked_img) = select_prebuilt_runtime(&s, &executor)
+            .unwrap()
+            .expect("agent host prebuilt runtime");
+        assert_eq!(picked_id, rt_id);
+        let id = identify_prebuilt(&s, &"a".repeat(64), &picked_id, &picked_img, "demo").unwrap();
+        let plan = resolve(&s, id, &executor).unwrap();
+        assert_eq!(plan.gpus, 0);
+        assert!(plan.allocation.is_none());
     }
 
     #[test]

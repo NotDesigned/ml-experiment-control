@@ -26,13 +26,7 @@ impl Service {
     pub(super) fn with_result_limits(&self, backend: &str, mut job: Job) -> cloud::Result<Job> {
         let limits = match self.sync_outbox.recorded_job(&job)? {
             Some(recorded) => ResultJobLimits::of(&recorded),
-            None => {
-                self.backends
-                    .get(backend)
-                    .ok_or_else(cloud::Error::configuration)?
-                    .definition
-                    .result_job
-            }
+            None => self.backend(backend)?.definition.result_job,
         };
         limits.apply(&mut job);
         Ok(job)

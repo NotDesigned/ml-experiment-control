@@ -182,6 +182,9 @@ mod tests {
             source_dir: "/ml-expd/source".into(),
             worker_path: "/usr/local/bin/ml-exp-worker-rs".into(),
             worker_sha256: format!("sha256:{}", "d".repeat(64)),
+            prebuilt: false,
+            name: None,
+            default: false,
         };
         let storage = super::super::launch::StorageLayout {
             mount: "/mnt/workspace".into(),

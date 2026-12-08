@@ -65,11 +65,8 @@ impl Service {
     ) -> cloud::Result<Value> {
         let _lock = self.lock("data_delivery.data_ready")?;
         let mut saved = self.data_auth(project, executor, asset, token, "ready")?;
-        let definition = &self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?
-            .definition;
+        let backend = self.backend(executor)?;
+        let definition = &backend.definition;
         receipt
             .bind(project, &definition.target()?, &definition.data_root()?)
             .map_err(why!(cloud::Error::evidence()))?;
@@ -117,9 +114,7 @@ impl Service {
         if !self.enabled {
             return Err(cloud::Error::configuration());
         }
-        self.backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        self.backend(executor)?;
         let saved = self
             .data_saved(project, executor, asset)?
             .filter(|s| s.archive_verified)
@@ -159,9 +154,7 @@ impl Service {
         if !self.enabled {
             return Err(cloud::Error::configuration());
         }
-        self.backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        self.backend(executor)?;
         let saved = self
             .data_saved(project, executor, asset)?
             .filter(|s| s.archive_verified)

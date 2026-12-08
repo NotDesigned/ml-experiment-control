@@ -68,13 +68,10 @@ impl Service {
         let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
         let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
             .map_err(why!(cloud::Error::evidence()))?;
-        let backend = self
-            .backends
-            .get(&req.executor)
-            .ok_or_else(cloud::Error::configuration)?;
-        let max_gpus = backend.definition.profile.pai().max_gpus;
-        let max_cpus = backend.definition.profile.pai().max_cpus;
-        let max_mem = backend.definition.profile.pai().max_memory_gb;
+        let backend = self.backend(&req.executor)?;
+        let max_gpus = backend.definition.profile.max_gpus();
+        let max_cpus = backend.definition.profile.max_cpus();
+        let max_mem = backend.definition.profile.max_memory_gb();
 
         if let Some(gpus) = overrides.gpus {
             if gpus == 0 || gpus > max_gpus {

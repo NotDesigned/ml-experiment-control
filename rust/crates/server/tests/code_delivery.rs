@@ -146,6 +146,9 @@ fn an_attempt_reads_only_its_own_frozen_code_and_the_run_can_say_what_it_was_mad
         source_dir: "/workspace".into(),
         worker_path: "/opt/ml-expd/worker".into(),
         worker_sha256: format!("sha256:{}", "3".repeat(64)),
+        prebuilt: false,
+        name: None,
+        default: false,
     };
     let credentials = world.temp.path().join("credentials.json");
     private(
@@ -634,6 +637,9 @@ fn an_upgrade_needs_no_rebuild_and_an_attempt_fetches_only_the_worker_it_froze()
         source_dir: "/workspace".into(),
         worker_path: "/usr/local/bin/ml-exp-worker-rs".into(),
         worker_sha256: old_worker.clone(),
+        prebuilt: false,
+        name: None,
+        default: false,
     };
     let credentials = temp.join("credentials.json");
     private(

@@ -22,10 +22,21 @@ impl Service {
         executor: &str,
     ) -> Vec<ml_exp_core::datasets::SharedDataset> {
         let mut list = self
-            .backends
-            .get(executor)
+            .try_backend(executor)
             .map(|b| b.definition.shared_datasets.clone())
             .unwrap_or_default();
+        if let Some(backend) = self.try_backend(executor) {
+            if backend.adapter.profile.is_agent() {
+                let snap = self.agent_broker.executor_snapshot(executor);
+                for ds in snap.shared_datasets {
+                    if let Some(existing) = list.iter_mut().find(|d| d.name == ds.name) {
+                        *existing = ds;
+                    } else {
+                        list.push(ds);
+                    }
+                }
+            }
+        }
         if let Ok(extra) = read(&self.slots, "shared-datasets-extra.json") {
             if let Some(arr) = extra.get(executor).and_then(Value::as_array) {
                 for item in arr {
@@ -48,7 +59,7 @@ impl Service {
         executor: &str,
         dataset: ml_exp_core::datasets::SharedDataset,
     ) -> cloud::Result<()> {
-        if !self.backends.contains_key(executor) {
+        if self.try_backend(executor).is_none() {
             return Err(cloud::Error::configuration());
         }
         let mut extra = read(&self.slots, "shared-datasets-extra.json")
@@ -79,16 +90,104 @@ impl Service {
         Ok(())
     }
     pub fn catalogue(&self) -> cloud::Result<Vec<Value>> {
-        self.backends.iter().map(|(id,backend)|{
-            let p=backend.adapter.profile.pai();
-            let (kind,limits,allocation)=("pai-dlc",json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),json!(["auto","guaranteed","allow_idle","idle_only"]));
-            let mut caps = json!({"code_delivery":self.code_delivery(id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true});
-            let merged_ds = self.merged_shared_datasets(id);
-            if !merged_ds.is_empty() {
-                caps["shared_datasets"] = json!(merged_ds);
+        self.agent_broker.reap_expired();
+        let worker_sha = self.builds.as_ref().map(|b| b.worker_sha256.as_str());
+        self.all_backends().into_iter().map(|(id, backend)| {
+            match &backend.adapter.profile {
+                cloud::adapter::Profile::Pai(p) => {
+                    let (kind, limits, allocation) = (
+                        "pai-dlc",
+                        json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),
+                        json!(["auto","guaranteed","allow_idle","idle_only"]),
+                    );
+                    let mut caps = json!({"code_delivery":self.code_delivery(&id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true});
+                    let merged_ds = self.merged_shared_datasets(&id);
+                    if !merged_ds.is_empty() {
+                        caps["shared_datasets"] = json!(merged_ds);
+                    }
+                    Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"online":true,"health":{"status":"ONLINE"},"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
+                        "capabilities":caps,"live_availability_checked":false}))
+                }
+                cloud::adapter::Profile::Agent(p) => {
+                    let snap = self.agent_broker.executor_snapshot(&id);
+                    let prebuilt_runtimes: Vec<Value> = snap
+                        .runtimes
+                        .iter()
+                        .filter_map(|rt| {
+                            let built = ml_exp_core::cloud::agent::prebuilt_runtime(
+                                &id,
+                                &rt.name,
+                                worker_sha,
+                                rt.default,
+                            )
+                            .ok()?;
+                            Some(json!({
+                                "runtime_id": built.runtime_id,
+                                "name": rt.name,
+                                "image": built.image,
+                                "default": rt.default,
+                                "python_version": rt.python_version,
+                                "torch_version": rt.torch_version,
+                                "cuda_version": rt.cuda_version,
+                            }))
+                        })
+                        .collect();
+                    let limits = json!({
+                        "gpus": p.max_gpus,
+                        "cpus": p.max_cpus,
+                        "memory_gb": p.max_memory_gb,
+                        "walltime_seconds": p.max_walltime_seconds,
+                    });
+                    let code_delivery = self.has_exchange().then(|| {
+                        json!({"worker_sha256": worker_sha.unwrap_or("sha256:0000000000000000000000000000000000000000000000000000000000000000")})
+                    });
+                    let mut caps = json!({
+                        "code_delivery": code_delivery,
+                        "oci_images": false,
+                        "prebuilt_runtimes": prebuilt_runtimes,
+                        "persistent_checkpoints": self.has_artifacts() || !p.ephemeral,
+                        "dataset_upload": self.has_datasets(),
+                        "data_image_copy": false,
+                        "data_preparation": "inside_job",
+                        "metrics": self.has_exchange(),
+                        "result_objects": self.has_artifacts(),
+                        "cpu_collection": false,
+                        "capacity_query": true,
+                        "agent": {
+                            "ephemeral": p.ephemeral,
+                            "max_sessions": p.max_sessions,
+                            "require_gpu_model": p.require_gpu_model,
+                            "work_root": p.work_root,
+                        }
+                    });
+                    let merged_ds = self.merged_shared_datasets(&id);
+                    if !merged_ds.is_empty() {
+                        caps["shared_datasets"] = json!(merged_ds);
+                    }
+                    let health = if snap.online {
+                        if snap.draining {
+                            json!({"status": "DRAINING", "sessions": snap.session_count, "last_heartbeat_at": snap.last_heartbeat_at})
+                        } else {
+                            json!({"status": "ONLINE", "sessions": snap.session_count, "last_heartbeat_at": snap.last_heartbeat_at})
+                        }
+                    } else {
+                        json!({"status": "OFFLINE", "error": "no active agent session connected", "sessions": 0})
+                    };
+                    Ok(json!({
+                        "executor_id": id,
+                        "kind": "agent",
+                        "enabled": self.enabled,
+                        "online": snap.online,
+                        "health": health,
+                        "run_creation": self.creation,
+                        "limits": limits,
+                        "allocation_policies": Value::Null,
+                        "default_priority": 5,
+                        "capabilities": caps,
+                        "live_availability_checked": true,
+                    }))
+                }
             }
-            Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"online":true,"health":{"status":"ONLINE"},"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
-                "capabilities":caps,"live_availability_checked":false}))
         }).collect()
     }
     fn tracked_active_job_ids(&self, executor: &str) -> Vec<String> {
@@ -175,10 +274,61 @@ impl Service {
     }
 
     pub fn capacity(&self, executor: &str, refresh: bool, now: &str) -> cloud::Result<Value> {
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
+        if let Some(p) = backend.adapter.profile.agent() {
+            let snap = self.agent_broker.executor_snapshot(executor);
+            let mut data = json!({
+                "kind": "agent",
+                "online": snap.online,
+                "draining": snap.draining,
+                "resources": {
+                    "gpus": {
+                        "total": snap.total_gpus,
+                        "allocated": snap.allocated_gpus + snap.external_busy_gpus,
+                        "unallocated": snap.free_gpus,
+                    },
+                    "cpus": {
+                        "total": snap.total_cpus,
+                    },
+                    "memory_gb": {
+                        "total": snap.total_memory_gb,
+                    }
+                },
+                "pending_queue_entries": snap.queued_jobs,
+                "agent": {
+                    "online": snap.online,
+                    "draining": snap.draining,
+                    "ephemeral": p.ephemeral,
+                    "max_sessions": p.max_sessions,
+                    "session_count": snap.session_count,
+                    "require_gpu_model": p.require_gpu_model,
+                    "gpu_models": snap.gpu_models,
+                    "free_gpus": snap.free_gpus,
+                    "total_gpus": snap.total_gpus,
+                    "allocated_gpus": snap.allocated_gpus,
+                    "external_busy_gpus": snap.external_busy_gpus,
+                    "queued_jobs": snap.queued_jobs,
+                    "running_jobs": snap.running_jobs,
+                    "min_seconds_until_deadline": snap.min_seconds_until_deadline,
+                    "last_heartbeat_at": snap.last_heartbeat_at,
+                    "sessions": snap.sessions_view,
+                }
+            });
+            if let Some(avail) = snap.disk_avail_bytes {
+                data["storage"] = json!({
+                    "fs_avail_bytes": avail,
+                    "fs_total_bytes": snap.disk_total_bytes,
+                    "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
+                });
+            }
+            return Ok(json!({
+                "executor_id": executor,
+                "availability": if snap.online { "available" } else { "offline" },
+                "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
+                "stale": false,
+                "data": data,
+            }));
+        }
         let name = format!("capacity-{executor}.json");
         let _effect = if refresh {
             Some(

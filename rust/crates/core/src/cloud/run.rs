@@ -16,6 +16,12 @@ pub struct Runtime {
     pub source_dir: String,
     pub worker_path: String,
     pub worker_sha256: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prebuilt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
 }
 impl Runtime {
     pub fn validate(&self) -> Result<()> {
@@ -492,6 +498,9 @@ pub fn execution(
             .filter(|value| !value.is_null())
             .cloned(),
     )?;
+    if runtime.prebuilt {
+        package.enable_host_runtime_env()?;
+    }
     if let Some(value) = run.get("data_preparation") {
         let plan = crate::data_preparation::Plan {
             contract: crate::data_preparation::CONTRACT.into(),

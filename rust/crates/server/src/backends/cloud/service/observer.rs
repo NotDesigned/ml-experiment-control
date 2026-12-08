@@ -15,6 +15,7 @@ use std::{
 struct Polling(Arc<Service>);
 impl Polled for Polling {
     fn discover(&self) -> Option<BTreeSet<String>> {
+        self.0.reap_agent_leases();
         let mut found = self.0.observer_candidates().ok()?;
         if let Ok(extra) = self.0.pending_preempt_retries() {
             found.extend(extra);

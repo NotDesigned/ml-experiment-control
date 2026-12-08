@@ -4,6 +4,8 @@ use serde::Serialize;
 use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 #[cfg(unix)]
+pub mod agent;
+#[cfg(unix)]
 pub mod baremetal;
 #[cfg(unix)]
 pub mod checkpoint_scanner;

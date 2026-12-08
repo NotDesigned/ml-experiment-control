@@ -382,14 +382,15 @@ fn deliver_from(
         }
     }
     eprintln!("ML_EXPD_CODE=START {source}");
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
+    let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15 * 60))
-        .build()
-        .map_err(|_| Error::Configuration)?;
+        .timeout(Duration::from_secs(15 * 60));
+    if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|_| Error::Configuration)?;
     let (bytes, manifest) = repeated("the code listing", cancelled, || {
         listing(&client, &format!("{url}/code"), token, source)
     })?;

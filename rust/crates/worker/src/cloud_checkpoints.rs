@@ -45,15 +45,16 @@ const SCAN_SECONDS: u64 = 5;
 const PARTIAL_SUFFIX: &str = ".ml-exp-partial";
 
 fn client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
+    let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
         // Completion reads a whole copy back on the server.
-        .timeout(Duration::from_secs(4 * 3600))
-        .build()
-        .map_err(|_| Error::Configuration)
+        .timeout(Duration::from_secs(4 * 3600));
+    if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| Error::Configuration)
 }
 fn restore_failed(code: &'static str) -> Error {
     Error::CheckpointRestore { code }

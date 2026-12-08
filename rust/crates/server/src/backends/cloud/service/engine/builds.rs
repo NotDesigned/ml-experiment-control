@@ -332,12 +332,16 @@ impl Service {
         view
     }
     pub fn runtime(&self, project: &str, executor: &str, id: &str) -> cloud::Result<Runtime> {
-        if let Some(runtime) = self
-            .backends
-            .get(executor)
-            .and_then(|b| b.definition.runtimes.get(id))
-        {
-            return Ok(runtime.clone());
+        if let Some(backend) = self.try_backend(executor) {
+            if let Some(runtime) = backend.definition.runtimes.get(id) {
+                return Ok(runtime.clone());
+            }
+            if backend.adapter.profile.is_agent() {
+                let worker_sha = self.builds.as_ref().map(|b| b.worker_sha256.as_str());
+                if let Some(runtime) = self.agent_broker.resolve_runtime(executor, id, worker_sha) {
+                    return Ok(runtime);
+                }
+            }
         }
         let record = self.build_record(project, id)?;
         if record.definition.executor != executor {

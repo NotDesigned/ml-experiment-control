@@ -148,11 +148,11 @@ pub(crate) fn extract_exec_logs_and_exit(diag: &Value) -> (Vec<String>, Option<i
 
 impl Service {
     pub fn has_executor(&self, executor: &str) -> bool {
-        self.backends.contains_key(executor)
+        self.try_backend(executor).is_some()
     }
 
     pub fn default_executor_id(&self) -> Option<String> {
-        self.backends.keys().next().cloned()
+        self.all_backends().into_iter().next().map(|(k, _)| k)
     }
 
     pub(crate) fn shared_dataset_path(&self, executor: &str, name: &str) -> Option<String> {
@@ -182,10 +182,7 @@ impl Service {
         config_json: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<(String, String)> {
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         let image = self.resolve_exec_image(executor, None, &[])?;
         let token = canonical::digest(&json!(["data-sync-job.v1", sync_id, stage_tag]))
             .map_err(why!(cloud::Error::evidence()))?[..32]
@@ -324,10 +321,7 @@ impl Service {
         if !self.enabled {
             return Err(cloud::Error::configuration());
         }
-        let backend = self
-            .backends
-            .get(&req.executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(&req.executor)?;
         if req.command.is_empty() && req.script.is_none() {
             return Err(cloud::Error::configuration());
         }
@@ -485,10 +479,7 @@ impl Service {
         }
         let saved: SavedExec = serde_json::from_value(read(&self.slots, &slot_name)?)
             .map_err(why!(cloud::Error::evidence()))?;
-        let backend = self
-            .backends
-            .get(&saved.executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(&saved.executor)?;
         let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
         let status = self.sync_outbox.reconcile(
             adapter,

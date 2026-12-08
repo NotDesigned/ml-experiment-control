@@ -332,19 +332,14 @@ pub fn run(
     if should_flush_checkpoints {
         crate::checkpoint_scanner::scan_final(package);
     }
-    // Use an uncancelled flush flag when training ran and checkpoint archiving is active,
-    // so a preemption SIGTERM uses the container grace window to register and upload the
-    // final checkpoint to OSS instead of aborting immediately.
+    // Always use an uncancelled flush flag for the bounded final exchange drain so a
+    // cancellation or preemption SIGTERM still delivers the final `Phase::Finished`
+    // (`Training::Cancelled`) receipt and registers/uploads any final checkpoint.
     let flush_cancel = AtomicBool::new(false);
-    let drain_cancel = if should_flush_checkpoints {
-        &flush_cancel
-    } else {
-        cancelled
-    };
     // Upload failure never rewrites the training exit status or relaunches it.
     // A later CPU-only sync drains this same durable stream on shared storage.
     let delivered = if result.is_ok() {
-        crate::cloud_exchange::drain(package, drain_cancel).unwrap_or(false)
+        crate::cloud_exchange::drain(package, &flush_cancel).unwrap_or(false)
     } else {
         crate::cloud_exchange::Https::new()
             .and_then(|transport| crate::cloud_exchange::once(package, &transport))

@@ -12,10 +12,7 @@ impl Service {
         request_id: &str,
         runtime_id: Option<&str>,
     ) -> cloud::Result<Value> {
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         let collector = backend
             .collector
             .as_ref()

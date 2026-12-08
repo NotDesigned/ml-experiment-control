@@ -1,6 +1,7 @@
 //! Provider request compilers. No credentials, clocks, network or persistence.
 //! A compiled request is an effect description, never authority to execute it.
 pub mod action;
+pub mod agent;
 pub mod build;
 pub mod data;
 pub mod debug;
@@ -67,6 +68,7 @@ impl Product {
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Endpoint {
     Pai { product: Product, region: String },
+    Agent { executor: String },
 }
 impl Endpoint {
     pub fn host(&self) -> Result<String> {
@@ -74,6 +76,10 @@ impl Endpoint {
             Self::Pai { product, region } => {
                 region_id(region)?;
                 Ok(format!("{}.{}.aliyuncs.com", product.endpoint(), region))
+            }
+            Self::Agent { executor } => {
+                identity::validate_id(executor).map_err(|_| Error("agent executor"))?;
+                Ok(format!("{executor}.agent.internal"))
             }
         }
     }

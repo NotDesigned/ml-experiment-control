@@ -21,14 +21,15 @@ use std::{
     time::Duration,
 };
 fn client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
+    let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(3600))
-        .build()
-        .map_err(|_| Error::Configuration)
+        .timeout(Duration::from_secs(3600));
+    if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| Error::Configuration)
 }
 /// Repeats `attempt` while it fails with something that may pass. On the server Prepare
 /// and Complete answer again from the saved record, and a Ticket can be issued again.
