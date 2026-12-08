@@ -253,14 +253,12 @@ impl Service {
             .archived(&context, &reference.checkpoint_id)
             .map_err(why!(cloud::Error::evidence()))?
             .ok_or_else(missing)?;
-        if cross_executor {
-            if !self.has_artifacts() || archive_receipt.is_none() {
-                return Err(cloud::Error {
-                    code: "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED".into(),
-                    http_status: Some(409),
-                    uncertain: false,
-                });
-            }
+        if cross_executor && (!self.has_artifacts() || archive_receipt.is_none()) {
+            return Err(cloud::Error {
+                code: "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED".into(),
+                http_status: Some(409),
+                uncertain: false,
+            });
         }
         Ok(document)
     }
