@@ -22,7 +22,10 @@ fn read_retry_backoff(attempt: usize) -> Duration {
 fn is_retryable_read_error(err: &Error) -> bool {
     match err {
         Error::Transport => true,
-        Error::Http(failure) => matches!(failure.status, 502..=504),
+        Error::Http(failure) => {
+            matches!(failure.status, 502 | 504)
+                || (failure.status == 503 && failure.error_code == "API_ERROR")
+        }
         _ => false,
     }
 }
