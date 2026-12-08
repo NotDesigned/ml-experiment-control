@@ -375,7 +375,7 @@ async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
             &"1".repeat(32),
         )
         .unwrap();
-    let action_id = prepared["action_id"].as_str().unwrap().to_owned();
+    let action_id = prepared["submission_id"].as_str().unwrap().to_owned();
     let executed = f
         .cloud
         .execute(
@@ -671,7 +671,7 @@ async fn gpu_model_guard_and_cancellation_work() {
             &"3".repeat(32),
         )
         .unwrap();
-    let action_id = prep["action_id"].as_str().unwrap().to_owned();
+    let action_id = prep["submission_id"].as_str().unwrap().to_owned();
     f.cloud
         .execute(
             &action_id,
