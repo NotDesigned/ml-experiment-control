@@ -252,26 +252,36 @@ impl Package {
         Ok(())
     }
     /// Switch a compiled cloud Package into host-runtime environment mode (for
-    /// reverse-pull Agent executors) so ambient host/conda/venv `PATH`, `HOME`,
-    /// and cache directories are forwarded instead of hardcoding a container `PATH`.
+    /// reverse-pull Agent executors) so ambient host/conda/venv `PATH` and cache
+    /// directories are forwarded instead of hardcoding a container `PATH`, while
+    /// isolating `HOME` to the attempt root.
     pub fn enable_host_runtime_env(&mut self) -> Result<()> {
         self.config.base_environment.remove("PATH");
-        self.config.runtime_environment = vec![
-            "CUDA_VISIBLE_DEVICES".into(),
-            "NVIDIA_VISIBLE_DEVICES".into(),
-            "NVIDIA_DRIVER_CAPABILITIES".into(),
-            "LD_LIBRARY_PATH".into(),
-            "PATH".into(),
-            "PYTHONPATH".into(),
-            "CONDA_PREFIX".into(),
-            "CONDA_DEFAULT_ENV".into(),
-            "VIRTUAL_ENV".into(),
-            "HOME".into(),
-            "HF_HOME".into(),
-            "TORCH_HOME".into(),
-            "PIP_CACHE_DIR".into(),
-            "XDG_CACHE_HOME".into(),
+        if let Some(home) = self.config.attempt_root.to_str() {
+            self.config
+                .base_environment
+                .insert("HOME".into(), home.to_owned());
+        }
+        let candidates = [
+            "CUDA_VISIBLE_DEVICES",
+            "NVIDIA_VISIBLE_DEVICES",
+            "NVIDIA_DRIVER_CAPABILITIES",
+            "LD_LIBRARY_PATH",
+            "PATH",
+            "PYTHONPATH",
+            "CONDA_PREFIX",
+            "CONDA_DEFAULT_ENV",
+            "VIRTUAL_ENV",
+            "HF_HOME",
+            "TORCH_HOME",
+            "PIP_CACHE_DIR",
+            "XDG_CACHE_HOME",
         ];
+        self.config.runtime_environment = candidates
+            .into_iter()
+            .filter(|key| !self.manifest.environment.contains_key(*key))
+            .map(str::to_owned)
+            .collect();
         self.validate()
     }
     /// Read this same frozen JSON through the existing Attempt exchange.

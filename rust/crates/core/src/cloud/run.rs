@@ -328,9 +328,6 @@ pub fn execution(
             .map_err(|_| Error("frozen cloud storage"))?,
         channel,
     })?;
-    if runtime.prebuilt {
-        package.enable_host_runtime_env()?;
-    }
     let user_env =
         crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?;
     package.manifest.environment.extend(user_env);
@@ -501,6 +498,9 @@ pub fn execution(
             .filter(|value| !value.is_null())
             .cloned(),
     )?;
+    if runtime.prebuilt {
+        package.enable_host_runtime_env()?;
+    }
     if let Some(value) = run.get("data_preparation") {
         let plan = crate::data_preparation::Plan {
             contract: crate::data_preparation::CONTRACT.into(),

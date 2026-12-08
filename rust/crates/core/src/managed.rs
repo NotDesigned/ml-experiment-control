@@ -101,7 +101,6 @@ fn runtime_key(name: &str) -> bool {
             | "CONDA_PREFIX"
             | "CONDA_DEFAULT_ENV"
             | "VIRTUAL_ENV"
-            | "HOME"
             | "HF_HOME"
             | "TORCH_HOME"
             | "PIP_CACHE_DIR"
