@@ -178,11 +178,15 @@ impl Service {
         })
     }
     /// A Runtime that bootstraps runs the current worker whatever it was built with.
+    /// Prebuilt Agent runtimes execute on the Agent's own worker binary directly.
     pub(super) fn check_code_worker(
         &self,
         project: &str,
         runtime: &run::Runtime,
     ) -> cloud::Result<()> {
+        if runtime.prebuilt {
+            return Ok(());
+        }
         if self.builds.as_ref().map(|b| &b.worker_sha256) != Some(&runtime.worker_sha256)
             && !self.runtime_bootstraps(project, &runtime.runtime_id)?
         {
