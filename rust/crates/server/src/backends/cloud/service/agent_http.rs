@@ -16,7 +16,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use ml_exp_core::cloud::agent::{
-    ClaimRequest, ClaimResponse, CreateAgentTokenRequest, HeartbeatRequest, JobStateReport,
+    ClaimRequest, CreateAgentTokenRequest, ExecStateReport, HeartbeatRequest, JobStateReport,
     RegisterRequest,
 };
 use serde::Deserialize;
@@ -40,6 +40,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/agent/v1/heartbeat", post(heartbeat))
         .route("/api/agent/v1/claim", post(claim))
         .route("/api/agent/v1/jobs/{job_id}/state", post(job_state))
+        .route("/api/agent/v1/exec/{exec_id}/state", post(exec_state))
         .route("/api/agent/v1/worker-binary", get(worker_binary))
         // Operator administration plane (protected by global operator auth guard).
         .route("/api/agents", get(list_agents))
@@ -183,19 +184,19 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         Err(_) => return http_effect::failure(error(500, "AGENT_INTERNAL", "agent auth failed")),
     };
 
-    // Fast path: try immediate claim.
+    // Fast path: try immediate claim (exec or job).
     let first = tokio::task::spawn_blocking({
         let cloud = cloud.clone();
         let auth = auth.clone();
         let req = req.clone();
-        move || cloud.agent_claim_once(&auth, &req)
+        move || cloud.agent_claim_next(&auth, &req)
     })
     .await;
     match first {
-        Ok(Ok(Some(job))) => {
-            return (StatusCode::OK, Json(ClaimResponse { job: Some(job) })).into_response();
+        Ok(Ok(resp)) if resp.job.is_some() || resp.exec.is_some() => {
+            return (StatusCode::OK, Json(resp)).into_response();
         }
-        Ok(Ok(None)) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(err)) => return http_effect::failure(err.into()),
         Err(_) => return http_effect::failure(error(500, "AGENT_INTERNAL", "agent claim failed")),
     }
@@ -229,14 +230,14 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
             let cloud = cloud.clone();
             let auth = auth.clone();
             let req = req.clone();
-            move || cloud.agent_claim_once(&auth, &req)
+            move || cloud.agent_claim_next(&auth, &req)
         })
         .await;
         match recheck {
-            Ok(Ok(Some(job))) => {
-                return (StatusCode::OK, Json(ClaimResponse { job: Some(job) })).into_response();
+            Ok(Ok(resp)) if resp.job.is_some() || resp.exec.is_some() => {
+                return (StatusCode::OK, Json(resp)).into_response();
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => return http_effect::failure(err.into()),
             Err(_) => {
                 return http_effect::failure(error(500, "AGENT_INTERNAL", "agent claim failed"));
@@ -276,6 +277,36 @@ async fn job_state(
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err(err)) => http_effect::failure(err.into()),
         Err(_) => http_effect::failure(error(500, "AGENT_INTERNAL", "agent job state failed")),
+    }
+}
+
+async fn exec_state(
+    State(state): State<Arc<AppState>>,
+    Path(exec_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token = match bearer_token(&headers) {
+        Ok(t) => t,
+        Err(e) => return http_effect::failure(e),
+    };
+    let req: ExecStateReport = match parse_body(&body) {
+        Ok(r) => r,
+        Err(e) => return http_effect::failure(e),
+    };
+    let cloud = match cloud_from_state(&state) {
+        Ok(c) => c,
+        Err(e) => return http_effect::failure(e),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let auth = cloud.agent_authenticate(&token)?;
+        cloud.agent_report_exec_state(&auth, &exec_id, req)
+    })
+    .await
+    {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(err)) => http_effect::failure(err.into()),
+        Err(_) => http_effect::failure(error(500, "AGENT_INTERNAL", "agent exec state failed")),
     }
 }
 
@@ -445,7 +476,7 @@ async fn drain_executor(
     .await
 }
 
-/// Helper used by `lib.rs::guard` to allow ONLY the 5 exact agent data-plane routes
+/// Helper used by `lib.rs::guard` to allow ONLY the exact agent data-plane routes
 /// through to scoped handler authentication.
 pub(crate) fn is_agent_data_plane_route(method: &axum::http::Method, path: &str) -> bool {
     if *method == axum::http::Method::POST {
@@ -460,7 +491,7 @@ pub(crate) fn is_agent_data_plane_route(method: &axum::http::Method, path: &str)
             && parts[1] == "api"
             && parts[2] == "agent"
             && parts[3] == "v1"
-            && parts[4] == "jobs"
+            && matches!(parts[4], "jobs" | "exec")
             && !parts[5].is_empty()
             && parts[6] == "state";
     }

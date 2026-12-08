@@ -3,6 +3,18 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.27.0 (2026-12-08)
+
+- **Worker Agent Phase 2 — `ml-exp exec`, `uv` Delta Venvs, Cross-Executor OSS Checkpoint Resume & `install-systemd`**:
+  - **Zero-GPU live `ml-exp exec` on Agent hosts**: `POST /api/exec` and `ml-exp exec --executor colab-a100 -- ...` (including `--script` and `--mount-run`) now dispatch directly to online Agent sessions over the existing long-poll `/api/agent/v1/claim` channel (with `supports_exec` capability negotiation so `v0.26.0` agents remain 100% compatible), streaming stdout/stderr in real time (~500ms) even while GPU slots are busy training and leaving zero entries in `ml-exp ls`.
+  - **Content-addressed `uv` / `pip` `--system-site-packages` delta venvs**: Submitting a directory containing `requirements-agent.txt` (or passing `ml-exp submit --requirements <rel_path>`, `--requirements none` to disable) automatically builds and caches `<work_root>/.venvs/<sha256[:16]>` inheriting Colab/host CUDA + PyTorch and installing only delta packages via `uv` (falling back to `pip`), protected by per-hash advisory `flock`.
+  - **Cross-executor OSS checkpoint resume**: Relaxed `restore_reference` across executors when the source checkpoint carries a verified OSS archive receipt (refusing unarchived checkpoints with `409 CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED`), and added `--executor` / `--runtime` overrides on `ml-exp retry`, `ml-exp rescale`, and `ml-exp resume` so runs can seamlessly continue across `colab-a100` <-> `pai-h200` <-> `local-5090`.
+  - **1-command persistent daemon installer (`ml-exp-worker-rs agent install-systemd`)**: Generates and installs hardened system or user systemd units (`Restart=always`, `NoNewPrivileges=true`, `UMask=0077`, private `0600` `--token-file` without embedding secrets in unit files; supports `--print-only`).
+- **Fixes & UX Polish from live Colab & RTX 5090 testing**:
+  - **Fast `ml-exp submit --wait` polling**: Fixed `submit --wait` sleeping a hardcoded 30s between status checks (causing short 2s Colab runs to sit at `[job] RUNNING` for >33s). Now adaptively polls every 2s for Agent jobs and ramps smoothly (`3s -> 5s -> 15s`) for PAI/Slurm.
+  - **Consistent Agent status in `--preflight` and `ml-exp backend <agent>`**: Server agent capacity now emits top-level `status` (`ONLINE` / `DRAINING` / `OFFLINE`) with client-side fallback, eliminating `Backend: colab-cpu (UNKNOWN)` while `Agent Pool` reports online.
+  - **Cleaner `GPUS(ALLOC)` display for Agent runs**: `ml-exp ls` and `ml-exp ps` now report `0(agent)` / `1(agent)` instead of PAI's `0(guaranteed)` on Agent executors, and `ml-exp backend` shows live `gpus=free/total` and GPU models for Agent pools.
+
 ## 0.26.0 (2026-12-08)
 
 - **Reverse-Pull Worker Agent protocol (`ml-exp agent` / `ml-exp-worker-rs agent`)**:

@@ -7,21 +7,24 @@
 use ml_exp_core::{
     cloud::agent::{
         self, ActiveLeaseReport, AgentJobState, AgentRuntimeSpec, ClaimRequest, ClaimResponse,
-        ClaimedJob, GpuHeartbeat, GpuInventory, HeartbeatRequest, HeartbeatResponse,
-        JobStateReport, PROTOCOL_VERSION, RegisterRequest, RegisterResponse,
+        ClaimedExec, ClaimedJob, ExecStateReport, ExecStateResponse, GpuHeartbeat, GpuInventory,
+        HeartbeatRequest, HeartbeatResponse, JobStateReport, PROTOCOL_VERSION, RegisterRequest,
+        RegisterResponse,
     },
     datasets::SharedDataset,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -938,10 +941,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             }
         }
 
-        if running_count >= max_concurrent as usize {
-            thread::sleep(Duration::from_secs(1));
-            continue;
-        }
+        let at_job_capacity = running_count >= max_concurrent as usize;
 
         // Compute currently free GPUs / CPUs / RAM.
         let gpu_samples = probe_gpus(config.allow_gpus.as_ref());
@@ -961,20 +961,35 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             }
             (lg, lc, lm)
         };
-        let free_gpu_indices: Vec<u32> = gpu_samples
-            .iter()
-            .filter(|g| {
-                !leased_gpus.contains(&g.index)
-                    && g.memory_used_mb <= config.external_vram_threshold_mb
-            })
-            .map(|g| g.index)
-            .collect();
+        let free_gpu_indices: Vec<u32> = if at_job_capacity {
+            Vec::new()
+        } else {
+            gpu_samples
+                .iter()
+                .filter(|g| {
+                    !leased_gpus.contains(&g.index)
+                        && g.memory_used_mb <= config.external_vram_threshold_mb
+                })
+                .map(|g| g.index)
+                .collect()
+        };
         let (mem_total_mb, _) = probe_meminfo_mb();
-        let free_cpus = cpu_count.saturating_sub(leased_cpus);
-        let free_memory_mb = mem_total_mb.saturating_sub(leased_mem_mb);
+        let free_cpus = if at_job_capacity {
+            0
+        } else {
+            cpu_count.saturating_sub(leased_cpus)
+        };
+        let free_memory_mb = if at_job_capacity {
+            0
+        } else {
+            mem_total_mb.saturating_sub(leased_mem_mb)
+        };
         let (_, disk_avail_bytes) = probe_disk_bytes(&work_root);
 
         let mut wait_seconds = config.claim_wait_secs.clamp(1, 25);
+        if at_job_capacity {
+            wait_seconds = wait_seconds.min(5);
+        }
         if let Some(idle_mins) = config.idle_shutdown_minutes {
             if running_count == 0 {
                 let budget = Duration::from_secs(idle_mins.saturating_mul(60))
@@ -991,10 +1006,27 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             disk_avail_bytes,
             supported_runtimes: supported_runtime_names.clone(),
             wait_seconds,
+            supports_exec: true,
         };
         let claim_url = format!("{server}/api/agent/v1/claim");
         match post_json::<_, ClaimResponse>(&claim_client, &claim_url, &config.token, &claim_req) {
-            Ok(Some(ClaimResponse { job: Some(job) })) => {
+            Ok(Some(ClaimResponse { exec: Some(ex), .. })) => {
+                backoff_secs = 2;
+                if let Ok(mut st) = shared.lock() {
+                    st.last_activity = Instant::now();
+                }
+                spawn_claimed_exec(
+                    ex,
+                    &session_id,
+                    &runtime_map,
+                    &ambient_path,
+                    &server,
+                    &config.token,
+                    &work_root,
+                    &api_client,
+                );
+            }
+            Ok(Some(ClaimResponse { job: Some(job), .. })) => {
                 backoff_secs = 2;
                 spawn_claimed_job(
                     job,
@@ -1268,6 +1300,332 @@ fn spawn_claimed_job(
         if ephemeral {
             gc_ephemeral_runs(&waiter_work_root, min_free_bytes, &active_rel_paths);
         }
+    });
+}
+
+fn post_exec_state_with_retries(
+    client: &reqwest::blocking::Client,
+    server: &str,
+    token: &str,
+    exec_id: &str,
+    report: &ExecStateReport,
+) {
+    let url = format!("{server}/api/agent/v1/exec/{exec_id}/state");
+    for attempt in 0..4u32 {
+        match post_json::<_, ExecStateResponse>(client, &url, token, report) {
+            Ok(_) => return,
+            Err(ApiError::Unauthorized(_))
+            | Err(ApiError::Conflict(_))
+            | Err(ApiError::NotFound(_)) => return,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(400 * u64::from(attempt + 1)));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_claimed_exec(
+    ex: ClaimedExec,
+    session_id: &str,
+    runtime_map: &BTreeMap<String, PathBuf>,
+    ambient_path: &str,
+    server: &str,
+    token: &str,
+    work_root: &Path,
+    api_client: &reqwest::blocking::Client,
+) {
+    let session_id = session_id.to_owned();
+    let py_path = runtime_map
+        .get(&ex.runtime_name)
+        .or_else(|| runtime_map.get("host"))
+        .cloned();
+    let ambient_path = ambient_path.to_owned();
+    let server = server.to_owned();
+    let token = token.to_owned();
+    let work_root = work_root.to_path_buf();
+    let client = api_client.clone();
+
+    thread::spawn(move || {
+        eprintln!("ml-exp-agent: starting ephemeral exec {}", ex.exec_id);
+        let exec_dir = work_root.join(".exec").join(&ex.exec_id);
+        let mounts_dir = exec_dir.join("mounted_runs");
+        if let Err(err) = fs::create_dir_all(&mounts_dir) {
+            post_exec_state_with_retries(
+                &client,
+                &server,
+                &token,
+                &ex.exec_id,
+                &ExecStateReport {
+                    session_id,
+                    lease_id: ex.lease_id,
+                    state: AgentJobState::Failed,
+                    exit_code: Some(1),
+                    log_lines: vec![format!("failed to create exec workdir: {err}")],
+                    replace_logs: false,
+                },
+            );
+            return;
+        }
+        let _ = fs::set_permissions(&exec_dir, fs::Permissions::from_mode(0o700));
+
+        let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+        for (alias, target) in &ex.mounted_runs {
+            let link = mounts_dir.join(alias);
+            let _ = fs::remove_file(&link);
+            let _ = std::os::unix::fs::symlink(target, &link);
+            let env_key: String = alias
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            extra_env.insert(format!("ML_EXP_MOUNT_{env_key}"), target.clone());
+        }
+        if !ex.mounted_runs.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&ex.mounted_runs) {
+                extra_env.insert("MOUNTED_RUNS_JSON".into(), encoded);
+            }
+        }
+        extra_env.insert("PYTHONUNBUFFERED".into(), "1".into());
+        extra_env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
+        extra_env.insert("ML_EXP_EXECUTOR_KIND".into(), "agent".into());
+
+        let mut argv = ex.command.clone();
+        if let Some(script_src) = &ex.script {
+            let sp = exec_dir.join("script.py");
+            if let Err(err) = fs::write(&sp, script_src) {
+                post_exec_state_with_retries(
+                    &client,
+                    &server,
+                    &token,
+                    &ex.exec_id,
+                    &ExecStateReport {
+                        session_id,
+                        lease_id: ex.lease_id,
+                        state: AgentJobState::Failed,
+                        exit_code: Some(1),
+                        log_lines: vec![format!("failed to write script.py: {err}")],
+                        replace_logs: false,
+                    },
+                );
+                let _ = fs::remove_dir_all(&exec_dir);
+                return;
+            }
+            extra_env.insert("ML_EXP_SCRIPT".into(), sp.to_string_lossy().into_owned());
+            if argv.is_empty() {
+                let python_bin = py_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "python3".into());
+                argv = vec![python_bin, "-u".into(), sp.to_string_lossy().into_owned()];
+            }
+        }
+        if argv.is_empty() {
+            post_exec_state_with_retries(
+                &client,
+                &server,
+                &token,
+                &ex.exec_id,
+                &ExecStateReport {
+                    session_id,
+                    lease_id: ex.lease_id,
+                    state: AgentJobState::Failed,
+                    exit_code: Some(2),
+                    log_lines: vec!["ml-exp exec: no command or script provided".into()],
+                    replace_logs: false,
+                },
+            );
+            let _ = fs::remove_dir_all(&exec_dir);
+            return;
+        }
+
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        cmd.current_dir(&exec_dir);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        if let Some(py) = &py_path {
+            for (k, v) in runtime_env_overlay(py, &ambient_path) {
+                cmd.env(k, v);
+            }
+        }
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &ex.env {
+            cmd.env(k, v);
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                post_exec_state_with_retries(
+                    &client,
+                    &server,
+                    &token,
+                    &ex.exec_id,
+                    &ExecStateReport {
+                        session_id,
+                        lease_id: ex.lease_id,
+                        state: AgentJobState::Failed,
+                        exit_code: Some(127),
+                        log_lines: vec![format!("failed to spawn '{}': {err}", argv[0])],
+                        replace_logs: false,
+                    },
+                );
+                let _ = fs::remove_dir_all(&exec_dir);
+                return;
+            }
+        };
+        let pid = child.id();
+
+        post_exec_state_with_retries(
+            &client,
+            &server,
+            &token,
+            &ex.exec_id,
+            &ExecStateReport {
+                session_id: session_id.clone(),
+                lease_id: ex.lease_id.clone(),
+                state: AgentJobState::Running,
+                exit_code: None,
+                log_lines: Vec::new(),
+                replace_logs: false,
+            },
+        );
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let out_handle = child.stdout.take().map(|out| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let err_handle = child.stderr.take().map(|err| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_secs(ex.max_time_seconds.clamp(10, 3600));
+        let mut timed_out = false;
+        let mut pending: Vec<String> = Vec::new();
+        let mut last_flush = Instant::now();
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+
+        loop {
+            while let Ok(line) = rx.try_recv() {
+                pending.push(line);
+                if pending.len() >= 64 {
+                    break;
+                }
+            }
+            if !pending.is_empty()
+                && (pending.len() >= 64 || last_flush.elapsed() >= Duration::from_millis(500))
+            {
+                let batch = std::mem::take(&mut pending);
+                post_exec_state_with_retries(
+                    &client,
+                    &server,
+                    &token,
+                    &ex.exec_id,
+                    &ExecStateReport {
+                        session_id: session_id.clone(),
+                        lease_id: ex.lease_id.clone(),
+                        state: AgentJobState::Running,
+                        exit_code: None,
+                        log_lines: batch,
+                        replace_logs: false,
+                    },
+                );
+                last_flush = Instant::now();
+            }
+            if exit_status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => exit_status = Some(st),
+                    Ok(None) => {
+                        if Instant::now() >= deadline && !timed_out {
+                            timed_out = true;
+                            signal_process_group(pid, libc::SIGTERM);
+                            thread::sleep(Duration::from_secs(2));
+                            if pid_is_alive(pid) {
+                                signal_process_group(pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if exit_status.is_some() {
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                while let Ok(line) = rx.try_recv() {
+                    pending.push(line);
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let (final_state, exit_code) = if timed_out {
+            pending.push(format!(
+                "[ml-exp exec] timed out after {}s",
+                ex.max_time_seconds
+            ));
+            (AgentJobState::Timeout, Some(124))
+        } else if let Some(st) = exit_status {
+            if st.success() {
+                (AgentJobState::Succeeded, Some(0))
+            } else {
+                (AgentJobState::Failed, Some(st.code().unwrap_or(1)))
+            }
+        } else {
+            (AgentJobState::Failed, Some(1))
+        };
+
+        post_exec_state_with_retries(
+            &client,
+            &server,
+            &token,
+            &ex.exec_id,
+            &ExecStateReport {
+                session_id,
+                lease_id: ex.lease_id,
+                state: final_state,
+                exit_code,
+                log_lines: pending,
+                replace_logs: false,
+            },
+        );
+        let _ = fs::remove_dir_all(&exec_dir);
     });
 }
 

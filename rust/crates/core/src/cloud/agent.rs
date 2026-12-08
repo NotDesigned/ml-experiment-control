@@ -11,6 +11,41 @@ pub const DEFAULT_MAX_WALLTIME_SECONDS: u64 = 86_400;
 pub const MAX_AGENT_WALLTIME_SECONDS: u64 = 1000 * 3600;
 pub const MAX_AGENT_CONCURRENT_SESSIONS: u32 = 64;
 pub const AGENT_JOB_ID_PREFIX: &str = "agent-";
+/// Environment variable selecting a requirements file relative to the delivered code root
+/// for content-addressed `uv`/pip `--system-site-packages` delta venvs on Agent hosts.
+/// Set to `"none"` to disable automatic `requirements-agent.txt` detection.
+pub const AGENT_REQUIREMENTS_ENV: &str = "ML_EXP_AGENT_REQUIREMENTS";
+/// Default requirements file auto-detected in the submitted source tree on Agent hosts.
+pub const DEFAULT_AGENT_REQUIREMENTS_FILE: &str = "requirements-agent.txt";
+
+/// Validate a relative requirements file path inside a submitted source directory.
+pub fn validate_requirements_path(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\0') {
+        return Err(Error("invalid agent requirements path"));
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(Error("agent requirements path must be relative"));
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or(Error("agent requirements path must be utf-8"))?;
+                if s.is_empty() || s.contains('\\') {
+                    return Err(Error("invalid agent requirements path component"));
+                }
+            }
+            _ => return Err(Error("agent requirements path cannot traverse directories")),
+        }
+    }
+    Ok(())
+}
 
 fn default_max_walltime_seconds() -> u64 {
     DEFAULT_MAX_WALLTIME_SECONDS
@@ -496,6 +531,28 @@ pub struct ClaimRequest {
     pub supported_runtimes: Vec<String>,
     #[serde(default)]
     pub wait_seconds: u64,
+    /// Advertised by v0.27.0+ agents capable of running ephemeral `ml-exp exec` tasks.
+    #[serde(default)]
+    pub supports_exec: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimedExec {
+    pub exec_id: String,
+    pub lease_id: String,
+    pub runtime_name: String,
+    pub cpus: u32,
+    pub memory_gb: u32,
+    pub max_time_seconds: u64,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub mounted_runs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +583,30 @@ pub struct ClaimedJob {
 #[serde(deny_unknown_fields)]
 pub struct ClaimResponse {
     pub job: Option<ClaimedJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<ClaimedExec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecStateReport {
+    pub session_id: String,
+    pub lease_id: String,
+    pub state: AgentJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_lines: Vec<String>,
+    #[serde(default)]
+    pub replace_logs: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecStateResponse {
+    pub ok: bool,
+    pub exec_id: String,
+    pub state: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,5 +749,18 @@ mod tests {
         assert_eq!(gpu_model_slug("Tesla T4"), "t4");
         assert!(gpu_matches_requirement("NVIDIA A100-SXM4-40GB", "a100"));
         assert!(!gpu_matches_requirement("Tesla T4", "A100"));
+        assert!(validate_requirements_path("requirements-agent.txt").is_ok());
+        assert!(validate_requirements_path("envs/colab.txt").is_ok());
+        assert!(validate_requirements_path("none").is_ok());
+        assert!(validate_requirements_path("../escape.txt").is_err());
+        assert!(validate_requirements_path("/etc/passwd").is_err());
+        assert!(validate_requirements_path("").is_err());
+        // Backward compatibility: ClaimResponse without `exec` omits `exec` on wire.
+        let resp = ClaimResponse {
+            job: None,
+            exec: None,
+        };
+        let encoded = serde_json::to_string(&resp).unwrap();
+        assert!(!encoded.contains("exec"));
     }
 }

@@ -56,6 +56,7 @@ pub(crate) fn handle(
         run,
         dockerfile,
         runtime,
+        requirements,
         file,
         wait,
         preflight,
@@ -64,6 +65,15 @@ pub(crate) fn handle(
         detach: _,
         command,
     } = submit_args;
+    let validated_requirements = match requirements {
+        Some(raw) => {
+            ml_exp_core::cloud::agent::validate_requirements_path(&raw).map_err(|e| {
+                ml_exp_client::Error::Submit(format!("invalid --requirements '{raw}': {}", e.0))
+            })?;
+            Some(raw.trim().to_owned())
+        }
+        None => None,
+    };
     let out = {
         let (directory, resolved_run) = match (dir, target, run) {
             (Some(d), Some(t), None) => (d, Some(t)),
@@ -252,7 +262,15 @@ pub(crate) fn handle(
                             }
                             sd
                         },
-                        env: merged_env,
+                        env: {
+                            let mut e = merged_env;
+                            if let Some(req_file) = &validated_requirements {
+                                let k = ml_exp_core::cloud::agent::AGENT_REQUIREMENTS_ENV;
+                                e.retain(|(ek, _)| ek != k);
+                                e.push((k.to_owned(), req_file.clone()));
+                            }
+                            e
+                        },
                         allocation: eff_alloc.or(repo_cfg.allocation),
                         allocation_from_config,
                         priority: item
@@ -474,6 +492,11 @@ pub(crate) fn handle(
             for (k, v) in env {
                 merged_env.retain(|(ek, _)| ek != &k);
                 merged_env.push((k, v));
+            }
+            if let Some(req_file) = &validated_requirements {
+                let k = ml_exp_core::cloud::agent::AGENT_REQUIREMENTS_ENV;
+                merged_env.retain(|(ek, _)| ek != k);
+                merged_env.push((k.to_owned(), req_file.clone()));
             }
             let mut merged_data = repo_cfg.data.clone();
             for (name, val) in data {

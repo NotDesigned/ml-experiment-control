@@ -419,6 +419,94 @@ fn deliver_from(
     Ok(())
 }
 
+/// Read a single file (e.g. `requirements-agent.txt`) from the package's code source
+/// before `attempt_root` is initialized, preferring `.code-cache` and verifying exact SHA-256.
+pub fn read_package_code_file(
+    package: &Package,
+    rel_path: &str,
+    max_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(source) = package.code_source_id.as_deref() else {
+        return Ok(None);
+    };
+    let clean = rel_path.trim().trim_start_matches("./");
+    // Fast path: check already-verified content-addressed code cache on local disk.
+    if let Some(cache_dir) = shared_code_cache_dir(&package.config.attempt_root, source) {
+        if cache_dir.join(MANIFEST).is_file() {
+            let cached = cache_dir.join(CODE).join(clean);
+            if let Ok(meta) = std::fs::symlink_metadata(&cached) {
+                if meta.file_type().is_file() && meta.len() <= max_bytes {
+                    if let Ok(bytes) = std::fs::read(&cached) {
+                        return Ok(Some(bytes));
+                    }
+                }
+            }
+            // Cache exists for this exact source_id and file is absent -> skip HTTP round-trip.
+            return Ok(None);
+        }
+    }
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60));
+    if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().map_err(|_| Error::Configuration)?;
+    let url = &package.channel.url;
+    let token = &package.channel.token;
+    let (_, manifest) = repeated("the code listing", cancelled, || {
+        listing(&client, &format!("{url}/code"), token, source)
+    })?;
+    let mut offset = 0u64;
+    let mut target: Option<&CodeFile> = None;
+    for f in &manifest.files {
+        if f.path == clean {
+            target = Some(f);
+            break;
+        }
+        offset = offset.saturating_add(f.bytes);
+    }
+    let Some(file) = target else {
+        return Ok(None);
+    };
+    if file.bytes > max_bytes {
+        return Err(Error::Bootstrap(format!(
+            "code file '{clean}' exceeds {max_bytes} byte limit"
+        )));
+    }
+    let target_size = file.bytes;
+    let expected_sha = file.sha256.clone();
+    let bytes = repeated("requirements file", cancelled, || {
+        let mut resp = get(&client, &format!("{url}/code-content"), token)?;
+        if offset > 0 {
+            let skipped = std::io::copy(&mut resp.by_ref().take(offset), &mut std::io::sink())
+                .map_err(|e| Failure::Again(format!("skip code prefix: {e}")))?;
+            if skipped != offset {
+                return Err(Failure::Again("truncated code stream before target".into()));
+            }
+        }
+        let mut buf = Vec::with_capacity(target_size as usize);
+        resp.take(target_size)
+            .read_to_end(&mut buf)
+            .map_err(|e| Failure::Again(format!("read target code file: {e}")))?;
+        if buf.len() as u64 != target_size {
+            return Err(Failure::Again("truncated target code file".into()));
+        }
+        use sha2::{Digest, Sha256};
+        let actual = format!("sha256:{:x}", Sha256::digest(&buf));
+        if actual != expected_sha {
+            return Err(Failure::Final(Error::Bootstrap(format!(
+                "SHA-256 mismatch reading '{clean}' from code source"
+            ))));
+        }
+        Ok(buf)
+    })?;
+    Ok(Some(bytes))
+}
+
 /// Derive `<run_root>/.code-cache/<source_id>` from `<run_root>/<project>/<run>/<attempt>`.
 /// Refuses system roots (`/`, `/tmp`) and non-`attempt-*` paths so isolated tempdirs never share cache.
 fn shared_code_cache_dir(attempt_root: &Path, source: &str) -> Option<std::path::PathBuf> {

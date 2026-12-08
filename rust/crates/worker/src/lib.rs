@@ -6,6 +6,10 @@ use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
 #[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]
+pub mod agent_systemd;
+#[cfg(unix)]
+pub mod agent_venv;
+#[cfg(unix)]
 pub mod baremetal;
 #[cfg(unix)]
 pub mod checkpoint_scanner;

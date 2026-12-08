@@ -1749,6 +1749,7 @@ fn follow(
     let mut latest = current;
     let mut last = String::new();
     let mut failures = 0;
+    let started = Instant::now();
     let mut changed = Instant::now();
     loop {
         // A cloud read that failed keeps the old state beside a diagnostic.
@@ -1796,7 +1797,26 @@ fn follow(
                 return latest;
             }
         }
-        std::thread::sleep(hooks.follow_poll);
+        let is_agent = latest
+            .pointer("/cloud_observation/observation/job_id")
+            .or_else(|| latest.pointer("/cloud_observation/handle/job_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|j| j.starts_with(ml_exp_core::cloud::agent::AGENT_JOB_ID_PREFIX));
+        let elapsed = started.elapsed();
+        let step = if is_agent {
+            if elapsed < Duration::from_secs(60) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            }
+        } else if elapsed < Duration::from_secs(30) {
+            Duration::from_secs(3)
+        } else if elapsed < Duration::from_secs(180) {
+            Duration::from_secs(5)
+        } else {
+            hooks.follow_poll
+        };
+        std::thread::sleep(step.min(hooks.follow_poll));
     }
 }
 /// PAI names no preempted state: a reclaimed job reads as FAILED or CANCELLED. So say
@@ -3118,6 +3138,10 @@ pub struct RetryOverrides {
     pub checkpoint: Option<String>,
     /// Optional local directory to pack and upload as a fresh code snapshot (`--reupload-code`).
     pub reupload_code_dir: Option<PathBuf>,
+    /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
+    pub executor: Option<String>,
+    /// Optional target runtime ID or prebuilt runtime alias when switching executors.
+    pub runtime_id: Option<String>,
 }
 
 impl RetryOverrides {
@@ -3136,6 +3160,8 @@ impl RetryOverrides {
             || self.min_gpus.is_some()
             || self.fallback_timeout_seconds.is_some()
             || self.reupload_code_dir.is_some()
+            || self.executor.is_some()
+            || self.runtime_id.is_some()
     }
 }
 
@@ -3189,6 +3215,8 @@ pub fn continue_with_overrides(
         "fallback_timeout_seconds": overrides.fallback_timeout_seconds,
         "checkpoint_id": overrides.checkpoint,
         "code_source_id": code_source_id,
+        "executor": overrides.executor,
+        "runtime_id": overrides.runtime_id,
     });
     let created = client.post(
         &format!(

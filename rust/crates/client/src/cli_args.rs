@@ -377,6 +377,12 @@ Repeating the same command finds the same job and sends nothing new."
         /// A checkpoint from `ml-exp run checkpoints`.
         #[arg(long)]
         checkpoint: Option<String>,
+        /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Optional target runtime ID or prebuilt alias (e.g. `host` or `runtime.<hash>`) when switching executors.
+        #[arg(long)]
+        runtime: Option<String>,
         /// Override GPU count (creates an idempotent continuation Run reusing the built image and state/).
         #[arg(long, visible_alias = "npus")]
         gpus: Option<u32>,
@@ -442,6 +448,12 @@ Repeating the same command finds the same job and sends nothing new."
         run: Option<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Optional target runtime ID or prebuilt alias when switching executors.
+        #[arg(long)]
+        runtime: Option<String>,
         /// New GPU count for the continuation Run.
         #[arg(long)]
         gpus: Option<u32>,
@@ -532,6 +544,12 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
         priority: Option<u8>,
+        /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Optional target runtime ID or prebuilt alias when switching executors.
+        #[arg(long)]
+        runtime: Option<String>,
         /// Optional new GPU count.
         #[arg(long)]
         gpus: Option<u32>,
@@ -1658,9 +1676,12 @@ pub(crate) struct SubmitArgs {
     /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
     #[arg(long)]
     pub(crate) dockerfile: Option<String>,
-    /// Prebuilt runtime alias or `runtime.<hash>` for bare-metal executors (no Dockerfile needed).
+    /// Prebuilt runtime alias or `runtime.<hash>` for bare-metal or agent executors (no Dockerfile needed).
     #[arg(long)]
     pub(crate) runtime: Option<String>,
+    /// Relative pip/uv requirements file inside the code directory for content-addressed delta venvs on Agent hosts (or `none` to disable `requirements-agent.txt` auto-detection).
+    #[arg(long, visible_alias = "pip-requirements")]
+    pub(crate) requirements: Option<String>,
     /// Optional experiment JSON file; CLI options win.
     #[arg(long)]
     pub(crate) file: Option<PathBuf>,

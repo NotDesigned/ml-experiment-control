@@ -132,12 +132,15 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             ml_exp_worker::cloud_artifacts::publish(&package)?;
             return ml_exp_worker::managed::sample(&package.config);
         }
-        let runtime = package
+        let mut runtime: std::collections::BTreeMap<String, String> = package
             .config
             .runtime_environment
             .iter()
             .filter_map(|name| std::env::var(name).ok().map(|v| (name.clone(), v)))
             .collect();
+        if args.agent_mode {
+            ml_exp_worker::agent_venv::prepare_delta_venv(&package, &mut runtime, &cancelled)?;
+        }
         ml_exp_worker::cloud::run(&package, &runtime, &cancelled)
     };
     match work() {

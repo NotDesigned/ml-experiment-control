@@ -1863,16 +1863,25 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("[ml-exp exec] {exec_id} on {ex_name}{jid} ({kind})");
                     }
                     emit_new_lines(&doc, &mut printed_lines, args.json);
-                    let is_terminal =
-                        |s: &str| matches!(s, "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT");
+                    let is_terminal = |s: &str| {
+                        matches!(
+                            s,
+                            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
+                        )
+                    };
                     if !detach
-                        && kind == "pai-dlc"
+                        && matches!(kind.as_str(), "pai-dlc" | "agent")
                         && !is_terminal(doc["state"].as_str().unwrap_or(""))
                     {
+                        let poll_interval = if kind == "agent" {
+                            std::time::Duration::from_millis(500)
+                        } else {
+                            std::time::Duration::from_secs(2)
+                        };
                         let deadline = std::time::Instant::now()
                             + std::time::Duration::from_secs(time.saturating_add(120));
                         while std::time::Instant::now() < deadline {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            std::thread::sleep(poll_interval);
                             doc = client.get(&format!("/api/exec/{exec_id}?lines=4000"))?;
                             emit_new_lines(&doc, &mut printed_lines, args.json);
                             if is_terminal(doc["state"].as_str().unwrap_or("")) {
@@ -1936,6 +1945,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     run,
                     project,
                     checkpoint,
+                    executor,
+                    runtime,
                     gpus,
                     cpus,
                     memory,
@@ -1980,6 +1991,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         checkpoint: checkpoint.clone(),
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        executor,
+                        runtime_id: runtime,
                     };
                     let state_dir = submissions_directory(&config);
                     let raw_target = run_pos
@@ -2023,6 +2036,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     run_pos,
                     run,
                     project,
+                    executor,
+                    runtime,
                     gpus,
                     min_gpus,
                     queue_timeout,
@@ -2067,6 +2082,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         checkpoint,
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        executor,
+                        runtime_id: runtime,
                     };
                     if !overrides.has_shape_changes() {
                         return Err(
@@ -2158,6 +2175,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     run,
                     project,
                     priority,
+                    executor,
+                    runtime,
                     gpus,
                     time,
                     allocation,
@@ -2203,6 +2222,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         checkpoint: None,
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        executor,
+                        runtime_id: runtime,
                     };
                     let auto_yes = !ask_confirm;
                     let value = if overrides.has_shape_changes() {
@@ -3751,7 +3772,7 @@ pub(crate) fn hooks<'a>(
         deadline: std::time::Duration::from_secs(6 * 3600),
         silence: std::time::Duration::from_secs(600),
         follow,
-        follow_poll: std::time::Duration::from_secs(30),
+        follow_poll: std::time::Duration::from_secs(15),
     }
 }
 pub(crate) fn printed(line: &str) {

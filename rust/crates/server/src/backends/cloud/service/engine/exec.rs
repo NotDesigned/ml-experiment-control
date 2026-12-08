@@ -376,14 +376,54 @@ impl Service {
         let project = inferred_project.unwrap_or_else(|| "ephemeral".to_owned());
         ml_exp_core::identity::validate_id(&project)
             .map_err(why!(cloud::Error::configuration()))?;
-        let image =
-            self.resolve_exec_image(&req.executor, req.image.as_deref(), &mounted_targets)?;
 
         let (_, nonce) =
             projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
         let exec_id = canonical::digest(&json!(["ephemeral-exec.v1", now, nonce, req.executor]))
             .map_err(why!(cloud::Error::evidence()))?[..32]
             .to_owned();
+
+        if backend.adapter.profile.is_agent() {
+            let (any_online, any_exec) = self.agent_broker.exec_online_status(&req.executor);
+            if !any_online {
+                return Err(cloud::Error {
+                    code: "AGENT_OFFLINE".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                });
+            }
+            if !any_exec {
+                return Err(cloud::Error {
+                    code: "AGENT_UPGRADE_REQUIRED".into(),
+                    http_status: Some(409),
+                    uncertain: false,
+                });
+            }
+            self.agent_broker.enqueue_exec(
+                exec_id.clone(),
+                req.executor.clone(),
+                req.cpus.clamp(1, 32),
+                req.memory_gb.clamp(1, 128),
+                req.max_time_seconds.clamp(30, 3600),
+                req.command,
+                req.script,
+                mounted_runs.clone(),
+                req.env,
+            )?;
+            return Ok(json!({
+                "exec_id": exec_id,
+                "executor": req.executor,
+                "kind": "agent",
+                "state": "QUEUED",
+                "job_id": Value::Null,
+                "mounted_runs": mounted_runs,
+                "logs": [],
+                "exit_code": Value::Null,
+            }));
+        }
+
+        let image =
+            self.resolve_exec_image(&req.executor, req.image.as_deref(), &mounted_targets)?;
 
         let cfg_json = serde_json::to_string(&json!({
             "exec_id": exec_id,
@@ -466,6 +506,9 @@ impl Service {
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
         let slot_name = exec_slot_name(exec_id)?;
+        if let Some(view) = self.agent_broker.get_exec(exec_id, max_lines) {
+            return Ok(view);
+        }
         if !self
             .slots
             .entry_exists(OsStr::new(&slot_name))
