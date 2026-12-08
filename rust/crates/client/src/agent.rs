@@ -309,5 +309,31 @@ mod tests {
         assert!(snippet.contains("userdata.get(\"ML_EXP_AGENT_TOKEN\")"));
         assert!(snippet.contains("runtime.unassign()"));
         assert!(snippet.contains("/api/agent/v1/worker-binary"));
+
+        // Verify backend_summary resolves agent status cleanly even without top-level `status`.
+        let cap_legacy = json!({
+            "executor_id": "colab-cpu",
+            "availability": "available",
+            "data": {
+                "kind": "agent",
+                "agent": {
+                    "online": true,
+                    "draining": false,
+                    "session_count": 1,
+                    "max_sessions": 4,
+                    "free_gpus": 0,
+                    "total_gpus": 0,
+                    "allocated_gpus": 0,
+                    "external_busy_gpus": 0,
+                    "queued_jobs": 0,
+                    "running_jobs": 0
+                }
+            }
+        });
+        let rendered = crate::presentation::backend_summary(&cap_legacy);
+        assert!(
+            rendered.contains("Backend: colab-cpu (ONLINE)"),
+            "got:\n{rendered}"
+        );
     }
 }

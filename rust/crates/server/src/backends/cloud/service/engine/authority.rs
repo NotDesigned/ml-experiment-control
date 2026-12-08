@@ -361,12 +361,17 @@ impl Service {
             },
         };
         // A Run that reads a generation in place must not read one whose Attempt's
-        // state/ the platform purges once copied; it would have to copy as well.
+        // state/ the platform purges once copied, nor one from a different executor
+        // whose local filesystem is unreachable; it must copy via OSS archive as well.
         if let Some(reference) = &request.resume_from {
+            let source_archived = self.checkpoint_source_archives(project, reference)?;
+            let cross_executor = self
+                .saved_attempt(project, &reference.run_id, &reference.attempt_id)?
+                .is_some_and(|p| p.execution.backend_id != request.executor);
             if super::state_purge::resume_refused(
                 existing.is_none(),
                 archive.is_some(),
-                self.checkpoint_source_archives(project, reference)?,
+                source_archived || cross_executor,
             ) {
                 return Err(cloud::Error {
                     code: "RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE".into(),

@@ -321,8 +321,16 @@ impl Service {
                     "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
                 });
             }
+            let status_str = if !snap.online {
+                "OFFLINE"
+            } else if snap.draining {
+                "DRAINING"
+            } else {
+                "ONLINE"
+            };
             return Ok(json!({
                 "executor_id": executor,
+                "status": status_str,
                 "availability": if snap.online { "available" } else { "offline" },
                 "observed_at": snap.last_heartbeat_at.as_deref().unwrap_or(now),
                 "stale": false,

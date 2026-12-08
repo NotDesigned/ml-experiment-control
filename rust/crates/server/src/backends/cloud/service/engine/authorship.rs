@@ -34,6 +34,12 @@ pub struct ContinueRequest {
     /// Optional newly uploaded code source ID (`--reupload-code`); omitted freezes the parent's exact code snapshot.
     #[serde(default)]
     pub code_source_id: Option<String>,
+    /// Optional target executor for cross-executor OSS checkpoint continuation (e.g. `colab-a100` -> `pai-h200`).
+    #[serde(default)]
+    pub executor: Option<String>,
+    /// Optional target runtime ID (or prebuilt runtime name) when switching executors.
+    #[serde(default)]
+    pub runtime_id: Option<String>,
 }
 
 impl Service {
@@ -68,21 +74,88 @@ impl Service {
         let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
         let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
             .map_err(why!(cloud::Error::evidence()))?;
+        let parent_executor = req.executor.clone();
+        let parent_runtime_id = req.runtime_id.clone();
+        if let Some(dest_exec) = overrides.executor.as_deref() {
+            ml_exp_core::identity::validate_id(dest_exec)
+                .map_err(why!(cloud::Error::configuration()))?;
+            req.executor = dest_exec.to_owned();
+        }
+        let cross_executor = req.executor != parent_executor;
         let backend = self.backend(&req.executor)?;
+        let target_is_agent = backend.adapter.profile.is_agent();
         let max_gpus = backend.definition.profile.max_gpus();
         let max_cpus = backend.definition.profile.max_cpus();
         let max_mem = backend.definition.profile.max_memory_gb();
+        let max_walltime = backend.definition.profile.max_walltime_seconds();
+
+        if cross_executor {
+            if target_is_agent {
+                let worker_sha = self.builds.as_ref().map(|b| b.worker_sha256.as_str());
+                let runtimes = self
+                    .agent_broker
+                    .prebuilt_runtimes(&req.executor, worker_sha);
+                let chosen_rt = match overrides.runtime_id.as_deref() {
+                    Some(wanted) => runtimes
+                        .iter()
+                        .find(|r| r.runtime_id == wanted || r.name.as_deref() == Some(wanted))
+                        .map(|r| r.runtime_id.clone())
+                        .ok_or_else(cloud::Error::configuration)?,
+                    None => runtimes
+                        .iter()
+                        .find(|r| r.default)
+                        .or_else(|| runtimes.first())
+                        .map(|r| r.runtime_id.clone())
+                        .ok_or_else(cloud::Error::configuration)?,
+                };
+                req.runtime_id = chosen_rt;
+                req.scheduling = None;
+                req.min_gpus = None;
+                req.fallback_timeout_seconds = None;
+                // Agent prebuilt runtimes deliver code from `code_source_id`; if parent
+                // baked code into a Docker runtime, carry its source_id if stored.
+                if req.code_source_id.is_none() && overrides.code_source_id.is_none() {
+                    if let Ok(parent_rt) =
+                        self.runtime(project, &parent_executor, &parent_runtime_id)
+                    {
+                        if self.check_code(project, &parent_rt.source_id).is_ok() {
+                            req.code_source_id = Some(parent_rt.source_id);
+                        }
+                    }
+                }
+            } else if let Some(rt) = overrides.runtime_id.as_deref() {
+                req.runtime_id = rt.to_owned();
+            }
+            if overrides.gpus.is_none() && req.resources.gpus > max_gpus {
+                req.resources.gpus = max_gpus;
+            }
+            if overrides.cpus.is_none() && req.resources.cpus > max_cpus {
+                req.resources.cpus = max_cpus.max(1);
+            }
+            if overrides.memory_gb.is_none() {
+                if let Some(m) = req.resources.memory_gb {
+                    if m > max_mem {
+                        req.resources.memory_gb = Some(max_mem.max(1));
+                    }
+                }
+            }
+            if overrides.walltime_seconds.is_none() && req.walltime_seconds > max_walltime {
+                req.walltime_seconds = max_walltime;
+            }
+        } else if let Some(rt) = overrides.runtime_id.as_deref() {
+            req.runtime_id = rt.to_owned();
+        }
 
         if let Some(gpus) = overrides.gpus {
-            if gpus == 0 || gpus > max_gpus {
+            if (!target_is_agent && gpus == 0) || gpus > max_gpus {
                 return Err(cloud::Error::configuration());
             }
             req.resources.gpus = gpus;
             if overrides.cpus.is_none() {
-                req.resources.cpus = gpus.saturating_mul(8).clamp(1, max_cpus);
+                req.resources.cpus = gpus.max(1).saturating_mul(8).clamp(1, max_cpus);
             }
             if overrides.memory_gb.is_none() {
-                req.resources.memory_gb = Some(gpus.saturating_mul(32).clamp(4, max_mem));
+                req.resources.memory_gb = Some(gpus.max(1).saturating_mul(32).clamp(4, max_mem));
             }
         }
         if let Some(cpus) = overrides.cpus {
@@ -187,17 +260,22 @@ impl Service {
             attempt_id: att,
             checkpoint_id: cid,
         });
-        req.resume_state_from = self
-            .resolve_provenance_state_source(project, parent_run, &parent_attempt)
-            .or_else(|| {
-                Some(
-                    ml_exp_core::first_submission::native::creation::StateSource {
-                        project: None,
-                        run_id: parent_run.into(),
-                        attempt_id: parent_attempt.clone(),
-                    },
-                )
-            });
+        req.resume_state_from = if cross_executor {
+            // Different executors do not share CPFS/local state/; cross-executor resume
+            // restores the verified OSS archive via `resume_from`.
+            None
+        } else {
+            self.resolve_provenance_state_source(project, parent_run, &parent_attempt)
+                .or_else(|| {
+                    Some(
+                        ml_exp_core::first_submission::native::creation::StateSource {
+                            project: None,
+                            run_id: parent_run.into(),
+                            attempt_id: parent_attempt.clone(),
+                        },
+                    )
+                })
+        };
         let parent_wandb_enabled = read(&parent_dir, "manifest.json")
             .ok()
             .is_some_and(|m| m["tracking_route"]["enabled"] == true);
@@ -231,6 +309,11 @@ impl Service {
                         overrides.drain_grace_seconds,
                         overrides.stall_timeout_seconds,
                     ]));
+                }
+                if cross_executor || overrides.runtime_id.is_some() {
+                    key.as_array_mut()
+                        .unwrap()
+                        .push(json!([&req.executor, &req.runtime_id]));
                 }
                 let digest = canonical::digest(&key).map_err(why!(cloud::Error::evidence()))?;
                 let prefix_limit = 64usize.saturating_sub(8);

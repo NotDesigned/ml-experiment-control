@@ -2188,6 +2188,21 @@ pub fn backend_summary(value: &Value) -> String {
                                 .unwrap_or(1);
                             parts.push(format!("sess={sess}/{max_s}"));
                         }
+                        if let (Some(free_g), Some(tot_g)) = (
+                            ex.pointer("/health/free_gpus").and_then(Value::as_u64),
+                            ex.pointer("/health/total_gpus").and_then(Value::as_u64),
+                        ) {
+                            let models: Vec<&str> = ex
+                                .pointer("/health/gpu_models")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            if models.is_empty() {
+                                parts.push(format!("gpus={free_g}/{tot_g}"));
+                            } else {
+                                parts.push(format!("gpus={free_g}/{tot_g} ({})", models.join(",")));
+                            }
+                        }
                         if !prebuilt.is_empty() {
                             parts.push(format!("runtimes={}", prebuilt.join(",")));
                         }
@@ -2210,12 +2225,22 @@ pub fn backend_summary(value: &Value) -> String {
 
     let executor = text(get(value, "executor_id"), "unknown");
     let offline = capacity_is_offline(value);
+    let data = object(get(value, "data"));
     let status = if offline {
         "OFFLINE".to_owned()
+    } else if let Some(s) = get(value, "status").as_str().filter(|s| !s.is_empty()) {
+        s.to_owned()
+    } else if let Some(agent_obj) = get(data, "agent").as_object() {
+        if agent_obj.get("online").and_then(Value::as_bool) != Some(true) {
+            "OFFLINE".to_owned()
+        } else if agent_obj.get("draining").and_then(Value::as_bool) == Some(true) {
+            "DRAINING".to_owned()
+        } else {
+            "ONLINE".to_owned()
+        }
     } else {
-        text(get(value, "status"), "UNKNOWN")
+        "UNKNOWN".to_owned()
     };
-    let data = object(get(value, "data"));
     let partition_label = get(data, "partition")
         .as_str()
         .map(|p| format!(" · partition {p}"))

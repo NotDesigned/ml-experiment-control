@@ -90,8 +90,151 @@ fn parse_kv(raw: &str, flag: &str) -> Result<(String, String), String> {
     Ok((k.to_owned(), v.to_owned()))
 }
 
+#[derive(Parser)]
+#[command(
+    name = "ml-exp-worker-rs agent install-systemd",
+    about = "Generate and install a hardened systemd service for a persistent GPU Agent host"
+)]
+struct InstallSystemdArgs {
+    /// Control-plane HTTPS URL (or ML_EXP_SERVER env var).
+    #[arg(long, env = "ML_EXP_SERVER")]
+    server: String,
+    /// Executor ID (e.g. `local-5090`).
+    #[arg(long)]
+    executor: String,
+    /// Canonical local workspace root (created 0700).
+    #[arg(long, default_value = "/var/lib/ml-exp-agent")]
+    work_root: PathBuf,
+    /// Path to the `0600` private token file (auto-populated from ML_EXP_AGENT_TOKEN if absent).
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// Environment variable holding the scoped `ml_exp_agt_...` token when creating `--token-file`.
+    #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+    token_env: String,
+    /// Explicit path to `ml-exp-worker-rs` binary (defaults to current executable).
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Install as a user-level systemd unit (`~/.config/systemd/user`) instead of `/etc/systemd/system`.
+    #[arg(long)]
+    user_service: bool,
+    /// Unix account (`User=...`) for system-wide systemd service.
+    #[arg(long)]
+    user: Option<String>,
+    /// Max concurrent jobs on this agent.
+    #[arg(long)]
+    max_concurrent_jobs: Option<u32>,
+    /// Comma-separated GPU indices this agent is permitted to lease (e.g. `0,1`).
+    #[arg(long)]
+    allow_gpus: Option<String>,
+    /// Refuse to connect unless detected GPU name matches this substring.
+    #[arg(long)]
+    require_gpu_model: Option<String>,
+    /// External VRAM threshold in MiB.
+    #[arg(long, default_value_t = 1024)]
+    external_vram_threshold_mb: u64,
+    /// Named host Python runtime (`name=/path/to/python`), repeatable.
+    #[arg(long = "runtime")]
+    runtimes: Vec<String>,
+    /// Local pre-staged dataset alias (`name=/path/to/data`), repeatable.
+    #[arg(long = "shared-data")]
+    shared_data: Vec<String>,
+    /// Optional metadata label (`key=value`), repeatable.
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    /// Respect HTTPS_PROXY / HTTP_PROXY environment variables.
+    #[arg(long)]
+    use_proxy: bool,
+    /// Print the rendered systemd unit file to stdout without writing files or calling systemctl.
+    #[arg(long)]
+    print_only: bool,
+}
+
+fn run_install_systemd(args: Vec<OsString>) -> ExitCode {
+    let parsed = match InstallSystemdArgs::try_parse_from(args) {
+        Ok(a) => a,
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = e.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(2);
+        }
+    };
+    let user_service = parsed.user_service || unsafe { libc::geteuid() != 0 };
+    let binary_path = match parsed.binary {
+        Some(p) => p,
+        None => std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/ml-exp-worker-rs")),
+    };
+    let token_file = parsed.token_file.unwrap_or_else(|| {
+        if user_service {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home)
+                .join(".config/ml-exp-agent")
+                .join(format!("{}.token", parsed.executor))
+        } else {
+            PathBuf::from("/etc/ml-exp-agent").join(format!("{}.token", parsed.executor))
+        }
+    });
+    let token_to_write = std::env::var(&parsed.token_env)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let cfg = ml_exp_worker::agent_systemd::SystemdInstallConfig {
+        server_url: parsed.server,
+        executor: parsed.executor,
+        work_root: parsed.work_root,
+        binary_path,
+        token_file,
+        token_to_write,
+        user_service,
+        run_as_user: parsed.user,
+        max_concurrent_jobs: parsed.max_concurrent_jobs,
+        allow_gpus: parsed.allow_gpus,
+        require_gpu_model: parsed.require_gpu_model,
+        external_vram_threshold_mb: parsed.external_vram_threshold_mb,
+        runtimes: parsed.runtimes,
+        shared_data: parsed.shared_data,
+        labels: parsed.labels,
+        use_proxy: parsed.use_proxy,
+        print_only: parsed.print_only,
+    };
+    match ml_exp_worker::agent_systemd::install(&cfg) {
+        Ok(msg) => {
+            print!("{msg}");
+            if !msg.ends_with('\n') {
+                println!();
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("ml-exp-agent install-systemd: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
-    let args = match Args::try_parse_from(args) {
+    let args_vec: Vec<OsString> = args.into_iter().collect();
+    if args_vec
+        .get(1)
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s == "install-systemd")
+    {
+        let mut sub_args = Vec::with_capacity(args_vec.len().saturating_sub(1));
+        sub_args.push(OsString::from("ml-exp-worker-rs agent install-systemd"));
+        sub_args.extend(args_vec.into_iter().skip(2));
+        return run_install_systemd(sub_args);
+    }
+    let args = match Args::try_parse_from(args_vec) {
         Ok(a) => a,
         Err(e)
             if matches!(

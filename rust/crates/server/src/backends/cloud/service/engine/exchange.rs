@@ -234,11 +234,10 @@ impl Service {
         let prepared = self
             .saved_attempt(project, &reference.run_id, &reference.attempt_id)?
             .ok_or_else(missing)?;
-        if prepared.execution.backend_id != executor
-            || prepared.execution.job.attempt_id != reference.attempt_id
-        {
+        if prepared.execution.job.attempt_id != reference.attempt_id {
             return Err(cloud::Error::evidence());
         }
+        let cross_executor = prepared.execution.backend_id != executor;
         let b = &prepared.execution.binding;
         let root = self
             .authority(project, &reference.run_id)?
@@ -248,11 +247,22 @@ impl Service {
             return Err(cloud::Error::evidence());
         }
         let context = self.checkpoint_context(&prepared)?;
-        crate::checkpoints::Store::open_existing(&self.settings.registry_root)
+        let store = crate::checkpoints::Store::open_existing(&self.settings.registry_root)
+            .map_err(why!(cloud::Error::evidence()))?;
+        let (document, archive_receipt) = store
+            .archived(&context, &reference.checkpoint_id)
             .map_err(why!(cloud::Error::evidence()))?
-            .read(&context, &reference.checkpoint_id)
-            .map_err(why!(cloud::Error::evidence()))?
-            .ok_or_else(missing)
+            .ok_or_else(missing)?;
+        if cross_executor {
+            if !self.has_artifacts() || archive_receipt.is_none() {
+                return Err(cloud::Error {
+                    code: "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED".into(),
+                    http_status: Some(409),
+                    uncertain: false,
+                });
+            }
+        }
+        Ok(document)
     }
     /// The frozen package of exactly the Attempt this token was issued for.
     pub(super) fn worker_authorized(

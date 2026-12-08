@@ -266,9 +266,17 @@ impl Service {
         } else {
             None
         };
+        let is_agent = self
+            .try_backend(&prepared.execution.backend_id)
+            .is_some_and(|b| b.adapter.profile.is_agent());
+        let allocation = if is_agent {
+            "agent"
+        } else {
+            prepared.execution.allocation.name()
+        };
         Ok(Some(json!({
             "attempt_id": selected,
-            "allocation": prepared.execution.allocation.name(),
+            "allocation": allocation,
             "gpus": prepared.execution.job.gpus,
             "backend_id": prepared.execution.backend_id,
             "state": state,
