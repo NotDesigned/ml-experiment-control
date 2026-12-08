@@ -63,8 +63,7 @@ impl Service {
             let adapter = self.execution_adapter(&execution)?;
             adapter
                 .profile
-                .pai()
-                .create_request(&execution.job, execution.allocation)
+                .validate_create(&execution.job, execution.allocation)
                 .map_err(why!(cloud::Error::configuration()))?;
             let plan = action::prepare(&execution, &approval, now, expires)
                 .map_err(why!(cloud::Error::evidence()))?;

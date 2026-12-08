@@ -73,6 +73,9 @@ fn create_reuse_restart_and_frozen_guard_without_provider_effects() {
         source_dir: "/workspace".into(),
         worker_path: "/opt/ml-expd/worker".into(),
         worker_sha256: format!("sha256:{}", "3".repeat(64)),
+        prebuilt: false,
+        name: None,
+        default: false,
     };
     let credentials = temp.path().join("credentials.json");
     private(

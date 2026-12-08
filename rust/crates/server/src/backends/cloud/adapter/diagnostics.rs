@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 impl<T: Transport> Adapter<T> {
     pub fn pai_quota(&self, cancelled: &AtomicBool) -> Result<Value> {
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         let value = self.call(p.quota(), cancelled)?;
         let quota = value.get("Quota").unwrap_or(&value);
         if quota["QuotaId"] != p.quota_id {
@@ -16,7 +16,7 @@ impl<T: Transport> Adapter<T> {
         Ok(quota.clone())
     }
     pub fn pai_quota_workloads(&self, cancelled: &AtomicBool) -> Result<Value> {
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         self.call(p.quota_workloads(), cancelled)
     }
     pub fn pai_quota_workloads_status(
@@ -24,11 +24,11 @@ impl<T: Transport> Adapter<T> {
         status: &str,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         self.call(p.quota_workloads_by_status(status), cancelled)
     }
     pub fn pai_quota_nodes(&self, cancelled: &AtomicBool) -> Result<Value> {
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         self.call(p.quota_nodes(), cancelled)
     }
     pub fn pai_diagnostic_logs(
@@ -38,7 +38,7 @@ impl<T: Transport> Adapter<T> {
         cancelled: &AtomicBool,
     ) -> Result<Value> {
         handle.validate(&self.profile, job)?;
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         let value = self.raw_job(&handle.job_id, cancelled)?;
         p.validate_job(&value, job, Some(&handle.job_id))
             .map_err(why!(Error::evidence()))?;
@@ -60,7 +60,7 @@ impl<T: Transport> Adapter<T> {
         cancelled: &AtomicBool,
     ) -> Result<Value> {
         handle.validate(&self.profile, job)?;
-        let p = self.profile.pai();
+        let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         let row = self.raw_job(&handle.job_id, cancelled)?;
         p.validate_job(&row, job, Some(&handle.job_id))
             .map_err(why!(Error::evidence()))?;

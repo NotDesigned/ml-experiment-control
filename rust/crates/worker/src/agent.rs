@@ -1,0 +1,1318 @@
+//! Reverse-pull worker agent daemon (`ml-exp-worker-rs agent`).
+//!
+//! Connects outbound over HTTPS to `ml-expd`, registers local hardware & runtimes,
+//! maintains 15s heartbeats + 25s long-poll job claims, schedules single-GPU (Colab)
+//! or multi-GPU (local workstation) jobs with `nvidia-smi` VRAM conflict detection,
+//! and supervises each leased job as an isolated `cloud-launch --agent-mode` child.
+use ml_exp_core::{
+    cloud::agent::{
+        self, ActiveLeaseReport, AgentJobState, AgentRuntimeSpec, ClaimRequest, ClaimResponse,
+        ClaimedJob, GpuHeartbeat, GpuInventory, HeartbeatRequest, HeartbeatResponse,
+        JobStateReport, PROTOCOL_VERSION, RegisterRequest, RegisterResponse,
+    },
+    datasets::SharedDataset,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    fs, io,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const EXTERNAL_VRAM_DEFAULT_MB: u64 = 1024;
+const PACKAGE_TOKEN_ENV: &str = "ML_EXP_AGENT_PACKAGE_TOKEN";
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub server_url: String,
+    pub executor: String,
+    pub token: String,
+    pub work_root: PathBuf,
+    pub ephemeral: bool,
+    pub max_concurrent_jobs: Option<u32>,
+    pub allow_gpus: Option<BTreeSet<u32>>,
+    pub require_gpu_model: Option<String>,
+    pub external_vram_threshold_mb: u64,
+    pub runtimes: Vec<(String, PathBuf)>,
+    pub shared_datasets: Vec<SharedDataset>,
+    pub max_session_hours: Option<f64>,
+    pub idle_shutdown_minutes: Option<u64>,
+    pub min_free_disk_gb: u64,
+    pub claim_wait_secs: u64,
+    pub use_proxy: bool,
+    pub allow_insecure_http: bool,
+    pub once: bool,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuSample {
+    pub index: u32,
+    pub uuid: String,
+    pub name: String,
+    pub memory_total_mb: u64,
+    pub memory_used_mb: u64,
+    pub memory_free_mb: u64,
+    pub utilization_pct: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct RunningJob {
+    job_id: String,
+    lease_id: String,
+    project: String,
+    run_id: String,
+    attempt_id: String,
+    pid: u32,
+    assigned_gpus: Vec<u32>,
+    cpus: u32,
+    memory_gb: u32,
+    drain_grace_secs: u64,
+    state: AgentJobState,
+    cancel_requested: bool,
+    cancel_sent_at: Option<Instant>,
+    drain_requested: bool,
+    drain_sent_at: Option<Instant>,
+}
+
+struct SharedState {
+    session_id: String,
+    executor_id: String,
+    heartbeat_interval_secs: u64,
+    running: BTreeMap<String, RunningJob>,
+    local_draining: bool,
+    server_draining: bool,
+    need_reregister: bool,
+    fatal_disconnect: bool,
+    last_activity: Instant,
+    completed_jobs: u64,
+}
+
+#[derive(Debug)]
+enum ApiError {
+    Unauthorized(String),
+    NotFound(String),
+    Conflict(String),
+    Rejected(u16, String),
+    Transport(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(m) => write!(f, "unauthorized: {m}"),
+            Self::NotFound(m) => write!(f, "not found: {m}"),
+            Self::Conflict(m) => write!(f, "conflict: {m}"),
+            Self::Rejected(code, m) => write!(f, "HTTP {code}: {m}"),
+            Self::Transport(m) => write!(f, "transport error: {m}"),
+        }
+    }
+}
+
+fn validate_server_url(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid --server URL: {e}"))?;
+    let host = url.host_str().unwrap_or("");
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback || allow_insecure_http => {}
+        _ => {
+            return Err(
+                "agent --server must use https:// (or loopback http:// for local testing)".into(),
+            );
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn build_http_client(
+    timeout: Duration,
+    use_proxy: bool,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut b = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout);
+    if !use_proxy {
+        b = b.no_proxy();
+    }
+    b.build()
+        .map_err(|e| format!("http client init failed: {e}"))
+}
+
+fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    token: &str,
+    body: &Req,
+) -> Result<Option<Resp>, ApiError> {
+    let payload = serde_json::to_vec(body).map_err(|e| ApiError::Transport(e.to_string()))?;
+    let resp = client
+        .post(url)
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .header("x-ml-exp-agent-protocol", PROTOCOL_VERSION.to_string())
+        .body(payload)
+        .send()
+        .map_err(|e| ApiError::Transport(e.to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 204 {
+        return Ok(None);
+    }
+    let text = resp.text().unwrap_or_default();
+    match status {
+        200 | 201 => {
+            let parsed: Resp =
+                serde_json::from_str(&text).map_err(|e| ApiError::Transport(e.to_string()))?;
+            Ok(Some(parsed))
+        }
+        401 | 403 => Err(ApiError::Unauthorized(text)),
+        404 => Err(ApiError::NotFound(text)),
+        409 => Err(ApiError::Conflict(text)),
+        _ => Err(ApiError::Rejected(status, text)),
+    }
+}
+
+pub fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuSample> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(index) = cols[0].parse::<u32>() else {
+            continue;
+        };
+        let uuid = cols[1].to_owned();
+        let name = cols[2].to_owned();
+        let memory_total_mb = cols[3].parse::<u64>().unwrap_or(0);
+        let memory_used_mb = cols[4].parse::<u64>().unwrap_or(0);
+        let memory_free_mb = cols[5]
+            .parse::<u64>()
+            .unwrap_or_else(|_| memory_total_mb.saturating_sub(memory_used_mb));
+        let utilization_pct = cols.get(6).and_then(|s| s.parse::<u32>().ok());
+        out.push(GpuSample {
+            index,
+            uuid,
+            name,
+            memory_total_mb,
+            memory_used_mb,
+            memory_free_mb,
+            utilization_pct,
+        });
+    }
+    out
+}
+
+pub fn probe_gpus(allow_gpus: Option<&BTreeSet<u32>>) -> Vec<GpuSample> {
+    let Ok(output) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut gpus = parse_nvidia_smi_csv(&text);
+    if let Some(allowed) = allow_gpus {
+        gpus.retain(|g| allowed.contains(&g.index));
+    }
+    gpus
+}
+
+fn probe_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "agent-host".into())
+}
+
+fn probe_meminfo_mb() -> (u64, u64) {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return (16_384, 16_384);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    let total_mb = (total_kb / 1024).max(1024);
+    let avail_mb = if avail_kb > 0 {
+        avail_kb / 1024
+    } else {
+        total_mb
+    };
+    (total_mb, avail_mb)
+}
+
+fn probe_disk_bytes(path: &Path) -> (u64, u64) {
+    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return (0, 0);
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return (0, 0);
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    (total, avail)
+}
+
+fn which_python() -> PathBuf {
+    for candidate in ["python3", "python"] {
+        if let Ok(out) = Command::new("which")
+            .arg(candidate)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    return PathBuf::from(s);
+                }
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/python3")
+}
+
+fn probe_runtime(name: &str, python: &Path, default: bool) -> AgentRuntimeSpec {
+    let probe_script = r#"import json, sys
+out = {"py": ".".join(map(str, sys.version_info[:3])), "torch": None, "cuda": None}
+try:
+    import torch
+    out["torch"] = getattr(torch, "__version__", None)
+    out["cuda"] = getattr(getattr(torch, "version", None), "cuda", None)
+except Exception:
+    pass
+print(json.dumps(out))"#;
+    let mut py_ver = None;
+    let mut torch_ver = None;
+    let mut cuda_ver = None;
+    if let Ok(output) = Command::new(python)
+        .args(["-c", probe_script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                py_ver = val["py"].as_str().map(str::to_owned);
+                torch_ver = val["torch"].as_str().map(str::to_owned);
+                cuda_ver = val["cuda"].as_str().map(str::to_owned);
+            }
+        }
+    }
+    AgentRuntimeSpec {
+        name: name.to_owned(),
+        python: python.to_string_lossy().into_owned(),
+        python_version: py_ver,
+        torch_version: torch_ver,
+        cuda_version: cuda_ver,
+        default,
+    }
+}
+
+/// Derive `PATH`, `VIRTUAL_ENV`, and `CONDA_PREFIX` overlays for a named host Python runtime.
+pub fn runtime_env_overlay(python: &Path, ambient_path: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(bin_dir) = python.parent() else {
+        return env;
+    };
+    let bin_str = bin_dir.to_string_lossy();
+    if !bin_str.is_empty() {
+        let new_path = if ambient_path.is_empty() {
+            bin_str.into_owned()
+        } else if ambient_path.split(':').any(|p| p == bin_str.as_ref()) {
+            ambient_path.to_owned()
+        } else {
+            format!("{bin_str}:{ambient_path}")
+        };
+        env.insert("PATH".into(), new_path);
+    }
+    if let Some(prefix) = bin_dir.parent() {
+        if prefix.join("pyvenv.cfg").exists() {
+            env.insert("VIRTUAL_ENV".into(), prefix.to_string_lossy().into_owned());
+        } else if prefix.join("conda-meta").is_dir() {
+            env.insert("CONDA_PREFIX".into(), prefix.to_string_lossy().into_owned());
+            if let Some(name) = prefix.file_name().and_then(|s| s.to_str()) {
+                env.insert("CONDA_DEFAULT_ENV".into(), name.to_owned());
+            }
+        }
+    }
+    env
+}
+
+fn prepare_work_root(raw: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(raw)
+        .map_err(|e| format!("failed to create work_root {}: {e}", raw.display()))?;
+    fs::set_permissions(raw, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod 0700 {}: {e}", raw.display()))?;
+    let canonical = fs::canonicalize(raw)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", raw.display()))?;
+    let runs = canonical.join("runs");
+    fs::create_dir_all(&runs)
+        .map_err(|e| format!("failed to create runs dir {}: {e}", runs.display()))?;
+    fs::set_permissions(&runs, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod 0700 {}: {e}", runs.display()))?;
+    Ok(canonical)
+}
+
+fn signal_process_group(pid: u32, sig: libc::c_int) {
+    if pid > 0 {
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), sig);
+        }
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Prune completed attempt directories on ephemeral agents when free disk drops below
+/// `min_free_bytes`, preserving active attempts, `.code-cache/`, and `datasets/`.
+fn gc_ephemeral_runs(work_root: &Path, min_free_bytes: u64, active_rel_paths: &BTreeSet<PathBuf>) {
+    if min_free_bytes == 0 {
+        return;
+    }
+    let (_, avail) = probe_disk_bytes(work_root);
+    if avail >= min_free_bytes {
+        return;
+    }
+    let runs_dir = work_root.join("runs");
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let Ok(projects) = fs::read_dir(&runs_dir) else {
+        return;
+    };
+    for proj_entry in projects.flatten() {
+        let proj_name = proj_entry.file_name();
+        if proj_name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(runs) = fs::read_dir(proj_entry.path()) else {
+            continue;
+        };
+        for run_entry in runs.flatten() {
+            let Ok(items) = fs::read_dir(run_entry.path()) else {
+                continue;
+            };
+            for item in items.flatten() {
+                let path = item.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let fname = item.file_name();
+                if !fname.to_string_lossy().starts_with("attempt-") {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(&runs_dir) {
+                    if active_rel_paths.contains(rel) {
+                        continue;
+                    }
+                }
+                let mtime = item
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                candidates.push((mtime, path));
+            }
+        }
+    }
+    candidates.sort_by_key(|(t, _)| *t);
+    for (_, path) in candidates {
+        let _ = fs::remove_dir_all(&path);
+        eprintln!(
+            "ml-exp-agent: GC pruned ephemeral attempt {}",
+            path.display()
+        );
+        let (_, now_avail) = probe_disk_bytes(work_root);
+        if now_avail >= min_free_bytes {
+            break;
+        }
+    }
+}
+
+fn post_state_with_retries(
+    client: &reqwest::blocking::Client,
+    server: &str,
+    token: &str,
+    job_id: &str,
+    report: &JobStateReport,
+) {
+    let url = format!("{server}/api/agent/v1/jobs/{job_id}/state");
+    for attempt in 0..4 {
+        match post_json::<_, serde_json::Value>(client, &url, token, report) {
+            Ok(_) => return,
+            Err(ApiError::Conflict(msg)) => {
+                eprintln!("ml-exp-agent: job {job_id} state rejected ({msg})");
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "ml-exp-agent: state report for {job_id} ({:?}) attempt {} failed: {err}",
+                    report.state,
+                    attempt + 1
+                );
+                thread::sleep(Duration::from_secs(1 << attempt.min(3)));
+            }
+        }
+    }
+}
+
+pub fn run(config: AgentConfig) -> Result<(), String> {
+    let server = validate_server_url(&config.server_url, config.allow_insecure_http)?;
+    if config.use_proxy {
+        // SAFETY: called once during single-threaded agent startup before spawning threads.
+        unsafe {
+            std::env::set_var("ML_EXP_USE_PROXY", "1");
+        }
+    }
+    let work_root = prepare_work_root(&config.work_root)?;
+    let hostname = probe_hostname();
+    let cpu_count = thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    let worker_sha256 =
+        crate::cloud_bootstrap::running().unwrap_or_else(|_| format!("sha256:{}", "0".repeat(64)));
+    let self_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate current worker binary: {e}"))?;
+
+    // Probe GPUs & enforce local --require-gpu-model early before even registering.
+    let initial_gpus = probe_gpus(config.allow_gpus.as_ref());
+    if let Some(req_model) = &config.require_gpu_model {
+        if initial_gpus.is_empty()
+            || !initial_gpus
+                .iter()
+                .any(|g| agent::gpu_matches_requirement(&g.name, req_model))
+        {
+            let found: Vec<String> = initial_gpus.iter().map(|g| g.name.clone()).collect();
+            return Err(format!(
+                "GPU model guard failed: required '{req_model}', found {:?}",
+                found
+            ));
+        }
+    }
+
+    // Build runtime table (always includes default "host").
+    let mut runtime_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (name, py) in &config.runtimes {
+        runtime_map.insert(name.clone(), py.clone());
+    }
+    runtime_map
+        .entry("host".into())
+        .or_insert_with(which_python);
+    let runtime_specs: Vec<AgentRuntimeSpec> = runtime_map
+        .iter()
+        .map(|(name, py)| probe_runtime(name, py, name == "host"))
+        .collect();
+    let supported_runtime_names: Vec<String> =
+        runtime_specs.iter().map(|r| r.name.clone()).collect();
+
+    let max_concurrent = config
+        .max_concurrent_jobs
+        .unwrap_or_else(|| (initial_gpus.len() as u32).max(1));
+
+    let started_at = Instant::now();
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let session_deadline_unix = config
+        .max_session_hours
+        .filter(|h| *h > 0.0 && h.is_finite())
+        .map(|h| started_unix + (h * 3600.0) as i64);
+
+    let api_client = build_http_client(Duration::from_secs(20), config.use_proxy)?;
+    let claim_client = build_http_client(
+        Duration::from_secs(config.claim_wait_secs.clamp(5, 25) + 15),
+        config.use_proxy,
+    )?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
+    }
+
+    let register_once = |client: &reqwest::blocking::Client| -> Result<RegisterResponse, ApiError> {
+        let gpus_now = probe_gpus(config.allow_gpus.as_ref());
+        let (mem_total_mb, _) = probe_meminfo_mb();
+        let (disk_total_bytes, disk_avail_bytes) = probe_disk_bytes(&work_root);
+        let req = RegisterRequest {
+            executor_id: config.executor.clone(),
+            hostname: hostname.clone(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            worker_sha256: worker_sha256.clone(),
+            work_root: work_root.to_string_lossy().into_owned(),
+            ephemeral: config.ephemeral,
+            max_concurrent_jobs: max_concurrent,
+            gpus: gpus_now
+                .into_iter()
+                .map(|g| GpuInventory {
+                    index: g.index,
+                    uuid: g.uuid,
+                    name: g.name,
+                    memory_total_mb: g.memory_total_mb,
+                    memory_free_mb: g.memory_free_mb,
+                })
+                .collect(),
+            cpu_count,
+            memory_total_mb: mem_total_mb,
+            disk_total_bytes,
+            disk_avail_bytes,
+            runtimes: runtime_specs.clone(),
+            shared_datasets: config.shared_datasets.clone(),
+            session_deadline_unix,
+            labels: config.labels.clone(),
+        };
+        let url = format!("{server}/api/agent/v1/register");
+        post_json::<_, RegisterResponse>(client, &url, &config.token, &req)?
+            .ok_or_else(|| ApiError::Transport("empty register response".into()))
+    };
+
+    let reg = register_once(&api_client).map_err(|e| format!("agent registration failed: {e}"))?;
+    eprintln!(
+        "ml-exp-agent: ONLINE executor={} session={} gpus={} slots={} work_root={} ephemeral={}",
+        reg.executor_id,
+        reg.session_id,
+        initial_gpus.len(),
+        max_concurrent,
+        reg.work_root,
+        config.ephemeral
+    );
+
+    let shared = Arc::new(Mutex::new(SharedState {
+        session_id: reg.session_id,
+        executor_id: reg.executor_id,
+        heartbeat_interval_secs: reg.heartbeat_interval_secs.clamp(5, 60),
+        running: BTreeMap::new(),
+        local_draining: false,
+        server_draining: reg.draining,
+        need_reregister: false,
+        fatal_disconnect: false,
+        last_activity: Instant::now(),
+        completed_jobs: 0,
+    }));
+
+    // ---- Heartbeat + Deadline Drain + Cancel Enforcement Thread ----
+    let hb_stop = Arc::clone(&stop_flag);
+    let hb_shared = Arc::clone(&shared);
+    let hb_client = api_client.clone();
+    let hb_server = server.clone();
+    let hb_token = config.token.clone();
+    let hb_work_root = work_root.clone();
+    let hb_allow_gpus = config.allow_gpus.clone();
+    let hb_vram_thresh = config
+        .external_vram_threshold_mb
+        .max(EXTERNAL_VRAM_DEFAULT_MB / 4);
+    let hb_thread = thread::spawn(move || {
+        while !hb_stop.load(Ordering::Relaxed) {
+            let interval = hb_shared
+                .lock()
+                .map(|s| s.heartbeat_interval_secs)
+                .unwrap_or(15);
+            // Sleep in 500ms slices so SIGTERM wakes quickly.
+            let end = Instant::now() + Duration::from_secs(interval);
+            while Instant::now() < end && !hb_stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(500));
+            }
+            if hb_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let secs_until_deadline =
+                session_deadline_unix.map(|d| d.saturating_sub(now_unix).max(0) as u64);
+
+            let gpu_samples = probe_gpus(hb_allow_gpus.as_ref());
+            let (_, disk_avail_bytes) = probe_disk_bytes(&hb_work_root);
+
+            let (session_id, req, to_kill_sigkill) = {
+                let Ok(mut st) = hb_shared.lock() else {
+                    continue;
+                };
+                if st.need_reregister || st.fatal_disconnect {
+                    continue;
+                }
+                // Proactive Colab deadline drain check:
+                if let Some(rem) = secs_until_deadline {
+                    let max_grace = st
+                        .running
+                        .values()
+                        .map(|r| r.drain_grace_secs)
+                        .max()
+                        .unwrap_or(180);
+                    if rem <= max_grace + 60 {
+                        if !st.local_draining {
+                            eprintln!(
+                                "ml-exp-agent: session deadline in {rem}s; initiating graceful drain"
+                            );
+                            st.local_draining = true;
+                        }
+                        for job in st.running.values_mut() {
+                            if !job.drain_requested {
+                                job.drain_requested = true;
+                                job.drain_sent_at = Some(Instant::now());
+                                eprintln!(
+                                    "ml-exp-agent: sending SIGUSR1 drain to job {} (pid={})",
+                                    job.job_id, job.pid
+                                );
+                                signal_process_group(job.pid, libc::SIGUSR1);
+                            } else if job.drain_sent_at.is_some_and(|t| {
+                                t.elapsed() > Duration::from_secs(job.drain_grace_secs)
+                            }) && job.cancel_sent_at.is_none()
+                            {
+                                job.cancel_sent_at = Some(Instant::now());
+                                eprintln!(
+                                    "ml-exp-agent: drain grace elapsed for {}; sending SIGTERM",
+                                    job.job_id
+                                );
+                                signal_process_group(job.pid, libc::SIGTERM);
+                            }
+                        }
+                    }
+                }
+
+                // Escalate stubborn cancelled children to SIGKILL after 15s grace.
+                let mut sigkill_pids = Vec::new();
+                for job in st.running.values() {
+                    if job
+                        .cancel_sent_at
+                        .is_some_and(|t| t.elapsed() > Duration::from_secs(15))
+                        && pid_is_alive(job.pid)
+                    {
+                        sigkill_pids.push(job.pid);
+                    }
+                }
+
+                let mut leased_gpu_to_job: BTreeMap<u32, String> = BTreeMap::new();
+                let mut active_leases = Vec::new();
+                for job in st.running.values() {
+                    for &g in &job.assigned_gpus {
+                        leased_gpu_to_job.insert(g, job.job_id.clone());
+                    }
+                    active_leases.push(ActiveLeaseReport {
+                        job_id: job.job_id.clone(),
+                        lease_id: job.lease_id.clone(),
+                        state: job.state,
+                        pid_alive: pid_is_alive(job.pid),
+                    });
+                }
+
+                let gpu_hbs: Vec<GpuHeartbeat> = gpu_samples
+                    .iter()
+                    .map(|g| {
+                        let leased = leased_gpu_to_job.get(&g.index).cloned();
+                        let external_busy = leased.is_none() && g.memory_used_mb > hb_vram_thresh;
+                        GpuHeartbeat {
+                            index: g.index,
+                            memory_used_mb: g.memory_used_mb,
+                            memory_free_mb: g.memory_free_mb,
+                            utilization_pct: g.utilization_pct,
+                            external_busy,
+                            leased_by_job_id: leased,
+                        }
+                    })
+                    .collect();
+
+                let sid = st.session_id.clone();
+                let req = HeartbeatRequest {
+                    session_id: sid.clone(),
+                    draining: st.local_draining,
+                    uptime_secs: started_at.elapsed().as_secs(),
+                    seconds_until_deadline: secs_until_deadline,
+                    gpus: gpu_hbs,
+                    disk_avail_bytes,
+                    active_leases,
+                };
+                (sid, req, sigkill_pids)
+            };
+
+            for pid in to_kill_sigkill {
+                signal_process_group(pid, libc::SIGKILL);
+            }
+
+            let url = format!("{hb_server}/api/agent/v1/heartbeat");
+            match post_json::<_, HeartbeatResponse>(&hb_client, &url, &hb_token, &req) {
+                Ok(Some(resp)) => {
+                    if let Ok(mut st) = hb_shared.lock() {
+                        if st.session_id != session_id {
+                            continue;
+                        }
+                        st.server_draining = resp.executor_draining;
+                        if resp.disconnect {
+                            eprintln!(
+                                "ml-exp-agent: server requested disconnect; will re-register if token active"
+                            );
+                            st.need_reregister = true;
+                        }
+                        for jid in resp.cancel_job_ids {
+                            if let Some(job) = st.running.get_mut(&jid) {
+                                if !job.cancel_requested {
+                                    job.cancel_requested = true;
+                                    job.cancel_sent_at = Some(Instant::now());
+                                    eprintln!(
+                                        "ml-exp-agent: cancelling job {} (pid={})",
+                                        jid, job.pid
+                                    );
+                                    signal_process_group(job.pid, libc::SIGTERM);
+                                }
+                            }
+                        }
+                        for jid in resp.drain_job_ids {
+                            if let Some(job) = st.running.get_mut(&jid) {
+                                if !job.drain_requested {
+                                    job.drain_requested = true;
+                                    job.drain_sent_at = Some(Instant::now());
+                                    eprintln!(
+                                        "ml-exp-agent: draining job {} (pid={}) via SIGUSR1",
+                                        jid, job.pid
+                                    );
+                                    signal_process_group(job.pid, libc::SIGUSR1);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(ApiError::Unauthorized(msg)) => {
+                    eprintln!("ml-exp-agent: token revoked or invalid ({msg}); shutting down");
+                    if let Ok(mut st) = hb_shared.lock() {
+                        st.fatal_disconnect = true;
+                    }
+                    hb_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("ml-exp-agent: heartbeat warning: {err}");
+                }
+                Ok(None) => {}
+            }
+        }
+    });
+
+    // ---- Main Claim & Supervision Loop ----
+    let mut backoff_secs = 2u64;
+    let ambient_path = std::env::var("PATH").unwrap_or_default();
+    while !stop_flag.load(Ordering::Relaxed) {
+        let (need_rereg, fatal, draining, running_count, completed, last_activity, session_id) = {
+            let Ok(st) = shared.lock() else {
+                break;
+            };
+            (
+                st.need_reregister,
+                st.fatal_disconnect,
+                st.local_draining || st.server_draining,
+                st.running.len(),
+                st.completed_jobs,
+                st.last_activity,
+                st.session_id.clone(),
+            )
+        };
+
+        if fatal {
+            break;
+        }
+        if config.once && completed > 0 && running_count == 0 {
+            eprintln!("ml-exp-agent: --once job finished; exiting cleanly");
+            break;
+        }
+        if need_rereg && running_count == 0 {
+            match register_once(&api_client) {
+                Ok(new_reg) => {
+                    eprintln!(
+                        "ml-exp-agent: re-registered executor={} session={}",
+                        new_reg.executor_id, new_reg.session_id
+                    );
+                    if let Ok(mut st) = shared.lock() {
+                        st.session_id = new_reg.session_id;
+                        st.executor_id = new_reg.executor_id;
+                        st.heartbeat_interval_secs = new_reg.heartbeat_interval_secs.clamp(5, 60);
+                        st.server_draining = new_reg.draining;
+                        st.need_reregister = false;
+                    }
+                    backoff_secs = 2;
+                    continue;
+                }
+                Err(ApiError::Unauthorized(msg)) => {
+                    eprintln!("ml-exp-agent: token rejected during re-register ({msg}); exiting");
+                    break;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "ml-exp-agent: re-register failed ({err}); retrying in {backoff_secs}s"
+                    );
+                    thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+            }
+        }
+
+        if draining {
+            if running_count == 0 {
+                if let Ok(st) = shared.lock() {
+                    if st.local_draining {
+                        eprintln!("ml-exp-agent: local drain complete; exiting cleanly");
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        // Idle shutdown check (saves Colab Compute Units!).
+        if let Some(idle_mins) = config.idle_shutdown_minutes {
+            if running_count == 0
+                && last_activity.elapsed() >= Duration::from_secs(idle_mins.saturating_mul(60))
+            {
+                eprintln!(
+                    "ml-exp-agent: idle for {idle_mins} minute(s) with no running jobs; shutting down cleanly"
+                );
+                let _ = post_json::<_, HeartbeatResponse>(
+                    &api_client,
+                    &format!("{server}/api/agent/v1/heartbeat"),
+                    &config.token,
+                    &HeartbeatRequest {
+                        session_id: session_id.clone(),
+                        draining: true,
+                        uptime_secs: started_at.elapsed().as_secs(),
+                        seconds_until_deadline: None,
+                        gpus: Vec::new(),
+                        disk_avail_bytes: probe_disk_bytes(&work_root).1,
+                        active_leases: Vec::new(),
+                    },
+                );
+                break;
+            }
+        }
+
+        if running_count >= max_concurrent as usize {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+
+        // Compute currently free GPUs / CPUs / RAM.
+        let gpu_samples = probe_gpus(config.allow_gpus.as_ref());
+        let (leased_gpus, leased_cpus, leased_mem_mb) = {
+            let Ok(st) = shared.lock() else {
+                break;
+            };
+            let mut lg = BTreeSet::new();
+            let mut lc = 0u32;
+            let mut lm = 0u64;
+            for r in st.running.values() {
+                for &idx in &r.assigned_gpus {
+                    lg.insert(idx);
+                }
+                lc = lc.saturating_add(r.cpus);
+                lm = lm.saturating_add(u64::from(r.memory_gb).saturating_mul(1024));
+            }
+            (lg, lc, lm)
+        };
+        let free_gpu_indices: Vec<u32> = gpu_samples
+            .iter()
+            .filter(|g| {
+                !leased_gpus.contains(&g.index)
+                    && g.memory_used_mb <= config.external_vram_threshold_mb
+            })
+            .map(|g| g.index)
+            .collect();
+        let (mem_total_mb, _) = probe_meminfo_mb();
+        let free_cpus = cpu_count.saturating_sub(leased_cpus);
+        let free_memory_mb = mem_total_mb.saturating_sub(leased_mem_mb);
+        let (_, disk_avail_bytes) = probe_disk_bytes(&work_root);
+
+        let mut wait_seconds = config.claim_wait_secs.clamp(1, 25);
+        if let Some(idle_mins) = config.idle_shutdown_minutes {
+            if running_count == 0 {
+                let budget = Duration::from_secs(idle_mins.saturating_mul(60))
+                    .saturating_sub(last_activity.elapsed());
+                wait_seconds = wait_seconds.min(budget.as_secs().max(1));
+            }
+        }
+
+        let claim_req = ClaimRequest {
+            session_id: session_id.clone(),
+            free_gpu_indices,
+            free_cpus,
+            free_memory_mb,
+            disk_avail_bytes,
+            supported_runtimes: supported_runtime_names.clone(),
+            wait_seconds,
+        };
+        let claim_url = format!("{server}/api/agent/v1/claim");
+        match post_json::<_, ClaimResponse>(&claim_client, &claim_url, &config.token, &claim_req) {
+            Ok(Some(ClaimResponse { job: Some(job) })) => {
+                backoff_secs = 2;
+                spawn_claimed_job(
+                    job,
+                    &self_exe,
+                    &runtime_map,
+                    &ambient_path,
+                    &server,
+                    &config.token,
+                    &work_root,
+                    config.ephemeral,
+                    config.min_free_disk_gb.saturating_mul(1024 * 1024 * 1024),
+                    config.use_proxy,
+                    &api_client,
+                    &shared,
+                );
+            }
+            Ok(_) => {
+                backoff_secs = 2;
+            }
+            Err(ApiError::Unauthorized(msg)) => {
+                eprintln!("ml-exp-agent: token rejected during claim ({msg}); exiting");
+                break;
+            }
+            Err(ApiError::NotFound(_)) | Err(ApiError::Conflict(_)) => {
+                eprintln!("ml-exp-agent: session expired on server; re-registering");
+                if let Ok(mut st) = shared.lock() {
+                    st.need_reregister = true;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(err) => {
+                eprintln!("ml-exp-agent: claim failed ({err}); backing off {backoff_secs}s");
+                thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs * 2).min(20);
+            }
+        }
+    }
+
+    // Graceful shutdown: signal any remaining active children and wait briefly.
+    stop_flag.store(true, Ordering::Relaxed);
+    let remaining_pids: Vec<u32> = shared
+        .lock()
+        .map(|st| st.running.values().map(|r| r.pid).collect())
+        .unwrap_or_default();
+    for pid in remaining_pids {
+        signal_process_group(pid, libc::SIGTERM);
+    }
+    let shutdown_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < shutdown_deadline {
+        let empty = shared
+            .lock()
+            .map(|st| st.running.is_empty())
+            .unwrap_or(true);
+        if empty {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let _ = hb_thread.join();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_claimed_job(
+    job: ClaimedJob,
+    self_exe: &Path,
+    runtime_map: &BTreeMap<String, PathBuf>,
+    ambient_path: &str,
+    server: &str,
+    token: &str,
+    work_root: &Path,
+    ephemeral: bool,
+    min_free_bytes: u64,
+    use_proxy: bool,
+    api_client: &reqwest::blocking::Client,
+    shared: &Arc<Mutex<SharedState>>,
+) {
+    let session_id = match shared.lock() {
+        Ok(st) => st.session_id.clone(),
+        Err(_) => return,
+    };
+
+    let mut cmd = Command::new(self_exe);
+    cmd.args([
+        "cloud-launch",
+        "--agent-mode",
+        "--package-url",
+        &job.package_url,
+        "--package-token-env",
+        PACKAGE_TOKEN_ENV,
+        "--package-sha256",
+        &job.package_sha256,
+    ]);
+    cmd.env(PACKAGE_TOKEN_ENV, &job.package_token);
+    let cuda_visible = job
+        .assigned_gpu_indices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    cmd.env("CUDA_VISIBLE_DEVICES", &cuda_visible);
+    if use_proxy {
+        cmd.env("ML_EXP_USE_PROXY", "1");
+    }
+    if let Some(py_path) = runtime_map
+        .get(&job.runtime_name)
+        .or_else(|| runtime_map.get("host"))
+    {
+        for (k, v) in runtime_env_overlay(py_path, ambient_path) {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in &job.env_overrides {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null());
+    // SAFETY: setpgid(0, 0) is async-signal-safe and isolates each job in its own process group.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    eprintln!(
+        "ml-exp-agent: starting {}/{}/{} (job={} gpus=[{}] runtime={})",
+        job.project, job.run_id, job.attempt_id, job.job_id, cuda_visible, job.runtime_name
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "ml-exp-agent: failed to spawn worker for {}: {err}",
+                job.job_id
+            );
+            post_state_with_retries(
+                api_client,
+                server,
+                token,
+                &job.job_id,
+                &JobStateReport {
+                    session_id,
+                    lease_id: job.lease_id,
+                    state: AgentJobState::Failed,
+                    exit_code: None,
+                    reason: Some(format!("worker spawn failed: {err}")),
+                    worker_receipt_delivered: false,
+                },
+            );
+            return;
+        }
+    };
+    let pid = child.id();
+
+    if let Ok(mut st) = shared.lock() {
+        st.last_activity = Instant::now();
+        st.running.insert(
+            job.job_id.clone(),
+            RunningJob {
+                job_id: job.job_id.clone(),
+                lease_id: job.lease_id.clone(),
+                project: job.project.clone(),
+                run_id: job.run_id.clone(),
+                attempt_id: job.attempt_id.clone(),
+                pid,
+                assigned_gpus: job.assigned_gpu_indices.clone(),
+                cpus: job.cpus,
+                memory_gb: job.memory_gb,
+                drain_grace_secs: job.drain_grace_seconds.unwrap_or(180),
+                state: AgentJobState::Running,
+                cancel_requested: false,
+                cancel_sent_at: None,
+                drain_requested: false,
+                drain_sent_at: None,
+            },
+        );
+    }
+
+    post_state_with_retries(
+        api_client,
+        server,
+        token,
+        &job.job_id,
+        &JobStateReport {
+            session_id: session_id.clone(),
+            lease_id: job.lease_id.clone(),
+            state: AgentJobState::Running,
+            exit_code: None,
+            reason: None,
+            worker_receipt_delivered: false,
+        },
+    );
+
+    let waiter_client = api_client.clone();
+    let waiter_server = server.to_owned();
+    let waiter_token = token.to_owned();
+    let waiter_shared = Arc::clone(shared);
+    let waiter_work_root = work_root.to_path_buf();
+    thread::spawn(move || {
+        let status = child.wait();
+        let (was_cancel, was_drain, active_rel_paths) = {
+            let Ok(mut st) = waiter_shared.lock() else {
+                return;
+            };
+            let removed = st.running.remove(&job.job_id);
+            st.last_activity = Instant::now();
+            st.completed_jobs = st.completed_jobs.saturating_add(1);
+            let active: BTreeSet<PathBuf> = st
+                .running
+                .values()
+                .map(|r| {
+                    PathBuf::from(&r.project)
+                        .join(&r.run_id)
+                        .join(&r.attempt_id)
+                })
+                .collect();
+            (
+                removed.as_ref().is_some_and(|r| r.cancel_requested),
+                removed.as_ref().is_some_and(|r| r.drain_requested),
+                active,
+            )
+        };
+
+        let (final_state, exit_code, reason) = match status {
+            Ok(es) if was_cancel => (
+                AgentJobState::Cancelled,
+                es.code(),
+                Some("cancelled by server".into()),
+            ),
+            Ok(es) if was_drain => (
+                AgentJobState::Preempted,
+                es.code(),
+                Some("graceful drain before session deadline".into()),
+            ),
+            Ok(es) if es.success() => (AgentJobState::Succeeded, es.code(), None),
+            Ok(es) => (
+                AgentJobState::Failed,
+                es.code(),
+                Some(format!("worker exited with status {es}")),
+            ),
+            Err(err) => (
+                AgentJobState::Failed,
+                None,
+                Some(format!("waitpid error: {err}")),
+            ),
+        };
+
+        eprintln!(
+            "ml-exp-agent: finished {}/{}/{} -> {:?} (exit={:?})",
+            job.project, job.run_id, job.attempt_id, final_state, exit_code
+        );
+
+        post_state_with_retries(
+            &waiter_client,
+            &waiter_server,
+            &waiter_token,
+            &job.job_id,
+            &JobStateReport {
+                session_id,
+                lease_id: job.lease_id,
+                state: final_state,
+                exit_code,
+                reason,
+                worker_receipt_delivered: true,
+            },
+        );
+
+        if ephemeral {
+            gc_ephemeral_runs(&waiter_work_root, min_free_bytes, &active_rel_paths);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nvidia_smi_csv_rows() {
+        let sample = "\
+0, GPU-1111, NVIDIA A100-SXM4-40GB, 40960, 512, 40448, 0\n\
+1, GPU-2222, NVIDIA GeForce RTX 5090, 32768, 12400, 20368, 78\n";
+        let gpus = parse_nvidia_smi_csv(sample);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[0].name, "NVIDIA A100-SXM4-40GB");
+        assert_eq!(gpus[0].memory_used_mb, 512);
+        assert_eq!(gpus[1].index, 1);
+        assert_eq!(gpus[1].memory_used_mb, 12400);
+        assert_eq!(gpus[1].utilization_pct, Some(78));
+    }
+
+    #[test]
+    fn runtime_env_overlay_detects_conda_and_venv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conda = tmp.path().join("pt26");
+        fs::create_dir_all(conda.join("bin")).unwrap();
+        fs::create_dir_all(conda.join("conda-meta")).unwrap();
+        let py = conda.join("bin/python");
+        let env = runtime_env_overlay(&py, "/usr/bin");
+        assert_eq!(env["CONDA_PREFIX"], conda.to_string_lossy());
+        assert_eq!(env["CONDA_DEFAULT_ENV"], "pt26");
+        assert!(env["PATH"].starts_with(&format!("{}:", conda.join("bin").display())));
+
+        let venv = tmp.path().join("myvenv");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let env2 = runtime_env_overlay(&venv.join("bin/python"), "/usr/bin");
+        assert_eq!(env2["VIRTUAL_ENV"], venv.to_string_lossy());
+    }
+
+    #[test]
+    fn validates_server_url_schemes() {
+        assert!(validate_server_url("https://ml-exp.adscn.dev/", false).is_ok());
+        assert!(validate_server_url("http://127.0.0.1:18765", false).is_ok());
+        assert!(validate_server_url("http://example.com:18765", false).is_err());
+        assert!(validate_server_url("http://example.com:18765", true).is_ok());
+    }
+}

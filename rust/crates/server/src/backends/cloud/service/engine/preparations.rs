@@ -91,7 +91,7 @@ impl Service {
         let run = request
             .resolve(project, frozen)
             .map_err(why!(cloud::Error::configuration()))?;
-        if let Some(backend) = self.backends.get(&run.executor) {
+        if let Some(backend) = self.try_backend(&run.executor) {
             self.enforce_checkpoint_policy(project, &run)?;
             if let Some(code) = &run.code_source_id {
                 self.check_code(project, code)?;
@@ -100,7 +100,7 @@ impl Service {
                 (recipe.source_id.clone(), recipe.base_image.clone())
             } else {
                 let runtime = self.runtime(project, &run.executor, &run.runtime_id)?;
-                if run.code_source_id.is_some() {
+                if run.code_source_id.is_some() && !runtime.prebuilt {
                     self.check_new_code_run(project, &run.run_id, &runtime)?;
                 }
                 (runtime.source_id, runtime.image)
@@ -126,8 +126,7 @@ impl Service {
             backend
                 .adapter
                 .profile
-                .pai()
-                .create_request(
+                .validate_create(
                     &job,
                     run.scheduling
                         .as_ref()
@@ -149,7 +148,7 @@ impl Service {
                 {
                     Some(receipt) => receipt.clone(),
                     None => {
-                        self.undelivered_receipt(backend, project, &run.executor, &input.asset_id)?
+                        self.undelivered_receipt(&backend, project, &run.executor, &input.asset_id)?
                     }
                 };
                 mounts.push(ml_exp_core::datasets::Mount {
@@ -178,7 +177,7 @@ impl Service {
             // The job's worker comes from shared storage, so any Runtime takes code.
             self.check_code(project, code)?;
         }
-        if !self.backends.contains_key(&run.executor)
+        if self.try_backend(&run.executor).is_none()
             && run.data_preparation.is_some()
             && external.and_then(|e| e.executors.get(&run.executor)) != Some(&true)
         {
@@ -277,12 +276,14 @@ impl Service {
             value["frozen"]["group"] = json!(group);
         }
         // What this preparation will run as, including one saved before it had a choice.
-        if let Some(backend) = self.backends.get(&run.executor) {
-            value["frozen"]["allocation"] = json!(
-                run.scheduling
-                    .as_ref()
-                    .map_or(backend.definition.allocation, |s| s.allocation)
-            );
+        if let Some(backend) = self.try_backend(&run.executor) {
+            if !backend.adapter.profile.is_agent() {
+                value["frozen"]["allocation"] = json!(
+                    run.scheduling
+                        .as_ref()
+                        .map_or(backend.definition.allocation, |s| s.allocation)
+                );
+            }
         }
         Ok(value)
     }
@@ -535,7 +536,7 @@ impl Service {
                 approval: saved.request.approval,
             });
         }
-        let backend = &self.backends[&run.executor];
+        let backend = self.backend(&run.executor)?;
         if backend.collector.is_some() {
             for input in &run.data {
                 if self

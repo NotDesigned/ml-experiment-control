@@ -3,6 +3,15 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.26.0 (2026-12-08)
+
+- **Reverse-Pull Worker Agent protocol (`ml-exp agent` / `ml-exp-worker-rs agent`)**:
+  - Added first-class compliant outbound-HTTPS reverse-pull Agent executors (`Profile::Agent` inside `cloud::Service` + durable `AgentBroker`), enabling seamless integration of Google Colab GPUs (A100 / L4 / T4), NAT-bound local multi-GPU workstations (e.g. `2x RTX 5090` without SSH/`frpc`), and ephemeral spot VMs.
+  - **Zero-restart enrollment & scoped revocable tokens**: `ml-exp agent token create --executor <ID>` and prefix-pool tokens (`--executor-prefix colab-`, auto-enrolling `colab-a100` / `colab-l4` / `colab-t4`), `ml-exp agent token ls/revoke`, `ml-exp agent ls`, `ml-exp agent drain`, and `ml-exp agent colab-snippet`. Agent tokens (`ml_exp_agt_...`) are SHA-256 hashed at rest and strictly isolated to `/api/agent/v1/*` (never accepted on operator routes).
+  - **Concurrent multi-session pools & multi-GPU VRAM-aware scheduling**: Ephemeral Colab pools default to `max_sessions = 4` (multiple Colab notebooks draining one sweep queue in parallel) while persistent workstations default to `max_sessions = 1`. Local `nvidia-smi` polling detects externally busy GPUs (>1024 MiB VRAM) so `ml-exp` never collides with non-`ml-exp` processes, while packing `1g+1g` or `2g` jobs across free GPUs via `CUDA_VISIBLE_DEVICES`.
+  - **Zero-Dockerfile execution & full `ml-exp` parity**: Agent executors advertise prebuilt `host` and named conda/venv runtimes (`oci_images: false`) so `ml-exp submit --executor colab-a100 -- python train.py` runs directly against host CUDA/PyTorch with full code delivery, 5s log/metric streaming, W&B/MLflow publishing, OSS checkpoint archiving & `results.tar` upload, 25s long-poll claim wakeup, 45s lease-expiry preemption (`--retry-on-preempt`), proactive `--max-session-hours` `SIGUSR1` drain, ephemeral disk GC, and `--idle-shutdown-minutes` + `google.colab.runtime.unassign()` compute-unit protection.
+  - **Worker cancel-drain flush fix**: Fixed `cloud.rs` exchange drain so `Training::Cancelled` receipts always flush cleanly even when OSS `checkpoint_archive` is disabled.
+
 ## 0.25.1 (2026-12-08)
 
 - **Automatic Slurm gateway health probe & auto-OFFLINE / auto-ONLINE circuit breaker**:

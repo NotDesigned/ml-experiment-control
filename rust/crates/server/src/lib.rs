@@ -118,6 +118,11 @@ fn worker_fetch(method: &Method, path: &str) -> Option<String> {
 }
 
 async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    // Scoped agent data-plane routes enforce their own revocable `ml_exp_agt_...`
+    // bearer token inside their handlers and never accept or grant admin access.
+    if backends::cloud::service::is_agent_data_plane_route(request.method(), request.uri().path()) {
+        return next.run(request).await;
+    }
     // This route has separate, Attempt-scoped authentication in its handler.
     // A worker credential is never accepted by any ordinary API route.
     if request.method() == Method::POST
@@ -248,6 +253,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
                 "native-submissions.v1",
                 "native-cancellation.v1",
                 "native-scheduler-observation.v1",
+                "native-agent-executors.v1",
                 "checkpoint-record-read.v1",
                 RUN_CENTRIC,
             ]);

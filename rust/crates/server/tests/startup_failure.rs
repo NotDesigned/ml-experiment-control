@@ -84,6 +84,9 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
         source_dir: "/workspace".into(),
         worker_path: "/opt/ml-expd/worker".into(),
         worker_sha256: format!("sha256:{}", "3".repeat(64)),
+        prebuilt: false,
+        name: None,
+        default: false,
     };
     let credentials = temp.path().join("credentials.json");
     private(

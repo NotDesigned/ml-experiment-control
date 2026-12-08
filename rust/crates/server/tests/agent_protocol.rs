@@ -1,0 +1,720 @@
+//! End-to-end HTTP & Service integration tests for the Reverse-Pull Worker Agent
+//! protocol (`/api/agent/v1/*` and `/api/agents/*`).
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use ml_exp_core::{
+    cloud::agent::{
+        AgentJobState, ClaimRequest, GpuHeartbeat, GpuInventory, HeartbeatRequest, JobStateReport,
+        RegisterRequest,
+    },
+    first_submission::native::Approval,
+    sources::Policy,
+};
+use ml_exp_server::{
+    Auth,
+    api::Api,
+    app,
+    cloud_runs::{Service, Settings},
+    read_config, sources,
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, io::Cursor, os::unix::fs::PermissionsExt, sync::Arc};
+use tower::ServiceExt;
+
+const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef0123456789abcdef";
+
+fn private(path: &std::path::Path, value: &Value) {
+    ml_exp_io::write_atomic(path, &serde_json::to_vec(value).unwrap(), true).unwrap();
+}
+
+fn code_archive() -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    let body = b"print('hello from colab agent')\n";
+    header.set_size(body.len() as u64);
+    header.set_mode(0o500);
+    header.set_cksum();
+    tar.append_data(&mut header, "train.py", &body[..]).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    router: axum::Router,
+    cloud: Arc<Service>,
+    code_source_id: String,
+}
+
+fn setup() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let registry = temp.path().join("registry");
+    read_config::initialize(&registry).unwrap();
+    let project_file = temp.path().join("project.json");
+    let runs_dir = temp.path().join("runs");
+    fs::create_dir(&runs_dir).unwrap();
+    private(
+        &project_file,
+        &json!({"schema_version": 1, "project": "demo", "title": "Agent test", "run_roots": ["runs"]}),
+    );
+    let settings = read_config::Settings {
+        schema_version: 1,
+        registry_root: registry.clone(),
+        projects_root: None,
+        projects: vec![read_config::Project {
+            project: "demo".into(),
+            project_file,
+            run_roots: vec![runs_dir],
+            runs: Vec::new(),
+            discover_runs: None,
+        }],
+        source_policy: Some(Policy::default()),
+    };
+    sources::Service::initialize(&settings).unwrap();
+    let src_svc = Arc::new(sources::Service::open(&settings, None).unwrap());
+    let bytes = code_archive();
+    let published = src_svc
+        .publish(
+            "demo",
+            &mut Cursor::new(&bytes),
+            &ml_exp_core::slurm::helper::sha256_bytes(&bytes)[7..],
+            "2026-12-08T00:00:00Z",
+        )
+        .unwrap();
+    let code_source_id = published["source_id"].as_str().unwrap().to_owned();
+
+    let signing_key = temp.path().join("worker-signing-key");
+    ml_exp_io::write_atomic(
+        &signing_key,
+        b"synthetic-agent-exchange-key-0000000000000000000",
+        true,
+    )
+    .unwrap();
+    let token_file = temp.path().join("admin-token");
+    ml_exp_io::write_atomic(&token_file, ADMIN_TOKEN.as_bytes(), true).unwrap();
+
+    // Agent-only cloud config: ZERO static PAI backends required!
+    let cloud_cfg = json!({
+        "schema_version": 1,
+        "enabled": true,
+        "allow_run_creation": true,
+        "exchange": {
+            "public_url": "https://api.example/ml-expd",
+            "signing_key_file": signing_key
+        },
+        "backends": []
+    });
+    Service::initialize(&settings).unwrap();
+    let cloud = Arc::new(
+        Service::open(
+            settings.clone(),
+            Settings::from_slice(&serde_json::to_vec(&cloud_cfg).unwrap()).unwrap(),
+            src_svc.clone(),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let api = Arc::new(
+        Api::open(settings)
+            .unwrap()
+            .with_sources(src_svc)
+            .unwrap()
+            .with_cloud(cloud.clone())
+            .unwrap(),
+    );
+    let auth = Auth::load(&token_file).unwrap();
+    let router = app(auth, Some(api));
+    Fixture {
+        _temp: temp,
+        router,
+        cloud,
+        code_source_id,
+    }
+}
+
+async fn call_json(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"));
+    let req = if let Some(b) = body {
+        builder = builder.header("content-type", "application/json");
+        builder
+            .body(Body::from(serde_json::to_vec(&b).unwrap()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}))
+    };
+    (status, val)
+}
+
+fn sample_register(executor_id: &str, host: &str, gpu_name: &str, work_root: &str) -> Value {
+    serde_json::to_value(RegisterRequest {
+        executor_id: executor_id.into(),
+        hostname: host.into(),
+        agent_version: "0.26.0".into(),
+        worker_sha256: format!("sha256:{}", "a".repeat(64)),
+        work_root: work_root.into(),
+        ephemeral: true,
+        max_concurrent_jobs: 1,
+        gpus: vec![GpuInventory {
+            index: 0,
+            uuid: format!("GPU-{host}-0"),
+            name: gpu_name.into(),
+            memory_total_mb: 40960,
+            memory_free_mb: 40500,
+        }],
+        cpu_count: 12,
+        memory_total_mb: 85_400,
+        disk_total_bytes: 200 * 1024 * 1024 * 1024,
+        disk_avail_bytes: 160 * 1024 * 1024 * 1024,
+        runtimes: Vec::new(),
+        shared_datasets: Vec::new(),
+        session_deadline_unix: Some(time::OffsetDateTime::now_utc().unix_timestamp() + 36_000),
+        labels: BTreeMap::from([("provider".into(), "google-colab".into())]),
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
+    let f = setup();
+
+    // 1. Operator creates a prefix token (`colab-`) with concurrent pool max_sessions=4.
+    let (st, tok_resp) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agents/tokens",
+        ADMIN_TOKEN,
+        Some(json!({
+            "executor_prefix": "colab-",
+            "work_root": "/content/ml-exp",
+            "max_gpus": 1,
+            "max_cpus": 16,
+            "max_memory_gb": 128,
+            "ephemeral": true,
+            "max_sessions": 4,
+            "note": "Colab Pro+ pool"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create token failed: {tok_resp}");
+    let agent_token = tok_resp["token"].as_str().unwrap().to_owned();
+    let token_id = tok_resp["token_id"].as_str().unwrap().to_owned();
+    assert!(agent_token.starts_with("ml_exp_agt_"));
+
+    // 2. Auth isolation: agent token MUST be rejected on operator routes, and admin token
+    //    MUST be rejected on /api/agent/v1/*.
+    let (st, _) = call_json(&f.router, Method::GET, "/api/executors", &agent_token, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = call_json(&f.router, Method::GET, "/api/agents", &agent_token, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        ADMIN_TOKEN,
+        Some(sample_register(
+            "auto",
+            "vm-1",
+            "NVIDIA A100-SXM4-40GB",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Register two concurrent Colab A100 notebooks with `executor_id = "auto"` ->
+    //    auto-enrolls `colab-a100` pool with ZERO restart!
+    let (st, reg1) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "auto",
+            "colab-vm-1",
+            "NVIDIA A100-SXM4-40GB",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reg1 failed: {reg1}");
+    assert_eq!(reg1["executor_id"], "colab-a100");
+    let sess1 = reg1["session_id"].as_str().unwrap().to_owned();
+
+    let (st, reg2) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "auto",
+            "colab-vm-2",
+            "NVIDIA A100-SXM4-40GB",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reg2 failed: {reg2}");
+    assert_eq!(reg2["executor_id"], "colab-a100");
+    let sess2 = reg2["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(sess1, sess2);
+
+    // Also verify wrong work_root and out-of-prefix executor are cleanly refused.
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "colab-a100",
+            "colab-vm-bad",
+            "NVIDIA A100-SXM4-40GB",
+            "/tmp/wrong",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "pai-h200",
+            "colab-vm-bad",
+            "NVIDIA A100-SXM4-40GB",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Verify `/api/executors` & `/api/backends/colab-a100/capacity` reflect live 2-session pool!
+    let (st, ex_doc) = call_json(&f.router, Method::GET, "/api/executors", ADMIN_TOKEN, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let colab = ex_doc["executors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["executor_id"] == "colab-a100")
+        .expect("colab-a100 should appear dynamically in /api/executors");
+    assert_eq!(colab["kind"], "agent");
+    assert_eq!(colab["online"], true);
+    assert_eq!(colab["capabilities"]["oci_images"], false);
+    let host_rt = colab["capabilities"]["prebuilt_runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "host")
+        .expect("default host prebuilt runtime");
+    let runtime_id = host_rt["runtime_id"].as_str().unwrap().to_owned();
+
+    let (st, cap) = call_json(
+        &f.router,
+        Method::GET,
+        "/api/backends/colab-a100/capacity",
+        ADMIN_TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cap["availability"], "available");
+    assert_eq!(cap["data"]["agent"]["session_count"], 2);
+    assert_eq!(cap["data"]["agent"]["free_gpus"], 2);
+    assert_eq!(cap["data"]["agent"]["total_gpus"], 2);
+
+    // 5. Submit a zero-Dockerfile Run on `colab-a100` via cloud::Service and execute it!
+    let create_req: ml_exp_core::cloud::run::Create = serde_json::from_value(json!({
+        "run_id": "colab-smoke-1",
+        "runtime_id": runtime_id,
+        "executor": "colab-a100",
+        "code_source_id": f.code_source_id,
+        "command": ["python3", "train.py"],
+        "resources": {"gpus": 1, "cpus": 8, "memory_gb": 32},
+        "walltime_seconds": 3600,
+        "seed": 42
+    }))
+    .unwrap();
+    let now = "2026-12-08T16:00:00Z";
+    let expires = "2026-12-08T18:00:00Z";
+    f.cloud.create_run("demo", create_req, now).unwrap();
+    let prepared = f
+        .cloud
+        .prepare(
+            "demo",
+            "colab-smoke-1",
+            Approval {
+                max_gpu_hours: 1.0,
+                reason: "agent test".into(),
+            },
+            now,
+            expires,
+            "t-prep-1",
+        )
+        .unwrap();
+    let action_id = prepared["action_id"].as_str().unwrap().to_owned();
+    let executed = f
+        .cloud
+        .execute(
+            &action_id,
+            &format!("SUBMIT {action_id}"),
+            "colab agent smoke test",
+            now,
+            "t-exec-1",
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(executed["execution"]["status"], "VERIFIED");
+    assert_eq!(
+        executed["cloud_observation"]["observation"]["state"],
+        "QUEUED"
+    );
+
+    // 6. Session 1 claims the queued job via `/api/agent/v1/claim`!
+    let (st, claim_resp) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/claim",
+        &agent_token,
+        Some(
+            serde_json::to_value(ClaimRequest {
+                session_id: sess1.clone(),
+                free_gpu_indices: vec![0],
+                free_cpus: 12,
+                free_memory_mb: 80_000,
+                disk_avail_bytes: 150 * 1024 * 1024 * 1024,
+                supported_runtimes: vec!["host".into()],
+                wait_seconds: 0,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "claim failed: {claim_resp}");
+    let claimed = &claim_resp["job"];
+    let job_id = claimed["job_id"].as_str().unwrap().to_owned();
+    let lease_id = claimed["lease_id"].as_str().unwrap().to_owned();
+    let pkg_token = claimed["package_token"].as_str().unwrap().to_owned();
+    assert_eq!(claimed["run_id"], "colab-smoke-1");
+    assert_eq!(claimed["assigned_gpu_indices"], json!([0]));
+
+    // 7. Verify worker-exchange serves the frozen Package with host runtime env enabled!
+    let (st, pkg) = call_json(
+        &f.router,
+        Method::GET,
+        "/api/worker-exchange/demo/colab-smoke-1/attempt-001/package",
+        &pkg_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "worker package fetch failed: {pkg}");
+    assert_eq!(pkg["storage"]["mount"], "/content/ml-exp");
+    assert_eq!(pkg["code_source_id"], f.code_source_id);
+    assert!(
+        pkg["config"]["runtime_environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "PATH"),
+        "prebuilt agent package must forward ambient PATH via runtime_environment"
+    );
+
+    // 8. Stale lease fencing: wrong lease_id MUST fail with 409 STALE_LEASE!
+    let (st, err) = call_json(
+        &f.router,
+        Method::POST,
+        &format!("/api/agent/v1/jobs/{job_id}/state"),
+        &agent_token,
+        Some(
+            serde_json::to_value(JobStateReport {
+                session_id: sess1.clone(),
+                lease_id: "lease_wrong".into(),
+                state: AgentJobState::Running,
+                exit_code: None,
+                reason: None,
+                worker_receipt_delivered: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected stale lease 409: {err}");
+
+    // 9. Valid RUNNING -> SUCCEEDED transitions propagate cleanly to cloud::Service::refresh!
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        &format!("/api/agent/v1/jobs/{job_id}/state"),
+        &agent_token,
+        Some(
+            serde_json::to_value(JobStateReport {
+                session_id: sess1.clone(),
+                lease_id: lease_id.clone(),
+                state: AgentJobState::Running,
+                exit_code: None,
+                reason: None,
+                worker_receipt_delivered: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        &format!("/api/agent/v1/jobs/{job_id}/state"),
+        &agent_token,
+        Some(
+            serde_json::to_value(JobStateReport {
+                session_id: sess1.clone(),
+                lease_id: lease_id.clone(),
+                state: AgentJobState::Succeeded,
+                exit_code: Some(0),
+                reason: None,
+                worker_receipt_delivered: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let refreshed = f
+        .cloud
+        .refresh(&action_id, now, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(
+        refreshed["cloud_observation"]["observation"]["state"],
+        "SUCCEEDED"
+    );
+
+    // 10. Drain executor & revoke token -> heartbeat returns disconnect=true and subsequent calls return 401!
+    let (st, drain_resp) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agents/colab-a100/drain",
+        ADMIN_TOKEN,
+        Some(json!({"draining": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(drain_resp["draining"], true);
+
+    let (st, hb) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/heartbeat",
+        &agent_token,
+        Some(
+            serde_json::to_value(HeartbeatRequest {
+                session_id: sess1.clone(),
+                draining: false,
+                uptime_secs: 30,
+                seconds_until_deadline: Some(35970),
+                gpus: vec![GpuHeartbeat {
+                    index: 0,
+                    memory_used_mb: 100,
+                    memory_free_mb: 40860,
+                    utilization_pct: Some(0),
+                    external_busy: false,
+                    leased_by_job_id: None,
+                }],
+                disk_avail_bytes: 150 * 1024 * 1024 * 1024,
+                active_leases: Vec::new(),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hb["executor_draining"], true);
+
+    let (st, rev) = call_json(
+        &f.router,
+        Method::DELETE,
+        &format!("/api/agents/tokens/{token_id}"),
+        ADMIN_TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev["disconnected_sessions"], 2);
+
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/heartbeat",
+        &agent_token,
+        Some(
+            serde_json::to_value(HeartbeatRequest {
+                session_id: sess1,
+                draining: false,
+                uptime_secs: 45,
+                seconds_until_deadline: None,
+                gpus: Vec::new(),
+                disk_avail_bytes: 100,
+                active_leases: Vec::new(),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn gpu_model_guard_and_cancellation_work() {
+    let f = setup();
+    let (st, tok_resp) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agents/tokens",
+        ADMIN_TOKEN,
+        Some(json!({
+            "executor": "colab-a100",
+            "work_root": "/content/ml-exp",
+            "max_gpus": 1,
+            "require_gpu_model": "A100",
+            "ephemeral": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let agent_token = tok_resp["token"].as_str().unwrap().to_owned();
+
+    // T4 fallback must be refused when executor requires A100!
+    let (st, err) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "colab-a100",
+            "colab-t4",
+            "Tesla T4",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected GPU mismatch 409: {err}");
+
+    // A100 registers cleanly!
+    let (st, reg) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/register",
+        &agent_token,
+        Some(sample_register(
+            "colab-a100",
+            "colab-a100-1",
+            "NVIDIA A100-SXM4-40GB",
+            "/content/ml-exp",
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sess = reg["session_id"].as_str().unwrap().to_owned();
+
+    // Submit a job and cancel it BEFORE claim -> immediately transitions to CANCELLED!
+    let host_rt =
+        ml_exp_core::cloud::agent::prebuilt_runtime("colab-a100", "host", None, true).unwrap();
+    let create_req: ml_exp_core::cloud::run::Create = serde_json::from_value(json!({
+        "run_id": "colab-cancel-queued",
+        "runtime_id": host_rt.runtime_id,
+        "executor": "colab-a100",
+        "code_source_id": f.code_source_id,
+        "command": ["python3", "train.py"],
+        "resources": {"gpus": 1, "cpus": 4, "memory_gb": 16},
+        "walltime_seconds": 600,
+        "seed": 1
+    }))
+    .unwrap();
+    let now = "2026-12-08T16:00:00Z";
+    let expires = "2026-12-08T18:00:00Z";
+    f.cloud.create_run("demo", create_req, now).unwrap();
+    let prep = f
+        .cloud
+        .prepare(
+            "demo",
+            "colab-cancel-queued",
+            Approval {
+                max_gpu_hours: 1.0,
+                reason: "agent test".into(),
+            },
+            now,
+            expires,
+            "t-c1",
+        )
+        .unwrap();
+    let action_id = prep["action_id"].as_str().unwrap().to_owned();
+    f.cloud
+        .execute(
+            &action_id,
+            &format!("SUBMIT {action_id}"),
+            "cancel test",
+            now,
+            "t-c2",
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    let cancelled = f
+        .cloud
+        .cancel(
+            &action_id,
+            &format!("CANCEL {action_id}"),
+            now,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        cancelled["cloud_observation"]["observation"]["state"],
+        "CANCELLED"
+    );
+
+    // Claim must now return 204 No Content (cancelled job is never handed to agent!).
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/claim",
+        &agent_token,
+        Some(
+            serde_json::to_value(ClaimRequest {
+                session_id: sess,
+                free_gpu_indices: vec![0],
+                free_cpus: 12,
+                free_memory_mb: 80_000,
+                disk_avail_bytes: 100 * 1024 * 1024 * 1024,
+                supported_runtimes: vec!["host".into()],
+                wait_seconds: 0,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

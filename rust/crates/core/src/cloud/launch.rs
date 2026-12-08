@@ -251,6 +251,29 @@ impl Package {
         }
         Ok(())
     }
+    /// Switch a compiled cloud Package into host-runtime environment mode (for
+    /// reverse-pull Agent executors) so ambient host/conda/venv `PATH`, `HOME`,
+    /// and cache directories are forwarded instead of hardcoding a container `PATH`.
+    pub fn enable_host_runtime_env(&mut self) -> Result<()> {
+        self.config.base_environment.remove("PATH");
+        self.config.runtime_environment = vec![
+            "CUDA_VISIBLE_DEVICES".into(),
+            "NVIDIA_VISIBLE_DEVICES".into(),
+            "NVIDIA_DRIVER_CAPABILITIES".into(),
+            "LD_LIBRARY_PATH".into(),
+            "PATH".into(),
+            "PYTHONPATH".into(),
+            "CONDA_PREFIX".into(),
+            "CONDA_DEFAULT_ENV".into(),
+            "VIRTUAL_ENV".into(),
+            "HOME".into(),
+            "HF_HOME".into(),
+            "TORCH_HOME".into(),
+            "PIP_CACHE_DIR".into(),
+            "XDG_CACHE_HOME".into(),
+        ];
+        self.validate()
+    }
     /// Read this same frozen JSON through the existing Attempt exchange.
     pub fn download_command(&self, worker: &str) -> Result<Vec<String>> {
         self.validate()?;

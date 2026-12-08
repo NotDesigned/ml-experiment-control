@@ -188,6 +188,7 @@ impl Client {
                     &nonce,
                 )?
             }
+            (_, Endpoint::Agent { .. }) => return Err(Error::configuration()),
         };
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
@@ -238,10 +239,12 @@ impl Client {
                     || value["Success"] == false
                     || value["IsSuccess"] == false
             }
+            Endpoint::Agent { .. } => false,
         };
         if !status.is_success() || provider_error {
             let raw = match request.endpoint {
                 Endpoint::Pai { .. } => value["Code"].as_str(),
+                Endpoint::Agent { .. } => None,
             };
             let code = raw
                 .filter(|s| {

@@ -245,6 +245,17 @@ impl Client {
         self.decode(response)
     }
 
+    pub fn delete(&self, path: &str) -> Result<serde_json::Value, Error> {
+        let endpoint = api_url(&self.base, path)?;
+        let response = self
+            .http
+            .delete(endpoint)
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|_| Error::Transport)?;
+        self.decode(response)
+    }
+
     pub(crate) fn send_project(
         &self,
         plan: &crate::projects::Plan,

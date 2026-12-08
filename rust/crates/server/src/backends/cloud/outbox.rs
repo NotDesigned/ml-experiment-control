@@ -213,8 +213,7 @@ impl Outbox {
         profile.validate()?;
         job.validate().map_err(why!(Error::configuration()))?;
         profile
-            .pai()
-            .create_request(job, allocation)
+            .validate_create(job, allocation)
             .map_err(why!(Error::configuration()))?;
         let slot = Self::slot(job)?;
         let entry = if self

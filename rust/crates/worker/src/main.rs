@@ -1,6 +1,8 @@
 use clap::Parser;
 use std::{path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 #[cfg(unix)]
+mod agent_cli;
+#[cfg(unix)]
 mod baremetal_cli;
 #[cfg(unix)]
 mod checkpoint_register_cli;
@@ -75,6 +77,9 @@ fn main() -> ExitCode {
             .as_deref()
             .and_then(std::ffi::OsStr::to_str)
         {
+            Some("agent") => {
+                return agent_cli::main_from(std::iter::once(binary).chain(arguments));
+            }
             Some("data-copy") => {
                 return data_copy_cli::main_from(std::iter::once(binary).chain(arguments));
             }

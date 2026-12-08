@@ -16,6 +16,12 @@ pub struct Runtime {
     pub source_dir: String,
     pub worker_path: String,
     pub worker_sha256: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prebuilt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
 }
 impl Runtime {
     pub fn validate(&self) -> Result<()> {
@@ -322,6 +328,9 @@ pub fn execution(
             .map_err(|_| Error("frozen cloud storage"))?,
         channel,
     })?;
+    if runtime.prebuilt {
+        package.enable_host_runtime_env()?;
+    }
     let user_env =
         crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?;
     package.manifest.environment.extend(user_env);

@@ -83,7 +83,7 @@ impl Service {
     pub(super) fn execution_adapter(
         &self,
         execution: &Execution,
-    ) -> cloud::Result<Adapter<&Shared>> {
+    ) -> cloud::Result<Adapter<Shared>> {
         let request: run::Create = serde_json::from_value(read(
             &self
                 .authority(&execution.job.project, &execution.job.run_id)?
@@ -92,16 +92,13 @@ impl Service {
             "request.json",
         )?)
         .map_err(why!(cloud::Error::evidence()))?;
-        let backend = self
-            .backends
-            .get(&execution.backend_id)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(&execution.backend_id)?;
         self.refuse_frozen_profile(&execution.job.project, &request.run_id)?;
         let profile = backend.adapter.profile.clone();
         if profile.digest()? != execution.profile_sha256 {
             return Err(cloud::Error::evidence());
         }
-        backend.adapter.with_profile(profile)
+        backend.adapter.with_profile_owned(profile)
     }
     /// The project lifecycle gate. An archived project takes no further effect.
     fn require_active(&self, project: &str) -> cloud::Result<()> {
@@ -204,16 +201,21 @@ impl Service {
         route: &Value,
         now: &str,
     ) -> cloud::Result<creation::Documents> {
-        let backend = self
-            .backends
-            .get(&request.executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(&request.executor)?;
         let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
         self.refuse_frozen_profile(project, &request.run_id)?;
         let profile = &backend.adapter.profile;
+        let source_id = if runtime.prebuilt {
+            request
+                .code_source_id
+                .as_deref()
+                .ok_or_else(cloud::Error::configuration)?
+        } else {
+            runtime.source_id.as_str()
+        };
         let source = self
             .sources
-            .read(project, &runtime.source_id)
+            .read(project, source_id)
             .map_err(why!(cloud::Error::evidence()))?;
         if let Some(code) = &request.code_source_id {
             self.check_code(project, code)?;
@@ -238,7 +240,7 @@ impl Service {
                 {
                     return Ok(receipt);
                 }
-                self.undelivered_receipt(backend, project, &request.executor, &input.asset_id)
+                self.undelivered_receipt(&backend, project, &request.executor, &input.asset_id)
             })
             .collect::<cloud::Result<Vec<_>>>()?;
         let checkpoint = if request.resume_from.is_some() {
@@ -328,8 +330,15 @@ impl Service {
         documents.attempt["native_cloud"]["storage"] = json!(storage);
         // A Run keeps the worker it was created with, through every upgrade and retry. One
         // created without any, on an image that cannot bootstrap, stays without.
+        let is_agent = backend.adapter.profile.is_agent();
         let worker = match &existing {
             Some(run) => run["native_cloud"].get("worker_sha256").cloned(),
+            None if is_agent => Some(Value::from(
+                self.builds
+                    .as_ref()
+                    .map(|b| b.worker_sha256.clone())
+                    .unwrap_or_else(|| runtime.worker_sha256.clone()),
+            )),
             None => self
                 .worker_for_new_run(project, &request.runtime_id)?
                 .map(Value::from),
@@ -339,6 +348,7 @@ impl Service {
         // Attempt keeps what the Run was created with.
         let archive = match &existing {
             Some(run) => run["native_cloud"].get("checkpoint_archive").cloned(),
+            None if is_agent && self.has_artifacts() => Some(json!(true)),
             None => match worker.as_ref().and_then(Value::as_str) {
                 Some(worker) if self.has_artifacts() && self.worker_can_archive(worker)? => {
                     Some(json!(true))
@@ -448,34 +458,36 @@ impl Service {
         if !creation::same_creation(&docs, &run, &first, &original) {
             return Err(cloud::Error::evidence());
         }
-        let backend = &self.backends[&request.executor];
-        // Pre-prepare storage health check: fail fast before consuming a DLC launch
-        // if a recent (< 30m) worker statvfs reports critically low CPFS free space (< 20 GiB).
-        if let Some(storage) = self.latest_executor_fs_capacity(&request.executor) {
-            const MIN_PREPARE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-            if let Some(avail) = storage["fs_avail_bytes"].as_u64() {
-                if avail < MIN_PREPARE_FREE_BYTES {
-                    let fresh = storage["observed_at"]
-                        .as_str()
-                        .and_then(|s| {
-                            time::OffsetDateTime::parse(
-                                s,
-                                &time::format_description::well_known::Rfc3339,
-                            )
-                            .ok()
-                        })
-                        .is_some_and(|obs| {
-                            (time::OffsetDateTime::now_utc() - obs)
-                                .whole_seconds()
-                                .abs()
-                                <= 1800
-                        });
-                    if fresh {
-                        return Err(cloud::Error {
-                            code: "CLOUD_STORAGE_LOW".into(),
-                            http_status: Some(409),
-                            uncertain: false,
-                        });
+        let backend = self.backend(&request.executor)?;
+        // Pre-prepare storage health check: fail fast before consuming a launch
+        // if a recent (< 30m) worker statvfs reports critically low free space.
+        if !backend.adapter.profile.is_agent() {
+            if let Some(storage) = self.latest_executor_fs_capacity(&request.executor) {
+                const MIN_PREPARE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+                if let Some(avail) = storage["fs_avail_bytes"].as_u64() {
+                    if avail < MIN_PREPARE_FREE_BYTES {
+                        let fresh = storage["observed_at"]
+                            .as_str()
+                            .and_then(|s| {
+                                time::OffsetDateTime::parse(
+                                    s,
+                                    &time::format_description::well_known::Rfc3339,
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|obs| {
+                                (time::OffsetDateTime::now_utc() - obs)
+                                    .whole_seconds()
+                                    .abs()
+                                    <= 1800
+                            });
+                        if fresh {
+                            return Err(cloud::Error {
+                                code: "CLOUD_STORAGE_LOW".into(),
+                                http_status: Some(409),
+                                uncertain: false,
+                            });
+                        }
                     }
                 }
             }
@@ -520,7 +532,9 @@ impl Service {
             })
         {
             execution.allocation = fallback_alloc;
-        } else if execution.allocation == ml_exp_core::cloud::pai::Allocation::Auto {
+        } else if !backend.adapter.profile.is_agent()
+            && execution.allocation == ml_exp_core::cloud::pai::Allocation::Auto
+        {
             // Upfront resolution using cached self-quota + idle-pool evidence when available:
             // if self guaranteed cap is already exhausted (or < requested GPUs) AND either
             // the cluster has idle GPUs or guaranteed can never satisfy the request, start

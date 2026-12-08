@@ -214,7 +214,11 @@ impl Service {
             if !execute {
                 return Err(missing());
             }
-            if collector.profile.pai().storage.is_none() {
+            if collector
+                .profile
+                .try_pai()
+                .is_none_or(|p| p.storage.is_none())
+            {
                 return Err(unavailable("READONLY_DIAGNOSTIC_STORAGE_REQUIRED"));
             }
             let original = self.sync_outbox.reconcile(
@@ -294,10 +298,7 @@ impl Service {
         let saved = self
             .data_saved(project, executor, asset)?
             .ok_or_else(missing)?;
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         let mut result = json!({"project":project,"executor":executor,"asset_id":asset,
             "request_id":request,"provider_read":false});
         let copy = self.copy_job_of_request(saved, project, executor, asset, request)?;
@@ -374,7 +375,8 @@ impl Service {
         .map_err(why!(cloud::Error::configuration()))?;
         let _lock = self.lock("diagnostics.sync_diagnostic")?;
         let prepared = self.load(action)?;
-        let collector = self.backends[&prepared.execution.backend_id]
+        let backend = self.backend(&prepared.execution.backend_id)?;
+        let collector = backend
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;
@@ -410,10 +412,7 @@ impl Service {
         let saved = self
             .data_saved(project, executor, asset)?
             .ok_or_else(missing)?;
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         let parent = self.copy_job_of_request(saved, project, executor, asset, request)?;
         let (import, _) = ml_exp_core::cloud::data::materialization_inputs(&parent)
             .map_err(why!(cloud::Error::evidence()))?;

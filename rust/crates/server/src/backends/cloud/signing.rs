@@ -141,6 +141,7 @@ pub(super) fn sign(
                 ),
             );
         }
+        Endpoint::Agent { .. } => return Err(Error::configuration()),
     }
     Ok(Signed {
         url: format!(

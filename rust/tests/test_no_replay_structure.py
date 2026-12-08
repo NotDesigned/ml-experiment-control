@@ -37,8 +37,8 @@ CRATES = Path("rust/crates")
 SERVER = CRATES / "server/src"
 
 PINS = {
-    "rust/crates/server/src/backends/cloud/outbox.rs": "98e5e6b2e3818085c2d3d78dc32856be8a90f48d1ae0da27c48d00fce6b34bc7",
-    "rust/crates/server/src/backends/cloud/adapter.rs": "92bf028ab2b9441c2e760629cb3df0281df26eff78cbf14b70128b21e344362a",
+    "rust/crates/server/src/backends/cloud/outbox.rs": "2d7ea1fa966cf227253b47e35ce3ed600af104567d61cbba6f91e710f6dc94b1",
+    "rust/crates/server/src/backends/cloud/adapter.rs": "387d7b3907288c21de81d4c4b8aa437d18287824f7a7a486ef3dad06deb0f5e8",
     "rust/crates/server/src/backends/slurm/action.rs": "15ad4038d8525dde13d1439c97faa1475bc371e078603f3c8eb1ab0444b609ba",
     "rust/crates/worker/src/slurm/ledger.rs": "0ec0b45b7a7001c69fa29a13e8f8abbcc26c9db29b787c2650b09ba8b13afa75",
 }

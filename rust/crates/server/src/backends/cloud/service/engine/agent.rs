@@ -1,0 +1,1816 @@
+//! Durable reverse-pull Agent Broker: scoped token auth, dynamic executor
+//! registry, multi-session pools, lease-fenced job queue, long-poll notifier,
+//! and 45s heartbeat lease reaper.
+use super::*;
+use crate::backends::cloud::adapter::{Profile, Transport};
+use ml_exp_core::{
+    cloud::{
+        self as domain, Job, Method, Request,
+        agent::{
+            self, AgentJobState, AgentRuntimeSpec, ClaimRequest, ClaimedJob,
+            CreateAgentTokenRequest, DEFAULT_HEARTBEAT_INTERVAL_SECS, GpuHeartbeat, GpuInventory,
+            HeartbeatRequest, HeartbeatResponse, JobStateReport, JobStateResponse, RegisterRequest,
+            RegisterResponse, TOKEN_PREFIX,
+        },
+    },
+    datasets::SharedDataset,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use subtle::ConstantTimeEq;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const AGENTS_DIR: &str = "agents";
+const TOKENS_FILE: &str = "tokens.json";
+const EXECUTORS_FILE: &str = "executors.json";
+const JOBS_FILE: &str = "jobs.json";
+const MAX_RETAINED_TERMINAL_JOBS: usize = 500;
+
+fn now_utc() -> (i64, String) {
+    let dt = OffsetDateTime::now_utc();
+    let rfc = dt
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+    (dt.unix_timestamp(), rfc)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn random_hex(nbytes: usize) -> cloud::Result<String> {
+    let mut buf = vec![0u8; nbytes];
+    getrandom::fill(&mut buf).map_err(why!(cloud::Error::configuration()))?;
+    let mut out = String::with_capacity(nbytes * 2);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn agent_err(status: u16, code: &str) -> cloud::Error {
+    cloud::Error {
+        code: code.into(),
+        http_status: Some(status),
+        uncertain: false,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExecutorTemplate {
+    pub work_root: String,
+    pub max_gpus: u32,
+    pub max_cpus: u32,
+    pub max_memory_gb: u32,
+    pub max_walltime_seconds: u64,
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_gpu_model: Option<String>,
+    pub max_sessions: u32,
+    pub lease_ttl_secs: u64,
+}
+
+impl AgentExecutorTemplate {
+    fn to_profile(&self, executor: &str) -> cloud::Result<agent::Profile> {
+        let profile = agent::Profile {
+            executor: executor.to_owned(),
+            work_root: self.work_root.clone(),
+            max_gpus: self.max_gpus,
+            max_cpus: self.max_cpus,
+            max_memory_gb: self.max_memory_gb,
+            max_walltime_seconds: self.max_walltime_seconds,
+            ephemeral: self.ephemeral,
+            require_gpu_model: self.require_gpu_model.clone(),
+            max_sessions: self.max_sessions,
+            lease_ttl_secs: self.lease_ttl_secs,
+        };
+        profile
+            .validate()
+            .map_err(why!(cloud::Error::configuration()))?;
+        Ok(profile)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedToken {
+    token_id: String,
+    secret_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executor_prefix: Option<String>,
+    template: AgentExecutorTemplate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<String>,
+    #[serde(default)]
+    last_used_unix: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthorizedToken {
+    pub token_id: String,
+    pub executor: Option<String>,
+    pub executor_prefix: Option<String>,
+    pub template: AgentExecutorTemplate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAgentExecutor {
+    pub profile: agent::Profile,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub known_runtime_names: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentJobRecord {
+    pub job_id: String,
+    pub executor: String,
+    pub project: String,
+    pub run_id: String,
+    pub attempt_id: String,
+    pub submission_token: String,
+    pub gpus: u32,
+    pub cpus: u32,
+    pub memory_gb: u32,
+    pub max_time_seconds: u64,
+    pub priority: u8,
+    pub provider_state: String,
+    pub enqueued_at: String,
+    pub updated_at: String,
+    pub updated_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub assigned_gpu_indices: Vec<u32>,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub drain_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub worker_receipt_delivered: bool,
+}
+
+impl AgentJobRecord {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self.provider_state.as_str(),
+            "Succeeded" | "Failed" | "Cancelled" | "Timeout" | "Preempted"
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveSession {
+    pub session_id: String,
+    pub executor_id: String,
+    pub token_id: String,
+    pub hostname: String,
+    pub agent_version: String,
+    pub worker_sha256: String,
+    pub work_root: String,
+    pub ephemeral: bool,
+    pub max_concurrent_jobs: u32,
+    pub gpus: Vec<GpuInventory>,
+    pub gpu_heartbeats: Vec<GpuHeartbeat>,
+    pub cpu_count: u32,
+    pub memory_total_mb: u64,
+    pub disk_total_bytes: u64,
+    pub disk_avail_bytes: u64,
+    pub runtimes: Vec<AgentRuntimeSpec>,
+    pub shared_datasets: Vec<SharedDataset>,
+    pub session_deadline_unix: Option<i64>,
+    pub labels: BTreeMap<String, String>,
+    pub registered_at: String,
+    pub last_heartbeat_at: String,
+    pub last_heartbeat_unix: i64,
+    pub draining: bool,
+    pub uptime_secs: u64,
+    pub seconds_until_deadline: Option<u64>,
+    pub force_disconnect: bool,
+}
+
+impl LiveSession {
+    fn free_gpu_count(&self) -> u64 {
+        if !self.gpu_heartbeats.is_empty() {
+            self.gpu_heartbeats
+                .iter()
+                .filter(|g| !g.external_busy && g.leased_by_job_id.is_none())
+                .count() as u64
+        } else {
+            self.gpus.len() as u64
+        }
+    }
+    fn external_busy_gpu_count(&self) -> u64 {
+        self.gpu_heartbeats
+            .iter()
+            .filter(|g| g.external_busy)
+            .count() as u64
+    }
+    fn leased_gpu_count(&self) -> u64 {
+        self.gpu_heartbeats
+            .iter()
+            .filter(|g| g.leased_by_job_id.is_some())
+            .count() as u64
+    }
+}
+
+#[derive(Default)]
+struct BrokerState {
+    tokens: Vec<SavedToken>,
+    executors: BTreeMap<String, SavedAgentExecutor>,
+    jobs: BTreeMap<String, AgentJobRecord>,
+    sessions: BTreeMap<String, LiveSession>,
+}
+
+/// Extracted attempt package details returned to an Agent claiming a job.
+pub struct ClaimPackageInfo {
+    pub runtime_name: String,
+    pub drain_grace_seconds: Option<u64>,
+    pub package_url: String,
+    pub package_token: String,
+    pub package_sha256: String,
+}
+
+pub struct ExecutorSnapshot {
+    pub online: bool,
+    pub draining: bool,
+    pub session_count: usize,
+    pub total_gpus: u64,
+    pub free_gpus: u64,
+    pub allocated_gpus: u64,
+    pub external_busy_gpus: u64,
+    pub total_cpus: u64,
+    pub total_memory_gb: u64,
+    pub disk_avail_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub last_heartbeat_at: Option<String>,
+    pub min_seconds_until_deadline: Option<u64>,
+    pub gpu_models: Vec<String>,
+    pub runtimes: Vec<AgentRuntimeSpec>,
+    pub shared_datasets: Vec<SharedDataset>,
+    pub queued_jobs: usize,
+    pub running_jobs: usize,
+    pub sessions_view: Vec<Value>,
+}
+
+pub struct AgentBroker {
+    dir: Directory,
+    state: Mutex<BrokerState>,
+    notifiers: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+}
+
+impl AgentBroker {
+    pub fn open(cloud_dir: &Path) -> cloud::Result<Arc<Self>> {
+        let agents_path = cloud_dir.join(AGENTS_DIR);
+        if !agents_path.exists() {
+            fs::create_dir_all(&agents_path).map_err(io)?;
+            let _ = fs::set_permissions(&agents_path, fs::Permissions::from_mode(0o700));
+        }
+        let dir = Directory::open(&agents_path, false).map_err(io)?;
+        let mut state = BrokerState::default();
+        if dir.entry_exists(OsStr::new(TOKENS_FILE)).map_err(io)? {
+            let bytes = dir
+                .read_regular(OsStr::new(TOKENS_FILE), 4 * 1024 * 1024)
+                .map_err(io)?;
+            state.tokens =
+                serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
+        }
+        if dir.entry_exists(OsStr::new(EXECUTORS_FILE)).map_err(io)? {
+            let bytes = dir
+                .read_regular(OsStr::new(EXECUTORS_FILE), 4 * 1024 * 1024)
+                .map_err(io)?;
+            let list: Vec<SavedAgentExecutor> =
+                serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
+            for item in list {
+                item.profile
+                    .validate()
+                    .map_err(why!(cloud::Error::evidence()))?;
+                state.executors.insert(item.profile.executor.clone(), item);
+            }
+        }
+        if dir.entry_exists(OsStr::new(JOBS_FILE)).map_err(io)? {
+            let bytes = dir
+                .read_regular(OsStr::new(JOBS_FILE), 16 * 1024 * 1024)
+                .map_err(io)?;
+            state.jobs = serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
+        }
+        Ok(Arc::new(Self {
+            dir,
+            state: Mutex::new(state),
+            notifiers: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    pub fn saved_executors(&self) -> Vec<SavedAgentExecutor> {
+        self.state
+            .lock()
+            .map(|s| s.executors.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Ensure static `Profile::Agent` definitions from `cloud.json` are tracked in broker state.
+    pub fn ensure_static_executor(&self, profile: &agent::Profile) -> cloud::Result<()> {
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        if !guard.executors.contains_key(&profile.executor) {
+            let (_, now) = now_utc();
+            guard.executors.insert(
+                profile.executor.clone(),
+                SavedAgentExecutor {
+                    profile: profile.clone(),
+                    draining: false,
+                    known_runtime_names: vec!["host".into()],
+                    created_at: now,
+                },
+            );
+            self.save_executors_locked(&guard)?;
+        }
+        Ok(())
+    }
+
+    pub fn notifier(&self, executor: &str) -> Arc<tokio::sync::Notify> {
+        let mut guard = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(executor.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    fn wake(&self, executor: &str) {
+        if let Ok(guard) = self.notifiers.lock() {
+            if let Some(n) = guard.get(executor) {
+                n.notify_waiters();
+            }
+        }
+    }
+
+    fn save_tokens_locked(&self, state: &BrokerState) -> cloud::Result<()> {
+        let bytes = serde_json::to_vec(&state.tokens).map_err(why!(cloud::Error::evidence()))?;
+        self.dir
+            .replace_regular(OsStr::new(TOKENS_FILE), &bytes)
+            .map_err(io)
+    }
+
+    fn save_executors_locked(&self, state: &BrokerState) -> cloud::Result<()> {
+        let list: Vec<&SavedAgentExecutor> = state.executors.values().collect();
+        let bytes = serde_json::to_vec(&list).map_err(why!(cloud::Error::evidence()))?;
+        self.dir
+            .replace_regular(OsStr::new(EXECUTORS_FILE), &bytes)
+            .map_err(io)
+    }
+
+    fn save_jobs_locked(&self, state: &mut BrokerState) -> cloud::Result<()> {
+        // Bound retained terminal history to keep disk & RAM small under systemd MemoryMax=768M.
+        let mut terminal: Vec<(i64, String)> = state
+            .jobs
+            .values()
+            .filter(|j| j.is_terminal())
+            .map(|j| (j.updated_unix, j.job_id.clone()))
+            .collect();
+        if terminal.len() > MAX_RETAINED_TERMINAL_JOBS {
+            terminal.sort_by_key(|(ts, _)| *ts);
+            let remove_count = terminal.len() - MAX_RETAINED_TERMINAL_JOBS;
+            for (_, id) in terminal.into_iter().take(remove_count) {
+                state.jobs.remove(&id);
+            }
+        }
+        let bytes = serde_json::to_vec(&state.jobs).map_err(why!(cloud::Error::evidence()))?;
+        self.dir
+            .replace_regular(OsStr::new(JOBS_FILE), &bytes)
+            .map_err(io)
+    }
+
+    /// Reap sessions whose heartbeat exceeded their executor's `lease_ttl_secs`,
+    /// transitioning any non-terminal jobs leased by dead sessions to `Preempted`.
+    fn reap_expired_locked(&self, state: &mut BrokerState, now_unix: i64, now_rfc: &str) -> bool {
+        let mut expired_sessions: Vec<(String, u64)> = Vec::new();
+        for (sid, sess) in &state.sessions {
+            let ttl = state
+                .executors
+                .get(&sess.executor_id)
+                .map(|e| e.profile.lease_ttl_secs)
+                .unwrap_or(agent::DEFAULT_LEASE_TTL_SECS);
+            if now_unix.saturating_sub(sess.last_heartbeat_unix) > ttl as i64 {
+                expired_sessions.push((sid.clone(), ttl));
+            }
+        }
+        if expired_sessions.is_empty() {
+            return false;
+        }
+        let mut jobs_dirty = false;
+        for (sid, ttl) in expired_sessions {
+            state.sessions.remove(&sid);
+            for job in state.jobs.values_mut() {
+                if !job.is_terminal() && job.session_id.as_deref() == Some(sid.as_str()) {
+                    job.provider_state = "Preempted".into();
+                    job.reason = Some(format!("agent heartbeat expired ({ttl}s TTL)"));
+                    job.updated_at = now_rfc.to_owned();
+                    job.updated_unix = now_unix;
+                    jobs_dirty = true;
+                }
+            }
+        }
+        if jobs_dirty {
+            let _ = self.save_jobs_locked(state);
+        }
+        jobs_dirty
+    }
+
+    pub fn reap_expired(&self) {
+        let (now_unix, now_rfc) = now_utc();
+        if let Ok(mut guard) = self.state.lock() {
+            self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+        }
+    }
+
+    // ---- Admin Token & Executor Management ----
+
+    pub fn create_token(
+        &self,
+        req: CreateAgentTokenRequest,
+        existing_non_agent_executor: impl Fn(&str) -> bool,
+    ) -> cloud::Result<(Value, Option<agent::Profile>)> {
+        let (executor, executor_prefix) = match (req.executor, req.executor_prefix) {
+            (Some(ex), None) => {
+                ml_exp_core::identity::validate_id(&ex)
+                    .map_err(why!(agent_err(422, "INVALID_AGENT_EXECUTOR")))?;
+                if existing_non_agent_executor(&ex) {
+                    return Err(agent_err(409, "EXECUTOR_ALREADY_EXISTS"));
+                }
+                (Some(ex), None)
+            }
+            (None, Some(prefix)) => {
+                if prefix.len() < 2
+                    || prefix.len() > 48
+                    || !prefix.as_bytes()[0].is_ascii_lowercase()
+                    || !prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return Err(agent_err(422, "INVALID_AGENT_PREFIX"));
+                }
+                (None, Some(prefix))
+            }
+            _ => return Err(agent_err(422, "AGENT_TOKEN_SCOPE_REQUIRED")),
+        };
+
+        let work_root = req.work_root.unwrap_or_else(|| {
+            if req.ephemeral {
+                "/content/ml-exp".into()
+            } else {
+                "/var/lib/ml-exp-agent".into()
+            }
+        });
+        let max_sessions = req
+            .max_sessions
+            .unwrap_or(if req.ephemeral { 4 } else { 1 });
+        let template = AgentExecutorTemplate {
+            work_root,
+            max_gpus: req.max_gpus,
+            max_cpus: req.max_cpus,
+            max_memory_gb: req.max_memory_gb,
+            max_walltime_seconds: req.max_walltime_seconds,
+            ephemeral: req.ephemeral,
+            require_gpu_model: req.require_gpu_model.filter(|s| !s.trim().is_empty()),
+            max_sessions,
+            lease_ttl_secs: req.lease_ttl_secs,
+        };
+        // Validate template against a synthetic/exact executor name up front.
+        let sample_name = executor
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}sample", executor_prefix.as_deref().unwrap_or("agent-")));
+        let sample_profile = template.to_profile(&sample_name)?;
+
+        let token_id = random_hex(8)?;
+        let secret = random_hex(32)?;
+        let plaintext = format!("{TOKEN_PREFIX}{token_id}.{secret}");
+        let secret_sha256 = sha256_hex(secret.as_bytes());
+        let (_, now_rfc) = now_utc();
+
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let mut created_profile = None;
+        if let Some(ex) = &executor {
+            if let Some(existing) = guard.executors.get(ex) {
+                if existing.profile != sample_profile {
+                    // Existing executor keeps its immutable profile digest; return it as-is
+                    // unless work_root conflicts.
+                    if existing.profile.work_root != sample_profile.work_root {
+                        return Err(agent_err(409, "AGENT_WORK_ROOT_CONFLICT"));
+                    }
+                }
+            } else {
+                guard.executors.insert(
+                    ex.clone(),
+                    SavedAgentExecutor {
+                        profile: sample_profile.clone(),
+                        draining: false,
+                        known_runtime_names: vec!["host".into()],
+                        created_at: now_rfc.clone(),
+                    },
+                );
+                self.save_executors_locked(&guard)?;
+                created_profile = Some(sample_profile);
+            }
+        }
+        guard.tokens.push(SavedToken {
+            token_id: token_id.clone(),
+            secret_sha256,
+            executor: executor.clone(),
+            executor_prefix: executor_prefix.clone(),
+            template: template.clone(),
+            note: req.note.clone(),
+            created_at: now_rfc.clone(),
+            revoked_at: None,
+            last_used_at: None,
+            last_used_unix: 0,
+        });
+        self.save_tokens_locked(&guard)?;
+
+        let view = json!({
+            "token_id": token_id,
+            "token": plaintext,
+            "executor": executor,
+            "executor_prefix": executor_prefix,
+            "template": template,
+            "note": req.note,
+            "created_at": now_rfc,
+        });
+        Ok((view, created_profile))
+    }
+
+    pub fn list_tokens(&self) -> cloud::Result<Value> {
+        let guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let items: Vec<Value> = guard
+            .tokens
+            .iter()
+            .map(|t| {
+                json!({
+                    "token_id": t.token_id,
+                    "executor": t.executor,
+                    "executor_prefix": t.executor_prefix,
+                    "work_root": t.template.work_root,
+                    "ephemeral": t.template.ephemeral,
+                    "max_gpus": t.template.max_gpus,
+                    "max_sessions": t.template.max_sessions,
+                    "require_gpu_model": t.template.require_gpu_model,
+                    "note": t.note,
+                    "created_at": t.created_at,
+                    "revoked_at": t.revoked_at,
+                    "last_used_at": t.last_used_at,
+                    "active": t.revoked_at.is_none(),
+                })
+            })
+            .collect();
+        Ok(json!({ "tokens": items }))
+    }
+
+    pub fn revoke_token(&self, token_id: &str) -> cloud::Result<Value> {
+        let (_, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let Some(tok) = guard.tokens.iter_mut().find(|t| t.token_id == token_id) else {
+            return Err(agent_err(404, "AGENT_TOKEN_NOT_FOUND"));
+        };
+        if tok.revoked_at.is_none() {
+            tok.revoked_at = Some(now_rfc.clone());
+        }
+        let revoked_at = tok.revoked_at.clone();
+        let mut disconnected_sessions = 0usize;
+        for sess in guard.sessions.values_mut() {
+            if sess.token_id == token_id {
+                sess.force_disconnect = true;
+                disconnected_sessions += 1;
+            }
+        }
+        self.save_tokens_locked(&guard)?;
+        Ok(json!({
+            "token_id": token_id,
+            "revoked_at": revoked_at,
+            "disconnected_sessions": disconnected_sessions,
+        }))
+    }
+
+    pub fn set_executor_draining(&self, executor: &str, draining: bool) -> cloud::Result<Value> {
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let Some(saved) = guard.executors.get_mut(executor) else {
+            return Err(agent_err(404, "AGENT_EXECUTOR_NOT_FOUND"));
+        };
+        saved.draining = draining;
+        self.save_executors_locked(&guard)?;
+        drop(guard);
+        self.wake(executor);
+        Ok(json!({
+            "executor_id": executor,
+            "draining": draining,
+        }))
+    }
+
+    pub fn authenticate_token(&self, bearer: &str) -> cloud::Result<AuthorizedToken> {
+        let denied = || agent_err(401, "AGENT_AUTH_REQUIRED");
+        let (tid, secret) = agent::parse_agent_token(bearer).ok_or_else(denied)?;
+        let candidate_hash = sha256_hex(secret.as_bytes());
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let Some(tok) = guard.tokens.iter_mut().find(|t| t.token_id == tid) else {
+            return Err(denied());
+        };
+        if tok.revoked_at.is_some() {
+            return Err(denied());
+        }
+        if !bool::from(
+            tok.secret_sha256
+                .as_bytes()
+                .ct_eq(candidate_hash.as_bytes()),
+        ) {
+            return Err(denied());
+        }
+        let auth = AuthorizedToken {
+            token_id: tok.token_id.clone(),
+            executor: tok.executor.clone(),
+            executor_prefix: tok.executor_prefix.clone(),
+            template: tok.template.clone(),
+        };
+        if now_unix.saturating_sub(tok.last_used_unix) >= 60 {
+            tok.last_used_unix = now_unix;
+            tok.last_used_at = Some(now_rfc);
+            let _ = self.save_tokens_locked(&guard);
+        }
+        Ok(auth)
+    }
+
+    // ---- Agent Data Plane (`/api/agent/v1/*`) ----
+
+    pub fn register(
+        &self,
+        auth: &AuthorizedToken,
+        req: RegisterRequest,
+        expected_worker_sha256: Option<String>,
+        existing_non_agent_executor: impl Fn(&str) -> bool,
+    ) -> cloud::Result<(RegisterResponse, Option<agent::Profile>)> {
+        let resolved_executor = match (&auth.executor, &auth.executor_prefix) {
+            (Some(bound), None) => {
+                if req.executor_id == "auto" || req.executor_id == *bound {
+                    bound.clone()
+                } else {
+                    return Err(agent_err(403, "AGENT_SCOPE_MISMATCH"));
+                }
+            }
+            (None, Some(prefix)) => {
+                let candidate = if req.executor_id == "auto" {
+                    let slug = req
+                        .gpus
+                        .first()
+                        .map(|g| agent::gpu_model_slug(&g.name))
+                        .unwrap_or_else(|| "cpu".into());
+                    format!("{prefix}{slug}")
+                } else {
+                    req.executor_id.clone()
+                };
+                if !candidate.starts_with(prefix)
+                    || ml_exp_core::identity::validate_id(&candidate).is_err()
+                {
+                    return Err(agent_err(403, "AGENT_SCOPE_MISMATCH"));
+                }
+                candidate
+            }
+            _ => return Err(agent_err(401, "AGENT_AUTH_REQUIRED")),
+        };
+
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        let mut newly_created = None;
+        if !guard.executors.contains_key(&resolved_executor) {
+            if existing_non_agent_executor(&resolved_executor) {
+                return Err(agent_err(409, "EXECUTOR_ALREADY_EXISTS"));
+            }
+            let profile = auth.template.to_profile(&resolved_executor)?;
+            guard.executors.insert(
+                resolved_executor.clone(),
+                SavedAgentExecutor {
+                    profile: profile.clone(),
+                    draining: false,
+                    known_runtime_names: vec!["host".into()],
+                    created_at: now_rfc.clone(),
+                },
+            );
+            self.save_executors_locked(&guard)?;
+            newly_created = Some(profile);
+        }
+
+        let saved_exec = guard
+            .executors
+            .get(&resolved_executor)
+            .ok_or_else(cloud::Error::configuration)?
+            .clone();
+        let profile = &saved_exec.profile;
+
+        if req.work_root != profile.work_root {
+            return Err(agent_err(422, "AGENT_WORK_ROOT_MISMATCH"));
+        }
+        if let Some(required_model) = &profile.require_gpu_model {
+            if req.gpus.is_empty()
+                || !req
+                    .gpus
+                    .iter()
+                    .any(|g| agent::gpu_matches_requirement(&g.name, required_model))
+            {
+                return Err(agent_err(409, "AGENT_GPU_MODEL_MISMATCH"));
+            }
+        }
+
+        // Enforce pool size (`max_sessions`):
+        // 1. Replace any prior session from the exact same hostname.
+        let same_host_ids: Vec<String> = guard
+            .sessions
+            .values()
+            .filter(|s| s.executor_id == resolved_executor && s.hostname == req.hostname)
+            .map(|s| s.session_id.clone())
+            .collect();
+        let mut jobs_dirty = false;
+        for old_sid in same_host_ids {
+            guard.sessions.remove(&old_sid);
+            for job in guard.jobs.values_mut() {
+                if !job.is_terminal() && job.session_id.as_deref() == Some(old_sid.as_str()) {
+                    job.provider_state = "Preempted".into();
+                    job.reason = Some("agent host re-registered new session".into());
+                    job.updated_at = now_rfc.clone();
+                    job.updated_unix = now_unix;
+                    jobs_dirty = true;
+                }
+            }
+        }
+        // 2. If still at capacity, allow superseding an idle session when max_sessions == 1.
+        let active_sids: Vec<String> = guard
+            .sessions
+            .values()
+            .filter(|s| s.executor_id == resolved_executor && !s.force_disconnect)
+            .map(|s| s.session_id.clone())
+            .collect();
+        if active_sids.len() >= profile.max_sessions as usize {
+            let idle_victim = active_sids.iter().find(|sid| {
+                !guard
+                    .jobs
+                    .values()
+                    .any(|j| !j.is_terminal() && j.session_id.as_deref() == Some(sid.as_str()))
+            });
+            if profile.max_sessions == 1 {
+                if let Some(victim) = idle_victim.cloned() {
+                    guard.sessions.remove(&victim);
+                } else {
+                    return Err(agent_err(409, "AGENT_POOL_FULL"));
+                }
+            } else {
+                return Err(agent_err(409, "AGENT_POOL_FULL"));
+            }
+        }
+
+        // Record any newly advertised runtime names on the executor so they remain resolvable.
+        let mut runtimes = req.runtimes;
+        if runtimes.is_empty() {
+            runtimes.push(AgentRuntimeSpec {
+                name: "host".into(),
+                python: "python3".into(),
+                python_version: None,
+                torch_version: None,
+                cuda_version: None,
+                default: true,
+            });
+        }
+        if let Some(ex_mut) = guard.executors.get_mut(&resolved_executor) {
+            let mut rt_changed = false;
+            for rt in &runtimes {
+                if !ex_mut.known_runtime_names.contains(&rt.name) {
+                    ex_mut.known_runtime_names.push(rt.name.clone());
+                    rt_changed = true;
+                }
+            }
+            if rt_changed {
+                let _ = self.save_executors_locked(&guard);
+            }
+        }
+
+        let session_id = format!("sess_{}", random_hex(16)?);
+        let initial_heartbeats: Vec<GpuHeartbeat> = req
+            .gpus
+            .iter()
+            .map(|g| GpuHeartbeat {
+                index: g.index,
+                memory_used_mb: g.memory_total_mb.saturating_sub(g.memory_free_mb),
+                memory_free_mb: g.memory_free_mb,
+                utilization_pct: Some(0),
+                external_busy: false,
+                leased_by_job_id: None,
+            })
+            .collect();
+        let secs_until = req
+            .session_deadline_unix
+            .map(|d| d.saturating_sub(now_unix).max(0) as u64);
+        guard.sessions.insert(
+            session_id.clone(),
+            LiveSession {
+                session_id: session_id.clone(),
+                executor_id: resolved_executor.clone(),
+                token_id: auth.token_id.clone(),
+                hostname: req.hostname,
+                agent_version: req.agent_version,
+                worker_sha256: req.worker_sha256,
+                work_root: req.work_root,
+                ephemeral: req.ephemeral,
+                max_concurrent_jobs: req.max_concurrent_jobs.max(1),
+                gpus: req.gpus,
+                gpu_heartbeats: initial_heartbeats,
+                cpu_count: req.cpu_count,
+                memory_total_mb: req.memory_total_mb,
+                disk_total_bytes: req.disk_total_bytes,
+                disk_avail_bytes: req.disk_avail_bytes,
+                runtimes,
+                shared_datasets: req.shared_datasets,
+                session_deadline_unix: req.session_deadline_unix,
+                labels: req.labels,
+                registered_at: now_rfc.clone(),
+                last_heartbeat_at: now_rfc,
+                last_heartbeat_unix: now_unix,
+                draining: false,
+                uptime_secs: 0,
+                seconds_until_deadline: secs_until,
+                force_disconnect: false,
+            },
+        );
+        if jobs_dirty {
+            self.save_jobs_locked(&mut guard)?;
+        }
+
+        let resp = RegisterResponse {
+            session_id,
+            executor_id: resolved_executor,
+            heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+            lease_ttl_secs: profile.lease_ttl_secs,
+            expected_worker_sha256,
+            work_root: profile.work_root.clone(),
+            draining: saved_exec.draining,
+        };
+        Ok((resp, newly_created))
+    }
+
+    pub fn heartbeat(
+        &self,
+        auth: &AuthorizedToken,
+        req: HeartbeatRequest,
+    ) -> cloud::Result<HeartbeatResponse> {
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        let Some(sess) = guard.sessions.get_mut(&req.session_id) else {
+            return Ok(HeartbeatResponse {
+                ok: false,
+                server_time: now_rfc,
+                queued_matching_jobs: 0,
+                cancel_job_ids: Vec::new(),
+                drain_job_ids: Vec::new(),
+                executor_draining: false,
+                disconnect: true,
+            });
+        };
+        if sess.token_id != auth.token_id {
+            return Err(agent_err(403, "AGENT_SESSION_FORBIDDEN"));
+        }
+        if sess.force_disconnect {
+            return Ok(HeartbeatResponse {
+                ok: false,
+                server_time: now_rfc,
+                queued_matching_jobs: 0,
+                cancel_job_ids: Vec::new(),
+                drain_job_ids: Vec::new(),
+                executor_draining: true,
+                disconnect: true,
+            });
+        }
+        sess.last_heartbeat_unix = now_unix;
+        sess.last_heartbeat_at = now_rfc.clone();
+        sess.draining = req.draining;
+        sess.uptime_secs = req.uptime_secs;
+        sess.seconds_until_deadline = req.seconds_until_deadline.or_else(|| {
+            sess.session_deadline_unix
+                .map(|d| d.saturating_sub(now_unix).max(0) as u64)
+        });
+        if !req.gpus.is_empty() {
+            sess.gpu_heartbeats = req.gpus;
+        }
+        sess.disk_avail_bytes = req.disk_avail_bytes;
+        let executor_id = sess.executor_id.clone();
+
+        let executor_draining = guard
+            .executors
+            .get(&executor_id)
+            .is_some_and(|e| e.draining);
+
+        let mut cancel_job_ids = Vec::new();
+        let mut drain_job_ids = Vec::new();
+        let mut queued_matching_jobs = 0usize;
+        for job in guard.jobs.values() {
+            if job.executor != executor_id || job.is_terminal() {
+                continue;
+            }
+            if job.provider_state == "QueuedForAgent" && !job.cancel_requested {
+                queued_matching_jobs += 1;
+            } else if job.session_id.as_deref() == Some(req.session_id.as_str()) {
+                if job.cancel_requested {
+                    cancel_job_ids.push(job.job_id.clone());
+                } else if job.drain_requested {
+                    drain_job_ids.push(job.job_id.clone());
+                }
+            }
+        }
+        // Also tell the agent to cancel any active lease it thinks it owns that is no longer valid.
+        for active in &req.active_leases {
+            let valid = guard.jobs.get(&active.job_id).is_some_and(|j| {
+                !j.is_terminal()
+                    && j.session_id.as_deref() == Some(req.session_id.as_str())
+                    && j.lease_id.as_deref() == Some(active.lease_id.as_str())
+                    && !j.cancel_requested
+            });
+            if !valid && !cancel_job_ids.contains(&active.job_id) {
+                cancel_job_ids.push(active.job_id.clone());
+            }
+        }
+
+        Ok(HeartbeatResponse {
+            ok: true,
+            server_time: now_rfc,
+            queued_matching_jobs,
+            cancel_job_ids,
+            drain_job_ids,
+            executor_draining,
+            disconnect: false,
+        })
+    }
+
+    pub fn session_executor(
+        &self,
+        auth: &AuthorizedToken,
+        session_id: &str,
+    ) -> cloud::Result<String> {
+        let guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        let sess = guard
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| agent_err(404, "AGENT_SESSION_NOT_FOUND"))?;
+        if sess.token_id != auth.token_id {
+            return Err(agent_err(403, "AGENT_SESSION_FORBIDDEN"));
+        }
+        Ok(sess.executor_id.clone())
+    }
+
+    pub fn try_claim(
+        &self,
+        auth: &AuthorizedToken,
+        req: &ClaimRequest,
+        resolve_package: impl Fn(&AgentJobRecord) -> cloud::Result<ClaimPackageInfo>,
+    ) -> cloud::Result<Option<ClaimedJob>> {
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        let Some(sess) = guard.sessions.get_mut(&req.session_id) else {
+            return Err(agent_err(404, "AGENT_SESSION_NOT_FOUND"));
+        };
+        if sess.token_id != auth.token_id {
+            return Err(agent_err(403, "AGENT_SESSION_FORBIDDEN"));
+        }
+        if sess.force_disconnect {
+            return Err(agent_err(409, "AGENT_SESSION_DISCONNECTED"));
+        }
+        sess.last_heartbeat_unix = now_unix;
+        sess.last_heartbeat_at = now_rfc.clone();
+        sess.disk_avail_bytes = req.disk_avail_bytes;
+        if sess.draining {
+            return Ok(None);
+        }
+        let executor_id = sess.executor_id.clone();
+        let max_concurrent = sess.max_concurrent_jobs as usize;
+        let shared_datasets = sess.shared_datasets.clone();
+
+        if guard
+            .executors
+            .get(&executor_id)
+            .is_some_and(|e| e.draining)
+        {
+            return Ok(None);
+        }
+
+        let active_on_session = guard
+            .jobs
+            .values()
+            .filter(|j| {
+                !j.is_terminal() && j.session_id.as_deref() == Some(req.session_id.as_str())
+            })
+            .count();
+        if active_on_session >= max_concurrent {
+            return Ok(None);
+        }
+
+        let mut candidates: Vec<AgentJobRecord> = guard
+            .jobs
+            .values()
+            .filter(|j| {
+                j.executor == executor_id
+                    && j.provider_state == "QueuedForAgent"
+                    && !j.cancel_requested
+            })
+            .cloned()
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+
+        for cand in candidates {
+            if cand.gpus as usize > req.free_gpu_indices.len() {
+                continue;
+            }
+            if cand.cpus > req.free_cpus {
+                continue;
+            }
+            // Allow 4 GiB slack for OS/kernel memory reporting (e.g. Colab reports 83.5 GiB).
+            let need_mb = u64::from(cand.memory_gb).saturating_mul(1024);
+            if need_mb > req.free_memory_mb.saturating_add(4096) {
+                continue;
+            }
+            let Ok(pkg_info) = resolve_package(&cand) else {
+                continue;
+            };
+            if !req.supported_runtimes.is_empty()
+                && !req
+                    .supported_runtimes
+                    .iter()
+                    .any(|r| r == &pkg_info.runtime_name)
+            {
+                continue;
+            }
+            let assigned: Vec<u32> = req
+                .free_gpu_indices
+                .iter()
+                .take(cand.gpus as usize)
+                .copied()
+                .collect();
+            let lease_id = format!("lease_{}", random_hex(16)?);
+
+            let Some(job_mut) = guard.jobs.get_mut(&cand.job_id) else {
+                continue;
+            };
+            job_mut.provider_state = "Claimed".into();
+            job_mut.session_id = Some(req.session_id.clone());
+            job_mut.lease_id = Some(lease_id.clone());
+            job_mut.assigned_gpu_indices = assigned.clone();
+            job_mut.updated_at = now_rfc.clone();
+            job_mut.updated_unix = now_unix;
+            self.save_jobs_locked(&mut guard)?;
+
+            let mut env_overrides = BTreeMap::new();
+            env_overrides.insert("ML_EXP_EXECUTOR_KIND".into(), "agent".into());
+            env_overrides.insert("ML_EXP_AGENT_EXECUTOR".into(), executor_id.clone());
+            for ds in &shared_datasets {
+                let key = format!(
+                    "ML_EXP_SHARED_{}",
+                    ds.name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        })
+                        .collect::<String>()
+                );
+                env_overrides.insert(key, ds.path.clone());
+            }
+
+            return Ok(Some(ClaimedJob {
+                job_id: cand.job_id,
+                lease_id,
+                project: cand.project,
+                run_id: cand.run_id,
+                attempt_id: cand.attempt_id,
+                runtime_name: pkg_info.runtime_name,
+                assigned_gpu_indices: assigned,
+                gpus: cand.gpus,
+                cpus: cand.cpus,
+                memory_gb: cand.memory_gb,
+                max_time_seconds: cand.max_time_seconds,
+                drain_grace_seconds: pkg_info.drain_grace_seconds,
+                package_url: pkg_info.package_url,
+                package_token: pkg_info.package_token,
+                package_sha256: pkg_info.package_sha256,
+                env_overrides,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    pub fn report_job_state(
+        &self,
+        auth: &AuthorizedToken,
+        job_id: &str,
+        req: JobStateReport,
+    ) -> cloud::Result<JobStateResponse> {
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        if let Some(sess) = guard.sessions.get_mut(&req.session_id) {
+            if sess.token_id != auth.token_id {
+                return Err(agent_err(403, "AGENT_SESSION_FORBIDDEN"));
+            }
+            sess.last_heartbeat_unix = now_unix;
+            sess.last_heartbeat_at = now_rfc.clone();
+        } else {
+            return Err(agent_err(409, "STALE_LEASE"));
+        }
+
+        let Some(job) = guard.jobs.get_mut(job_id) else {
+            return Err(agent_err(404, "AGENT_JOB_NOT_FOUND"));
+        };
+        if job.session_id.as_deref() != Some(req.session_id.as_str())
+            || job.lease_id.as_deref() != Some(req.lease_id.as_str())
+        {
+            return Err(agent_err(409, "STALE_LEASE"));
+        }
+        let target_state = req.state.provider_state();
+        if job.is_terminal() {
+            if job.provider_state == target_state {
+                return Ok(JobStateResponse {
+                    ok: true,
+                    job_id: job.job_id.clone(),
+                    provider_state: job.provider_state.clone(),
+                });
+            }
+            return Err(agent_err(409, "JOB_ALREADY_TERMINAL"));
+        }
+        // If server requested cancellation and agent exits cleanly/non-zero during stop, record Cancelled.
+        let effective = if job.cancel_requested && req.state.is_terminal() {
+            AgentJobState::Cancelled.provider_state()
+        } else {
+            target_state
+        };
+        job.provider_state = effective.to_owned();
+        if req.exit_code.is_some() {
+            job.exit_code = req.exit_code;
+        }
+        if req.reason.is_some() {
+            job.reason = req.reason;
+        }
+        job.worker_receipt_delivered = job.worker_receipt_delivered || req.worker_receipt_delivered;
+        job.updated_at = now_rfc;
+        job.updated_unix = now_unix;
+        let executor = job.executor.clone();
+        let out = JobStateResponse {
+            ok: true,
+            job_id: job.job_id.clone(),
+            provider_state: job.provider_state.clone(),
+        };
+        self.save_jobs_locked(&mut guard)?;
+        drop(guard);
+        if req.state.is_terminal() {
+            self.wake(&executor);
+        }
+        Ok(out)
+    }
+
+    // ---- Capacity, Catalogue & Admin Views ----
+
+    pub fn executor_snapshot(&self, executor: &str) -> ExecutorSnapshot {
+        let (now_unix, now_rfc) = now_utc();
+        let Ok(mut guard) = self.state.lock() else {
+            return ExecutorSnapshot {
+                online: false,
+                draining: false,
+                session_count: 0,
+                total_gpus: 0,
+                free_gpus: 0,
+                allocated_gpus: 0,
+                external_busy_gpus: 0,
+                total_cpus: 0,
+                total_memory_gb: 0,
+                disk_avail_bytes: None,
+                disk_total_bytes: None,
+                last_heartbeat_at: None,
+                min_seconds_until_deadline: None,
+                gpu_models: Vec::new(),
+                runtimes: Vec::new(),
+                shared_datasets: Vec::new(),
+                queued_jobs: 0,
+                running_jobs: 0,
+                sessions_view: Vec::new(),
+            };
+        };
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        let draining = guard.executors.get(executor).is_some_and(|e| e.draining);
+        let known_rt_names = guard
+            .executors
+            .get(executor)
+            .map(|e| e.known_runtime_names.clone())
+            .unwrap_or_else(|| vec!["host".into()]);
+        let sessions: Vec<&LiveSession> = guard
+            .sessions
+            .values()
+            .filter(|s| s.executor_id == executor && !s.force_disconnect)
+            .collect();
+
+        let mut total_gpus = 0u64;
+        let mut free_gpus = 0u64;
+        let mut allocated_gpus = 0u64;
+        let mut external_busy_gpus = 0u64;
+        let mut total_cpus = 0u64;
+        let mut total_mem_mb = 0u64;
+        let mut disk_avail: Option<u64> = None;
+        let mut disk_total: Option<u64> = None;
+        let mut latest_hb: Option<String> = None;
+        let mut min_deadline: Option<u64> = None;
+        let mut gpu_models = Vec::new();
+        let mut runtimes: Vec<AgentRuntimeSpec> = Vec::new();
+        let mut shared_datasets: Vec<SharedDataset> = Vec::new();
+        let mut sessions_view = Vec::new();
+
+        for s in &sessions {
+            total_gpus += s.gpus.len() as u64;
+            if !s.draining {
+                free_gpus += s.free_gpu_count();
+            }
+            allocated_gpus += s.leased_gpu_count();
+            external_busy_gpus += s.external_busy_gpu_count();
+            total_cpus += u64::from(s.cpu_count);
+            total_mem_mb += s.memory_total_mb;
+            disk_avail =
+                Some(disk_avail.map_or(s.disk_avail_bytes, |cur| cur.max(s.disk_avail_bytes)));
+            disk_total =
+                Some(disk_total.map_or(s.disk_total_bytes, |cur| cur.max(s.disk_total_bytes)));
+            if latest_hb
+                .as_deref()
+                .is_none_or(|prev| s.last_heartbeat_at.as_str() > prev)
+            {
+                latest_hb = Some(s.last_heartbeat_at.clone());
+            }
+            let remaining = s
+                .session_deadline_unix
+                .map(|d| d.saturating_sub(now_unix).max(0) as u64);
+            if let Some(rem) = remaining {
+                min_deadline = Some(min_deadline.map_or(rem, |cur| cur.min(rem)));
+            }
+            for g in &s.gpus {
+                if !gpu_models.contains(&g.name) {
+                    gpu_models.push(g.name.clone());
+                }
+            }
+            for rt in &s.runtimes {
+                if !runtimes.iter().any(|x| x.name == rt.name) {
+                    runtimes.push(rt.clone());
+                }
+            }
+            for ds in &s.shared_datasets {
+                if !shared_datasets.iter().any(|x| x.name == ds.name) {
+                    shared_datasets.push(ds.clone());
+                }
+            }
+            let active_jobs: Vec<String> = guard
+                .jobs
+                .values()
+                .filter(|j| {
+                    !j.is_terminal() && j.session_id.as_deref() == Some(s.session_id.as_str())
+                })
+                .map(|j| format!("{}/{}", j.project, j.run_id))
+                .collect();
+            sessions_view.push(json!({
+                "session_id": s.session_id,
+                "hostname": s.hostname,
+                "agent_version": s.agent_version,
+                "worker_sha256": s.worker_sha256,
+                "work_root": s.work_root,
+                "ephemeral": s.ephemeral,
+                "draining": s.draining,
+                "gpus": s.gpus,
+                "gpu_heartbeats": s.gpu_heartbeats,
+                "free_gpus": s.free_gpu_count(),
+                "external_busy_gpus": s.external_busy_gpu_count(),
+                "cpu_count": s.cpu_count,
+                "memory_total_mb": s.memory_total_mb,
+                "disk_avail_bytes": s.disk_avail_bytes,
+                "disk_total_bytes": s.disk_total_bytes,
+                "registered_at": s.registered_at,
+                "last_heartbeat_at": s.last_heartbeat_at,
+                "uptime_secs": s.uptime_secs,
+                "seconds_until_deadline": remaining,
+                "active_jobs": active_jobs,
+                "labels": s.labels,
+            }));
+        }
+
+        // Always advertise known prebuilt runtimes (including default "host") even while offline.
+        for name in known_rt_names {
+            if !runtimes.iter().any(|r| r.name == name) {
+                runtimes.push(AgentRuntimeSpec {
+                    default: name == "host",
+                    name,
+                    python: "python3".into(),
+                    python_version: None,
+                    torch_version: None,
+                    cuda_version: None,
+                });
+            }
+        }
+        if !runtimes.iter().any(|r| r.default) {
+            if let Some(first) = runtimes.first_mut() {
+                first.default = true;
+            }
+        }
+
+        let mut queued_jobs = 0usize;
+        let mut running_jobs = 0usize;
+        for j in guard.jobs.values() {
+            if j.executor != executor || j.is_terminal() {
+                continue;
+            }
+            if j.provider_state == "QueuedForAgent" {
+                queued_jobs += 1;
+            } else {
+                running_jobs += 1;
+            }
+        }
+
+        ExecutorSnapshot {
+            online: !sessions.is_empty(),
+            draining,
+            session_count: sessions.len(),
+            total_gpus,
+            free_gpus,
+            allocated_gpus,
+            external_busy_gpus,
+            total_cpus,
+            total_memory_gb: total_mem_mb / 1024,
+            disk_avail_bytes: disk_avail,
+            disk_total_bytes: disk_total,
+            last_heartbeat_at: latest_hb,
+            min_seconds_until_deadline: min_deadline,
+            gpu_models,
+            runtimes,
+            shared_datasets,
+            queued_jobs,
+            running_jobs,
+            sessions_view,
+        }
+    }
+
+    pub fn resolve_runtime(
+        &self,
+        executor: &str,
+        runtime_id: &str,
+        worker_sha256: Option<&str>,
+    ) -> Option<ml_exp_core::cloud::run::Runtime> {
+        let snap = self.executor_snapshot(executor);
+        for rt in &snap.runtimes {
+            if let Ok(built) =
+                agent::prebuilt_runtime(executor, &rt.name, worker_sha256, rt.default)
+            {
+                if built.runtime_id == runtime_id {
+                    return Some(built);
+                }
+            }
+        }
+        // Fallback: always accept canonical "host" runtime for any agent executor.
+        if let Ok(host) = agent::prebuilt_runtime(executor, "host", worker_sha256, true) {
+            if host.runtime_id == runtime_id {
+                return Some(host);
+            }
+        }
+        None
+    }
+
+    pub fn list_agents_view(&self) -> Value {
+        let executors: Vec<SavedAgentExecutor> = self.saved_executors();
+        let mut items = Vec::with_capacity(executors.len());
+        for saved in executors {
+            let ex = &saved.profile.executor;
+            let snap = self.executor_snapshot(ex);
+            items.push(json!({
+                "executor_id": ex,
+                "online": snap.online,
+                "draining": snap.draining,
+                "ephemeral": saved.profile.ephemeral,
+                "work_root": saved.profile.work_root,
+                "require_gpu_model": saved.profile.require_gpu_model,
+                "max_sessions": saved.profile.max_sessions,
+                "session_count": snap.session_count,
+                "total_gpus": snap.total_gpus,
+                "free_gpus": snap.free_gpus,
+                "allocated_gpus": snap.allocated_gpus,
+                "external_busy_gpus": snap.external_busy_gpus,
+                "gpu_models": snap.gpu_models,
+                "disk_avail_bytes": snap.disk_avail_bytes,
+                "disk_total_bytes": snap.disk_total_bytes,
+                "min_seconds_until_deadline": snap.min_seconds_until_deadline,
+                "queued_jobs": snap.queued_jobs,
+                "running_jobs": snap.running_jobs,
+                "last_heartbeat_at": snap.last_heartbeat_at,
+                "sessions": snap.sessions_view,
+                "created_at": saved.created_at,
+            }));
+        }
+        json!({ "agents": items })
+    }
+
+    fn job_row_locked(state: &BrokerState, job: &AgentJobRecord) -> Value {
+        let mut row = json!({
+            "job_id": job.job_id,
+            "executor": job.executor,
+            "project": job.project,
+            "run_id": job.run_id,
+            "attempt_id": job.attempt_id,
+            "submission_token": job.submission_token,
+            "provider_state": job.provider_state,
+            "enqueued_at": job.enqueued_at,
+            "updated_at": job.updated_at,
+            "exit_code": job.exit_code,
+            "reason": job.reason,
+        });
+        if job.provider_state == "QueuedForAgent" {
+            let online = state
+                .sessions
+                .values()
+                .any(|s| s.executor_id == job.executor && !s.force_disconnect);
+            let draining = state
+                .executors
+                .get(&job.executor)
+                .is_some_and(|e| e.draining);
+            let (code, reason) = if !online {
+                (
+                    "AGENT_OFFLINE",
+                    format!(
+                        "no active agent session connected for '{}'; waiting for agent to join",
+                        job.executor
+                    ),
+                )
+            } else if draining {
+                (
+                    "AGENT_DRAINING",
+                    format!("agent executor '{}' is draining", job.executor),
+                )
+            } else {
+                (
+                    "AGENT_BUSY",
+                    format!(
+                        "waiting for {} free GPU(s) on agent '{}'",
+                        job.gpus, job.executor
+                    ),
+                )
+            };
+            let pos = state
+                .jobs
+                .values()
+                .filter(|other| {
+                    other.executor == job.executor
+                        && other.provider_state == "QueuedForAgent"
+                        && (other.priority > job.priority
+                            || (other.priority == job.priority
+                                && other.enqueued_at <= job.enqueued_at))
+                })
+                .count() as u64;
+            row["queue_code"] = json!(code);
+            row["queue_reason"] = json!(reason);
+            row["queue_position"] = json!(pos.max(1));
+        }
+        row
+    }
+}
+
+/// In-process `Transport` implementation bridging `cloud::Adapter` / `Outbox`
+/// directly to `AgentBroker`'s durable queue with zero network hops.
+impl Transport for AgentBroker {
+    fn request(&self, request: &Request, _cancelled: &AtomicBool) -> cloud::Result<Value> {
+        let domain::Endpoint::Agent { executor } = &request.endpoint else {
+            return Err(cloud::Error::configuration());
+        };
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+
+        match (request.method, request.action.as_str()) {
+            (Method::Post, "CreateAgentJob") => {
+                let body = request
+                    .body
+                    .as_ref()
+                    .ok_or_else(cloud::Error::configuration)?;
+                let job: Job = serde_json::from_value(body["job"].clone())
+                    .map_err(why!(cloud::Error::configuration()))?;
+                let job_id = agent::Profile::job_id_for(&job.submission_token)
+                    .map_err(why!(cloud::Error::configuration()))?;
+                if !guard.jobs.contains_key(&job_id) {
+                    guard.jobs.insert(
+                        job_id.clone(),
+                        AgentJobRecord {
+                            job_id: job_id.clone(),
+                            executor: executor.clone(),
+                            project: job.project,
+                            run_id: job.run_id,
+                            attempt_id: job.attempt_id,
+                            submission_token: job.submission_token,
+                            gpus: job.gpus,
+                            cpus: job.cpus,
+                            memory_gb: job.memory_gb,
+                            max_time_seconds: job.max_time_seconds,
+                            priority: job.priority,
+                            provider_state: "QueuedForAgent".into(),
+                            enqueued_at: now_rfc.clone(),
+                            updated_at: now_rfc,
+                            updated_unix: now_unix,
+                            session_id: None,
+                            lease_id: None,
+                            assigned_gpu_indices: Vec::new(),
+                            cancel_requested: false,
+                            drain_requested: false,
+                            exit_code: None,
+                            reason: None,
+                            worker_receipt_delivered: false,
+                        },
+                    );
+                    self.save_jobs_locked(&mut guard)?;
+                    drop(guard);
+                    self.wake(executor);
+                }
+                Ok(json!({ "job_id": job_id }))
+            }
+            (Method::Get, "GetAgentJob") => {
+                let job_id = request
+                    .path
+                    .strip_prefix("/jobs/")
+                    .ok_or_else(cloud::Error::configuration)?;
+                let job = guard
+                    .jobs
+                    .get(job_id)
+                    .ok_or_else(|| agent_err(404, "AGENT_JOB_NOT_FOUND"))?;
+                if job.executor != *executor {
+                    return Err(cloud::Error::evidence());
+                }
+                Ok(Self::job_row_locked(&guard, job))
+            }
+            (Method::Get, "ListAgentJobs") => {
+                let token = request
+                    .query
+                    .get("submission_token")
+                    .ok_or_else(cloud::Error::configuration)?;
+                let rows: Vec<Value> = guard
+                    .jobs
+                    .values()
+                    .filter(|j| j.executor == *executor && j.submission_token == *token)
+                    .map(|j| Self::job_row_locked(&guard, j))
+                    .collect();
+                Ok(json!({ "jobs": rows }))
+            }
+            (Method::Post, "StopAgentJob") => {
+                let job_id = request
+                    .path
+                    .strip_prefix("/jobs/")
+                    .and_then(|s| s.strip_suffix("/stop"))
+                    .ok_or_else(cloud::Error::configuration)?;
+                let Some(job) = guard.jobs.get_mut(job_id) else {
+                    return Err(agent_err(404, "AGENT_JOB_NOT_FOUND"));
+                };
+                if job.executor != *executor {
+                    return Err(cloud::Error::evidence());
+                }
+                if !job.is_terminal() {
+                    job.cancel_requested = true;
+                    if job.provider_state == "QueuedForAgent" {
+                        job.provider_state = "Cancelled".into();
+                        job.reason = Some("cancelled before agent claim".into());
+                    }
+                    job.updated_at = now_rfc;
+                    job.updated_unix = now_unix;
+                    self.save_jobs_locked(&mut guard)?;
+                }
+                let exec_id = executor.clone();
+                drop(guard);
+                self.wake(&exec_id);
+                Ok(json!({ "ok": true }))
+            }
+            _ => Err(cloud::Error::configuration()),
+        }
+    }
+}
+
+/// Build an immutable `cloud::service::Definition` for an `agent::Profile`.
+pub(super) fn definition_for_profile(
+    profile: &agent::Profile,
+    worker_sha256: Option<&str>,
+) -> cloud::Result<Definition> {
+    let run_root = format!("{}/runs", profile.work_root);
+    let data_root = format!("{}/datasets", profile.work_root);
+    let host_rt = agent::prebuilt_runtime(&profile.executor, "host", worker_sha256, true)
+        .map_err(why!(cloud::Error::configuration()))?;
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(host_rt.runtime_id.clone(), host_rt);
+    let def = Definition {
+        executor: profile.executor.clone(),
+        profile: Profile::Agent(profile.clone()),
+        run_root,
+        credentials_file: None,
+        registry_auth_file: None,
+        runtimes,
+        data_root: Some(data_root),
+        datasets: Vec::new(),
+        imports: Vec::new(),
+        collector: None,
+        oss_import_image: None,
+        result_job: Default::default(),
+        allocation: Default::default(),
+        self_user_id: None,
+        self_guaranteed_gpu_cap: None,
+        self_cpu_cap: None,
+        shared_datasets: Vec::new(),
+        timeout_seconds: 30,
+    };
+    def.validate()?;
+    Ok(def)
+}
+
+// ---- Service Facade Methods for Agent Broker ----
+
+impl Service {
+    pub fn agent_broker(&self) -> &Arc<AgentBroker> {
+        &self.agent_broker
+    }
+
+    pub fn reap_agent_leases(&self) {
+        self.agent_broker.reap_expired();
+    }
+
+    pub(super) fn register_dynamic_agent_backend(
+        &self,
+        profile: &agent::Profile,
+    ) -> cloud::Result<()> {
+        let worker_sha = self.builds.as_ref().map(|b| b.worker_sha256.as_str());
+        let def = definition_for_profile(profile, worker_sha)?;
+        let adapter = Adapter::new(def.profile.clone(), self.agent_broker.clone() as Shared)?;
+        let mut guard = self
+            .backends
+            .write()
+            .map_err(|_| cloud::Error::evidence())?;
+        guard.entry(def.executor.clone()).or_insert_with(|| {
+            Arc::new(Backend {
+                definition: def,
+                adapter,
+                collector: None,
+            })
+        });
+        Ok(())
+    }
+
+    pub fn agent_create_token(&self, req: CreateAgentTokenRequest) -> cloud::Result<Value> {
+        let (view, maybe_profile) = self.agent_broker.create_token(req, |ex| {
+            self.backend(ex)
+                .ok()
+                .is_some_and(|b| !b.adapter.profile.is_agent())
+        })?;
+        if let Some(profile) = maybe_profile {
+            self.register_dynamic_agent_backend(&profile)?;
+        }
+        Ok(view)
+    }
+
+    pub fn agent_list_tokens(&self) -> cloud::Result<Value> {
+        self.agent_broker.list_tokens()
+    }
+
+    pub fn agent_revoke_token(&self, token_id: &str) -> cloud::Result<Value> {
+        self.agent_broker.revoke_token(token_id)
+    }
+
+    pub fn agent_list(&self) -> Value {
+        self.agent_broker.list_agents_view()
+    }
+
+    pub fn agent_set_draining(&self, executor: &str, draining: bool) -> cloud::Result<Value> {
+        self.agent_broker.set_executor_draining(executor, draining)
+    }
+
+    pub fn agent_authenticate(&self, bearer: &str) -> cloud::Result<AuthorizedToken> {
+        self.agent_broker.authenticate_token(bearer)
+    }
+
+    pub fn agent_register(
+        &self,
+        auth: &AuthorizedToken,
+        req: RegisterRequest,
+    ) -> cloud::Result<RegisterResponse> {
+        let expected_worker = self.builds.as_ref().map(|b| b.worker_sha256.clone());
+        let (resp, maybe_profile) =
+            self.agent_broker
+                .register(auth, req, expected_worker, |ex| {
+                    self.backend(ex)
+                        .ok()
+                        .is_some_and(|b| !b.adapter.profile.is_agent())
+                })?;
+        if let Some(profile) = maybe_profile {
+            self.register_dynamic_agent_backend(&profile)?;
+        }
+        Ok(resp)
+    }
+
+    pub fn agent_heartbeat(
+        &self,
+        auth: &AuthorizedToken,
+        req: HeartbeatRequest,
+    ) -> cloud::Result<HeartbeatResponse> {
+        self.agent_broker.heartbeat(auth, req)
+    }
+
+    pub fn agent_claim_once(
+        &self,
+        auth: &AuthorizedToken,
+        req: &ClaimRequest,
+    ) -> cloud::Result<Option<ClaimedJob>> {
+        self.agent_broker.try_claim(auth, req, |job| {
+            let prepared = self
+                .saved_attempt(&job.project, &job.run_id, &job.attempt_id)?
+                .ok_or_else(cloud::Error::evidence)?;
+            let pkg = prepared
+                .execution
+                .package()
+                .map_err(why!(cloud::Error::evidence()))?;
+            let package_bytes = serde_json::to_vec(
+                &serde_json::to_value(&pkg).map_err(why!(cloud::Error::evidence()))?,
+            )
+            .map_err(why!(cloud::Error::evidence()))?;
+            let package_sha256 = helper::sha256_bytes(&package_bytes);
+            let drain_grace_seconds = pkg
+                .manifest
+                .environment
+                .get("ML_EXP_DRAIN_GRACE_SECONDS")
+                .and_then(|s| s.parse::<u64>().ok());
+            // Derive runtime name from sentinel image `agent/<name>@sha256:...` or default "host".
+            let runtime_name = prepared
+                .execution
+                .job
+                .image
+                .strip_prefix("agent/")
+                .and_then(|rest| rest.split_once('@'))
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_else(|| "host".into());
+            Ok(ClaimPackageInfo {
+                runtime_name,
+                drain_grace_seconds,
+                package_url: format!("{}/package", pkg.channel.url),
+                package_token: pkg.channel.token,
+                package_sha256,
+            })
+        })
+    }
+
+    pub fn agent_report_state(
+        &self,
+        auth: &AuthorizedToken,
+        job_id: &str,
+        req: JobStateReport,
+    ) -> cloud::Result<JobStateResponse> {
+        self.agent_broker.report_job_state(auth, job_id, req)
+    }
+
+    pub fn agent_worker_binary(&self) -> cloud::Result<(String, exchange::WorkerContent)> {
+        let builds = self
+            .builds
+            .as_ref()
+            .ok_or_else(|| agent_err(404, "AGENT_WORKER_BINARY_UNAVAILABLE"))?;
+        let content = self.stored_worker(&builds.worker_sha256)?;
+        Ok((builds.worker_sha256.clone(), content))
+    }
+}

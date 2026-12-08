@@ -1,6 +1,7 @@
 //! Native client: pure connection and business request planning, private credential I/O,
 //! and HTTP transport are separate boundaries. No mutation replay.
 
+pub mod agent;
 pub mod batch;
 pub mod batch_submit;
 pub mod changelog;

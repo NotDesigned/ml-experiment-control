@@ -56,7 +56,8 @@ pub struct Service {
     fence: RunFence,
     sources: Arc<sources::Service>,
     lifecycle: Option<Arc<projects::Service>>,
-    backends: BTreeMap<String, Backend>,
+    backends: std::sync::RwLock<BTreeMap<String, Arc<Backend>>>,
+    agent_broker: Arc<agent::AgentBroker>,
     enabled: bool,
     creation: bool,
     tracking: ml_exp_core::tracking::RoutingSettings,
@@ -123,7 +124,11 @@ fn missing() -> cloud::Error {
 }
 /// One signed REST client for one adapter of this backend.
 fn client_transport(definition: &Definition) -> cloud::Result<Shared> {
-    let credentials = Credentials::load(&definition.credentials_file)?;
+    let creds_path = definition
+        .credentials_file
+        .as_ref()
+        .ok_or_else(cloud::Error::configuration)?;
+    let credentials = Credentials::load(creds_path)?;
     if !credentials.matches_profile(&definition.profile) {
         return Err(cloud::Error::configuration());
     }
@@ -229,10 +234,30 @@ impl Service {
         let directory = root.child(OsStr::new(NAME), false).map_err(io)?;
         let slots = directory.child(OsStr::new("slots"), false).map_err(io)?;
         directory.open_regular_read(OsStr::new(LOCK)).map_err(io)?;
+        let agent_broker = agent::AgentBroker::open(&settings.registry_root.join(NAME))?;
+        let worker_sha = config.builds.as_ref().map(|b| b.worker_sha256.as_str());
         let mut backends = BTreeMap::new();
-        for definition in config.backends {
+        for mut definition in config.backends {
+            if let Some(agent_profile) = definition.profile.agent() {
+                if definition.runtimes.is_empty() {
+                    if let Ok(rt) = ml_exp_core::cloud::agent::prebuilt_runtime(
+                        &definition.executor,
+                        "host",
+                        worker_sha,
+                        true,
+                    ) {
+                        definition.runtimes.insert(rt.runtime_id.clone(), rt);
+                    }
+                }
+                agent_broker.ensure_static_executor(agent_profile)?;
+            }
             definition.validate()?;
-            let adapter = Adapter::new(definition.profile.clone(), transport(&definition)?)?;
+            let shared_transport = if definition.profile.is_agent() {
+                agent_broker.clone() as Shared
+            } else {
+                transport(&definition)?
+            };
+            let adapter = Adapter::new(definition.profile.clone(), shared_transport)?;
             let collector = definition
                 .collector
                 .as_ref()
@@ -241,18 +266,38 @@ impl Service {
             if backends
                 .insert(
                     definition.executor.clone(),
-                    Backend {
+                    Arc::new(Backend {
                         definition,
                         adapter,
                         collector,
-                    },
+                    }),
                 )
                 .is_some()
             {
                 return Err(cloud::Error::configuration());
             }
         }
-        if backends.is_empty() && config.builds.is_none() && config.debug.is_none() {
+        // Load dynamically enrolled agent executors persisted in `agents/executors.json`.
+        for saved in agent_broker.saved_executors() {
+            if backends.contains_key(&saved.profile.executor) {
+                continue;
+            }
+            let def = agent::definition_for_profile(&saved.profile, worker_sha)?;
+            let adapter = Adapter::new(def.profile.clone(), agent_broker.clone() as Shared)?;
+            backends.insert(
+                def.executor.clone(),
+                Arc::new(Backend {
+                    definition: def,
+                    adapter,
+                    collector: None,
+                }),
+            );
+        }
+        if backends.is_empty()
+            && config.builds.is_none()
+            && config.debug.is_none()
+            && config.exchange.is_none()
+        {
             return Err(cloud::Error::configuration());
         }
         let actions =
@@ -280,7 +325,8 @@ impl Service {
             fence,
             sources,
             lifecycle,
-            backends,
+            backends: std::sync::RwLock::new(backends),
+            agent_broker,
             enabled: config.enabled,
             creation: config.allow_run_creation,
             tracking,
@@ -319,8 +365,24 @@ impl Service {
             && self.settings.identity().is_ok_and(|s| s == scope)
             && sources.is_some_and(|s| Arc::ptr_eq(s, &self.sources))
     }
+    fn try_backend(&self, executor: &str) -> Option<Arc<Backend>> {
+        self.backends
+            .read()
+            .ok()
+            .and_then(|g| g.get(executor).cloned())
+    }
+    fn backend(&self, executor: &str) -> cloud::Result<Arc<Backend>> {
+        self.try_backend(executor)
+            .ok_or_else(cloud::Error::configuration)
+    }
+    fn all_backends(&self) -> Vec<(String, Arc<Backend>)> {
+        self.backends
+            .read()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
     pub fn accepts(&self, executor: &str) -> bool {
-        self.backends.contains_key(executor)
+        self.try_backend(executor).is_some()
     }
     pub fn enabled(&self) -> bool {
         self.enabled
@@ -332,7 +394,11 @@ impl Service {
         self.creation
     }
     pub fn has_collectors(&self) -> bool {
-        self.exchange.is_some() && self.backends.values().any(|b| b.collector.is_some())
+        self.exchange.is_some()
+            && self
+                .all_backends()
+                .iter()
+                .any(|(_, b)| b.collector.is_some())
     }
     /// `label` names the caller in the lock diagnostics; it is a static string.
     fn lock(&self, label: &'static str) -> cloud::Result<lock_diagnostics::Guard> {
@@ -455,7 +521,14 @@ pub(super) fn check_configuration(config: Settings) -> cloud::Result<()> {
         uncertain: false,
     };
     for definition in config.backends {
-        let credentials = Credentials::load(&definition.credentials_file).map_err(why!(
+        if definition.profile.is_agent() {
+            continue;
+        }
+        let creds_path = definition
+            .credentials_file
+            .as_ref()
+            .ok_or_else(|| invalid("CLOUD_PROVIDER_CREDENTIALS_INVALID"))?;
+        let credentials = Credentials::load(creds_path).map_err(why!(
             invalid("CLOUD_PROVIDER_CREDENTIALS_INVALID"),
             "provider credentials invalid"
         ))?;
@@ -493,6 +566,7 @@ pub(super) fn check_configuration(config: Settings) -> cloud::Result<()> {
     Ok(())
 }
 mod actions;
+pub(super) mod agent;
 mod artifacts;
 mod authority;
 pub(super) mod authorship;
@@ -500,7 +574,7 @@ pub(super) mod builds;
 mod checkpoint_archive;
 mod derived;
 mod diagnostics;
-mod exchange;
+pub(super) mod exchange;
 mod observation;
 mod rebuild;
 mod retry;

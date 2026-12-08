@@ -564,6 +564,11 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: StateCmd,
     },
+    /// Enroll and manage reverse-pull GPU agents (Google Colab, local multi-GPU workstations, spot VMs).
+    Agent {
+        #[command(subcommand)]
+        command: AgentCmd,
+    },
     /// Read scheduler allocation and queue fragmentation evidence (`--refresh` for live query; accepts multiple executors for parallel summary table).
     Backend {
         /// Zero, one, or multiple executor names (e.g. `ml-exp backend --refresh pai-h200 wyd-h200 wyd-h100 wyd-l40s`).
@@ -906,6 +911,91 @@ pub(crate) struct ProjectTarget {
     #[arg(long)]
     pub(crate) expected_revision: Option<u64>,
 }
+#[derive(Subcommand)]
+pub(crate) enum AgentCmd {
+    /// List enrolled agent executors, live sessions, GPU models, and remaining deadlines.
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Manage scoped `ml_exp_agt_...` agent authentication tokens.
+    Token {
+        #[command(subcommand)]
+        command: AgentTokenCmd,
+    },
+    /// Gracefully stop an agent executor from claiming new jobs (pass `--resume` to re-enable).
+    Drain {
+        executor: String,
+        /// Re-enable claiming on a previously drained agent executor.
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Print a ready-to-paste Google Colab 1-cell bootstrap script (uses Colab Secrets, zero hardcoded tokens).
+    ColabSnippet {
+        /// Target executor ID or `auto` (works with exact and `--executor-prefix` tokens).
+        #[arg(long, default_value = "auto")]
+        executor: String,
+        /// Canonical local work root on Colab.
+        #[arg(long, default_value = "/content/ml-exp")]
+        work_root: String,
+        /// Optional GPU model guard (e.g. `A100`, `L4`, `T4`).
+        #[arg(long)]
+        require_gpu_model: Option<String>,
+        /// Override control-plane server URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentTokenCmd {
+    /// Create a scoped agent token bound to one executor (`--executor`) or a prefix pool (`--executor-prefix`).
+    Create {
+        /// Bind token strictly to one executor ID (e.g. `colab-a100` or `local-5090`).
+        #[arg(long, conflicts_with = "executor_prefix")]
+        executor: Option<String>,
+        /// Bind token to an executor prefix pool (e.g. `colab-` -> auto-registers `colab-a100`, `colab-l4`, `colab-t4`).
+        #[arg(long, conflicts_with = "executor")]
+        executor_prefix: Option<String>,
+        /// Canonical absolute workspace root on the agent host (default `/content/ml-exp` ephemeral, `/var/lib/ml-exp-agent` persistent).
+        #[arg(long)]
+        work_root: Option<String>,
+        /// Max GPUs accepted per job on this executor (default `1`).
+        #[arg(long, default_value_t = 1)]
+        max_gpus: u32,
+        /// Max CPUs accepted per job (default `16`).
+        #[arg(long, default_value_t = 16)]
+        max_cpus: u32,
+        /// Max RAM in GB accepted per job (default `128`).
+        #[arg(long, default_value_t = 128)]
+        max_memory_gb: u32,
+        /// Max walltime per job (e.g. `24h`).
+        #[arg(long, default_value = "24h", value_parser = ml_exp_client::submit::parse_time)]
+        walltime: u64,
+        /// Ephemeral disk host such as Google Colab (default; enables OSS checkpoint archiving and default pool size 4).
+        #[arg(long, conflicts_with = "persistent")]
+        ephemeral: bool,
+        /// Persistent workstation host such as a local `2x RTX 5090` box (default pool size 1).
+        #[arg(long, conflicts_with = "ephemeral")]
+        persistent: bool,
+        /// Refuse agent sessions whose GPU name does not contain this substring (e.g. `A100`).
+        #[arg(long)]
+        require_gpu_model: Option<String>,
+        /// Max concurrent agent sessions allowed in this executor pool (default `4` ephemeral, `1` persistent).
+        #[arg(long)]
+        max_sessions: Option<u32>,
+        /// Heartbeat lease TTL in seconds before an unresponsive agent's jobs transition to PREEMPTED (default `45`).
+        #[arg(long, default_value_t = 45)]
+        lease_ttl: u64,
+        /// Optional human note describing this token.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List agent tokens (secrets redacted).
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Revoke an agent token and disconnect any live sessions using it.
+    Revoke { token_id: String },
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Project {
     /// List registered projects and lifecycle audit events.

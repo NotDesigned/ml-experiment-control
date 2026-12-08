@@ -72,7 +72,8 @@ impl Service {
         }
         let original = self.maintenance_original(action, plan)?;
         let execution = &original.execution;
-        let collector = self.backends[&execution.backend_id]
+        let backend = self.backend(&execution.backend_id)?;
+        let collector = backend
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;

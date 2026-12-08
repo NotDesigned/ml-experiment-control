@@ -479,6 +479,12 @@ impl Service {
             return Ok(false);
         }
         let prepared = self.load(action)?;
+        if self
+            .try_backend(&prepared.execution.backend_id)
+            .is_some_and(|bk| bk.adapter.profile.is_agent())
+        {
+            return Ok(false);
+        }
         let b = &prepared.execution.binding;
         let attempt_num = common::number(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
         let root = self.authority(&b.project, &b.run_id)?;
@@ -631,6 +637,12 @@ impl Service {
             return Ok(false);
         }
         let prepared = self.load(action)?;
+        if self
+            .try_backend(&prepared.execution.backend_id)
+            .is_some_and(|bk| bk.adapter.profile.is_agent())
+        {
+            return Ok(false);
+        }
         let b = &prepared.execution.binding;
         let root = self.authority(&b.project, &b.run_id)?;
         if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
@@ -834,6 +846,12 @@ impl Service {
             return Ok(false);
         }
         let prepared = self.load(action)?;
+        if self
+            .try_backend(&prepared.execution.backend_id)
+            .is_some_and(|bk| bk.adapter.profile.is_agent())
+        {
+            return Ok(false);
+        }
         if prepared.execution.allocation != ml_exp_core::cloud::pai::Allocation::Guaranteed {
             return Ok(false);
         }
@@ -846,8 +864,7 @@ impl Service {
         let manifest = read(&run_dir, "manifest.json")?;
         let manifest_alloc = manifest["native_cloud"]["scheduling"]["allocation"].as_str();
         let backend_default_auto = self
-            .backends
-            .get(&prepared.execution.backend_id)
+            .try_backend(&prepared.execution.backend_id)
             .is_some_and(|bk| {
                 bk.definition.allocation == ml_exp_core::cloud::pai::Allocation::Auto
             });

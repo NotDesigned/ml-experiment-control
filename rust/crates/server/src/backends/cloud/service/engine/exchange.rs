@@ -199,7 +199,8 @@ impl Service {
             .fence
             .existing_observation_guard(&execution.job.project, &execution.job.run_id)
             .map_err(why!(cloud::Error::evidence()))?;
-        let collector = self.backends[&execution.backend_id]
+        let backend = self.backend(&execution.backend_id)?;
+        let collector = backend
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;

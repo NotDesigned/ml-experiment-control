@@ -2,7 +2,6 @@
 //! object bytes never pass through the API host. Only its scoped verifier may
 //! publish the destination-part hashes and discovered file inventory.
 use super::*;
-use crate::backends::cloud::adapter::Profile;
 use crate::objects::ObjectIdentity;
 use ml_exp_core::{
     cloud::{Job, pai::Allocation},
@@ -45,9 +44,9 @@ impl Service {
     pub fn has_oss_import(&self) -> bool {
         self.has_datasets()
             && self
-                .backends
-                .values()
-                .any(|b| b.definition.oss_import_image.is_some() && b.collector.is_some())
+                .all_backends()
+                .iter()
+                .any(|(_, b)| b.definition.oss_import_image.is_some() && b.collector.is_some())
     }
     fn oss_saved(
         &self,
@@ -65,13 +64,7 @@ impl Service {
         if saved.project != project
             || saved.executor != executor
             || saved.source.asset_id() != asset
-            || saved.target
-                != self
-                    .backends
-                    .get(executor)
-                    .ok_or_else(cloud::Error::configuration)?
-                    .definition
-                    .target()?
+            || saved.target != self.backend(executor)?.definition.target()?
         {
             return Err(conflict());
         }
@@ -135,10 +128,7 @@ impl Service {
             .validate()
             .map_err(why!(cloud::Error::configuration()))?;
         self.project_hash(project)?;
-        let backend = self
-            .backends
-            .get(executor)
-            .ok_or_else(cloud::Error::configuration)?;
+        let backend = self.backend(executor)?;
         let objects = self
             .objects
             .as_ref()
@@ -178,7 +168,9 @@ impl Service {
             .collector
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?;
-        let Profile::Pai(profile) = &collector.profile;
+        let Some(profile) = collector.profile.try_pai() else {
+            return Err(cloud::Error::configuration());
+        };
         if !objects.import_region(&profile.region) {
             return Err(cloud::Error::configuration());
         }

@@ -200,15 +200,16 @@ pub struct Https {
 }
 impl Https {
     pub fn new() -> Result<Self> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15));
+        if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
-            client: reqwest::blocking::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(15))
-                .build()
-                .map_err(|_| Error::Configuration)?,
+            client: builder.build().map_err(|_| Error::Configuration)?,
         })
     }
 }
