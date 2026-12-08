@@ -2093,6 +2093,18 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+fn capacity_is_offline(doc: &Value) -> bool {
+    let status = get(doc, "status").as_str().unwrap_or("");
+    let diag = get(doc, "diagnostic").as_str().unwrap_or("");
+    let gw_status = doc
+        .pointer("/gateway_health/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    status == "OFFLINE"
+        || gw_status == "OFFLINE"
+        || matches!(diag, "BACKEND_OFFLINE" | "SCHEDULER_QUERY_UNAVAILABLE")
+}
+
 /// Human-readable summary for `ml-exp backend [executor]`.
 pub fn backend_summary(value: &Value) -> String {
     if let Some(executors) = get(value, "executors")
@@ -2101,6 +2113,7 @@ pub fn backend_summary(value: &Value) -> String {
     {
         let headers = vec![
             "EXECUTOR".to_owned(),
+            "STATUS".to_owned(),
             "KIND".to_owned(),
             "MAX_GPUS".to_owned(),
             "MAX_CPUS".to_owned(),
@@ -2110,6 +2123,17 @@ pub fn backend_summary(value: &Value) -> String {
         let mut rows = Vec::new();
         for ex in executors {
             let id = text(get(ex, "executor_id"), "-");
+            let status_cell = match ex.pointer("/health/status").and_then(Value::as_str) {
+                Some("OFFLINE") => "OFFLINE".to_owned(),
+                Some("ONLINE") => "ONLINE".to_owned(),
+                _ if ex.get("online").and_then(Value::as_bool) == Some(false) => {
+                    "OFFLINE".to_owned()
+                }
+                _ if ex.get("enabled").and_then(Value::as_bool) == Some(false) => {
+                    "DISABLED".to_owned()
+                }
+                _ => "ONLINE".to_owned(),
+            };
             let kind_raw = text(get(ex, "kind"), "-");
             let kind = match get(ex, "device_model").as_str() {
                 Some(model) => format!("{kind_raw}({model})"),
@@ -2150,19 +2174,47 @@ pub fn backend_summary(value: &Value) -> String {
                     })
                 })
                 .unwrap_or_else(|| "-".into());
-            rows.push(vec![id, kind, gpus, cpus, mem, allocs]);
+            rows.push(vec![id, status_cell, kind, gpus, cpus, mem, allocs]);
         }
         return fmt_table(&headers, &rows);
     }
 
     let executor = text(get(value, "executor_id"), "unknown");
-    let status = text(get(value, "status"), "UNKNOWN");
+    let offline = capacity_is_offline(value);
+    let status = if offline {
+        "OFFLINE".to_owned()
+    } else {
+        text(get(value, "status"), "UNKNOWN")
+    };
     let data = object(get(value, "data"));
     let partition_label = get(data, "partition")
         .as_str()
         .map(|p| format!(" · partition {p}"))
         .unwrap_or_default();
     let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
+    if offline {
+        let gw = value.get("gateway_health");
+        let since = gw
+            .and_then(|g| g.get("offline_since"))
+            .and_then(Value::as_str);
+        let err = gw
+            .and_then(|g| g.get("last_error"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let since_note = since.map(|s| format!(" since {s}")).unwrap_or_default();
+        lines.push(format!(
+            "Status: OFFLINE — SSH/scheduler gateway unreachable{since_note} (stale capacity snapshot hidden)"
+        ));
+        if let Some(e) = err {
+            lines.push(format!("Last Error: {e}"));
+        }
+        if let Some(obs) = get(value, "observed_at").as_str() {
+            lines.push(format!(
+                "Last Online Snapshot: {obs} (auto-recovers to ONLINE when gateway reconnects)"
+            ));
+        }
+        return lines.join("\n");
+    }
     if truth(data) {
         let computed_slurm_summary =
             if get(data, "queue_summary").is_null() && get(data, "nodes").is_array() {
@@ -2591,6 +2643,23 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         let exec = text(get(doc, "executor_id"), "-");
         let status = text(get(doc, "status"), "");
         let data = get(doc, "data");
+        if capacity_is_offline(doc) {
+            let reason = doc
+                .pointer("/gateway_health/last_error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gateway unreachable");
+            rows.push(vec![
+                exec,
+                "OFFLINE".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                "-".into(),
+                truncate_cell(&format!("OFFLINE ({reason})"), 42),
+            ]);
+            continue;
+        }
         if status == "ERROR" || data.is_null() {
             let diag = truncate_cell(&text(get(doc, "diagnostic"), "unavailable"), 36);
             rows.push(vec![
@@ -3510,6 +3579,55 @@ mod tests {
             no_cap_rendered.contains("Self Guaranteed: 6 running\n"),
             "{no_cap_rendered}"
         );
+    }
+
+    #[test]
+    fn offline_backend_hides_stale_slots_in_both_single_and_multi_views() {
+        let stale_offline = json!({
+            "executor_id": "wyd-l40s",
+            "status": "OFFLINE",
+            "diagnostic": "BACKEND_OFFLINE",
+            "observed_at": "2026-12-07T23:34:23Z",
+            "gateway_health": {
+                "status": "OFFLINE",
+                "offline_since": "2026-12-08T00:20:00Z",
+                "last_error": "Connection reset by peer"
+            },
+            "data": {
+                "source": "slurm",
+                "partition": "l40s",
+                "summary": {"gpus_free": 8, "gpus_total": 8},
+                "queue_summary": {"usable_gpus_free": 8, "slots_by_gpus": {"8": 1, "4": 2, "2": 4, "1": 8}}
+            }
+        });
+        let single = backend_summary(&stale_offline);
+        assert!(
+            single.contains("Backend: wyd-l40s (OFFLINE · partition l40s)"),
+            "{single}"
+        );
+        assert!(single.contains("Status: OFFLINE"), "{single}");
+        assert!(single.contains("Connection reset by peer"), "{single}");
+        assert!(
+            !single.contains("Slots Now:"),
+            "stale slots must be hidden when OFFLINE: {single}"
+        );
+
+        let multi = backend_multi_table(&[stale_offline]);
+        assert!(multi.contains("OFFLINE"), "{multi}");
+        assert!(
+            !multi.contains("1/2/4/8"),
+            "stale slots must not appear in multi table: {multi}"
+        );
+
+        let catalogue = backend_summary(&json!({
+            "executors": [
+                {"executor_id": "pai-h200", "kind": "pai-dlc", "enabled": true, "online": true, "health": {"status": "ONLINE"}, "limits": {"gpus": 8, "cpus": 64, "memory_gb": 512}},
+                {"executor_id": "wyd-l40s", "kind": "slurm", "enabled": true, "online": false, "health": {"status": "OFFLINE"}, "partition": "l40s", "limits": {"gpus": 8, "cpus": 128, "memory_gb": 693}}
+            ]
+        }));
+        assert!(catalogue.contains("STATUS"), "{catalogue}");
+        assert!(catalogue.contains("ONLINE"), "{catalogue}");
+        assert!(catalogue.contains("OFFLINE"), "{catalogue}");
     }
 
     #[test]

@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.25.1 (2026-12-08)
+
+- **Automatic Slurm gateway health probe & auto-OFFLINE / auto-ONLINE circuit breaker**:
+  - `ml-expd` now runs a lightweight, deduplicated background SSH gateway probe (`ssh ... true`, every 60s + initial check at startup, plus immediate update on `backend --refresh`): after 2 consecutive failures (or immediate refresh failure), all executors sharing that unreachable gateway are automatically marked `OFFLINE` in `/api/executors` (`online: false`, `health: { status: "OFFLINE", offline_since, last_error }`) and `/api/backends/{executor}/capacity`, and automatically recover to `ONLINE` on the first successful probe after reconnection.
+  - `ml-exp backend` (catalogue table, single executor view, and multi-executor table) now explicitly shows `OFFLINE` and hides misleading stale slot counts (`1/2/4/8`) while a gateway is disconnected.
+  - `ml-exp submit` and `--preflight` fail fast before uploading/packing when targeting an `OFFLINE` executor (set `ML_EXP_ALLOW_OFFLINE=1` to override).
+
 ## 0.25.0 (2026-12-08)
 
 - **Smart `--allocation auto` fallback on `CheckSelfQuotaFailed` + 3-column `ml-exp backend` quota**:

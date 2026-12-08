@@ -2231,6 +2231,28 @@ pub fn run(
     )
 }
 
+fn executor_offline_reason(executor_id: &str, executor: &Value) -> Option<String> {
+    let is_offline = executor.get("online").and_then(Value::as_bool) == Some(false)
+        || executor.pointer("/health/status").and_then(Value::as_str) == Some("OFFLINE");
+    if !is_offline {
+        return None;
+    }
+    let since = executor
+        .pointer("/health/offline_since")
+        .and_then(Value::as_str)
+        .map(|s| format!(" since {s}"))
+        .unwrap_or_default();
+    let err = executor
+        .pointer("/health/last_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|e| format!(" ({e})"))
+        .unwrap_or_default();
+    Some(format!(
+        "executor '{executor_id}' is currently OFFLINE (gateway unreachable{since}{err}) — choose an online executor via `--executor` or check `ml-exp backend --refresh {executor_id}` (set ML_EXP_ALLOW_OFFLINE=1 to override)"
+    ))
+}
+
 fn preflight_capacity_warnings(
     chosen_id: &str,
     allocation: Option<&str>,
@@ -2339,6 +2361,11 @@ pub fn preflight_with_seeds(
         .as_str()
         .ok_or(Error::Response)?
         .to_owned();
+    if std::env::var("ML_EXP_ALLOW_OFFLINE").as_deref() != Ok("1") {
+        if let Some(msg) = executor_offline_reason(&chosen_id, chosen) {
+            return Err(Error::Submit(msg));
+        }
+    }
     let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
     let (base, prebuilt_runtime_id) = match prebuilt {
         Some((rt_id, image)) => (image, Some(rt_id)),
@@ -2589,28 +2616,45 @@ fn run_with_archive(
             spec.dockerfile
         )));
     }
-    // Pre-submit storage health check (fast cached capacity read; 0 provider calls).
+    // Pre-submit storage & gateway health check (fast cached capacity read; 0 provider calls).
     let has_capacity = health["capabilities"]
         .as_array()
         .is_some_and(|values| values.iter().any(|v| v == "backend-capacity.v1"));
-    if has_capacity && std::env::var("ML_EXP_ALLOW_LOW_STORAGE").as_deref() != Ok("1") {
+    if has_capacity {
         if let Ok(cap_doc) = client.get(&format!("/api/backends/{}/capacity", spec.executor)) {
-            if let Some(avail) = cap_doc
-                .pointer("/data/storage/fs_avail_bytes")
-                .and_then(Value::as_u64)
+            if std::env::var("ML_EXP_ALLOW_OFFLINE").as_deref() != Ok("1")
+                && (cap_doc["status"].as_str() == Some("OFFLINE")
+                    || cap_doc["diagnostic"].as_str() == Some("BACKEND_OFFLINE"))
             {
-                const GIB: u64 = 1024 * 1024 * 1024;
-                let avail_gib = avail as f64 / GIB as f64;
-                if avail < 50 * GIB {
-                    return Err(Error::Submit(format!(
-                        "storage critically low on {} ({avail_gib:.1} GiB free) — package_publication is likely to fail with ENOSPC; run `ml-exp purge --failed --older-than 1d` or `ml-exp storage` first (set ML_EXP_ALLOW_LOW_STORAGE=1 to override)",
-                        spec.executor
-                    )));
-                } else if avail < 200 * GIB {
-                    (hooks.progress)(&format!(
-                        "WARNING: {} storage low ({avail_gib:.1} GiB free); consider `ml-exp purge --failed --older-than 1d`",
-                        spec.executor
-                    ));
+                let err = cap_doc
+                    .pointer("/gateway_health/last_error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                return Err(Error::Submit(format!(
+                    "executor '{}' is currently OFFLINE (gateway unreachable{err}) — pick an online executor via `--executor` or check `ml-exp backend --refresh {}` (set ML_EXP_ALLOW_OFFLINE=1 to override)",
+                    spec.executor, spec.executor
+                )));
+            }
+            if std::env::var("ML_EXP_ALLOW_LOW_STORAGE").as_deref() != Ok("1") {
+                if let Some(avail) = cap_doc
+                    .pointer("/data/storage/fs_avail_bytes")
+                    .and_then(Value::as_u64)
+                {
+                    const GIB: u64 = 1024 * 1024 * 1024;
+                    let avail_gib = avail as f64 / GIB as f64;
+                    if avail < 50 * GIB {
+                        return Err(Error::Submit(format!(
+                            "storage critically low on {} ({avail_gib:.1} GiB free) — package_publication is likely to fail with ENOSPC; run `ml-exp purge --failed --older-than 1d` or `ml-exp storage` first (set ML_EXP_ALLOW_LOW_STORAGE=1 to override)",
+                            spec.executor
+                        )));
+                    } else if avail < 200 * GIB {
+                        (hooks.progress)(&format!(
+                            "WARNING: {} storage low ({avail_gib:.1} GiB free); consider `ml-exp purge --failed --older-than 1d`",
+                            spec.executor
+                        ));
+                    }
                 }
             }
         }
@@ -2725,6 +2769,11 @@ fn run_with_archive(
                     "{} is not accepting new Runs",
                     plan.executor
                 )));
+            }
+            if std::env::var("ML_EXP_ALLOW_OFFLINE").as_deref() != Ok("1") {
+                if let Some(msg) = executor_offline_reason(&plan.executor, executor) {
+                    return Err(Error::Submit(msg));
+                }
             }
             let delivery = if plan.prebuilt_runtime_id.is_some() {
                 Delivery {

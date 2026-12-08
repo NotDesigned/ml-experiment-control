@@ -125,6 +125,8 @@ pub struct Service {
     /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
     /// per cluster without holding the global `.submissions.lock` across slow transfers.
     delivery_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// Deduplicated SSH gateway health state (`ONLINE` / `OFFLINE` / `UNKNOWN`).
+    gateway_health: Arc<std::sync::RwLock<BTreeMap<String, health::GatewayHealth>>>,
 }
 /// A Runtime this backend does not list in its configuration but may have had
 /// built for it, and the workers those builds keep. This is all Slurm asks of
@@ -397,6 +399,7 @@ impl Service {
             runtime_builder: None,
             settled_attempts: Default::default(),
             delivery_locks: Default::default(),
+            gateway_health: Default::default(),
         })
     }
     fn delivery_lock(&self, backend_id: &str) -> Arc<std::sync::Mutex<()>> {
@@ -598,6 +601,7 @@ impl Service {
 mod capacity;
 mod exec;
 pub use exec::SlurmExecRequest;
+mod health;
 mod maintenance;
 
 mod renewal;

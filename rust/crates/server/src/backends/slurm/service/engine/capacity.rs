@@ -21,8 +21,9 @@ impl Service {
     pub fn catalogue(&self) -> Vec<Value> {
         self.backends.iter().map(|(id,b)|{
             let baremetal = b.profile.kind.is_baremetal();
-            let mut value = json!({"executor_id":id,"kind":b.profile.kind.as_str(),"enabled":self.enabled,"run_creation":self.can_create_runs(),"limits":{"gpus":b.profile.max_gpus,"cpus":b.profile.max_cpus,"memory_gb":b.profile.max_memory_gb,"walltime_seconds":b.profile.max_walltime_seconds},"partition":b.profile.partition,
-            "capabilities":{"oci_to_sif":!baremetal,"persistent_checkpoints":true,"dataset_upload":b.data_helper_config.is_some(),"data_preparation":if b.script_preparation{serde_json::json!("before_job")}else{serde_json::Value::Null},"metrics":true,"backend_result_stream":true,"capacity_query":true},"live_availability_checked":false});
+            let gw_health = self.backend_health(b);
+            let mut value = json!({"executor_id":id,"kind":b.profile.kind.as_str(),"enabled":self.enabled,"online":!gw_health.is_offline(),"health":gw_health,"run_creation":self.can_create_runs(),"limits":{"gpus":b.profile.max_gpus,"cpus":b.profile.max_cpus,"memory_gb":b.profile.max_memory_gb,"walltime_seconds":b.profile.max_walltime_seconds},"partition":b.profile.partition,
+            "capabilities":{"oci_to_sif":!baremetal,"persistent_checkpoints":true,"dataset_upload":b.data_helper_config.is_some(),"data_preparation":if b.script_preparation{serde_json::json!("before_job")}else{serde_json::Value::Null},"metrics":true,"backend_result_stream":true,"capacity_query":true},"live_availability_checked":gw_health.last_checked_at.is_some()});
             if let Some(platform) = &b.platform {
                 value["platform"] = json!(platform);
             }
@@ -169,9 +170,14 @@ impl Service {
             return Err(Error::Authority);
         }
         if !refresh {
-            return Ok(json!(
-                capacity::view(old, now).map_err(why!(Error::Authority))?
-            ));
+            let mut out = json!(capacity::view(old, now).map_err(why!(Error::Authority))?);
+            let gw_health = self.backend_health(backend);
+            out["gateway_health"] = json!(gw_health);
+            if gw_health.is_offline() {
+                out["status"] = json!("OFFLINE");
+                out["diagnostic"] = json!("BACKEND_OFFLINE");
+            }
+            return Ok(out);
         }
         let data = if backend.profile.kind.is_baremetal() {
             (|| {
@@ -272,14 +278,32 @@ impl Service {
                 Ok(value)
             })()
         };
+        let refresh_ok = data.is_ok();
         let next = capacity::refresh(old, data.map_err(|_: Error| "unavailable"), now)
             .map_err(why!(Error::Authority))?;
+        if refresh_ok {
+            self.record_backend_probe_ok(backend, now);
+        } else {
+            self.record_backend_probe_fail(
+                backend,
+                now,
+                "scheduler/SSH gateway unreachable during capacity refresh".into(),
+                true,
+            );
+        }
         self.slots
             .replace_regular(
                 OsStr::new(&name),
                 &serde_json::to_vec(&next).map_err(why!(Error::Authority))?,
             )
             .map_err(why!(Error::Authority))?;
-        Ok(json!(next))
+        let mut out = json!(next);
+        let gw_health = self.backend_health(backend);
+        out["gateway_health"] = json!(gw_health);
+        if gw_health.is_offline() {
+            out["status"] = json!("OFFLINE");
+            out["diagnostic"] = json!("BACKEND_OFFLINE");
+        }
+        Ok(out)
     }
 }
