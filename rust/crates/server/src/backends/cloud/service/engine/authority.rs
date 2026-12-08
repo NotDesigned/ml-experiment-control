@@ -449,6 +449,37 @@ impl Service {
             return Err(cloud::Error::evidence());
         }
         let backend = &self.backends[&request.executor];
+        // Pre-prepare storage health check: fail fast before consuming a DLC launch
+        // if a recent (< 30m) worker statvfs reports critically low CPFS free space (< 20 GiB).
+        if let Some(storage) = self.latest_executor_fs_capacity(&request.executor) {
+            const MIN_PREPARE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+            if let Some(avail) = storage["fs_avail_bytes"].as_u64() {
+                if avail < MIN_PREPARE_FREE_BYTES {
+                    let fresh = storage["observed_at"]
+                        .as_str()
+                        .and_then(|s| {
+                            time::OffsetDateTime::parse(
+                                s,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|obs| {
+                            (time::OffsetDateTime::now_utc() - obs)
+                                .whole_seconds()
+                                .abs()
+                                <= 1800
+                        });
+                    if fresh {
+                        return Err(cloud::Error {
+                            code: "CLOUD_STORAGE_LOW".into(),
+                            http_status: Some(409),
+                            uncertain: false,
+                        });
+                    }
+                }
+            }
+        }
         let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
         let binding = Binding {
             project: project.into(),
@@ -490,11 +521,13 @@ impl Service {
         {
             execution.allocation = fallback_alloc;
         } else if execution.allocation == ml_exp_core::cloud::pai::Allocation::Auto {
-            // Upfront resolution using cached self-quota evidence when available:
-            // if self guaranteed cap is already exhausted, start directly as allow_idle;
-            // otherwise start as guaranteed (background watcher falls back if PAI blocks it).
+            // Upfront resolution using cached self-quota + idle-pool evidence when available:
+            // if self guaranteed cap is already exhausted (or < requested GPUs) AND either
+            // the cluster has idle GPUs or guaranteed can never satisfy the request, start
+            // directly as allow_idle; otherwise start as guaranteed (observer falls back
+            // automatically if PAI reports CheckSelfQuotaFailed / GuaranteedCheckSelfFail).
             let cap_file = format!("capacity-{}.json", request.executor);
-            let self_full = self
+            let use_idle_upfront = self
                 .slots
                 .entry_exists(OsStr::new(&cap_file))
                 .ok()
@@ -502,13 +535,18 @@ impl Service {
                 .and_then(|_| read(&self.slots, &cap_file).ok())
                 .map(|doc| {
                     let sq = &doc["data"]["queue_summary"]["self_quota"];
-                    sq["self_quota_blocked"] == true
-                        || sq["free_gpus"]
-                            .as_u64()
-                            .is_some_and(|free| free < u64::from(execution.job.gpus))
+                    let req_g = u64::from(execution.job.gpus);
+                    let cap_below_req = sq["guaranteed_cap_gpus"]
+                        .as_u64()
+                        .is_some_and(|cap| cap < req_g);
+                    let self_full = sq["self_quota_blocked"] == true
+                        || sq["free_gpus"].as_u64().is_some_and(|free| free < req_g);
+                    let idle_avail =
+                        super::retry::has_idle_capacity_for_fallback(&doc, execution.job.gpus);
+                    cap_below_req || (self_full && idle_avail)
                 })
                 .unwrap_or(false);
-            execution.allocation = if self_full {
+            execution.allocation = if use_idle_upfront {
                 ml_exp_core::cloud::pai::Allocation::AllowIdle
             } else {
                 ml_exp_core::cloud::pai::Allocation::Guaranteed

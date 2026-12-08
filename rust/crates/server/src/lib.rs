@@ -10,10 +10,12 @@ pub mod background;
 mod capacity_http;
 pub mod checkpoints;
 mod data_delivery_http;
+mod data_sync_http;
 mod dataset_http;
 pub mod deletion;
 pub mod deployment;
 pub mod error;
+mod exec_http;
 pub mod experiments;
 mod http_effect;
 mod local_http;
@@ -232,6 +234,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         if api.submissions().is_some() || api.cloud().is_some() {
             enabled.push("backend-capacity.v1");
             enabled.push("native-experiment-preparations.v1");
+            enabled.push("ephemeral-exec.v1");
+            enabled.push("data-sync.v1");
         }
         if api.administration().is_some() {
             enabled.push("native-administration.v1");
@@ -699,6 +703,8 @@ pub fn app(auth: Auth, api: Option<Arc<api::Api>>) -> Router {
         .merge(local_http::routes())
         .merge(capacity_http::routes())
         .merge(data_delivery_http::routes())
+        .merge(data_sync_http::routes())
+        .merge(exec_http::routes())
         .method_not_allowed_fallback(|| async {
             (StatusCode::METHOD_NOT_ALLOWED,Json(json!({"code":"METHOD_NOT_ALLOWED","detail":"HTTP method is unavailable for this endpoint"})))
         })

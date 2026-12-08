@@ -385,6 +385,62 @@ impl Store {
     ) -> io::Result<Option<(u64, u64)>> {
         self.head(&self.data_key(project, executor, definition, part)?)
     }
+    /// Presign a temporary staging object under `ml-expd-data-sync/` for cross-cluster
+    /// dataset transfer (no `x-oss-forbid-overwrite` header so chunk retries are idempotent).
+    pub(crate) fn presign_transfer(
+        &self,
+        method: &str,
+        key: &str,
+        expires: i64,
+    ) -> io::Result<String> {
+        let full_key = format!(
+            "{}/{}",
+            self.settings.prefix.trim_end_matches('/'),
+            key.trim_start_matches('/')
+        );
+        let mut query = BTreeMap::new();
+        if let Some(token) = &self.credentials.security_token {
+            query.insert("security-token", token.clone());
+        }
+        let canonical_resource = format!(
+            "/{}/{}{}",
+            self.settings.bucket,
+            full_key,
+            query
+                .get("security-token")
+                .map(|t| format!("?security-token={t}"))
+                .unwrap_or_default()
+        );
+        let canonical = format!("{method}\n\n\n{expires}\n{canonical_resource}");
+        let mut mac = Hmac::<Sha1>::new_from_slice(self.credentials.access_key_secret.as_bytes())
+            .map_err(why!(invalid(), "object store signing key rejected"))?;
+        mac.update(canonical.as_bytes());
+        query.insert("OSSAccessKeyId", self.credentials.access_key_id.clone());
+        query.insert("Expires", expires.to_string());
+        query.insert("Signature", STANDARD.encode(mac.finalize().into_bytes()));
+        let mut url =
+            url::Url::parse(&format!("{}/{full_key}", self.origin)).map_err(why!(invalid()))?;
+        url.query_pairs_mut().extend_pairs(query);
+        Ok(url.into())
+    }
+    /// Best-effort DELETE of a temporary transfer staging object under the configured prefix.
+    pub(crate) fn delete_transfer_key(&self, key: &str) -> io::Result<()> {
+        let url = self.presign_transfer(
+            "DELETE",
+            key,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+        )?;
+        let response = self
+            .http
+            .delete(url)
+            .send()
+            .map_err(|error| error.without_url())
+            .map_err(why_chain!(invalid()))?;
+        if !matches!(response.status().as_u16(), 204 | 404) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     /// Remove one part of an asset the caller holds unaccepted. Missing is fine.
     pub fn delete_data(
         &self,

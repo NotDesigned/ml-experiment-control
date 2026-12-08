@@ -48,8 +48,9 @@ impl Service {
             if !prebuilt.is_empty() {
                 value["capabilities"]["prebuilt_runtimes"] = json!(prebuilt);
             }
-            if !b.shared_datasets.is_empty() {
-                value["capabilities"]["shared_datasets"] = json!(b.shared_datasets);
+            let merged_ds = self.merged_shared_datasets(id, &b.shared_datasets);
+            if !merged_ds.is_empty() {
+                value["capabilities"]["shared_datasets"] = json!(merged_ds);
             }
             // What a client needs to name the Runtime before it uploads anything: when
             // delivery is configured, the worker is delivered to shared storage, so the
@@ -65,6 +66,71 @@ impl Service {
     }
     pub fn accepts(&self, executor: &str) -> bool {
         self.backends.contains_key(executor)
+    }
+    pub(super) fn merged_shared_datasets(
+        &self,
+        executor: &str,
+        base: &[ml_exp_core::datasets::SharedDataset],
+    ) -> Vec<ml_exp_core::datasets::SharedDataset> {
+        let mut list = base.to_vec();
+        if let Ok(raw) = self
+            .slots
+            .read_regular(OsStr::new("shared-datasets-extra.json"), 1024 * 1024)
+        {
+            if let Ok(extra) = serde_json::from_slice::<Value>(&raw) {
+                if let Some(arr) = extra.get(executor).and_then(Value::as_array) {
+                    for item in arr {
+                        if let Ok(ds) = serde_json::from_value::<ml_exp_core::datasets::SharedDataset>(
+                            item.clone(),
+                        ) {
+                            if let Some(existing) = list.iter_mut().find(|d| d.name == ds.name) {
+                                *existing = ds;
+                            } else {
+                                list.push(ds);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        list
+    }
+    pub(crate) fn register_shared_dataset(
+        &self,
+        executor: &str,
+        dataset: ml_exp_core::datasets::SharedDataset,
+    ) -> Result<()> {
+        if !self.backends.contains_key(executor) {
+            return Err(Error::Configuration);
+        }
+        let mut extra = self
+            .slots
+            .read_regular(OsStr::new("shared-datasets-extra.json"), 1024 * 1024)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut entries: Vec<ml_exp_core::datasets::SharedDataset> = extra
+            .get(executor)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(existing) = entries.iter_mut().find(|d| d.name == dataset.name) {
+            *existing = dataset;
+        } else {
+            entries.push(dataset);
+        }
+        extra.insert(executor.to_owned(), json!(entries));
+        let bytes =
+            serde_json::to_vec_pretty(&Value::Object(extra)).map_err(why!(Error::Authority))?;
+        self.slots
+            .replace_regular(OsStr::new("shared-datasets-extra.json"), &bytes)
+            .map_err(why!(Error::Authority))?;
+        Ok(())
     }
     pub fn capacity(&self, executor: &str, refresh: bool, now: &str) -> Result<Value> {
         let backend = self.backends.get(executor).ok_or(Error::Configuration)?;

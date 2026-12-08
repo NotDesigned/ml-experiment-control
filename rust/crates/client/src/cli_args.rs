@@ -137,8 +137,8 @@ Repeating the same command finds the same job and sends nothing new."
         no_stderr: bool,
         #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
         lines: i64,
-        /// Return the first N lines of the log buffer instead of tailing.
-        #[arg(long, conflicts_with = "lines")]
+        /// Return the first N lines of the log buffer instead of tailing (`--head 15`, `--head -n 15`, or `--head`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "0")]
         head: Option<i64>,
         /// Emit a compact ~12-line digest (startup config + val milestones + recent perf + alerts).
         #[arg(long)]
@@ -187,7 +187,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         project: Option<String>,
         /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar` (single Run).
-        #[arg(long, short = 'o', visible_alias = "out-dir")]
+        #[arg(long, short = 'o', visible_aliases = ["out", "out-dir"])]
         output: Option<PathBuf>,
         /// Print compact one-line summary per Run (`<run>: N files OK`).
         #[arg(long, short = 'q')]
@@ -267,21 +267,79 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, hide = true)]
         yes: bool,
     },
-    /// Explicitly reclaim backend CPFS `state/` of ended Run(s).
+    /// Explicitly reclaim backend CPFS `state/` of ended Run(s) (or batch-purge with `--failed` / `--cancelled` / `--terminal` + `--older-than 1d`).
     Purge {
-        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`).
-        #[arg(required = true, value_delimiter = ',')]
+        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--failed` / `--cancelled` / `--terminal`).
+        #[arg(required_unless_present_any = ["failed", "cancelled", "terminal"], value_delimiter = ',')]
         runs: Vec<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Scan across all Projects when batch-purging with `--failed` / `--cancelled` / `--terminal`.
+        #[arg(long, short = 'A')]
+        all_projects: bool,
         #[arg(long)]
         attempt: Option<String>,
+        /// Batch-select unpurged `FAILED` Runs (skips `keep_state` pinned checkpoints).
+        #[arg(long)]
+        failed: bool,
+        /// Batch-select unpurged `CANCELLED` / `TIMEOUT` / `PREEMPTED` Runs (skips `keep_state`).
+        #[arg(long)]
+        cancelled: bool,
+        /// Batch-select all unpurged terminal Runs (`FAILED`, `CANCELLED`, `TIMEOUT`, `PREEMPTED`, `SUCCEEDED`; skips `keep_state`).
+        #[arg(long)]
+        terminal: bool,
+        /// Only batch-select Runs ended at least this long ago (e.g. `1d`, `12h`, `30m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        older_than: Option<u64>,
+        /// Preview matched Runs and reclaimable space without purging.
+        #[arg(long)]
+        dry_run: bool,
         /// Allow purging an unfinished/preempted Attempt after its state has been synced.
         #[arg(long)]
         unfinished: bool,
         /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim CPFS quota (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
         #[arg(long, alias = "discard")]
         force: bool,
+    },
+    /// Run a zero-GPU ephemeral diagnostic command on CPFS / shared storage without creating a Run (`ml-exp ls` stays clean).
+    Exec {
+        /// Target executor (defaults to `ml-exp.toml` or saved default executor).
+        #[arg(long)]
+        executor: Option<String>,
+        /// Project used to resolve `--mount-run` names (defaults to `ml-exp.toml` or saved project).
+        #[arg(long)]
+        project: Option<String>,
+        /// Mount existing Run(s)' `state/` read-only (`RUN`, `ALIAS=RUN`, or `PROJECT/RUN`; sets `./mounted_runs/<ALIAS>`, `/ml-exp/mounts/<ALIAS>`, `ML_EXP_MOUNT_<ALIAS>`, `MOUNTED_RUNS_JSON`).
+        #[arg(
+            long = "mount-run",
+            visible_alias = "mount-state",
+            value_delimiter = ','
+        )]
+        mount_runs: Vec<String>,
+        /// Optional local script file to upload inline (up to 512 KiB) and run (`$ML_EXP_SCRIPT`).
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// CPU count for PAI zero-GPU pod (default 4).
+        #[arg(long, default_value_t = 4)]
+        cpus: u32,
+        /// Memory in GB for PAI zero-GPU pod (default 8).
+        #[arg(long, default_value_t = 8)]
+        memory: u32,
+        /// Maximum runtime, e.g. `5m`, `15m` (default `10m`).
+        #[arg(long, default_value = "10m", value_parser = ml_exp_client::submit::parse_time)]
+        time: u64,
+        /// Optional pinned container image URI override (`repo@sha256:...`; defaults to mounted run's image).
+        #[arg(long)]
+        image: Option<String>,
+        /// Environment variable (`KEY=VALUE`, repeatable).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+        env: Vec<(String, String)>,
+        /// Return immediately with `exec_id` without waiting/streaming logs.
+        #[arg(long)]
+        detach: bool,
+        /// Command to run after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Inspect backend CPFS `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
     Storage {
@@ -707,6 +765,33 @@ pub(crate) enum Data {
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Sync a shared dataset across executors (zero-copy alias on shared Slurm FS, or SHA256-verified OSS relay across PAI <-> Slurm).
+    Sync {
+        /// Shared dataset name (e.g. `fineweb_edu`; omit when checking `--status <SYNC_ID>`).
+        #[arg(required_unless_present = "status")]
+        name: Option<String>,
+        /// Source executor (e.g. `pai-h200`).
+        #[arg(long = "from", required_unless_present = "status")]
+        from_executor: Option<String>,
+        /// Destination executor (e.g. `wyd-l40s`).
+        #[arg(long = "to", required_unless_present = "status")]
+        to_executor: Option<String>,
+        /// Optional custom source path on `from_executor` (defaults to registered shared dataset path).
+        #[arg(long)]
+        src_path: Option<String>,
+        /// Optional custom destination path on `to_executor`.
+        #[arg(long)]
+        dst_path: Option<String>,
+        /// Optional description stored with the registered shared dataset.
+        #[arg(long)]
+        description: Option<String>,
+        /// Poll an existing sync job by its `sync_id`.
+        #[arg(long, conflicts_with_all = ["name", "from_executor", "to_executor"])]
+        status: Option<String>,
+        /// Start the sync and return immediately with `sync_id` without waiting.
+        #[arg(long)]
+        detach: bool,
     },
     Download {
         /// Asset ID (`asset.<sha256>`).
@@ -1477,8 +1562,8 @@ pub(crate) struct SubmitArgs {
     /// Submit multiple seeds from one source pack, e.g. `--seeds 0,1,2`.
     #[arg(long, value_delimiter = ',')]
     pub(crate) seeds: Vec<i64>,
-    /// Explicit Run name (compatible with `--run NAME`; positional `ml-exp submit NAME` also works).
-    #[arg(long)]
+    /// Explicit Run name (compatible with `--run NAME` / `--name NAME`; positional `ml-exp submit NAME` also works).
+    #[arg(long, visible_alias = "name")]
     pub(crate) run: Option<String>,
     /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
     #[arg(long)]
@@ -1507,4 +1592,101 @@ pub(crate) struct SubmitArgs {
     /// The command to run in the image, after `--`.
     #[arg(last = true)]
     pub(crate) command: Vec<String>,
+}
+
+#[cfg(test)]
+mod v025_cli_alias_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn high_frequency_aliases_and_new_commands_parse_cleanly() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // results --out
+                let a =
+                    Args::try_parse_from(["ml-exp", "results", "run-a", "--out", "/tmp/out"])
+                        .unwrap();
+                assert!(matches!(a.command, Command::Results { output: Some(p), .. } if p == PathBuf::from("/tmp/out")));
+
+                // submit --name
+                let b = Args::try_parse_from([
+                    "ml-exp", "submit", "--name", "my-run", "--", "python", "train.py",
+                ])
+                .unwrap();
+                assert!(
+                    matches!(b.command, Command::Submit(s) if s.run.as_deref() == Some("my-run"))
+                );
+
+                // logs --head -n 15 AND logs --head 15 AND logs --head
+                let c1 =
+                    Args::try_parse_from(["ml-exp", "logs", "my-run", "--head", "-n", "15"])
+                        .unwrap();
+                assert!(matches!(c1.command, Command::Logs { head: Some(0), lines: 15, .. }));
+                let c2 =
+                    Args::try_parse_from(["ml-exp", "logs", "my-run", "--head", "15"]).unwrap();
+                assert!(matches!(c2.command, Command::Logs { head: Some(15), .. }));
+                let c3 = Args::try_parse_from(["ml-exp", "logs", "my-run", "--head"]).unwrap();
+                assert!(matches!(c3.command, Command::Logs { head: Some(0), lines: 80, .. }));
+
+                // exec --mount-run
+                let d = Args::try_parse_from([
+                    "ml-exp",
+                    "exec",
+                    "--mount-run",
+                    "a=run-1",
+                    "--mount-run",
+                    "run-2",
+                    "--",
+                    "python3",
+                    "-c",
+                    "print(1)",
+                ])
+                .unwrap();
+                assert!(
+                    matches!(d.command, Command::Exec { mount_runs, .. } if mount_runs.len() == 2)
+                );
+
+                // purge --failed --older-than 1d --dry-run
+                let e = Args::try_parse_from([
+                    "ml-exp",
+                    "purge",
+                    "--failed",
+                    "--older-than",
+                    "1d",
+                    "--dry-run",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    e.command,
+                    Command::Purge {
+                        failed: true,
+                        older_than: Some(86400),
+                        dry_run: true,
+                        ..
+                    }
+                ));
+
+                // data sync
+                let f = Args::try_parse_from([
+                    "ml-exp",
+                    "data",
+                    "sync",
+                    "fineweb_edu",
+                    "--from",
+                    "pai-h200",
+                    "--to",
+                    "wyd-l40s",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    f.command,
+                    Command::Data { command: Data::Sync { name: Some(n), .. } } if n == "fineweb_edu"
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
