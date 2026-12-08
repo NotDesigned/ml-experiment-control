@@ -878,7 +878,7 @@ impl Service {
                     .ok();
                 let should_fallback = cap_doc
                     .as_ref()
-                    .map_or(true, |doc| has_idle_capacity_for_fallback(doc, req_gpus));
+                    .is_none_or(|doc| has_idle_capacity_for_fallback(doc, req_gpus));
                 if should_fallback {
                     let marker = json!({
                         "project": b.project,

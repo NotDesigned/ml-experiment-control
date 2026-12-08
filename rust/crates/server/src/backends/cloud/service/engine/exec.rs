@@ -171,6 +171,7 @@ impl Service {
     }
 
     /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_data_sync_job(
         &self,
         executor: &str,
