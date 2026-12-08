@@ -2293,6 +2293,28 @@ fn preflight_capacity_warnings(
             }
         }
     }
+    if let Some(avail) = cap_doc
+        .pointer("/data/storage/fs_avail_bytes")
+        .or_else(|| cap_doc.pointer("/storage/fs_avail_bytes"))
+        .and_then(Value::as_u64)
+    {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const TIB: f64 = 1024.0 * GIB;
+        let total = cap_doc
+            .pointer("/data/storage/fs_total_bytes")
+            .or_else(|| cap_doc.pointer("/storage/fs_total_bytes"))
+            .and_then(Value::as_u64);
+        let pct_low = total.is_some_and(|t| t > 0 && (avail as f64 / t as f64) < 0.10);
+        if avail < 200 * 1024 * 1024 * 1024 || pct_low {
+            let total_str = total
+                .map(|t| format!(" / {:.2} TiB", t as f64 / TIB))
+                .unwrap_or_default();
+            warnings.push(format!(
+                "{chosen_id} storage low ({:.1} GiB free{total_str}) — package_publication may hit ENOSPC; run `ml-exp purge --failed --older-than 1d` or `ml-exp storage`",
+                avail as f64 / GIB
+            ));
+        }
+    }
     warnings
 }
 
@@ -2566,6 +2588,32 @@ fn run_with_archive(
              and not ignored by .gitignore",
             spec.dockerfile
         )));
+    }
+    // Pre-submit storage health check (fast cached capacity read; 0 provider calls).
+    let has_capacity = health["capabilities"]
+        .as_array()
+        .is_some_and(|values| values.iter().any(|v| v == "backend-capacity.v1"));
+    if has_capacity && std::env::var("ML_EXP_ALLOW_LOW_STORAGE").as_deref() != Ok("1") {
+        if let Ok(cap_doc) = client.get(&format!("/api/backends/{}/capacity", spec.executor)) {
+            if let Some(avail) = cap_doc
+                .pointer("/data/storage/fs_avail_bytes")
+                .and_then(Value::as_u64)
+            {
+                const GIB: u64 = 1024 * 1024 * 1024;
+                let avail_gib = avail as f64 / GIB as f64;
+                if avail < 50 * GIB {
+                    return Err(Error::Submit(format!(
+                        "storage critically low on {} ({avail_gib:.1} GiB free) — package_publication is likely to fail with ENOSPC; run `ml-exp purge --failed --older-than 1d` or `ml-exp storage` first (set ML_EXP_ALLOW_LOW_STORAGE=1 to override)",
+                        spec.executor
+                    )));
+                } else if avail < 200 * GIB {
+                    (hooks.progress)(&format!(
+                        "WARNING: {} storage low ({avail_gib:.1} GiB free); consider `ml-exp purge --failed --older-than 1d`",
+                        spec.executor
+                    ));
+                }
+            }
+        }
     }
     let name = spec
         .directory
@@ -3475,7 +3523,13 @@ fn publish(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let receipt = match sources::lookup_archive(client, &spec.project, &archive.sha256, health) {
-        Ok(receipt) => receipt,
+        Ok(receipt) => {
+            if let Some(sid) = receipt["source_id"].as_str() {
+                let short = &sid[..sid.len().min(20)];
+                progress(&format!("Code: reused existing {short} (0 B uploaded)"));
+            }
+            receipt
+        }
         Err(Error::Http(failure)) if failure.status == 404 => {
             progress(what);
             let plan = sources::plan_archive(&spec.project, &archive.sha256, archive.bytes)?;

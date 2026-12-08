@@ -374,6 +374,13 @@ fn deliver_from(
         ml_exp_io::datasets::remove_staging(&attempt, &unfinished)
             .map_err(crate::managed::storage_failure!())?;
     }
+    // Content-addressed CPFS hardlink cache (`<run_root>/.code-cache/<source_id>/`):
+    // identical code hashes reuse 0 extra CPFS data blocks and skip HTTP download.
+    if let Some(cache_dir) = shared_code_cache_dir(attempt_root, source) {
+        if try_hardlink_from_cache(&cache_dir, &attempt, attempt_root, source) {
+            return Ok(());
+        }
+    }
     eprintln!("ML_EXPD_CODE=START {source}");
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -399,12 +406,146 @@ fn deliver_from(
     attempt
         .publish_new(name, &bytes)
         .map_err(crate::managed::storage_failure!())?;
+    // Best-effort populate the content-addressed hardlink cache for future Runs sharing this code hash.
+    if let Some(cache_dir) = shared_code_cache_dir(attempt_root, source) {
+        populate_code_cache(&cache_dir, attempt_root, &manifest, &bytes);
+    }
     eprintln!(
         "ML_EXPD_CODE=READY files={} bytes={}",
         manifest.files.len(),
         manifest.total_bytes()
     );
     Ok(())
+}
+
+/// Derive `<run_root>/.code-cache/<source_id>` from `<run_root>/<project>/<run>/<attempt>`.
+/// Refuses system roots (`/`, `/tmp`) and non-`attempt-*` paths so isolated tempdirs never share cache.
+fn shared_code_cache_dir(attempt_root: &Path, source: &str) -> Option<std::path::PathBuf> {
+    let leaf = attempt_root.file_name()?.to_str()?;
+    if !leaf.starts_with("attempt-") {
+        return None;
+    }
+    let run_root = attempt_root.parent()?.parent()?.parent()?;
+    if run_root == Path::new("/")
+        || run_root == Path::new("/tmp")
+        || run_root == std::env::temp_dir()
+    {
+        return None;
+    }
+    Some(run_root.join(".code-cache").join(source))
+}
+
+/// Attempt to materialize `<attempt>/code` by hardlinking every file from a previously
+/// verified content-addressed cache entry, then running the full cryptographic `verify`.
+/// On any failure (missing/corrupt cache, EXDEV/EMLINK), cleans up partial `<attempt>/code`
+/// and returns `false` so the caller transparently falls back to HTTP download.
+fn try_hardlink_from_cache(
+    cache_dir: &Path,
+    attempt: &Directory,
+    attempt_root: &Path,
+    source: &str,
+) -> bool {
+    let manifest_bytes = match std::fs::read(cache_dir.join(MANIFEST)) {
+        Ok(b) if (b.len() as u64) <= MANIFEST_BYTES => b,
+        _ => return false,
+    };
+    let Ok(manifest) = parse(&manifest_bytes, source) else {
+        return false;
+    };
+    let cache_tree = cache_dir.join(CODE);
+    let dst_tree = attempt_root.join(CODE);
+    if !cache_tree.is_dir() {
+        return false;
+    }
+    let cleanup = || {
+        if let Ok(unfinished) = attempt.child(OsStr::new(CODE), false) {
+            let _ = ml_exp_io::datasets::remove_staging(attempt, &unfinished);
+        }
+    };
+    let Ok(tree_dir) = attempt.create_new_child(OsStr::new(CODE)) else {
+        return false;
+    };
+    for rel_dir in &manifest.directories {
+        let p = dst_tree.join(rel_dir);
+        if std::fs::create_dir_all(&p).is_err()
+            || std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            cleanup();
+            return false;
+        }
+    }
+    for file in &manifest.files {
+        let src_file = cache_tree.join(&file.path);
+        let dst_file = dst_tree.join(&file.path);
+        if std::fs::hard_link(&src_file, &dst_file).is_err() {
+            cleanup();
+            return false;
+        }
+    }
+    if ml_exp_io::datasets::seal(&tree_dir).is_err() {
+        cleanup();
+        return false;
+    }
+    if verify(&tree_dir, &manifest, source).is_err() {
+        cleanup();
+        return false;
+    }
+    if attempt
+        .publish_new(OsStr::new(MANIFEST), &manifest_bytes)
+        .is_err()
+    {
+        cleanup();
+        return false;
+    }
+    eprintln!(
+        "ML_EXPD_CODE=CACHE_HIT files={} bytes=0",
+        manifest.files.len()
+    );
+    true
+}
+
+/// Best-effort populate `<run_root>/.code-cache/<source_id>` via hardlinks from the freshly
+/// verified `<attempt>/code`. Never fails the job if another pod won the race or FS refuses.
+fn populate_code_cache(
+    cache_dir: &Path,
+    attempt_root: &Path,
+    manifest: &CodeManifest,
+    manifest_bytes: &[u8],
+) {
+    if cache_dir.join(MANIFEST).exists() {
+        return;
+    }
+    let Some(cache_root) = cache_dir.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(cache_root).is_err() {
+        return;
+    }
+    let tmp_dir = cache_root.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp_code = tmp_dir.join(CODE);
+    let src_code = attempt_root.join(CODE);
+    let ok = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&tmp_code)?;
+        for rel_dir in &manifest.directories {
+            std::fs::create_dir_all(tmp_code.join(rel_dir))?;
+        }
+        for file in &manifest.files {
+            std::fs::hard_link(src_code.join(&file.path), tmp_code.join(&file.path))?;
+        }
+        std::fs::write(tmp_dir.join(MANIFEST), manifest_bytes)?;
+        std::fs::rename(&tmp_dir, cache_dir)?;
+        Ok(())
+    })();
+    if ok.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
 /// The tree the published listing describes, without reading its content again: the
 /// delivery has just done that, and this only has to catch a tree changed since.
@@ -1148,6 +1289,36 @@ mod tests {
         assert_eq!(
             fs::metadata(&workdir).unwrap().permissions().mode() & 0o222,
             0
+        );
+    }
+
+    #[test]
+    fn identical_code_hash_reuses_hardlink_cache_without_redownload() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let run_root = temp.path().join("runs");
+        let a1 = run_root.join("demo/run-a/attempt-001");
+        let a2 = run_root.join("demo/run-b/attempt-001");
+        for d in [&a1, &a2] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (manifest, content) = source(&[("sub/train.py", b"print('cached')\n", false)]);
+        let (url, thread) = server(vec![
+            (200, serde_json::to_vec(&manifest).unwrap()),
+            (200, content),
+        ]);
+        deliver_with(&url, &a1, &manifest.source_id).unwrap();
+        thread.join().unwrap();
+
+        // Second run with the exact same source_id hits `.code-cache` even with a dead URL!
+        deliver_with("http://127.0.0.1:1/dead", &a2, &manifest.source_id).unwrap();
+        let f1 = a1.join("code/sub/train.py");
+        let f2 = a2.join("code/sub/train.py");
+        assert_eq!(fs::read(&f2).unwrap(), b"print('cached')\n");
+        assert_eq!(
+            fs::metadata(&f1).unwrap().ino(),
+            fs::metadata(&f2).unwrap().ino()
         );
     }
 }

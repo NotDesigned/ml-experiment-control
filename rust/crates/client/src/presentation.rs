@@ -2234,9 +2234,6 @@ pub fn backend_summary(value: &Value) -> String {
                     } else {
                         format!("Self Guaranteed: {running} running")
                     };
-                    if idle_running > 0 {
-                        self_line.push_str(&format!(", +{idle_running} allow_idle"));
-                    }
                     if blocked {
                         if running == 0 || cap_opt.is_some_and(|cap| running < cap) {
                             self_line.push_str(", sub-quota full");
@@ -2248,6 +2245,7 @@ pub fn backend_summary(value: &Value) -> String {
                         self_line.push(')');
                     }
                     lines.push(self_line);
+                    lines.push(format!("Self Allow-Idle: {idle_running} running"));
                     let run_cpus = sq.get("running_cpus").and_then(Value::as_u64);
                     let cpu_cap = sq.get("cpu_cap").and_then(Value::as_u64);
                     let cpu_blocked = sq
@@ -2583,7 +2581,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         "EXECUTOR".to_owned(),
         "GPUS(FREE/TOT)".to_owned(),
         "SLOTS(8/4/2/1)".to_owned(),
-        "SELF(GPU|CPU)".to_owned(),
+        "SELF(GUAR|IDLE|CPU)".to_owned(),
         "Q".to_owned(),
         "CPFS".to_owned(),
         "NOTE".to_owned(),
@@ -2659,12 +2657,17 @@ pub fn backend_multi_table(results: &[Value]) -> String {
                 Some(c) => format!("{gr}/{c}g"),
                 None => format!("{gr}g"),
             };
+            let ir = sq
+                .get("idle_running_gpus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let i_part = format!("{ir}i");
             let cr = sq.get("running_cpus").and_then(Value::as_u64);
             let cc = sq.get("cpu_cap").and_then(Value::as_u64);
             match (cr, cc) {
-                (Some(u), Some(c)) => format!("{g_part}|{u}/{c}c"),
-                (Some(u), None) if u > 0 => format!("{g_part}|{u}c"),
-                _ => g_part,
+                (Some(u), Some(c)) => format!("{g_part}|{i_part}|{u}/{c}c"),
+                (Some(u), None) if u > 0 => format!("{g_part}|{i_part}|{u}c"),
+                _ => format!("{g_part}|{i_part}"),
             }
         } else {
             "-".into()
@@ -3468,6 +3471,10 @@ mod tests {
         }));
         assert!(
             rendered.contains("Self Guaranteed: 3 / 3 running (0 free, self-quota blocked)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Self Allow-Idle: 0 running"),
             "{rendered}"
         );
         assert!(

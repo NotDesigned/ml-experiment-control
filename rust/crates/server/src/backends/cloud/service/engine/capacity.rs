@@ -17,13 +17,75 @@ impl Service {
             None => json!({"worker_sha256":builds.worker_sha256}),
         })
     }
+    pub(super) fn merged_shared_datasets(
+        &self,
+        executor: &str,
+    ) -> Vec<ml_exp_core::datasets::SharedDataset> {
+        let mut list = self
+            .backends
+            .get(executor)
+            .map(|b| b.definition.shared_datasets.clone())
+            .unwrap_or_default();
+        if let Ok(extra) = read(&self.slots, "shared-datasets-extra.json") {
+            if let Some(arr) = extra.get(executor).and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(ds) =
+                        serde_json::from_value::<ml_exp_core::datasets::SharedDataset>(item.clone())
+                    {
+                        if let Some(existing) = list.iter_mut().find(|d| d.name == ds.name) {
+                            *existing = ds;
+                        } else {
+                            list.push(ds);
+                        }
+                    }
+                }
+            }
+        }
+        list
+    }
+    pub(crate) fn register_shared_dataset(
+        &self,
+        executor: &str,
+        dataset: ml_exp_core::datasets::SharedDataset,
+    ) -> cloud::Result<()> {
+        if !self.backends.contains_key(executor) {
+            return Err(cloud::Error::configuration());
+        }
+        let mut extra = read(&self.slots, "shared-datasets-extra.json")
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut entries: Vec<ml_exp_core::datasets::SharedDataset> = extra
+            .get(executor)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(existing) = entries.iter_mut().find(|d| d.name == dataset.name) {
+            *existing = dataset;
+        } else {
+            entries.push(dataset);
+        }
+        extra.insert(executor.to_owned(), json!(entries));
+        self.slots
+            .replace_regular(
+                OsStr::new("shared-datasets-extra.json"),
+                &encode(&Value::Object(extra))?,
+            )
+            .map_err(io)?;
+        Ok(())
+    }
     pub fn catalogue(&self) -> cloud::Result<Vec<Value>> {
         self.backends.iter().map(|(id,backend)|{
             let p=backend.adapter.profile.pai();
             let (kind,limits,allocation)=("pai-dlc",json!({"gpus":p.max_gpus,"cpus":p.max_cpus,"memory_gb":p.max_memory_gb,"walltime_seconds":86400}),json!(["auto","guaranteed","allow_idle","idle_only"]));
             let mut caps = json!({"code_delivery":self.code_delivery(id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true});
-            if !backend.definition.shared_datasets.is_empty() {
-                caps["shared_datasets"] = json!(backend.definition.shared_datasets);
+            let merged_ds = self.merged_shared_datasets(id);
+            if !merged_ds.is_empty() {
+                caps["shared_datasets"] = json!(merged_ds);
             }
             Ok(json!({"executor_id":id,"kind":kind,"enabled":self.enabled,"run_creation":self.creation,"limits":limits,"allocation_policies":allocation,"default_priority":5,
                 "capabilities":caps,"live_availability_checked":false}))
@@ -66,7 +128,7 @@ impl Service {
     }
     /// Return the freshest worker-reported filesystem free/total bytes (e.g. CPFS `/mnt/workspace`)
     /// observed on `executor` by checking the most recently updated exchange files.
-    fn latest_executor_fs_capacity(&self, executor: &str) -> Option<Value> {
+    pub(super) fn latest_executor_fs_capacity(&self, executor: &str) -> Option<Value> {
         let slots_dir = self.slots.path();
         let mut recent: Vec<(std::time::SystemTime, String)> = self
             .slots

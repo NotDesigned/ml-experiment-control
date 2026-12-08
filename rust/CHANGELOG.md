@@ -3,6 +3,23 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.25.0 (2026-12-08)
+
+- **Smart `--allocation auto` fallback on `CheckSelfQuotaFailed` + 3-column `ml-exp backend` quota**:
+  - Fixed PAI runtime `maybe_fallback_self_quota_allocation` to inspect `provider_code` and `blocker.{Code,Reason}` (in addition to `reason`/`code`), apply automatically when `--allocation` inherits backend default `auto`, skip futile fallback on pure CPU-only role caps, and verify live/cached idle GPU slots (or personal cap < requested GPUs) before flipping `guaranteed -> allow_idle`.
+  - Split `ml-exp backend` quota display cleanly into 3 distinct views: Workspace/Quota Pool, `Self Guaranteed`, and `Self Allow-Idle` (plus `SELF(GUAR|IDLE|CPU)` in the multi-executor summary table).
+- **Automatic read-only HTTP retries & CLI flag aliases**:
+  - Idempotent read-only `GET` endpoints (`ls`, `ps`, `status`, `metrics`, `backend`, `logs`, `storage`, `data ls`) now automatically retry up to 2 times with exponential backoff (250ms, 750ms) on transient transport drops and `502`/`503`/`504` responses, while all `POST`/`PUT` mutations remain strictly single-shot.
+  - Added high-frequency CLI aliases: `results --out` (same as `--output`), `submit --name` (same as `--run`), and `logs --head -n 15` / `logs --head 15` / `logs --head` compatibility.
+- **Zero-GPU ephemeral diagnostic command (`ml-exp exec --mount-run ...`)**:
+  - New `POST /api/exec` + `GET /api/exec/{id}` and `ml-exp exec` run lightweight 0-GPU read-only CPFS diagnostic pods on PAI (or instant SSH commands on Slurm) with `--mount-run` (`./mounted_runs/<alias>`, `/ml-exp/mounts/<alias>`, `ML_EXP_MOUNT_<ALIAS>`, `MOUNTED_RUNS_JSON`), inline `--script <file>`, live stdout streaming, and zero pollution in `ml-exp ls` / `ml-exp status`.
+- **Cross-cluster shared dataset sync (`ml-exp data sync`)**:
+  - New `POST /api/data/sync` + `GET /api/data/sync/{id}` and `ml-exp data sync <NAME> --from <SRC> --to <DST>` support zero-copy alias registration (< 1s) across Slurm executors sharing a `mount_root`, and resumable SHA256-verified chunked OSS relay across PAI <-> Slurm with automatic `shared_datasets` registration and OSS staging cleanup.
+- **Pre-submit storage health check, batch `ml-exp purge`, & content-addressed code dedup**:
+  - `ml-exp submit` and `--preflight` check cached CPFS free space before uploading/submitting (warning below 200 GiB / 10%, failing fast below 50 GiB with actionable `purge` guidance; server `prepare` also guards < 20 GiB).
+  - Added batch `ml-exp purge --failed --older-than 1d` (plus `--cancelled`, `--terminal`, `--dry-run`, `-A`/`--all-projects`), automatically skipping `keep_state` pinned checkpoints.
+  - Worker `cloud_code` now deduplicates identical `source.<hash>` trees via a content-addressed CPFS hardlink cache (`<run_root>/.code-cache/<source_id>/`), eliminating redundant downloads and duplicate CPFS storage blocks across sweeps; client `submit` explicitly logs when an existing code hash is reused (`0 B uploaded`).
+
 ## 0.24.3 (2026-12-07)
 
 - **Clarify PAI shared sub-quota full messaging in `ml-exp backend`**: when PAI's leaf sub-quota guaranteed pool is occupied by teammates while your own guaranteed usage is `0g` (or below your personal cap), report `shared sub-quota guaranteed pool full (you: 0g running; quota using Ng)` and `, sub-quota full` instead of the misleading `self guaranteed cap reached (0g running)`.

@@ -8,6 +8,27 @@ use crate::Error;
 use crate::config::{ProxyPolicy, api_url, normalize_url, validate_token};
 
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+/// Maximum automatic retries for idempotent read-only GET requests on transient
+/// transport failures or 502/503/504 responses (total attempts = 1 + READ_GET_RETRIES).
+const READ_GET_RETRIES: usize = 2;
+
+fn read_retry_backoff(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(250),
+        _ => Duration::from_millis(750),
+    }
+}
+
+fn is_retryable_read_error(err: &Error) -> bool {
+    match err {
+        Error::Transport => true,
+        Error::Http(failure) => {
+            matches!(failure.status, 502 | 504)
+                || (failure.status == 503 && failure.error_code == "API_ERROR")
+        }
+        _ => false,
+    }
+}
 
 pub(crate) fn apply_proxy(
     builder: reqwest::blocking::ClientBuilder,
@@ -173,15 +194,39 @@ impl Client {
         })
     }
 
+    fn get_with_retry(
+        &self,
+        endpoint: reqwest::Url,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, Error> {
+        let mut last_err = Error::Transport;
+        for attempt in 0..=READ_GET_RETRIES {
+            let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            let outcome = req
+                .send()
+                .map_err(|_| Error::Transport)
+                .and_then(|response| self.decode(response));
+            match outcome {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if attempt < READ_GET_RETRIES && is_retryable_read_error(&err) {
+                        last_err = err;
+                        std::thread::sleep(read_retry_backoff(attempt));
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn get(&self, path: &str) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, path)?;
-        let response = self
-            .http
-            .get(endpoint)
-            .bearer_auth(&self.token)
-            .send()
-            .map_err(|_| Error::Transport)?;
-        self.decode(response)
+        self.get_with_retry(endpoint, None)
     }
     pub fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, path)?;
@@ -205,22 +250,22 @@ impl Client {
         plan: &crate::projects::Plan,
     ) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, plan.path())?;
-        let request = if let Some(body) = plan.body() {
+        if let Some(body) = plan.body() {
             if body.len() > crate::projects::MAX_REQUEST_BYTES {
                 return Err(Error::Response);
             }
-            self.http
+            let response = self
+                .http
                 .post(endpoint)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_vec())
+                .bearer_auth(&self.token)
+                .send()
+                .map_err(|_| Error::Transport)?;
+            self.decode(response)
         } else {
-            self.http.get(endpoint)
-        };
-        let response = request
-            .bearer_auth(&self.token)
-            .send()
-            .map_err(|_| Error::Transport)?;
-        self.decode(response)
+            self.get_with_retry(endpoint, None)
+        }
     }
 
     pub(crate) fn send_submission(
@@ -228,20 +273,20 @@ impl Client {
         plan: &crate::submissions::Plan,
     ) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, plan.path())?;
-        let request = match plan.body() {
-            Some(body) => self
+        if let Some(body) = plan.body() {
+            let response = self
                 .http
                 .post(endpoint)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_vec()),
-            None => self.http.get(endpoint),
-        };
-        let response = request
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(150))
-            .send()
-            .map_err(|_| Error::Transport)?;
-        self.decode(response)
+                .body(body.to_vec())
+                .bearer_auth(&self.token)
+                .timeout(Duration::from_secs(150))
+                .send()
+                .map_err(|_| Error::Transport)?;
+            self.decode(response)
+        } else {
+            self.get_with_retry(endpoint, Some(Duration::from_secs(150)))
+        }
     }
 
     /// Consume one finite source archive; only a validated typed plan can pick
@@ -269,20 +314,20 @@ impl Client {
         plan: &crate::artifacts::Plan,
     ) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, plan.path())?;
-        let request = if let Some(body) = plan.body() {
-            self.http
+        if let Some(body) = plan.body() {
+            let response = self
+                .http
                 .post(endpoint)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_vec())
+                .bearer_auth(&self.token)
+                .timeout(Duration::from_secs(330))
+                .send()
+                .map_err(|_| Error::Transport)?;
+            self.decode(response)
         } else {
-            self.http.get(endpoint)
-        };
-        let response = request
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(330))
-            .send()
-            .map_err(|_| Error::Transport)?;
-        self.decode(response)
+            self.get_with_retry(endpoint, Some(Duration::from_secs(330)))
+        }
     }
     pub(crate) fn download_artifact(
         &self,
@@ -581,5 +626,49 @@ mod tests {
         let status = client.put_object(&uri, &part).unwrap();
         assert_eq!(status, 200);
         direct_thread.join().unwrap();
+    }
+
+    #[test]
+    fn read_only_get_retries_transient_transport_and_503_but_post_never_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            // Attempt 1: abrupt connection drop (transport error)
+            let (socket1, _) = listener.accept().unwrap();
+            drop(socket1);
+            // Attempt 2: 503 Service Unavailable
+            let (mut socket2, _) = listener.accept().unwrap();
+            let _ = read_request(&mut socket2);
+            socket2
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            // Attempt 3: 200 OK
+            let (mut socket3, _) = listener.accept().unwrap();
+            let req = read_request(&mut socket3);
+            assert!(req.starts_with("get /api/metrics?limit=5 http/1.1"));
+            let body = br#"{"ok":true}"#;
+            write!(
+                socket3,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket3.write_all(body).unwrap();
+            // POST must NOT retry even on 503
+            let (mut socket4, _) = listener.accept().unwrap();
+            let req4 = read_request(&mut socket4);
+            assert!(req4.starts_with("post /api/test-mut http/1.1"));
+            socket4
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let client = Client::new(&base, "native-test".into()).unwrap();
+        let val = client.get("/api/metrics?limit=5").unwrap();
+        assert_eq!(val, serde_json::json!({"ok": true}));
+        let post_err = client
+            .post("/api/test-mut", &serde_json::json!({}))
+            .unwrap_err();
+        assert!(matches!(post_err, Error::Http(f) if f.status == 503));
+        thread.join().unwrap();
     }
 }

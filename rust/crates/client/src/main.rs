@@ -188,7 +188,8 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 stream
             };
             let (effective_lines, is_head) = match head {
-                Some(h) => (h, true),
+                Some(h) if h > 0 => (h, true),
+                Some(_) => (lines, true),
                 None => (lines, false),
             };
             Command::Run {
@@ -263,6 +264,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 | Command::State { .. }
                 | Command::Cancel { .. }
                 | Command::Purge { .. }
+                | Command::Exec { .. }
                 | Command::Storage { .. }
                 | Command::Backend { .. }
                 | Command::Data { .. }
@@ -518,6 +520,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Data::Aliases { project } => {
                 if let Some(p) = project {
                     ml_exp_core::identity::validate_id(p)?;
+                }
+            }
+            Data::Sync {
+                from_executor,
+                to_executor,
+                ..
+            } => {
+                for id in [from_executor.as_deref(), to_executor.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    ml_exp_core::identity::validate_id(id)?;
                 }
             }
             Data::Upload {
@@ -1486,7 +1500,13 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Command::Purge {
                     runs,
                     project,
+                    all_projects,
                     attempt,
+                    failed,
+                    cancelled,
+                    terminal,
+                    older_than,
+                    dry_run,
                     unfinished,
                     force,
                 } => {
@@ -1496,77 +1516,352 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     client.health()?;
-                    let mut results_list = Vec::with_capacity(runs.len());
-                    for raw in &runs {
-                        let (inline_p, r_name) =
-                            ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
-                        let proj = inline_p
-                            .or(default_proj)
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                ml_exp_client::submit::latest(&state_dir)
-                                    .ok()
-                                    .map(|l| l.project)
-                            })
-                            .ok_or("pass --project or set `project` in ml-exp.toml")?;
-                        let val = ml_exp_client::purge_state::purge_auto(
-                            &client,
-                            &proj,
-                            r_name,
-                            attempt.as_deref(),
-                            unfinished,
-                            force,
-                        )?;
-                        results_list.push((proj, r_name.to_owned(), val));
-                    }
-                    if args.json {
-                        if results_list.len() == 1 {
-                            Output::Json(results_list.remove(0).2)
+                    let batch_filter = failed || cancelled || terminal;
+                    if batch_filter {
+                        let scope_project = if all_projects {
+                            None
                         } else {
-                            let arr: Vec<_> = results_list.into_iter().map(|(_, _, v)| v).collect();
-                            Output::Json(serde_json::json!({ "purges": arr }))
+                            project.as_deref().or(default_proj).map(str::to_owned)
+                        };
+                        let inv = ml_exp_client::purge_state::storage(
+                            &client,
+                            scope_project.as_deref(),
+                            true,
+                        )?;
+                        let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
+                        let min_age = older_than.unwrap_or(0) as i64;
+                        let mut matched: Vec<(String, String, String, String, u64)> = Vec::new();
+                        let mut skipped_pinned = 0usize;
+                        let mut skipped_recent = 0usize;
+                        for entry in inv["attempts"].as_array().into_iter().flatten() {
+                            if entry["state_storage"].as_str() != Some("LIVE") {
+                                continue;
+                            }
+                            let rstate = entry["run_state"].as_str().unwrap_or("");
+                            let state_ok = (terminal
+                                && matches!(
+                                    rstate,
+                                    "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED" | "SUCCEEDED"
+                                ))
+                                || (failed && rstate == "FAILED")
+                                || (cancelled
+                                    && matches!(rstate, "CANCELLED" | "TIMEOUT" | "PREEMPTED"));
+                            if !state_ok {
+                                continue;
+                            }
+                            if entry["keep_state"] == true {
+                                skipped_pinned += 1;
+                                continue;
+                            }
+                            if min_age > 0 {
+                                let age_ok = entry["ended_at"]
+                                    .as_str()
+                                    .and_then(|s| {
+                                        time::OffsetDateTime::parse(
+                                            s,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    })
+                                    .is_some_and(|t| {
+                                        now_ts.saturating_sub(t.unix_timestamp()) >= min_age
+                                    });
+                                if !age_ok {
+                                    skipped_recent += 1;
+                                    continue;
+                                }
+                            }
+                            let p = entry["project"].as_str().unwrap_or("").to_owned();
+                            let r = entry["run_id"].as_str().unwrap_or("").to_owned();
+                            let a = entry["attempt_id"].as_str().unwrap_or("").to_owned();
+                            let bytes = entry["state_bytes"].as_u64().unwrap_or(0);
+                            if !p.is_empty() && !r.is_empty() && !a.is_empty() {
+                                matched.push((p, r, a, rstate.to_owned(), bytes));
+                            }
+                        }
+                        let total_bytes: u64 = matched.iter().map(|m| m.4).sum();
+                        let total_gib = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        if dry_run {
+                            if args.json {
+                                let arr: Vec<_> = matched
+                                    .iter()
+                                    .map(|(p, r, a, st, b)| {
+                                        serde_json::json!({
+                                            "project": p, "run_id": r, "attempt_id": a,
+                                            "run_state": st, "state_bytes": b,
+                                        })
+                                    })
+                                    .collect();
+                                Output::Json(serde_json::json!({
+                                    "dry_run": true,
+                                    "matched": arr,
+                                    "total_bytes": total_bytes,
+                                    "skipped_pinned": skipped_pinned,
+                                    "skipped_recent": skipped_recent,
+                                }))
+                            } else {
+                                let mut out = vec![format!(
+                                    "Dry-run: {} run(s) eligible for purge (~{total_gib:.2} GiB); skipped {} keep_state, {} newer than --older-than",
+                                    matched.len(),
+                                    skipped_pinned,
+                                    skipped_recent
+                                )];
+                                for (p, r, a, st, b) in &matched {
+                                    out.push(format!(
+                                        "  {p}/{r} ({a}) [{st}] {:.2} GiB",
+                                        *b as f64 / (1024.0 * 1024.0 * 1024.0)
+                                    ));
+                                }
+                                Output::Text(out.join("\n"))
+                            }
+                        } else {
+                            let mut results_list = Vec::with_capacity(matched.len());
+                            for (p, r, a, _, _) in &matched {
+                                let val = ml_exp_client::purge_state::purge_auto(
+                                    &client,
+                                    p,
+                                    r,
+                                    Some(a),
+                                    unfinished || !force,
+                                    force,
+                                )?;
+                                results_list.push((p.clone(), r.clone(), val));
+                            }
+                            if args.json {
+                                let arr: Vec<_> =
+                                    results_list.into_iter().map(|(_, _, v)| v).collect();
+                                Output::Json(serde_json::json!({
+                                    "purges": arr,
+                                    "total_bytes": total_bytes,
+                                    "skipped_pinned": skipped_pinned,
+                                    "skipped_recent": skipped_recent,
+                                }))
+                            } else if results_list.is_empty() {
+                                Output::Text(format!(
+                                    "No eligible runs to purge (skipped {skipped_pinned} keep_state, {skipped_recent} newer than --older-than)."
+                                ))
+                            } else {
+                                let mut requested = 0usize;
+                                let mut blocked = 0usize;
+                                let mut out_lines = Vec::new();
+                                for (p, r, v) in &results_list {
+                                    let status = v["status"].as_str().unwrap_or("REQUESTED");
+                                    if status == "BLOCKED" {
+                                        blocked += 1;
+                                        let codes: Vec<&str> = v["blocked_by"]
+                                            .as_array()
+                                            .map(|b| b.iter().filter_map(|x| x.as_str()).collect())
+                                            .unwrap_or_default();
+                                        out_lines.push(format!(
+                                            "{p}/{r}: BLOCKED ({})",
+                                            codes.join(", ")
+                                        ));
+                                    } else {
+                                        requested += 1;
+                                    }
+                                }
+                                out_lines.insert(
+                                    0,
+                                    format!(
+                                        "Batch purge: {requested} requested, {blocked} blocked (~{total_gib:.2} GiB matched; skipped {skipped_pinned} keep_state, {skipped_recent} recent)"
+                                    ),
+                                );
+                                if blocked > 0 && !force {
+                                    out_lines.push("hint: pass --force to discard unsynced/unarchived state/ immediately".into());
+                                }
+                                Output::Text(out_lines.join("\n"))
+                            }
                         }
                     } else {
-                        let mut any_force_hint = false;
-                        let lines: Vec<String> = results_list
-                            .iter()
-                            .map(|(p, r, v)| {
-                                let status = v["status"].as_str().unwrap_or("REQUESTED");
-                                let codes: Vec<&str> = v["blocked_by"]
-                                    .as_array()
-                                    .map(|b| b.iter().filter_map(|x| x.as_str()).collect())
-                                    .unwrap_or_default();
-                                if !force
-                                    && status == "BLOCKED"
-                                    && !codes.contains(&"ATTEMPT_NOT_TERMINAL")
-                                    && !codes.contains(&"SYNC_IN_PROGRESS")
-                                    && !codes.contains(&"MOUNTED_BY_ACTIVE_RUN")
-                                    && !codes.is_empty()
-                                {
-                                    any_force_hint = true;
-                                }
-                                let dependents: Vec<&str> = v["active_dependents"]
-                                    .as_array()
-                                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                                    .unwrap_or_default();
-                                let dep_note = if dependents.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("; active dependents: {}", dependents.join(", "))
-                                };
-                                let blocked = if codes.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" (blocked by: {}{dep_note})", codes.join(", "))
-                                };
-                                format!("{p}/{r}: state/ purge {status}{blocked}")
-                            })
-                            .collect();
-                        let mut text = lines.join("\n");
-                        if any_force_hint {
-                            text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
+                        let mut results_list = Vec::with_capacity(runs.len());
+                        for raw in &runs {
+                            let (inline_p, r_name) =
+                                ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
+                            let proj = inline_p
+                                .or(default_proj)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    ml_exp_client::submit::latest(&state_dir)
+                                        .ok()
+                                        .map(|l| l.project)
+                                })
+                                .ok_or("pass --project or set `project` in ml-exp.toml")?;
+                            let val = ml_exp_client::purge_state::purge_auto(
+                                &client,
+                                &proj,
+                                r_name,
+                                attempt.as_deref(),
+                                unfinished,
+                                force,
+                            )?;
+                            results_list.push((proj, r_name.to_owned(), val));
                         }
-                        Output::Text(text)
+                        if args.json {
+                            if results_list.len() == 1 {
+                                Output::Json(results_list.remove(0).2)
+                            } else {
+                                let arr: Vec<_> =
+                                    results_list.into_iter().map(|(_, _, v)| v).collect();
+                                Output::Json(serde_json::json!({ "purges": arr }))
+                            }
+                        } else {
+                            let mut any_force_hint = false;
+                            let lines: Vec<String> = results_list
+                                .iter()
+                                .map(|(p, r, v)| {
+                                    let status = v["status"].as_str().unwrap_or("REQUESTED");
+                                    let codes: Vec<&str> = v["blocked_by"]
+                                        .as_array()
+                                        .map(|b| b.iter().filter_map(|x| x.as_str()).collect())
+                                        .unwrap_or_default();
+                                    if !force
+                                        && status == "BLOCKED"
+                                        && !codes.contains(&"ATTEMPT_NOT_TERMINAL")
+                                        && !codes.contains(&"SYNC_IN_PROGRESS")
+                                        && !codes.contains(&"MOUNTED_BY_ACTIVE_RUN")
+                                        && !codes.is_empty()
+                                    {
+                                        any_force_hint = true;
+                                    }
+                                    let dependents: Vec<&str> = v["active_dependents"]
+                                        .as_array()
+                                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                        .unwrap_or_default();
+                                    let dep_note = if dependents.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("; active dependents: {}", dependents.join(", "))
+                                    };
+                                    let blocked = if codes.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" (blocked by: {}{dep_note})", codes.join(", "))
+                                    };
+                                    format!("{p}/{r}: state/ purge {status}{blocked}")
+                                })
+                                .collect();
+                            let mut text = lines.join("\n");
+                            if any_force_hint {
+                                text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
+                            }
+                            Output::Text(text)
+                        }
+                    }
+                }
+                Command::Exec {
+                    executor,
+                    project,
+                    mount_runs,
+                    script,
+                    cpus,
+                    memory,
+                    time,
+                    image,
+                    env,
+                    detach,
+                    command,
+                } => {
+                    let resolved_project = project
+                        .or_else(|| ambient_repo_cfg.project.clone())
+                        .or_else(|| settings.project.clone());
+                    let resolved_executor = executor
+                        .or_else(|| ambient_repo_cfg.executor.clone())
+                        .or_else(|| settings.executor.clone());
+                    let script_text = match script {
+                        Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                            ml_exp_client::Error::Submit(format!(
+                                "failed to read --script {}: {e}",
+                                path.display()
+                            ))
+                        })?),
+                        None => None,
+                    };
+                    if command.is_empty() && script_text.is_none() {
+                        return Err(ml_exp_client::Error::Submit(
+                            "specify a command after `--` or pass `--script <file>`".into(),
+                        )
+                        .into());
+                    }
+                    let env_map: serde_json::Map<String, serde_json::Value> = env
+                        .into_iter()
+                        .map(|(k, v)| (k, serde_json::Value::String(v)))
+                        .collect();
+                    let body = serde_json::json!({
+                        "executor": resolved_executor,
+                        "project": resolved_project,
+                        "mount_runs": mount_runs,
+                        "command": command,
+                        "script": script_text,
+                        "cpus": cpus,
+                        "memory_gb": memory,
+                        "max_time_seconds": time,
+                        "image": image,
+                        "env": env_map,
+                    });
+                    let mut doc = client.post("/api/exec", &body)?;
+                    let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
+                    let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();
+                    let mut printed_lines = 0usize;
+                    let emit_new_lines =
+                        |d: &serde_json::Value, printed: &mut usize, json_mode: bool| {
+                            if json_mode {
+                                return;
+                            }
+                            if let Some(arr) = d.get("logs").and_then(|v| v.as_array()) {
+                                for line in arr.iter().skip(*printed) {
+                                    if let Some(s) = line.as_str() {
+                                        println!("{s}");
+                                    }
+                                }
+                                *printed = arr.len();
+                            }
+                        };
+                    if !args.json {
+                        let ex_name = doc["executor"].as_str().unwrap_or("?");
+                        let jid = doc["job_id"]
+                            .as_str()
+                            .map(|j| format!(" ({j})"))
+                            .unwrap_or_default();
+                        eprintln!("[ml-exp exec] {exec_id} on {ex_name}{jid} ({kind})");
+                    }
+                    emit_new_lines(&doc, &mut printed_lines, args.json);
+                    let is_terminal =
+                        |s: &str| matches!(s, "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT");
+                    if !detach
+                        && kind == "pai-dlc"
+                        && !is_terminal(doc["state"].as_str().unwrap_or(""))
+                    {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_secs(time.saturating_add(120));
+                        while std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            doc = client.get(&format!("/api/exec/{exec_id}?lines=4000"))?;
+                            emit_new_lines(&doc, &mut printed_lines, args.json);
+                            if is_terminal(doc["state"].as_str().unwrap_or("")) {
+                                break;
+                            }
+                        }
+                    }
+                    if args.json {
+                        Output::Json(doc)
+                    } else {
+                        let state = doc["state"].as_str().unwrap_or("UNKNOWN");
+                        let exit_code = doc["exit_code"].as_i64();
+                        if !detach {
+                            eprintln!(
+                                "[ml-exp exec] finished state={state} exit_code={}",
+                                exit_code
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "?".into())
+                            );
+                        }
+                        if let Some(code) = exit_code.filter(|&c| c != 0) {
+                            return Err(ml_exp_client::Error::Submit(format!(
+                                "ephemeral exec {exec_id} exited with code {code} ({state})"
+                            ))
+                            .into());
+                        }
+                        Output::Text(String::new())
                     }
                 }
                 Command::Storage {
@@ -2531,6 +2826,92 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 Output::Json(value)
                             } else {
                                 Output::Text(presentation::dataset_aliases(&value))
+                            }
+                        }
+                        Data::Sync {
+                            name,
+                            from_executor,
+                            to_executor,
+                            src_path,
+                            dst_path,
+                            description,
+                            status,
+                            detach,
+                        } => {
+                            let mut doc = if let Some(sync_id) = status {
+                                client.get(&format!("/api/data/sync/{sync_id}"))?
+                            } else {
+                                let name = name.ok_or("specify dataset name")?;
+                                let from_ex = from_executor.ok_or("specify --from <executor>")?;
+                                let to_ex = to_executor.ok_or("specify --to <executor>")?;
+                                client.post(
+                                    "/api/data/sync",
+                                    &serde_json::json!({
+                                        "name": name,
+                                        "from_executor": from_ex,
+                                        "to_executor": to_ex,
+                                        "src_path": src_path,
+                                        "dst_path": dst_path,
+                                        "description": description,
+                                    }),
+                                )?
+                            };
+                            let sync_id = doc["sync_id"].as_str().unwrap_or("").to_owned();
+                            let mut last_phase = doc["phase"].as_str().unwrap_or("").to_owned();
+                            if !args.json {
+                                eprintln!(
+                                    "[ml-exp data sync] {} ({} -> {}, mode={}, phase={})",
+                                    sync_id,
+                                    doc["from_executor"].as_str().unwrap_or("?"),
+                                    doc["to_executor"].as_str().unwrap_or("?"),
+                                    doc["mode"].as_str().unwrap_or("?"),
+                                    last_phase,
+                                );
+                            }
+                            if !detach {
+                                while !matches!(
+                                    doc["state"].as_str().unwrap_or(""),
+                                    "SUCCEEDED" | "FAILED"
+                                ) {
+                                    std::thread::sleep(std::time::Duration::from_secs(3));
+                                    doc = client.get(&format!("/api/data/sync/{sync_id}"))?;
+                                    let phase = doc["phase"].as_str().unwrap_or("");
+                                    if !args.json && phase != last_phase {
+                                        last_phase = phase.to_owned();
+                                        eprintln!(
+                                            "[ml-exp data sync] {} phase={} ({})",
+                                            sync_id,
+                                            last_phase,
+                                            doc["detail"].as_str().unwrap_or(""),
+                                        );
+                                    }
+                                }
+                            }
+                            if args.json {
+                                Output::Json(doc)
+                            } else {
+                                let st = doc["state"].as_str().unwrap_or("UNKNOWN");
+                                let detail = doc["detail"].as_str().unwrap_or("");
+                                let dst = doc["dst_path"].as_str().unwrap_or("-");
+                                let regs: Vec<&str> = doc["registered_executors"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                                    .unwrap_or_default();
+                                if st == "FAILED" {
+                                    return Err(ml_exp_client::Error::Submit(format!(
+                                        "data sync {sync_id} failed ({detail})"
+                                    ))
+                                    .into());
+                                }
+                                let reg_str = if regs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" | registered on: {}", regs.join(", "))
+                                };
+                                Output::Text(format!(
+                                    "Data sync {sync_id}: {st} ({}) -> {dst}{reg_str}",
+                                    doc["mode"].as_str().unwrap_or("?")
+                                ))
                             }
                         }
                         Data::Download { asset_pos, asset, output, project, executor } => {

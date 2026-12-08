@@ -596,6 +596,8 @@ impl Service {
 }
 
 mod capacity;
+mod exec;
+pub use exec::SlurmExecRequest;
 mod maintenance;
 
 mod renewal;

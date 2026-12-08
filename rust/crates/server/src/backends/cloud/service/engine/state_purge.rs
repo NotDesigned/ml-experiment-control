@@ -1406,6 +1406,24 @@ impl Service {
                     }
                 };
 
+            let outbox_status = if state_storage == "PURGED" {
+                None
+            } else {
+                self.outbox.optional_status(&meta.job).ok().flatten()
+            };
+            let run_state = outbox_status
+                .as_ref()
+                .and_then(|s| s["observation"]["state"].as_str())
+                .map(str::to_owned);
+            let ended_at = outbox_status
+                .as_ref()
+                .and_then(|s| {
+                    s["observation"]["ended_at"]
+                        .as_str()
+                        .or_else(|| s["observation"]["observed_at"].as_str())
+                        .or_else(|| s["updated_at"].as_str())
+                })
+                .map(str::to_owned);
             let (state_bytes, state_files, worker_phase) = if state_storage == "PURGED" {
                 (None, None, None)
             } else {
@@ -1471,6 +1489,8 @@ impl Service {
                 "attempt_id": meta.attempt_id,
                 "executor": meta.executor,
                 "state_storage": state_storage,
+                "run_state": run_state,
+                "ended_at": ended_at,
                 "state_bytes": state_bytes,
                 "state_files": state_files,
                 "worker_phase": worker_phase,

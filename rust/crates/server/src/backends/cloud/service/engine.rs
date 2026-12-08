@@ -517,6 +517,8 @@ pub(super) mod debug;
 mod capacity;
 mod data_copies;
 mod data_delivery;
+mod exec;
+pub use exec::EphemeralExecRequest;
 mod maintenance;
 mod materialization;
 mod metric_gap;

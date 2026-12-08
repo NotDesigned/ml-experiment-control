@@ -3,6 +3,6 @@
 //! Action confirmation; it cannot supply a script, source receipt or Run path.
 pub mod config;
 mod engine;
-pub use engine::{Backend, Context, Error, RuntimeBuilder, Service};
+pub use engine::{Backend, Context, Error, RuntimeBuilder, Service, SlurmExecRequest};
 
 pub(crate) mod artifact_http;

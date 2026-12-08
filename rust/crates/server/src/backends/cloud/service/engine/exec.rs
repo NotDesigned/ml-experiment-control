@@ -1,0 +1,542 @@
+//! Ephemeral 0-GPU read-only CPFS diagnostic execution (`ml-exp exec`).
+//! Never creates a Run in the main `projects/` / `runs` registry, so `ml-exp ls`
+//! and `ml-exp status` remain completely clean.
+use super::*;
+use ml_exp_core::cloud::{Job, pai::Allocation};
+use std::collections::BTreeMap;
+
+const EXIT_MARKER: &str = "ML_EXPD_EXEC_EXIT=";
+const MAX_SCRIPT_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EphemeralExecRequest {
+    pub executor: String,
+    pub project: Option<String>,
+    /// Pairs of `(alias, run_ref)` where `run_ref` is `RUN` or `PROJECT/RUN`.
+    #[serde(default)]
+    pub mount_runs: Vec<(String, String)>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_memory_gb")]
+    pub memory_gb: u32,
+    #[serde(default = "default_timeout_secs")]
+    pub max_time_seconds: u64,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_cpus() -> u32 {
+    4
+}
+fn default_memory_gb() -> u32 {
+    8
+}
+fn default_timeout_secs() -> u64 {
+    600
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedExec {
+    exec_id: String,
+    executor: String,
+    created_at: String,
+    job: Job,
+    mounted_runs: BTreeMap<String, String>,
+}
+
+fn sanitize_env_alias(alias: &str) -> String {
+    let mut out = String::with_capacity(alias.len());
+    for ch in alias.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn exec_slot_name(exec_id: &str) -> cloud::Result<String> {
+    if exec_id.len() != 32 || !exec_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(cloud::Error::configuration());
+    }
+    Ok(format!("ephemeral-exec-{exec_id}.json"))
+}
+
+/// Build the Python launcher script that mounts read-only run `state/` dirs,
+/// exports `MOUNTED_RUNS_JSON` + `ML_EXP_MOUNT_<ALIAS>`, writes any inline
+/// `--script`, executes the user command streaming stdout/stderr live, and
+/// emits `ML_EXPD_EXEC_EXIT=<code>` as its final line.
+pub(crate) fn build_exec_launcher_python() -> &'static str {
+    r#"import json, os, pathlib, subprocess, sys
+cfg = json.loads(sys.argv[1])
+work = pathlib.Path(f"/tmp/ml-exp-exec-{cfg['exec_id']}")
+mounts_dir = work / "mounted_runs"
+mounts_dir.mkdir(parents=True, exist_ok=True)
+env = os.environ.copy()
+mounts = cfg.get("mounted_runs") or {}
+for alias, path in mounts.items():
+    link = mounts_dir / alias
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink(path, link)
+    try:
+        gdir = pathlib.Path("/ml-exp/mounts")
+        gdir.mkdir(parents=True, exist_ok=True)
+        glink = gdir / alias
+        if glink.exists() or glink.is_symlink():
+            glink.unlink()
+        os.symlink(path, glink)
+    except Exception:
+        pass
+    env["ML_EXP_MOUNT_" + cfg["env_aliases"][alias]] = path
+if mounts:
+    env["MOUNTED_RUNS_JSON"] = json.dumps(mounts, sort_keys=True)
+for k, v in (cfg.get("env") or {}).items():
+    env[k] = v
+cmd = list(cfg.get("command") or [])
+script = cfg.get("script")
+if script is not None:
+    sp = work / "script.py"
+    sp.write_text(script, encoding="utf-8")
+    env["ML_EXP_SCRIPT"] = str(sp)
+    if not cmd:
+        cmd = [sys.executable or "python3", "-u", str(sp)]
+if not cmd:
+    print("ml-exp exec: no command or script provided", flush=True)
+    print("ML_EXPD_EXEC_EXIT=2", flush=True)
+    sys.exit(2)
+env["PYTHONUNBUFFERED"] = "1"
+proc = subprocess.run(cmd, cwd=str(work), env=env)
+print(f"ML_EXPD_EXEC_EXIT={proc.returncode}", flush=True)
+sys.exit(proc.returncode)
+"#
+}
+
+/// Extract flat log lines + optional `ML_EXPD_EXEC_EXIT=<code>` from provider diagnostics.
+pub(crate) fn extract_exec_logs_and_exit(diag: &Value) -> (Vec<String>, Option<i32>) {
+    let mut lines = Vec::new();
+    let mut exit_code = None;
+    if let Some(pods) = diag.get("pods").and_then(Value::as_array) {
+        for pod in pods {
+            if let Some(arr) = pod.get("logs").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(raw) = item.as_str() {
+                        for line in raw.lines() {
+                            if let Some(idx) = line.find(EXIT_MARKER) {
+                                let tail = line[idx + EXIT_MARKER.len()..].trim();
+                                if let Ok(code) = tail.parse::<i32>() {
+                                    exit_code = Some(code);
+                                }
+                                continue;
+                            }
+                            lines.push(line.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (lines, exit_code)
+}
+
+impl Service {
+    pub fn has_executor(&self, executor: &str) -> bool {
+        self.backends.contains_key(executor)
+    }
+
+    pub fn default_executor_id(&self) -> Option<String> {
+        self.backends.keys().next().cloned()
+    }
+
+    pub(crate) fn shared_dataset_path(&self, executor: &str, name: &str) -> Option<String> {
+        self.merged_shared_datasets(executor)
+            .into_iter()
+            .find(|d| d.name == name)
+            .map(|d| d.path)
+    }
+
+    pub(crate) fn objects_store(&self) -> Option<&crate::objects::Store> {
+        self.objects.as_ref()
+    }
+
+    pub(crate) fn slots_dir(&self) -> &Directory {
+        &self.slots
+    }
+
+    /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_data_sync_job(
+        &self,
+        executor: &str,
+        sync_id: &str,
+        stage_tag: &str,
+        read_only_storage: bool,
+        python_script: &str,
+        config_json: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<(String, String)> {
+        let backend = self
+            .backends
+            .get(executor)
+            .ok_or_else(cloud::Error::configuration)?;
+        let image = self.resolve_exec_image(executor, None, &[])?;
+        let token = canonical::digest(&json!(["data-sync-job.v1", sync_id, stage_tag]))
+            .map_err(why!(cloud::Error::evidence()))?[..32]
+            .to_owned();
+        let job = Job {
+            project: "ephemeral".into(),
+            run_id: format!("datasync-{stage_tag}-{}", &token[..20]),
+            attempt_id: "attempt-001".into(),
+            submission_token: token,
+            source_id: format!("source.{}", "0".repeat(64)),
+            image,
+            command: vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                python_script.into(),
+                config_json.into(),
+            ],
+            gpus: 0,
+            cpus: 4,
+            memory_gb: 8,
+            max_time_seconds: 7200,
+            priority: 5,
+            read_only_storage,
+        };
+        job.validate()
+            .map_err(why!(cloud::Error::configuration()))?;
+        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
+        let status = self.submit_once_or_reconcile(
+            adapter,
+            &job,
+            Allocation::Guaranteed,
+            &|| Ok(()),
+            cancelled,
+        )?;
+        let job_id = status["handle"]["job_id"].as_str().unwrap_or("").to_owned();
+        let mut state = status["observation"]["state"]
+            .as_str()
+            .unwrap_or("QUEUED")
+            .to_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(7200);
+        while !matches!(
+            state.as_str(),
+            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT"
+        ) && std::time::Instant::now() < deadline
+        {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(cloud::Error::configuration());
+            }
+            std::thread::sleep(Duration::from_secs(5));
+            let s = self.sync_outbox.reconcile(
+                adapter,
+                &job,
+                Allocation::Guaranteed,
+                &|| Ok(()),
+                cancelled,
+            )?;
+            state = s["observation"]["state"]
+                .as_str()
+                .unwrap_or("QUEUED")
+                .to_owned();
+        }
+        Ok((job_id, state))
+    }
+
+    /// Pick a pinned `@sha256:...` container image for an ephemeral 0-GPU job on `executor`:
+    /// explicit override -> first mounted run's prepared slot -> most recent prepared slot on executor.
+    fn resolve_exec_image(
+        &self,
+        executor: &str,
+        explicit: Option<&str>,
+        mounted_targets: &[(String, String, String)],
+    ) -> cloud::Result<String> {
+        if let Some(img) = explicit.filter(|s| !s.trim().is_empty()) {
+            return Ok(img.trim().to_owned());
+        }
+        // Check mounted runs' slots first (highest chance of matching torch/safetensors/etc.)
+        for (proj, run_id, attempt_id) in mounted_targets {
+            if let Ok(stem) = Self::attempt_slot(proj, run_id, attempt_id) {
+                let slot_file = format!("{stem}.json");
+                if let Ok(v) = read(&self.slots, &slot_file) {
+                    if let Some(img) = v["execution"]["job"]["image"].as_str() {
+                        if img.contains("@sha256:") {
+                            return Ok(img.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: most recently modified prepared slot on this executor.
+        let slots_dir = self.slots.path();
+        let mut recent: Vec<(std::time::SystemTime, String)> = self
+            .slots
+            .entry_names()
+            .map_err(io)?
+            .into_iter()
+            .filter_map(|os| {
+                let name = os.to_str()?.to_owned();
+                if !super::super::observer::preparation_slot(&name) {
+                    return None;
+                }
+                let mtime = std::fs::metadata(slots_dir.join(&name))
+                    .ok()?
+                    .modified()
+                    .ok()?;
+                Some((mtime, name))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, name) in recent.into_iter().take(32) {
+            if let Ok(v) = read(&self.slots, &name) {
+                if v["execution"]["backend_id"].as_str() == Some(executor) {
+                    if let Some(img) = v["execution"]["job"]["image"].as_str() {
+                        if img.contains("@sha256:") {
+                            return Ok(img.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Err(cloud::Error {
+            code: "EXEC_IMAGE_REQUIRED".into(),
+            http_status: Some(422),
+            uncertain: false,
+        })
+    }
+
+    /// Submit a 0-GPU read-only CPFS ephemeral diagnostic job on PAI without touching
+    /// the main Run registry.
+    pub fn start_ephemeral_exec(
+        &self,
+        req: EphemeralExecRequest,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
+        if !self.enabled {
+            return Err(cloud::Error::configuration());
+        }
+        let backend = self
+            .backends
+            .get(&req.executor)
+            .ok_or_else(cloud::Error::configuration)?;
+        if req.command.is_empty() && req.script.is_none() {
+            return Err(cloud::Error::configuration());
+        }
+        if req
+            .script
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_SCRIPT_BYTES)
+        {
+            return Err(cloud::Error::configuration());
+        }
+        if req.mount_runs.len() > 16 {
+            return Err(cloud::Error::configuration());
+        }
+
+        let mut mounted_runs = BTreeMap::new();
+        let mut env_aliases = BTreeMap::new();
+        let mut mounted_targets = Vec::new();
+        let mut inferred_project = req.project.clone();
+
+        for (raw_alias, run_ref) in &req.mount_runs {
+            let (proj, run_id) = match run_ref.split_once('/') {
+                Some((p, r)) => (p.to_owned(), r.to_owned()),
+                None => (
+                    req.project
+                        .clone()
+                        .ok_or_else(cloud::Error::configuration)?,
+                    run_ref.clone(),
+                ),
+            };
+            ml_exp_core::identity::validate_id(&proj)
+                .map_err(why!(cloud::Error::configuration()))?;
+            ml_exp_core::identity::validate_id(&run_id)
+                .map_err(why!(cloud::Error::configuration()))?;
+            if inferred_project.is_none() {
+                inferred_project = Some(proj.clone());
+            }
+            let attempt_id = self.current_attempt(&proj, &run_id)?;
+            let state_path = format!(
+                "{}/{proj}/{run_id}/{attempt_id}/state",
+                backend.definition.run_root.trim_end_matches('/')
+            );
+            let alias = if raw_alias.trim().is_empty() {
+                run_id.clone()
+            } else {
+                raw_alias.trim().to_owned()
+            };
+            env_aliases.insert(alias.clone(), sanitize_env_alias(&alias));
+            mounted_runs.insert(alias, state_path);
+            mounted_targets.push((proj, run_id, attempt_id));
+        }
+
+        let project = inferred_project.unwrap_or_else(|| "ephemeral".to_owned());
+        ml_exp_core::identity::validate_id(&project)
+            .map_err(why!(cloud::Error::configuration()))?;
+        let image =
+            self.resolve_exec_image(&req.executor, req.image.as_deref(), &mounted_targets)?;
+
+        let (_, nonce) =
+            projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
+        let exec_id = canonical::digest(&json!(["ephemeral-exec.v1", now, nonce, req.executor]))
+            .map_err(why!(cloud::Error::evidence()))?[..32]
+            .to_owned();
+
+        let cfg_json = serde_json::to_string(&json!({
+            "exec_id": exec_id,
+            "mounted_runs": mounted_runs,
+            "env_aliases": env_aliases,
+            "env": req.env,
+            "command": req.command,
+            "script": req.script,
+        }))
+        .map_err(why!(cloud::Error::evidence()))?;
+
+        let job = Job {
+            project,
+            run_id: format!("exec-{exec_id}"),
+            attempt_id: "attempt-001".into(),
+            submission_token: exec_id.clone(),
+            source_id: format!("source.{}", "0".repeat(64)),
+            image: image.clone(),
+            command: vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                build_exec_launcher_python().into(),
+                cfg_json,
+            ],
+            gpus: 0,
+            cpus: req.cpus.clamp(1, 32),
+            memory_gb: req.memory_gb.clamp(1, 128),
+            max_time_seconds: req.max_time_seconds.clamp(30, 3600),
+            priority: 5,
+            read_only_storage: true,
+        };
+        job.validate()
+            .map_err(why!(cloud::Error::configuration()))?;
+
+        let saved = SavedExec {
+            exec_id: exec_id.clone(),
+            executor: req.executor.clone(),
+            created_at: now.to_owned(),
+            job: job.clone(),
+            mounted_runs: mounted_runs.clone(),
+        };
+        let slot_name = exec_slot_name(&exec_id)?;
+        self.slots
+            .replace_regular(OsStr::new(&slot_name), &encode(&saved)?)
+            .map_err(io)?;
+
+        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
+        let status = self.submit_once_or_reconcile(
+            adapter,
+            &job,
+            Allocation::Guaranteed,
+            &|| Ok(()),
+            cancelled,
+        )?;
+        let state = status["observation"]["state"]
+            .as_str()
+            .unwrap_or("QUEUED")
+            .to_owned();
+        let job_id = status["handle"]["job_id"].as_str().map(str::to_owned);
+
+        Ok(json!({
+            "exec_id": exec_id,
+            "executor": req.executor,
+            "kind": "pai-dlc",
+            "state": state,
+            "job_id": job_id,
+            "image": image,
+            "mounted_runs": mounted_runs,
+            "logs": [],
+            "exit_code": Value::Null,
+        }))
+    }
+
+    /// Poll status + live pod stdout/stderr logs for an ephemeral 0-GPU PAI exec job.
+    pub fn poll_ephemeral_exec(
+        &self,
+        exec_id: &str,
+        max_lines: u32,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
+        let slot_name = exec_slot_name(exec_id)?;
+        if !self
+            .slots
+            .entry_exists(OsStr::new(&slot_name))
+            .map_err(io)?
+        {
+            return Err(cloud::Error {
+                code: "EXEC_NOT_FOUND".into(),
+                http_status: Some(404),
+                uncertain: false,
+            });
+        }
+        let saved: SavedExec = serde_json::from_value(read(&self.slots, &slot_name)?)
+            .map_err(why!(cloud::Error::evidence()))?;
+        let backend = self
+            .backends
+            .get(&saved.executor)
+            .ok_or_else(cloud::Error::configuration)?;
+        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
+        let status = self.sync_outbox.reconcile(
+            adapter,
+            &saved.job,
+            Allocation::Guaranteed,
+            &|| Ok(()),
+            cancelled,
+        )?;
+        let state = status["observation"]["state"]
+            .as_str()
+            .unwrap_or("QUEUED")
+            .to_owned();
+        let job_id = status["handle"]["job_id"].as_str().map(str::to_owned);
+
+        let (logs, mut exit_code) = if let Ok(handle) = serde_json::from_value::<
+            crate::backends::cloud::adapter::Handle,
+        >(status["handle"].clone())
+        {
+            match adapter.pai_provider_diagnostics(
+                &saved.job,
+                &handle,
+                max_lines.clamp(100, 4000),
+                cancelled,
+            ) {
+                Ok(diag) => extract_exec_logs_and_exit(&diag),
+                Err(_) => (Vec::new(), None),
+            }
+        } else {
+            (Vec::new(), None)
+        };
+
+        if exit_code.is_none() {
+            exit_code = match state.as_str() {
+                "SUCCEEDED" => Some(0),
+                "FAILED" | "TIMEOUT" | "CANCELLED" => Some(1),
+                _ => None,
+            };
+        }
+
+        Ok(json!({
+            "exec_id": saved.exec_id,
+            "executor": saved.executor,
+            "kind": "pai-dlc",
+            "state": state,
+            "job_id": job_id,
+            "mounted_runs": saved.mounted_runs,
+            "logs": logs,
+            "exit_code": exit_code,
+        }))
+    }
+}

@@ -819,8 +819,10 @@ impl Service {
         Ok(out)
     }
 
-    /// Monitor a QUEUED `guaranteed` Attempt on a Run configured with `--allocation auto`:
-    /// if PAI reports `CheckSelfQuotaFailed` / `GuaranteedCheckSelfFail`, automatically cancel
+    /// Monitor a QUEUED `guaranteed` Attempt on a Run configured with `--allocation auto`
+    /// (explicitly or via backend default): if PAI reports `CheckSelfQuotaFailed` /
+    /// `GuaranteedCheckSelfFail` (and NOT purely a CPU-only role cap) while idle GPU
+    /// capacity exists (or guaranteed cap is below requested GPUs), automatically cancel
     /// and dispatch the next Attempt as `allow_idle`.
     pub fn maybe_fallback_self_quota_allocation(
         &self,
@@ -842,7 +844,16 @@ impl Service {
         }
         let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
         let manifest = read(&run_dir, "manifest.json")?;
-        if manifest["native_cloud"]["scheduling"]["allocation"].as_str() != Some("auto") {
+        let manifest_alloc = manifest["native_cloud"]["scheduling"]["allocation"].as_str();
+        let backend_default_auto = self
+            .backends
+            .get(&prepared.execution.backend_id)
+            .is_some_and(|bk| {
+                bk.definition.allocation == ml_exp_core::cloud::pai::Allocation::Auto
+            });
+        let is_auto =
+            manifest_alloc == Some("auto") || (manifest_alloc.is_none() && backend_default_auto);
+        if !is_auto {
             return Ok(false);
         }
         let slot_stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
@@ -856,32 +867,32 @@ impl Service {
         };
         let obs_state = state["observation"]["state"].as_str().unwrap_or("");
 
-        // Phase 1: QUEUED with CheckSelfQuotaFailed -> write marker & cancel.
+        // Phase 1: QUEUED with CheckSelfQuotaFailed -> verify GPU self-quota block + idle availability -> write marker & cancel.
         if obs_state == "QUEUED" && !has_marker {
             let q = &state["observation"]["queue"];
-            let queue_blob = format!(
-                "{} {} {} {}",
-                q["reason_code"].as_str().unwrap_or(""),
-                q["reason"].as_str().unwrap_or(""),
-                q["code"].as_str().unwrap_or(""),
-                q["sub_status"].as_str().unwrap_or(""),
-            )
-            .to_ascii_lowercase();
-            if queue_blob.contains("checkselfquotafailed")
-                || queue_blob.contains("guaranteedcheckselffail")
-            {
-                let marker = json!({
-                    "project": b.project,
-                    "run_id": b.run_id,
-                    "attempt_id": b.attempt_id,
-                    "from_allocation": "guaranteed",
-                    "next_allocation": "allow_idle",
-                    "triggered_at": now,
-                });
-                self.slots
-                    .replace_regular(OsStr::new(&marker_name), &encode(&marker)?)
-                    .map_err(io)?;
-                let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+            if is_self_gpu_quota_blocked_queue(q) {
+                let req_gpus = prepared.execution.job.gpus;
+                let cap_doc = self
+                    .capacity(&prepared.execution.backend_id, true, now)
+                    .or_else(|_| self.capacity(&prepared.execution.backend_id, false, now))
+                    .ok();
+                let should_fallback = cap_doc
+                    .as_ref()
+                    .is_none_or(|doc| has_idle_capacity_for_fallback(doc, req_gpus));
+                if should_fallback {
+                    let marker = json!({
+                        "project": b.project,
+                        "run_id": b.run_id,
+                        "attempt_id": b.attempt_id,
+                        "from_allocation": "guaranteed",
+                        "next_allocation": "allow_idle",
+                        "triggered_at": now,
+                    });
+                    self.slots
+                        .replace_regular(OsStr::new(&marker_name), &encode(&marker)?)
+                        .map_err(io)?;
+                    let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+                }
             }
             return Ok(false);
         }
@@ -947,5 +958,102 @@ impl Service {
             }
         }
         Ok(false)
+    }
+}
+
+/// Detect whether a PAI queue observation indicates a GPU self-quota block
+/// (`CheckSelfQuotaFailed` / `GuaranteedCheckSelfFail`) rather than a pure CPU-only role cap.
+pub(super) fn is_self_gpu_quota_blocked_queue(q: &Value) -> bool {
+    let queue_blob = format!(
+        "{} {} {} {} {} {} {}",
+        q["provider_code"].as_str().unwrap_or(""),
+        q["reason_code"].as_str().unwrap_or(""),
+        q["reason"].as_str().unwrap_or(""),
+        q["code"].as_str().unwrap_or(""),
+        q["sub_status"].as_str().unwrap_or(""),
+        q["blocker"]["Code"].as_str().unwrap_or(""),
+        q["blocker"]["Reason"].as_str().unwrap_or(""),
+    )
+    .to_ascii_lowercase();
+    let is_self_blocked = queue_blob.contains("checkselfquotafailed")
+        || queue_blob.contains("guaranteedcheckselffail");
+    if !is_self_blocked {
+        return false;
+    }
+    // Pure CPU role cap (e.g. `Current Limit is CPU: 200` with no GPU limit) is NOT
+    // bypassed by switching guaranteed -> allow_idle, so keep waiting in guaranteed.
+    let cpu_only = queue_blob.contains("current limit is cpu:")
+        && !queue_blob.contains("gpu:")
+        && !queue_blob.contains("guaranteedcheckselffail");
+    !cpu_only
+}
+
+/// Return true if cached/live backend capacity shows idle GPU slots that `allow_idle`
+/// can grab immediately, OR if personal guaranteed cap is strictly below `requested_gpus`
+/// (in which case `guaranteed` can never start and `allow_idle` is the only viable path).
+pub(super) fn has_idle_capacity_for_fallback(cap_doc: &Value, requested_gpus: u32) -> bool {
+    let req = u64::from(requested_gpus);
+    let data = cap_doc.get("data").unwrap_or(cap_doc);
+    let qs = &data["queue_summary"];
+    if qs["self_quota"]["guaranteed_cap_gpus"]
+        .as_u64()
+        .is_some_and(|cap| cap < req)
+    {
+        return true;
+    }
+    let usable_free = qs["usable_gpus_free"].as_u64().unwrap_or(0);
+    let max_node_free = qs["max_single_node_free_gpus"].as_u64().unwrap_or(0);
+    let unallocated = data["resources"]["gpus"]["unallocated"]
+        .as_u64()
+        .unwrap_or(0);
+    usable_free >= req || max_node_free >= req || unallocated >= req
+}
+
+#[cfg(test)]
+mod alloc_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn detects_provider_code_and_blocker_fields_and_skips_cpu_only_cap() {
+        assert!(is_self_gpu_quota_blocked_queue(&json!({
+            "provider_code": "CheckSelfQuotaFailed",
+            "reason": "GuaranteedCheckSelfFail"
+        })));
+        assert!(is_self_gpu_quota_blocked_queue(&json!({
+            "provider_code": "CheckSelfQuotaFailed",
+            "blocker": {"Code": "roleMaximumResource", "Reason": "Current Limit is CPU: 200 limited by Role PAI.AlgoDeveloper.GPU: 8 limited by Role PAI.AlgoDeveloper."}
+        })));
+        assert!(!is_self_gpu_quota_blocked_queue(&json!({
+            "provider_code": "CheckSelfQuotaFailed",
+            "reason": "Current Limit is CPU: 200 limited by Role PAI.AlgoDeveloper."
+        })));
+        assert!(!is_self_gpu_quota_blocked_queue(&json!({
+            "provider_code": "InsufficientResource",
+            "reason": "cluster full"
+        })));
+    }
+
+    #[test]
+    fn idle_capacity_check_triggers_on_free_nodes_or_impossible_guaranteed_cap() {
+        let with_idle = json!({
+            "data": {
+                "resources": {"gpus": {"total": 64, "allocated": 60, "unallocated": 4}},
+                "queue_summary": {"usable_gpus_free": 4, "max_single_node_free_gpus": 4}
+            }
+        });
+        assert!(has_idle_capacity_for_fallback(&with_idle, 4));
+        assert!(!has_idle_capacity_for_fallback(&with_idle, 8));
+
+        let full_cluster_low_cap = json!({
+            "data": {
+                "resources": {"gpus": {"total": 64, "allocated": 64, "unallocated": 0}},
+                "queue_summary": {
+                    "usable_gpus_free": 0,
+                    "self_quota": {"guaranteed_cap_gpus": 2}
+                }
+            }
+        });
+        assert!(has_idle_capacity_for_fallback(&full_cluster_low_cap, 4));
+        assert!(!has_idle_capacity_for_fallback(&full_cluster_low_cap, 2));
     }
 }
