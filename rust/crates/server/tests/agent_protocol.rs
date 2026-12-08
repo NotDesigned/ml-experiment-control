@@ -372,7 +372,7 @@ async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
             },
             now,
             expires,
-            "t-prep-1",
+            &"1".repeat(32),
         )
         .unwrap();
     let action_id = prepared["action_id"].as_str().unwrap().to_owned();
@@ -380,10 +380,10 @@ async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
         .cloud
         .execute(
             &action_id,
-            &format!("SUBMIT {action_id}"),
+            &format!("EXECUTE {action_id}"),
             "colab agent smoke test",
             now,
-            "t-exec-1",
+            &"2".repeat(32),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
@@ -668,17 +668,17 @@ async fn gpu_model_guard_and_cancellation_work() {
             },
             now,
             expires,
-            "t-c1",
+            &"3".repeat(32),
         )
         .unwrap();
     let action_id = prep["action_id"].as_str().unwrap().to_owned();
     f.cloud
         .execute(
             &action_id,
-            &format!("SUBMIT {action_id}"),
+            &format!("EXECUTE {action_id}"),
             "cancel test",
             now,
-            "t-c2",
+            &"4".repeat(32),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
