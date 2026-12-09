@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.28.1 (2026-12-09)
+
+- **Accurate two-gate PAI quota modeling (personal cap vs shared oversubscribed sub-quota pool)**:
+  - Fixed a misleading cap-inference heuristic in `ml_exp_core::cloud::pai::quota_capacity_summary_with_quota` that fabricated `guaranteed_cap_gpus = currently_running` whenever a queued job hit `GuaranteedCheckSelfFail` (e.g. reporting `Self Guaranteed: 5 / 5` or `7 / 7` on an oversubscribed `10 users × 8g` shared `64g` pool). `guaranteed_cap_gpus` is now populated only from explicit `self_guaranteed_gpu_cap` config or PAI `roleMaximumResource` (`GPU: N limited by Role`).
+  - Split guaranteed quota diagnostics into two explicit gates (`personal_gpu_quota_blocked` vs `subquota_guaranteed_blocked`, plus `min_blocked_request_gpus`, `workspace_guaranteed_total_gpus`, and `workspace_guaranteed_free_gpus`), and fixed `roleMaximumResource` disambiguation when PAI prints both CPU and GPU limits together.
+  - Updated `--allocation auto` upfront selection, `ml-exp submit --preflight` warnings, and `ml-exp backend` (`Self Guaranteed`, `Workspace Pool: ... (allocated; X/64 guaranteed, Y idle-preemptible)`, and `Queue Insight`) to evaluate both the personal guaranteed cap and the shared sub-quota guaranteed pool independently.
+
 ## 0.28.0 (2026-12-08)
 
 - **First-class Google Colab & Cloud TPU support (`v5e1` / `v6e1` / `v5p` / `v4` / `v2`)**:
