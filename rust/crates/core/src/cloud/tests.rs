@@ -1357,12 +1357,16 @@ fn cross_executor_resume_from_accepts_verified_source_scope_and_routes_to_agent_
     .unwrap();
     let pkg = exec.package().unwrap();
     assert!(pkg.checkpoint_archive);
+    let expected_restore_root =
+        crate::checkpoints::archive::restore_root(&pkg.config.attempt_root, &ckpt_id)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
     let resume_dir = pkg.manifest.environment.get("RESUME_DIR").unwrap();
-    assert!(
-        resume_dir.starts_with(&format!(
-            "{agent_run_root}/demo/eval-on-5090/attempt-001/state/.restored-checkpoints/{ckpt_id}"
-        )),
-        "expected agent local restore dir, got {resume_dir}"
+    assert_eq!(
+        resume_dir,
+        &format!("{expected_restore_root}/checkpoints/step-9537"),
     );
     assert_eq!(
         pkg.manifest
