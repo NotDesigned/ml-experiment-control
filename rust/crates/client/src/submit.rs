@@ -2509,7 +2509,7 @@ fn preflight_resume_check(
                 observation::segment(src_run)?
             ))
             .map_err(|err| match err {
-                Error::Http { status: 404, .. } => Error::Submit(format!(
+                Error::Http(f) if f.status == 404 => Error::Submit(format!(
                     "--resume-from source Run `{}/{src_run}` was not found",
                     spec.project
                 )),
@@ -2531,7 +2531,7 @@ fn preflight_resume_check(
                         observation::segment(ckpt_id)?
                     ))
                     .map_err(|err| match err {
-                        Error::Http { status: 404, .. } => Error::Submit(format!(
+                        Error::Http(f) if f.status == 404 => Error::Submit(format!(
                             "--resume-from checkpoint `{ckpt_id}` was not found on Run `{}/{src_run}`",
                             spec.project
                         )),
