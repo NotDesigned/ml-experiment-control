@@ -3,6 +3,15 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.28.2 (2026-12-09)
+
+- **Fix cross-executor `submit --resume-from` to Agent / other Cloud executors (`pai-h200` -> `local-5090` / `colab-*`)**:
+  - Fixed a bug where `ml_exp_core::cloud::run::documents()` validated `--resume-from` checkpoints against the *target* executor's `storage_scope` and `run_root`, causing every cross-executor `submit --resume-from` (even for OSS-archived checkpoints) to fail with `HTTP 409 CLOUD_EVIDENCE_UNAVAILABLE` (`cloud checkpoint scope`). Now `authority.rs` passes the verified source Attempt's `(storage_scope, state_root)` after proving the OSS archive receipt, preserving strict scope verification while routing `RESUME_DIR` to the target worker/agent's local OSS restore directory.
+- **Actionable 409 error codes instead of generic `CLOUD_EVIDENCE_UNAVAILABLE`**:
+  - Mapped `CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED`, `RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE`, `CLOUD_CHECKPOINT_SCOPE_MISMATCH`, `CLOUD_CHECKPOINT_RESTORE_INVALID`, `CLOUD_DATASET_SCOPE_MISMATCH`, `CLOUD_STORAGE_LOW`, `CHECKPOINT_ARCHIVE_UNAVAILABLE`, and `CHECKPOINT_ARCHIVE_MISMATCH` to explicit HTTP 409 codes and actionable error messages in `crates/server/src/error.rs` and `authority.rs::planning_error`.
+- **Pre-submit `--preflight` validation for `--resume-from` and cross-executor OSS availability**:
+  - `ml-exp submit --preflight` now checks that the source Run and checkpoint exist, verifies OSS archive availability and server OSS support when crossing executors (failing fast before upload/submit if unarchived or unsupported), warns on cross-executor `--fork-state`, and displays a `Resume:` summary line (`cross-executor <src> -> <dst> via OSS archive: OK`).
+
 ## 0.28.1 (2026-12-09)
 
 - **Accurate two-gate PAI quota modeling (personal cap vs shared oversubscribed sub-quota pool)**:

@@ -124,6 +124,7 @@ fn cloud_run_authorship_launch_and_approval_preserve_science_and_exact_attempt()
             data_root: "/mnt/workspace/ml-expd/datasets",
             datasets: &[],
             checkpoint: None,
+            checkpoint_source_scope: None,
         },
         "2026-10-29T00:00:00Z",
     )
@@ -287,6 +288,7 @@ fn cloud_authorship_refuses_dataset_manifests_over_their_budget() {
             data_root,
             datasets: std::slice::from_ref(&receipt),
             checkpoint: None,
+            checkpoint_source_scope: None,
         },
         "2026-10-29T00:00:00Z",
     )
@@ -354,6 +356,7 @@ fn compiled_with_worker(
             data_root: "/mnt/workspace/ml-expd/datasets",
             datasets: &[],
             checkpoint,
+            checkpoint_source_scope: None,
         },
         "2026-10-29T00:00:00Z",
     )
@@ -1032,6 +1035,7 @@ fn stored_run(
             data_root: "/mnt/workspace/ml-expd/datasets",
             datasets: &[],
             checkpoint: None,
+            checkpoint_source_scope: None,
         },
         "2026-10-29T00:00:00Z",
     )
@@ -1204,5 +1208,174 @@ fn pai_two_gate_quota_summary_separates_personal_cap_and_shared_subquota_pool() 
     assert_eq!(
         s_role_gpu["self_quota"]["subquota_guaranteed_blocked"],
         false
+    );
+}
+
+#[test]
+fn cross_executor_resume_from_accepts_verified_source_scope_and_routes_to_agent_restore_dir() {
+    let pai_scope = format!("sha256:{}", "1".repeat(64));
+    let agent_scope = format!("sha256:{}", "2".repeat(64));
+    let pai_state_root = "/mnt/workspace/ml-expd/runs/demo/src-pai/attempt-001/state";
+    let agent_run_root = "/var/lib/ml-exp-agent/runs";
+    let agent_data_root = "/var/lib/ml-exp-agent/datasets";
+
+    let source_ctx = crate::checkpoints::Context {
+        project: "demo".into(),
+        run_id: "src-pai".into(),
+        attempt_id: "attempt-001".into(),
+        source_id: job().source_id,
+        image_id: job().image,
+        storage_scope: pai_scope.clone(),
+        state_root: pai_state_root.into(),
+    };
+    let mut ckpt_doc = crate::checkpoints::document(
+        &source_ctx,
+        &json!({
+            "step": 9537,
+            "files": [{
+                "path": "checkpoints/step-9537/weights.pt",
+                "bytes": 128,
+                "sha256": "a".repeat(64),
+            }]
+        }),
+    )
+    .unwrap();
+    ckpt_doc["status"] = json!("REGISTERED");
+    ckpt_doc["verification"] = json!("worker-sha256");
+    ckpt_doc["registered_at"] = json!("2026-12-09T06:00:00Z");
+    let ckpt_id = ckpt_doc["checkpoint_id"].as_str().unwrap().to_owned();
+
+    let agent_runtime = run::Runtime {
+        runtime_id: format!("runtime.{}", "9".repeat(64)),
+        source_id: job().source_id,
+        image: format!("agent/host@sha256:{}", "8".repeat(64)),
+        source_dir: "/workspace".into(),
+        worker_path: "/usr/local/bin/ml-exp-worker-rs".into(),
+        worker_sha256: format!("sha256:{}", "7".repeat(64)),
+        prebuilt: true,
+        name: Some("host".into()),
+        default: true,
+    };
+    let request: run::Create = serde_json::from_value(json!({
+        "run_id": "eval-on-5090",
+        "runtime_id": agent_runtime.runtime_id,
+        "executor": "local-5090",
+        "command": ["bash", "-c", "echo test"],
+        "resources": {"gpus": 1, "cpus": 8, "memory_gb": 32},
+        "walltime_seconds": 1800,
+        "seed": 0,
+        "code_source_id": job().source_id,
+        "resume_from": {
+            "run_id": "src-pai",
+            "attempt_id": "attempt-001",
+            "checkpoint_id": ckpt_id
+        }
+    }))
+    .unwrap();
+    let digest = format!("sha256:{}", "e".repeat(64));
+    let target = helper::Target {
+        backend_id: "local-5090".into(),
+        profile_sha256: digest.clone(),
+        storage_scope: agent_scope.clone(),
+    };
+
+    // Without verified cross-executor source scope, mismatched PAI scope is rejected.
+    let err = run::documents(
+        "demo",
+        &request,
+        &agent_runtime,
+        run::Authority {
+            project_sha256: &digest,
+            source_receipt_sha256: &digest,
+            profile_sha256: &digest,
+            tracking_route: &json!({"enabled": false}),
+            target: &target,
+            run_root: agent_run_root,
+            data_root: agent_data_root,
+            datasets: &[],
+            checkpoint: Some(&ckpt_doc),
+            checkpoint_source_scope: None,
+        },
+        "2026-12-09T06:35:00Z",
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.0, "cloud checkpoint scope");
+
+    // With verified cross-executor source scope (OSS archive receipt verified by server),
+    // Run authoring and package compilation succeed and route RESUME_DIR to agent local restore root.
+    let mut docs = run::documents(
+        "demo",
+        &request,
+        &agent_runtime,
+        run::Authority {
+            project_sha256: &digest,
+            source_receipt_sha256: &digest,
+            profile_sha256: &digest,
+            tracking_route: &json!({"enabled": false}),
+            target: &target,
+            run_root: agent_run_root,
+            data_root: agent_data_root,
+            datasets: &[],
+            checkpoint: Some(&ckpt_doc),
+            checkpoint_source_scope: Some((&pai_scope, pai_state_root)),
+        },
+        "2026-12-09T06:35:00Z",
+    )
+    .unwrap();
+    let storage = json!({"mount": "/var/lib/ml-exp-agent", "runs": agent_run_root, "datasets": agent_data_root});
+    docs.run["native_cloud"]["storage"] = storage.clone();
+    docs.attempt["native_cloud"]["storage"] = storage;
+    docs.run["native_cloud"]["checkpoint_archive"] = json!(true);
+    docs.attempt["native_cloud"]["checkpoint_archive"] = json!(true);
+    docs.run["native_cloud"]["worker_sha256"] = json!(agent_runtime.worker_sha256);
+    docs.attempt["native_cloud"]["worker_sha256"] = json!(agent_runtime.worker_sha256);
+
+    let binding = crate::first_submission::native::Binding {
+        project: "demo".into(),
+        run_id: "eval-on-5090".into(),
+        attempt_id: "attempt-001".into(),
+        project_sha256: digest.clone(),
+        run_sha256: helper::sha256_bytes(&serde_json::to_vec(&docs.run).unwrap()),
+        attempt_sha256: helper::sha256_bytes(&serde_json::to_vec(&docs.attempt).unwrap()),
+        source_receipt_sha256: digest.clone(),
+        backend_config_sha256: digest,
+    };
+    let exec = run::execution(
+        &docs.run,
+        &docs.attempt,
+        binding,
+        &agent_runtime,
+        agent_run_root,
+        &"0".repeat(32),
+        pai::Allocation::Guaranteed,
+        exchange::Channel {
+            url: "https://api.example/api/worker-exchange/demo/eval-on-5090/attempt-001".into(),
+            token: "f".repeat(64),
+        },
+    )
+    .unwrap();
+    let pkg = exec.package().unwrap();
+    assert!(pkg.checkpoint_archive);
+    let resume_dir = pkg.manifest.environment.get("RESUME_DIR").unwrap();
+    assert!(
+        resume_dir.starts_with(&format!(
+            "{agent_run_root}/demo/eval-on-5090/attempt-001/state/.restored-checkpoints/{ckpt_id}"
+        )),
+        "expected agent local restore dir, got {resume_dir}"
+    );
+    assert_eq!(
+        pkg.manifest
+            .environment
+            .get("RESUME_CHECKPOINT_ID")
+            .map(String::as_str),
+        Some(ckpt_id.as_str())
+    );
+    assert_eq!(
+        pkg.manifest
+            .environment
+            .get("RESUME_STEP")
+            .map(String::as_str),
+        Some("9537")
     );
 }

@@ -2384,6 +2384,209 @@ fn preflight_capacity_warnings(
     warnings
 }
 
+fn run_executor_from_doc(run_doc: &Value) -> Option<&str> {
+    run_doc
+        .pointer("/evidence/scheduler/detail/backend")
+        .or_else(|| run_doc.pointer("/native_submission/preflight_summary/backend"))
+        .or_else(|| run_doc.pointer("/manifest/metadata/backend/executor"))
+        .or_else(|| run_doc.pointer("/backend/executor"))
+        .or_else(|| run_doc.pointer("/scheduler/backend"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_preflight_resume(
+    project: &str,
+    src_run: &str,
+    resolved_attempt: &str,
+    checkpoint_id: &str,
+    source_executor: Option<&str>,
+    target_executor: &str,
+    target_exec_doc: &Value,
+    attempt_ckpts_doc: &Value,
+    warnings: &mut Vec<String>,
+) -> Result<Value, Error> {
+    let ckpt_entry = attempt_ckpts_doc
+        .get("checkpoints")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["checkpoint_id"].as_str() == Some(checkpoint_id))
+        })
+        .ok_or_else(|| {
+            Error::Submit(format!(
+                "--resume-from checkpoint `{checkpoint_id}` was not found in `{project}/{src_run}/{resolved_attempt}`"
+            ))
+        })?;
+    let step = ckpt_entry["step"].as_u64();
+    let oss_archived = attempt_ckpts_doc
+        .get("archives")
+        .and_then(|m| m.get(checkpoint_id))
+        .is_some_and(|v| !v.is_null());
+    let state_purged = attempt_ckpts_doc
+        .pointer("/state_purge/status")
+        .and_then(Value::as_str)
+        == Some("PURGED");
+    let cross_executor = source_executor.is_some_and(|src| src != target_executor);
+    let target_kind = target_exec_doc["kind"].as_str().unwrap_or("cloud");
+    let target_has_oss =
+        target_exec_doc.pointer("/capabilities/result_objects") == Some(&json!(true));
+
+    if cross_executor {
+        let src = source_executor.unwrap_or("unknown");
+        if matches!(target_kind, "slurm" | "baremetal") {
+            return Err(Error::Submit(format!(
+                "cross-executor --resume-from ({src} -> {target_executor}) is not supported on `{target_kind}` executors; target a cloud or agent executor with OSS checkpoint restore"
+            )));
+        }
+        if !target_has_oss {
+            return Err(Error::Submit(format!(
+                "cross-executor --resume-from ({src} -> {target_executor}) requires OSS artifacts/checkpoint archiving enabled on the server"
+            )));
+        }
+        if !oss_archived {
+            return Err(Error::Submit(format!(
+                "checkpoint `{checkpoint_id}` on `{src}` ({project}/{src_run}/{resolved_attempt}) is NOT archived in OSS; cross-executor --resume-from to `{target_executor}` requires a verified OSS archive receipt (would fail with CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED)"
+            )));
+        }
+    } else if state_purged && !oss_archived {
+        return Err(Error::Submit(format!(
+            "checkpoint `{checkpoint_id}` ({project}/{src_run}/{resolved_attempt}) has its backend state/ purged and no verified OSS archive copy"
+        )));
+    } else if state_purged && oss_archived && !target_has_oss {
+        warnings.push(format!(
+            "checkpoint `{checkpoint_id}` backend state/ is purged; restore requires OSS artifacts enabled on the server"
+        ));
+    }
+
+    let delivery = if cross_executor || state_purged {
+        "oss_archive"
+    } else if oss_archived {
+        "local_or_oss"
+    } else {
+        "local_storage"
+    };
+    Ok(json!({
+        "run_id": src_run,
+        "attempt_id": resolved_attempt,
+        "checkpoint_id": checkpoint_id,
+        "step": step,
+        "source_executor": source_executor,
+        "target_executor": target_executor,
+        "cross_executor": cross_executor,
+        "oss_archived": oss_archived,
+        "state_purged": state_purged,
+        "delivery": delivery,
+    }))
+}
+
+fn preflight_resume_check(
+    client: &Client,
+    spec: &Spec,
+    target_executor: &str,
+    target_exec_doc: &Value,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Value>, Error> {
+    if let Some(rf) = spec.extra.get("resume_from") {
+        let src_run = rf
+            .get("run_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Submit("--resume-from is missing run_id".into()))?;
+        let ckpt_id = rf
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Submit("--resume-from is missing checkpoint_id".into()))?;
+        ml_exp_core::checkpoints::validate_checkpoint_id(ckpt_id).map_err(|_| {
+            Error::Submit(format!(
+                "--resume-from checkpoint `{ckpt_id}` is not a valid checkpoint.<sha256> identity"
+            ))
+        })?;
+        let run_doc = client
+            .get(&format!(
+                "/api/runs/{}/{}",
+                observation::segment(&spec.project)?,
+                observation::segment(src_run)?
+            ))
+            .map_err(|err| match err {
+                Error::Http { status: 404, .. } => Error::Submit(format!(
+                    "--resume-from source Run `{}/{src_run}` was not found",
+                    spec.project
+                )),
+                other => other,
+            })?;
+        let source_executor = run_executor_from_doc(&run_doc);
+        let resolved_attempt = match rf
+            .get("attempt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(att) => att.to_owned(),
+            None => {
+                let ckpt_doc = client
+                    .get(&format!(
+                        "/api/runs/{}/{}/checkpoints/{}",
+                        observation::segment(&spec.project)?,
+                        observation::segment(src_run)?,
+                        observation::segment(ckpt_id)?
+                    ))
+                    .map_err(|err| match err {
+                        Error::Http { status: 404, .. } => Error::Submit(format!(
+                            "--resume-from checkpoint `{ckpt_id}` was not found on Run `{}/{src_run}`",
+                            spec.project
+                        )),
+                        other => other,
+                    })?;
+                ckpt_doc["attempt_id"]
+                    .as_str()
+                    .ok_or(Error::Response)?
+                    .to_owned()
+            }
+        };
+        let attempt_ckpts_doc = client.get(&format!(
+            "/api/runs/{}/{}/attempts/{}/checkpoints",
+            observation::segment(&spec.project)?,
+            observation::segment(src_run)?,
+            observation::segment(&resolved_attempt)?
+        ))?;
+        let info = evaluate_preflight_resume(
+            &spec.project,
+            src_run,
+            &resolved_attempt,
+            ckpt_id,
+            source_executor,
+            target_executor,
+            target_exec_doc,
+            &attempt_ckpts_doc,
+            warnings,
+        )?;
+        return Ok(Some(info));
+    }
+    let Some(fork) = spec.extra.get("resume_state_from") else {
+        return Ok(None);
+    };
+    let Some(src_run) = fork.get("run_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let src_proj = fork
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or(&spec.project);
+    let Ok(run_doc) = client.get(&format!(
+        "/api/runs/{}/{}",
+        observation::segment(src_proj)?,
+        observation::segment(src_run)?
+    )) else {
+        return Ok(None);
+    };
+    if let Some(src_exec) = run_executor_from_doc(&run_doc).filter(|&src| src != target_executor) {
+        warnings.push(format!(
+            "cross-executor --fork-state ({src_exec} -> {target_executor}): RESUME_STATE_DIR only reads local shared storage on `{src_exec}` and will not copy files to `{target_executor}`; use --resume-from <run>:<checkpoint_id> for cross-executor OSS restore"
+        ));
+    }
+    Ok(None)
+}
+
 /// Submit multiple seeds from a single local directory scan/pack (`--seeds 0,1,2`).
 /// Validate configuration, Dockerfile, executor limits, datasets and live backend
 /// capacity without uploading source, creating a preparation, or submitting a job.
@@ -2463,6 +2666,8 @@ pub fn preflight_with_seeds(
             preflight_capacity_warnings(&chosen_id, allocation.as_deref(), gpus, cap_doc)
         })
         .unwrap_or_default();
+    let resume_from_info =
+        preflight_resume_check(client, &spec, &chosen_id, chosen, &mut warnings)?;
     let available_shared = chosen
         .pointer("/capabilities/shared_datasets")
         .and_then(Value::as_array)
@@ -2521,10 +2726,11 @@ pub fn preflight_with_seeds(
         .iter()
         .map(|(name, asset_id)| json!({"name": name, "asset_id": asset_id}))
         .collect();
-    let status_label = if warnings
-        .iter()
-        .any(|w| w.contains("exceeds your personal guaranteed cap") || w.contains("shared dataset"))
-    {
+    let status_label = if warnings.iter().any(|w| {
+        w.contains("exceeds your personal guaranteed cap")
+            || w.contains("shared dataset")
+            || w.contains("cross-executor")
+    }) {
         "WARNING"
     } else {
         "OK"
@@ -2555,6 +2761,9 @@ pub fn preflight_with_seeds(
         doc["seed_delivery"] = json!(
             "frozen in request.seed metadata & run_id suffix `-s<SEED>` (pass explicit CLI arg if your script reads a flag)"
         );
+    }
+    if let Some(rf) = resume_from_info {
+        doc["resume_from"] = rf;
     }
     if let Some(fork) = spec.extra.get("resume_state_from") {
         doc["fork_state"] = fork.clone();
@@ -4777,6 +4986,112 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("personal guaranteed GPU(s) free")),
             "{w_pool:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_resume_validates_cross_executor_oss_archive_requirements() {
+        let cid = format!("checkpoint.{}", "a".repeat(64));
+        let agent_exec = json!({
+            "executor_id": "local-5090",
+            "kind": "agent",
+            "capabilities": {"result_objects": true}
+        });
+        let agent_no_oss = json!({
+            "executor_id": "local-5090",
+            "kind": "agent",
+            "capabilities": {"result_objects": false}
+        });
+        let slurm_exec = json!({
+            "executor_id": "wyd-h200",
+            "kind": "slurm",
+            "capabilities": {"result_objects": false}
+        });
+        let archived_ckpts = json!({
+            "checkpoints": [{"checkpoint_id": cid, "step": 9537}],
+            "archives": {cid.clone(): {"bytes": 1024}},
+            "state_purge": {"status": "LIVE"}
+        });
+        let unarchived_ckpts = json!({
+            "checkpoints": [{"checkpoint_id": cid, "step": 9537}],
+            "archives": {},
+            "state_purge": {"status": "LIVE"}
+        });
+
+        // 1. Cross-executor pai-h200 -> local-5090 with OSS archive succeeds.
+        let mut warnings = Vec::new();
+        let ok = evaluate_preflight_resume(
+            "demo",
+            "src-run",
+            "attempt-001",
+            &cid,
+            Some("pai-h200"),
+            "local-5090",
+            &agent_exec,
+            &archived_ckpts,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(ok["cross_executor"], true);
+        assert_eq!(ok["oss_archived"], true);
+        assert_eq!(ok["delivery"], "oss_archive");
+        assert!(warnings.is_empty());
+
+        // 2. Cross-executor without OSS archive fails fast in preflight.
+        let err_unarchived = evaluate_preflight_resume(
+            "demo",
+            "src-run",
+            "attempt-001",
+            &cid,
+            Some("pai-h200"),
+            "local-5090",
+            &agent_exec,
+            &unarchived_ckpts,
+            &mut warnings,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err_unarchived.contains("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED"),
+            "{err_unarchived}"
+        );
+
+        // 3. Cross-executor when server has no OSS artifacts fails fast.
+        let err_no_oss = evaluate_preflight_resume(
+            "demo",
+            "src-run",
+            "attempt-001",
+            &cid,
+            Some("pai-h200"),
+            "local-5090",
+            &agent_no_oss,
+            &archived_ckpts,
+            &mut warnings,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err_no_oss.contains("OSS artifacts"), "{err_no_oss}");
+
+        // 4. Cross-executor into Slurm fails fast with explicit kind message.
+        let err_slurm = evaluate_preflight_resume(
+            "demo",
+            "src-run",
+            "attempt-001",
+            &cid,
+            Some("pai-h200"),
+            "wyd-h200",
+            &slurm_exec,
+            &archived_ckpts,
+            &mut warnings,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err_slurm.contains("not supported on `slurm`"),
+            "{err_slurm}"
         );
     }
 }
