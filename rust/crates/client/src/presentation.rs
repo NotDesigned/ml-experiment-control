@@ -2477,26 +2477,66 @@ pub fn backend_summary(value: &Value) -> String {
                         .get("self_quota_blocked")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let personal_blocked = sq
+                        .get("personal_gpu_quota_blocked")
+                        .and_then(Value::as_bool);
+                    let subquota_blocked = sq
+                        .get("subquota_guaranteed_blocked")
+                        .and_then(Value::as_bool);
+                    let min_blocked_req =
+                        sq.get("min_blocked_request_gpus").and_then(Value::as_u64);
                     let cap_opt = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64);
-                    let mut self_line = if let Some(cap) = cap_opt {
+                    let self_line = if let Some(cap) = cap_opt {
                         let free = sq
                             .get("free_gpus")
                             .and_then(Value::as_u64)
                             .unwrap_or_else(|| cap.saturating_sub(running));
-                        format!("Self Guaranteed: {running} / {cap} running ({free} free")
-                    } else {
-                        format!("Self Guaranteed: {running} running")
-                    };
-                    if blocked {
-                        if running == 0 || cap_opt.is_some_and(|cap| running < cap) {
-                            self_line.push_str(", sub-quota full");
-                        } else {
-                            self_line.push_str(", self-quota blocked");
+                        let mut s =
+                            format!("Self Guaranteed: {running} / {cap} running ({free} free");
+                        match (personal_blocked, subquota_blocked) {
+                            (Some(true), Some(true)) => {
+                                if free == 0 {
+                                    s.push_str(", personal cap reached & sub-quota pool full");
+                                } else if let Some(req) = min_blocked_req {
+                                    s.push_str(&format!(
+                                        ", personal cap < {req}g queued & sub-quota pool full"
+                                    ));
+                                } else {
+                                    s.push_str(", personal cap & sub-quota pool blocked");
+                                }
+                            }
+                            (Some(true), _) => {
+                                if free == 0 {
+                                    s.push_str(", personal cap reached");
+                                } else if let Some(req) = min_blocked_req {
+                                    s.push_str(&format!(", personal cap < {req}g queued"));
+                                } else {
+                                    s.push_str(", personal cap blocked");
+                                }
+                            }
+                            (_, Some(true)) => {
+                                s.push_str(", sub-quota pool full");
+                            }
+                            (None, None) if blocked => {
+                                if running == 0 || running < cap {
+                                    s.push_str(", sub-quota full");
+                                } else {
+                                    s.push_str(", self-quota blocked");
+                                }
+                            }
+                            _ => {}
                         }
-                    }
-                    if cap_opt.is_some() {
-                        self_line.push(')');
-                    }
+                        s.push(')');
+                        s
+                    } else {
+                        let mut s = format!("Self Guaranteed: {running} running");
+                        if personal_blocked == Some(true) {
+                            s.push_str(" (personal cap blocked)");
+                        } else if subquota_blocked == Some(true) || blocked {
+                            s.push_str(" (sub-quota/guaranteed blocked)");
+                        }
+                        s
+                    };
                     lines.push(self_line);
                     lines.push(format!("Self Allow-Idle: {idle_running} running"));
                     let run_cpus = sq.get("running_cpus").and_then(Value::as_u64);
@@ -2540,11 +2580,27 @@ pub fn backend_summary(value: &Value) -> String {
                     text(get(gpus, "total"), "?"),
                     text(get(gpus, "allocated"), "?")
                 );
-                if let Some(ws_idle) = queue_summary_val
+                let ws_guar = queue_summary_val
+                    .get("workspace_guaranteed_gpus")
+                    .and_then(Value::as_u64);
+                let ws_idle = queue_summary_val
                     .get("workspace_idle_gpus")
-                    .and_then(Value::as_u64)
-                {
-                    gpu_line.push_str(&format!(", {ws_idle} idle-preemptible"));
+                    .and_then(Value::as_u64);
+                if let Some(g) = ws_guar {
+                    let pool_total = queue_summary_val
+                        .get("workspace_guaranteed_total_gpus")
+                        .and_then(Value::as_u64)
+                        .or_else(|| get(gpus, "total").as_u64());
+                    if let Some(t) = pool_total {
+                        gpu_line.push_str(&format!("; {g}/{t} guaranteed"));
+                    } else {
+                        gpu_line.push_str(&format!("; {g} guaranteed"));
+                    }
+                    if let Some(idle) = ws_idle {
+                        gpu_line.push_str(&format!(", {idle} idle-preemptible"));
+                    }
+                } else if let Some(idle) = ws_idle {
+                    gpu_line.push_str(&format!(", {idle} idle-preemptible"));
                 } else if let Some(used_total) = get(gpus, "used_including_idle").as_u64() {
                     gpu_line.push_str(&format!(", {used_total} active incl. allow_idle"));
                 }
@@ -3741,11 +3797,14 @@ mod tests {
                 {"NodeName": "rg-node1", "NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "8"}
             ]
         });
-        let qs = ml_exp_core::cloud::pai::quota_capacity_summary(
+        // Case 1: No configured personal cap + GuaranteedCheckSelfFail must NEVER fabricate `3 / 3`.
+        let qs_unconfigured = ml_exp_core::cloud::pai::quota_capacity_summary_with_quota(
             Some(&dequeued),
             Some(&enqueued),
             Some(&nodes),
             1,
+            Some(64),
+            None,
             None,
             None,
             &["dlc-mine-1".into()],
@@ -3758,12 +3817,12 @@ mod tests {
                 "resources": {
                     "gpus": {"total": 64, "allocated": 63, "unallocated": 1}
                 },
-                "queue_summary": qs
+                "queue_summary": qs_unconfigured
             },
             "observed_at": "2026-12-02T03:00:00Z"
         }));
         assert!(
-            rendered.contains("Self Guaranteed: 3 / 3 running (0 free, self-quota blocked)"),
+            rendered.contains("Self Guaranteed: 3 running (sub-quota/guaranteed blocked)"),
             "{rendered}"
         );
         assert!(
@@ -3771,8 +3830,9 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered
-                .contains("Workspace Pool: 1 free / 64 total (63 allocated, 4 idle-preemptible)"),
+            rendered.contains(
+                "Workspace Pool: 1 free / 64 total (63 allocated; 3/64 guaranteed, 4 idle-preemptible)"
+            ),
             "{rendered}"
         );
         assert!(
@@ -3782,6 +3842,105 @@ mod tests {
         assert!(
             rendered.contains("Free Nodes: node0(Ready 1/8g)"),
             "{rendered}"
+        );
+
+        // Case 2: Two-gate oversubscribed quota (10×8g = 80g > 64g shared pool):
+        // 7/8 personal running + 2g queued job -> blocked by personal cap (1g free < 2g queued)
+        // even when shared pool is 59/64 guaranteed (5g pool free).
+        let dequeued_7g = json!({
+            "Workloads": [
+                {"WorkloadId": "dlc-mine-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "7"}},
+                {"WorkloadId": "dlc-team-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u2", "UseOversoldResource": false, "Resource": {"GPU": "52"}},
+                {"WorkloadId": "dlc-team-idle", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u3", "UseOversoldResource": true, "Resource": {"GPU": "4"}}
+            ]
+        });
+        let enqueued_2g = json!({
+            "Workloads": [
+                {"WorkloadId": "dlc-mine-q", "Status": "Enqueued", "WorkloadStatus": "Queuing", "UserId": "u1", "Resource": {"GPU": "2"}, "Code": "CheckSelfQuotaFailed", "Reason": "GuaranteedCheckSelfFail, limited quotaName:quota6ansazrfpce"}
+            ]
+        });
+        let nodes_4g = json!({
+            "Nodes": [
+                {"NodeName": "rg-node0", "NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "4"}
+            ]
+        });
+        let qs_personal = ml_exp_core::cloud::pai::quota_capacity_summary_with_quota(
+            Some(&dequeued_7g),
+            Some(&enqueued_2g),
+            Some(&nodes_4g),
+            4,
+            Some(64),
+            None,
+            Some(8),
+            Some(200),
+            &["dlc-mine-1".into()],
+        );
+        let rendered_personal = backend_summary(&json!({
+            "executor_id": "pai-h200",
+            "status": "OBSERVED",
+            "data": {
+                "source": "pai-quota",
+                "resources": {"gpus": {"total": 64, "allocated": 60, "unallocated": 4}},
+                "queue_summary": qs_personal
+            },
+            "observed_at": "2026-12-09T01:40:00Z"
+        }));
+        assert!(
+            rendered_personal
+                .contains("Self Guaranteed: 7 / 8 running (1 free, personal cap < 2g queued)"),
+            "{rendered_personal}"
+        );
+        assert!(
+            rendered_personal.contains(
+                "Workspace Pool: 4 free / 64 total (60 allocated; 59/64 guaranteed, 4 idle-preemptible)"
+            ),
+            "{rendered_personal}"
+        );
+        assert!(
+            rendered_personal.contains(
+                "Queue Insight: personal guaranteed cap reached for queued 2g job (you: 7/8g running, 1g free; shared pool: 59/64g guaranteed)"
+            ),
+            "{rendered_personal}"
+        );
+
+        // Case 3: 5/8 personal running (3g free >= 2g queued), but shared 64g pool is 63/64 guaranteed.
+        let dequeued_pool_full = json!({
+            "Workloads": [
+                {"WorkloadId": "dlc-mine-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "5"}},
+                {"WorkloadId": "dlc-team-1", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u2", "UseOversoldResource": false, "Resource": {"GPU": "58"}}
+            ]
+        });
+        let qs_pool_full = ml_exp_core::cloud::pai::quota_capacity_summary_with_quota(
+            Some(&dequeued_pool_full),
+            Some(&enqueued_2g),
+            Some(&nodes),
+            1,
+            Some(64),
+            None,
+            Some(8),
+            None,
+            &["dlc-mine-1".into()],
+        );
+        let rendered_pool_full = backend_summary(&json!({
+            "executor_id": "pai-h200",
+            "status": "OBSERVED",
+            "data": {
+                "source": "pai-quota",
+                "resources": {"gpus": {"total": 64, "allocated": 63, "unallocated": 1}},
+                "queue_summary": qs_pool_full
+            },
+            "observed_at": "2026-12-09T01:40:00Z"
+        }));
+        assert!(
+            rendered_pool_full
+                .contains("Self Guaranteed: 5 / 8 running (3 free, sub-quota pool full)"),
+            "{rendered_pool_full}"
+        );
+        assert!(
+            rendered_pool_full.contains(
+                "Queue Insight: shared sub-quota guaranteed pool full for queued 2g job (shared pool: 63/64g guaranteed; you: 5/8g running, 3g free)"
+            ),
+            "{rendered_pool_full}"
         );
 
         let no_cap_rendered = backend_summary(&json!({

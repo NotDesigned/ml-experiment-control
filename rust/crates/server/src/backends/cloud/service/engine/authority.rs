@@ -556,18 +556,7 @@ impl Service {
                 .ok()
                 .filter(|&ok| ok)
                 .and_then(|_| read(&self.slots, &cap_file).ok())
-                .map(|doc| {
-                    let sq = &doc["data"]["queue_summary"]["self_quota"];
-                    let req_g = u64::from(execution.job.gpus);
-                    let cap_below_req = sq["guaranteed_cap_gpus"]
-                        .as_u64()
-                        .is_some_and(|cap| cap < req_g);
-                    let self_full = sq["self_quota_blocked"] == true
-                        || sq["free_gpus"].as_u64().is_some_and(|free| free < req_g);
-                    let idle_avail =
-                        super::retry::has_idle_capacity_for_fallback(&doc, execution.job.gpus);
-                    cap_below_req || (self_full && idle_avail)
-                })
+                .map(|doc| super::retry::should_use_allow_idle_upfront(&doc, execution.job.gpus))
                 .unwrap_or(false);
             execution.allocation = if use_idle_upfront {
                 ml_exp_core::cloud::pai::Allocation::AllowIdle

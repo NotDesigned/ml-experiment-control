@@ -412,6 +412,7 @@ impl Service {
             let free_gpus = view["resources"]["gpus"]["unallocated"]
                 .as_u64()
                 .unwrap_or(0);
+            let total_gpus = view["resources"]["gpus"]["total"].as_u64();
             let dequeued = backend
                 .adapter
                 .pai_quota_workloads_status("Dequeued", &cancelled)
@@ -422,11 +423,12 @@ impl Service {
                 .ok()
                 .or_else(|| backend.adapter.pai_quota_workloads(&cancelled).ok());
             let nodes = backend.adapter.pai_quota_nodes(&cancelled).ok();
-            let summary = ml_exp_core::cloud::pai::quota_capacity_summary_with_caps(
+            let summary = ml_exp_core::cloud::pai::quota_capacity_summary_with_quota(
                 dequeued.as_ref(),
                 enqueued.as_ref(),
                 nodes.as_ref(),
                 free_gpus,
+                total_gpus,
                 backend.definition.self_user_id.as_deref(),
                 backend.definition.self_guaranteed_gpu_cap,
                 backend.definition.self_cpu_cap,

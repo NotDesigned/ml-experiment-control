@@ -1026,6 +1026,48 @@ pub(super) fn has_idle_capacity_for_fallback(cap_doc: &Value, requested_gpus: u3
     usable_free >= req || max_node_free >= req || unallocated >= req
 }
 
+/// Decide upfront whether an `--allocation auto` submission should start directly in
+/// `allow_idle` mode using both quota gates on an oversubscribed shared PAI quota:
+/// 1. Personal guaranteed cap (e.g. `8g/user`) cannot fit `requested_gpus`, or
+/// 2. Shared sub-quota guaranteed pool (e.g. `64g` across `10×8g` users) cannot fit
+///    `requested_gpus` (either `workspace_guaranteed_free_gpus < req` or an already
+///    blocked queued job of size `<= req`).
+pub(super) fn should_use_allow_idle_upfront(cap_doc: &Value, requested_gpus: u32) -> bool {
+    let data = cap_doc.get("data").unwrap_or(cap_doc);
+    let qs = &data["queue_summary"];
+    let sq = &qs["self_quota"];
+    let req_g = u64::from(requested_gpus);
+
+    let cap_below_req = sq["guaranteed_cap_gpus"]
+        .as_u64()
+        .is_some_and(|cap| cap < req_g);
+    let min_blocked = sq["min_blocked_request_gpus"].as_u64();
+
+    // Gate 1: personal guaranteed cap.
+    let personal_blocked_for_req = if let Some(free) = sq["free_gpus"].as_u64() {
+        free < req_g
+    } else {
+        sq["personal_gpu_quota_blocked"] == true && min_blocked.is_none_or(|b| req_g >= b)
+    };
+
+    // Gate 2: shared sub-quota guaranteed pool.
+    let pool_free_short = qs["workspace_guaranteed_free_gpus"]
+        .as_u64()
+        .is_some_and(|free| free < req_g);
+    let subquota_blocked_for_req = pool_free_short
+        || (sq["subquota_guaranteed_blocked"] == true && min_blocked.is_none_or(|b| req_g >= b));
+
+    // Legacy fallback for older cached capacity snapshots lacking split gate booleans.
+    let legacy_blocked = sq["personal_gpu_quota_blocked"].is_null()
+        && sq["subquota_guaranteed_blocked"].is_null()
+        && sq["self_quota_blocked"] == true
+        && min_blocked.is_none_or(|b| req_g >= b);
+
+    let guaranteed_blocked = personal_blocked_for_req || subquota_blocked_for_req || legacy_blocked;
+    let idle_avail = has_idle_capacity_for_fallback(cap_doc, requested_gpus);
+    cap_below_req || (guaranteed_blocked && idle_avail)
+}
+
 #[cfg(test)]
 mod alloc_fallback_tests {
     use super::*;
@@ -1072,5 +1114,87 @@ mod alloc_fallback_tests {
         });
         assert!(has_idle_capacity_for_fallback(&full_cluster_low_cap, 4));
         assert!(!has_idle_capacity_for_fallback(&full_cluster_low_cap, 2));
+    }
+
+    #[test]
+    fn upfront_auto_evaluates_personal_and_shared_subquota_gates_independently() {
+        // Gate 1: 7/8 personal running (1g free), 59/64 pool guaranteed (5g pool free), 4g usable free,
+        // and a 2g queued job blocked on personal cap.
+        let personal_tight = json!({
+            "data": {
+                "resources": {"gpus": {"total": 64, "allocated": 60, "unallocated": 4}},
+                "queue_summary": {
+                    "usable_gpus_free": 4,
+                    "max_single_node_free_gpus": 4,
+                    "workspace_guaranteed_gpus": 59,
+                    "workspace_guaranteed_total_gpus": 64,
+                    "workspace_guaranteed_free_gpus": 5,
+                    "self_quota": {
+                        "guaranteed_cap_gpus": 8,
+                        "guaranteed_running_gpus": 7,
+                        "free_gpus": 1,
+                        "self_quota_blocked": true,
+                        "personal_gpu_quota_blocked": true,
+                        "subquota_guaranteed_blocked": false,
+                        "min_blocked_request_gpus": 2
+                    }
+                }
+            }
+        });
+        // 2g exceeds 1g personal free and 4g idle exists -> upfront allow_idle.
+        assert!(should_use_allow_idle_upfront(&personal_tight, 2));
+        // 1g still fits both 1g personal free and 5g pool free -> stay guaranteed!
+        assert!(!should_use_allow_idle_upfront(&personal_tight, 1));
+
+        // Gate 2: 5/8 personal running (3g personal free), but shared 64g pool has 63/64 guaranteed (1g free).
+        let subquota_tight = json!({
+            "data": {
+                "resources": {"gpus": {"total": 64, "allocated": 60, "unallocated": 4}},
+                "queue_summary": {
+                    "usable_gpus_free": 4,
+                    "max_single_node_free_gpus": 4,
+                    "workspace_guaranteed_gpus": 63,
+                    "workspace_guaranteed_total_gpus": 64,
+                    "workspace_guaranteed_free_gpus": 1,
+                    "self_quota": {
+                        "guaranteed_cap_gpus": 8,
+                        "guaranteed_running_gpus": 5,
+                        "free_gpus": 3,
+                        "self_quota_blocked": true,
+                        "personal_gpu_quota_blocked": false,
+                        "subquota_guaranteed_blocked": true,
+                        "min_blocked_request_gpus": 2
+                    }
+                }
+            }
+        });
+        // 2g exceeds 1g shared pool guaranteed headroom -> upfront allow_idle.
+        assert!(should_use_allow_idle_upfront(&subquota_tight, 2));
+        // 1g fits both 3g personal free and 1g pool free -> stay guaranteed.
+        assert!(!should_use_allow_idle_upfront(&subquota_tight, 1));
+
+        // Unconfigured personal cap with GuaranteedCheckSelfFail must NOT fabricate cap=5 < 8.
+        let unconfigured_cap = json!({
+            "data": {
+                "resources": {"gpus": {"total": 64, "allocated": 64, "unallocated": 0}},
+                "queue_summary": {
+                    "usable_gpus_free": 0,
+                    "max_single_node_free_gpus": 0,
+                    "workspace_guaranteed_gpus": 64,
+                    "workspace_guaranteed_total_gpus": 64,
+                    "workspace_guaranteed_free_gpus": 0,
+                    "self_quota": {
+                        "guaranteed_cap_gpus": null,
+                        "guaranteed_running_gpus": 5,
+                        "free_gpus": null,
+                        "self_quota_blocked": true,
+                        "personal_gpu_quota_blocked": false,
+                        "subquota_guaranteed_blocked": true,
+                        "min_blocked_request_gpus": 2
+                    }
+                }
+            }
+        });
+        assert!(!should_use_allow_idle_upfront(&unconfigured_cap, 8));
     }
 }
