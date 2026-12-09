@@ -1069,3 +1069,140 @@ fn stored_run(
     };
     (docs, request, compile)
 }
+
+#[test]
+fn pai_two_gate_quota_summary_separates_personal_cap_and_shared_subquota_pool() {
+    let nodes = json!({
+        "Nodes": [
+            {"NodeName": "rg-node0", "NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "4"}
+        ]
+    });
+
+    // 1. No configured personal cap + GuaranteedCheckSelfFail must NEVER fabricate cap = running.
+    let dequeued_5g = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-mine", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "5", "CPU": "40"}},
+            {"WorkloadId": "dlc-other", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u2", "UseOversoldResource": false, "Resource": {"GPU": "58", "CPU": "464"}}
+        ]
+    });
+    let enqueued_2g = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-q", "Status": "Enqueued", "WorkloadStatus": "Queuing", "UserId": "u1", "Resource": {"GPU": "2", "CPU": "16"}, "Code": "CheckSelfQuotaFailed", "Reason": "GuaranteedCheckSelfFail, limited quotaName:quota6ansazrfpce"}
+        ]
+    });
+    let s_unconfigured = pai::quota_capacity_summary_with_quota(
+        Some(&dequeued_5g),
+        Some(&enqueued_2g),
+        Some(&nodes),
+        1,
+        Some(64),
+        None,
+        None,
+        Some(200),
+        &["dlc-mine".into()],
+    );
+    assert!(s_unconfigured["self_quota"]["guaranteed_cap_gpus"].is_null());
+    assert!(s_unconfigured["self_quota"]["free_gpus"].is_null());
+    assert_eq!(s_unconfigured["self_quota"]["guaranteed_running_gpus"], 5);
+    assert_eq!(
+        s_unconfigured["self_quota"]["personal_gpu_quota_blocked"],
+        false
+    );
+    assert_eq!(
+        s_unconfigured["self_quota"]["subquota_guaranteed_blocked"],
+        true
+    );
+    assert_eq!(s_unconfigured["self_quota"]["min_blocked_request_gpus"], 2);
+    assert_eq!(s_unconfigured["workspace_guaranteed_gpus"], 63);
+    assert_eq!(s_unconfigured["workspace_guaranteed_total_gpus"], 64);
+    assert_eq!(s_unconfigured["workspace_guaranteed_free_gpus"], 1);
+
+    // 2. Configured 8g personal cap + 5g running (3g free >= 2g queued) + 63/64 pool -> sub-quota pool blocked only.
+    let s_pool_only = pai::quota_capacity_summary_with_quota(
+        Some(&dequeued_5g),
+        Some(&enqueued_2g),
+        Some(&nodes),
+        1,
+        Some(64),
+        None,
+        Some(8),
+        Some(200),
+        &["dlc-mine".into()],
+    );
+    assert_eq!(s_pool_only["self_quota"]["guaranteed_cap_gpus"], 8);
+    assert_eq!(s_pool_only["self_quota"]["free_gpus"], 3);
+    assert_eq!(
+        s_pool_only["self_quota"]["personal_gpu_quota_blocked"],
+        false
+    );
+    assert_eq!(
+        s_pool_only["self_quota"]["subquota_guaranteed_blocked"],
+        true
+    );
+
+    // 3. Configured 8g personal cap + 5g running (3g free < 4g queued) + 62/64 pool (2g free < 4g queued) -> BOTH gates blocked.
+    let dequeued_both = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-mine", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "5", "CPU": "40"}},
+            {"WorkloadId": "dlc-other", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u2", "UseOversoldResource": false, "Resource": {"GPU": "57", "CPU": "456"}}
+        ]
+    });
+    let enqueued_4g = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-q4", "Status": "Enqueued", "WorkloadStatus": "Queuing", "UserId": "u1", "Resource": {"GPU": "4", "CPU": "32"}, "Code": "CheckSelfQuotaFailed", "Reason": "GuaranteedCheckSelfFail, limited quotaName:quota6ansazrfpce"}
+        ]
+    });
+    let s_both = pai::quota_capacity_summary_with_quota(
+        Some(&dequeued_both),
+        Some(&enqueued_4g),
+        Some(&nodes),
+        2,
+        Some(64),
+        None,
+        Some(8),
+        Some(200),
+        &["dlc-mine".into()],
+    );
+    assert_eq!(s_both["self_quota"]["personal_gpu_quota_blocked"], true);
+    assert_eq!(s_both["self_quota"]["subquota_guaranteed_blocked"], true);
+    assert!(
+        s_both["dispatch_hint"]
+            .as_str()
+            .unwrap()
+            .contains("personal guaranteed cap & shared sub-quota pool blocked for queued 4g job"),
+        "{}",
+        s_both["dispatch_hint"]
+    );
+
+    // 4. RoleMaximumResource printing BOTH CPU:200 and GPU:8 when only GPU overflowed (56/200 CPU, 7+2 > 8 GPU)
+    //    must NOT falsely mark cpu_quota_blocked = true.
+    let dequeued_7g = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-mine", "Status": "Dequeued", "WorkloadStatus": "Running", "UserId": "u1", "UseOversoldResource": false, "Resource": {"GPU": "7", "CPU": "56"}}
+        ]
+    });
+    let enqueued_role = json!({
+        "Workloads": [
+            {"WorkloadId": "dlc-q-role", "Status": "Enqueued", "WorkloadStatus": "Queuing", "UserId": "u1", "Resource": {"GPU": "2", "CPU": "16"}, "Code": "CheckSelfQuotaFailed", "Reason": "Current Limit is CPU: 200 limited by Role PAI.AlgoDeveloper.GPU: 8 limited by Role PAI.AlgoDeveloper."}
+        ]
+    });
+    let s_role_gpu = pai::quota_capacity_summary_with_quota(
+        Some(&dequeued_7g),
+        Some(&enqueued_role),
+        Some(&nodes),
+        4,
+        Some(64),
+        None,
+        None,
+        None,
+        &["dlc-mine".into()],
+    );
+    assert_eq!(s_role_gpu["self_quota"]["guaranteed_cap_gpus"], 8);
+    assert_eq!(s_role_gpu["self_quota"]["cpu_cap"], 200);
+    assert_eq!(s_role_gpu["self_quota"]["cpu_quota_blocked"], false);
+    assert_eq!(s_role_gpu["self_quota"]["personal_gpu_quota_blocked"], true);
+    assert_eq!(
+        s_role_gpu["self_quota"]["subquota_guaranteed_blocked"],
+        false
+    );
+}

@@ -2316,14 +2316,25 @@ fn preflight_capacity_warnings(
                             .and_then(Value::as_u64)
                             .map(|running| self_cap.saturating_sub(running))
                     });
-                if let Some(free) = self_free {
-                    if u64::from(gpus) > free {
-                        warnings.push(format!(
-                            "requested {gpus} guaranteed GPUs but only {free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
-                        ));
-                    }
+                if let Some(free) = self_free.filter(|&free| u64::from(gpus) > free) {
+                    warnings.push(format!(
+                        "requested {gpus} guaranteed GPUs but only {free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
+                    ));
                 }
             }
+        }
+        if let (Some(pool_free), Some(pool_total), Some(pool_used)) = (
+            qs.and_then(|q| q.get("workspace_guaranteed_free_gpus"))
+                .and_then(Value::as_u64)
+                .filter(|&pf| u64::from(gpus) > pf),
+            qs.and_then(|q| q.get("workspace_guaranteed_total_gpus"))
+                .and_then(Value::as_u64),
+            qs.and_then(|q| q.get("workspace_guaranteed_gpus"))
+                .and_then(Value::as_u64),
+        ) {
+            warnings.push(format!(
+                "requested {gpus} guaranteed GPUs but shared sub-quota pool only has {pool_free}/{pool_total} guaranteed GPU(s) remaining ({pool_used}/{pool_total} in use across team) — will queue on GuaranteedCheckSelfFail unless using --allocation auto or allow_idle"
+            ));
         }
     }
     if gpus > 0 {
@@ -4731,5 +4742,41 @@ mod tests {
         );
         let w_idle = preflight_capacity_warnings("pai-h200", Some("allow_idle"), 2, &cap);
         assert!(w_idle.is_empty(), "{w_idle:?}");
+
+        // Gate 2 warning: personal guaranteed has 3/8 free, but shared 64g pool only has 1/64 free.
+        let shared_pool_tight = json!({
+            "executor_id": "pai-h200",
+            "status": "FRESH",
+            "data": {
+                "queue_summary": {
+                    "workspace_guaranteed_gpus": 63,
+                    "workspace_guaranteed_total_gpus": 64,
+                    "workspace_guaranteed_free_gpus": 1,
+                    "self_quota": {
+                        "guaranteed_cap_gpus": 8,
+                        "guaranteed_running_gpus": 5,
+                        "free_gpus": 3,
+                        "self_quota_blocked": true,
+                        "personal_gpu_quota_blocked": false,
+                        "subquota_guaranteed_blocked": true
+                    },
+                    "slots_by_gpus": { "1": 4, "2": 2, "4": 1, "8": 0 }
+                }
+            }
+        });
+        let w_pool =
+            preflight_capacity_warnings("pai-h200", Some("guaranteed"), 2, &shared_pool_tight);
+        assert!(
+            w_pool
+                .iter()
+                .any(|w| w.contains("shared sub-quota pool only has 1/64 guaranteed")),
+            "{w_pool:?}"
+        );
+        assert!(
+            !w_pool
+                .iter()
+                .any(|w| w.contains("personal guaranteed GPU(s) free")),
+            "{w_pool:?}"
+        );
     }
 }

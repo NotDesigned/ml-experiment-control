@@ -242,6 +242,34 @@ pub fn quota_capacity_summary_with_caps(
     configured_self_cpu_cap: Option<u64>,
     tracked_job_ids: &[String],
 ) -> Value {
+    quota_capacity_summary_with_quota(
+        dequeued,
+        enqueued,
+        nodes,
+        free_gpus,
+        None,
+        configured_user_id,
+        configured_self_cap,
+        configured_self_cpu_cap,
+        tracked_job_ids,
+    )
+}
+
+/// Same as [`quota_capacity_summary_with_caps`], with an optional sub-quota total GPU pool size
+/// (e.g. `64` from PAI `GetQuota.ActualMinQuota.GPU`) to distinguish personal guaranteed caps
+/// (e.g. `8g/user`) from the shared sub-quota guaranteed pool (`64g` across all users).
+#[allow(clippy::too_many_arguments)]
+pub fn quota_capacity_summary_with_quota(
+    dequeued: Option<&Value>,
+    enqueued: Option<&Value>,
+    nodes: Option<&Value>,
+    free_gpus: u64,
+    quota_total_gpus: Option<u64>,
+    configured_user_id: Option<&str>,
+    configured_self_cap: Option<u64>,
+    configured_self_cpu_cap: Option<u64>,
+    tracked_job_ids: &[String],
+) -> Value {
     let dequeued_rows: &[Value] = dequeued
         .and_then(|v| v["Workloads"].as_array())
         .map(Vec::as_slice)
@@ -270,78 +298,8 @@ pub fn quota_capacity_summary_with_caps(
             .and_then(|row| row["UserId"].as_str().map(str::to_owned))
     });
 
-    let mut queued = 0u64;
-    let mut min_fragment_gpus: Option<u64> = None;
-    let mut min_queued_gpus: Option<u64> = None;
-    let mut max_position: u64 = 0;
-    let mut self_queued = 0u64;
-    let mut self_quota_blocked = false;
-    let mut self_cpu_quota_blocked = false;
-    let mut inferred_role_gpu_cap: Option<u64> = None;
-    let mut inferred_role_cpu_cap: Option<u64> = None;
-    let mut seen_queued_ids = std::collections::BTreeSet::new();
-
-    for row in enqueued_rows.iter().chain(dequeued_rows.iter()) {
-        if !workload_is_queued(row) {
-            continue;
-        }
-        if let Some(wid) = row["WorkloadId"].as_str() {
-            if !seen_queued_ids.insert(wid.to_owned()) {
-                continue;
-            }
-        }
-        queued += 1;
-        let gpus = workload_gpus(row);
-        if let Some(pos) = row["Position"].as_u64() {
-            max_position = max_position.max(pos);
-        }
-        let reason_blob = format!(
-            "{} {} {} {} {} {}",
-            row["Code"].as_str().unwrap_or(""),
-            row["Reason"].as_str().unwrap_or(""),
-            row["ReasonCode"].as_str().unwrap_or(""),
-            row["ReasonMessage"].as_str().unwrap_or(""),
-            row["SubStatus"].as_str().unwrap_or(""),
-            row["QueueInfo"].as_str().unwrap_or("")
-        )
-        .to_ascii_lowercase();
-        let is_self = inferred_user_id
-            .as_deref()
-            .is_some_and(|uid| row["UserId"].as_str() == Some(uid));
-        if is_self {
-            self_queued += 1;
-            if reason_blob.contains("checkselfquotafailed")
-                || reason_blob.contains("guaranteedcheckselffail")
-                || reason_blob.contains("current limit is cpu:")
-            {
-                self_quota_blocked = true;
-                if let Some(parsed_cap) = extract_role_resource_cap(&reason_blob, "gpu:") {
-                    inferred_role_gpu_cap = Some(
-                        inferred_role_gpu_cap.map_or(parsed_cap, |cur: u64| cur.min(parsed_cap)),
-                    );
-                }
-                if let Some(parsed_cpu) = extract_role_resource_cap(&reason_blob, "cpu:") {
-                    inferred_role_cpu_cap = Some(
-                        inferred_role_cpu_cap.map_or(parsed_cpu, |cur: u64| cur.min(parsed_cpu)),
-                    );
-                    if reason_blob.contains("cpu:") {
-                        self_cpu_quota_blocked = true;
-                    }
-                }
-            }
-        }
-        if let Some(g) = gpus.filter(|g| *g > 0) {
-            min_queued_gpus = Some(min_queued_gpus.map_or(g, |cur| cur.min(g)));
-            let is_self_cap_only = reason_blob.contains("checkselfquotafailed")
-                || reason_blob.contains("guaranteedcheckselffail");
-            if reason_blob.contains("fragment")
-                || (!is_self_cap_only && free_gpus >= g && (queued > 0 || max_position > 0))
-            {
-                min_fragment_gpus = Some(min_fragment_gpus.map_or(g, |cur| cur.min(g)));
-            }
-        }
-    }
-
+    // Compute running totals first so queued blocker evaluation can compare requested
+    // GPUs/CPUs against actual running usage across both quota gates.
     let mut workspace_idle_gpus = 0u64;
     let mut workspace_guaranteed_gpus = 0u64;
     let mut self_guaranteed_running_gpus = 0u64;
@@ -386,6 +344,7 @@ pub fn quota_capacity_summary_with_caps(
     let mut usable_free = 0u64;
     let mut unavail_nodes = 0u64;
     let mut unavail_free = 0u64;
+    let mut total_node_gpus = 0u64;
     let mut free_nodes_list: Vec<Value> = Vec::new();
     let mut unavail_node_list: Vec<Value> = Vec::new();
     let mut has_nodes = false;
@@ -406,6 +365,9 @@ pub fn quota_capacity_summary_with_caps(
                 .map(|(_, rest)| rest)
                 .unwrap_or(raw_name);
             let schedulable = bound && status.eq_ignore_ascii_case("Ready");
+            if bound {
+                total_node_gpus = total_node_gpus.saturating_add(total_g);
+            }
             if schedulable {
                 usable_free += free_g;
                 max_node_free = max_node_free.max(free_g);
@@ -434,25 +396,162 @@ pub fn quota_capacity_summary_with_caps(
         }
     }
 
-    let inferred_self_cap =
-        inferred_role_gpu_cap.or(if self_quota_blocked && self_guaranteed_running_gpus > 0 {
-            Some(self_guaranteed_running_gpus)
-        } else {
-            None
-        });
-    let effective_self_cap = configured_self_cap.or(inferred_self_cap);
+    let pool_total_gpus = quota_total_gpus
+        .filter(|&t| t > 0)
+        .or_else(|| (has_nodes && total_node_gpus > 0).then_some(total_node_gpus));
+    let workspace_guaranteed_free_gpus =
+        pool_total_gpus.map(|total| total.saturating_sub(workspace_guaranteed_gpus));
+    let effective_free = if has_nodes { usable_free } else { free_gpus };
+
+    let mut queued = 0u64;
+    let mut min_fragment_gpus: Option<u64> = None;
+    let mut min_queued_gpus: Option<u64> = None;
+    let mut max_position: u64 = 0;
+    let mut self_queued = 0u64;
+    let mut self_role_gpu_blocked = false;
+    let mut self_subquota_signal = false;
+    let mut self_cpu_quota_blocked = false;
+    let mut inferred_role_gpu_cap: Option<u64> = None;
+    let mut inferred_role_cpu_cap: Option<u64> = None;
+    let mut min_self_blocked_gpus: Option<u64> = None;
+    let mut seen_queued_ids = std::collections::BTreeSet::new();
+
+    for row in enqueued_rows.iter().chain(dequeued_rows.iter()) {
+        if !workload_is_queued(row) {
+            continue;
+        }
+        if let Some(wid) = row["WorkloadId"].as_str() {
+            if !seen_queued_ids.insert(wid.to_owned()) {
+                continue;
+            }
+        }
+        queued += 1;
+        let gpus = workload_gpus(row);
+        if let Some(pos) = row["Position"].as_u64() {
+            max_position = max_position.max(pos);
+        }
+        let reason_blob = format!(
+            "{} {} {} {} {} {}",
+            row["Code"].as_str().unwrap_or(""),
+            row["Reason"].as_str().unwrap_or(""),
+            row["ReasonCode"].as_str().unwrap_or(""),
+            row["ReasonMessage"].as_str().unwrap_or(""),
+            row["SubStatus"].as_str().unwrap_or(""),
+            row["QueueInfo"].as_str().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        let is_self = inferred_user_id
+            .as_deref()
+            .is_some_and(|uid| row["UserId"].as_str() == Some(uid));
+        if is_self {
+            self_queued += 1;
+            let req_g = gpus.filter(|&g| g > 0);
+            let req_c = workload_cpus(row).filter(|&c| c > 0);
+            let parsed_gpu_cap = extract_role_resource_cap(&reason_blob, "gpu:");
+            let parsed_cpu_cap = extract_role_resource_cap(&reason_blob, "cpu:");
+            if let Some(cap) = parsed_gpu_cap {
+                inferred_role_gpu_cap =
+                    Some(inferred_role_gpu_cap.map_or(cap, |cur: u64| cur.min(cap)));
+            }
+            if let Some(cap) = parsed_cpu_cap {
+                inferred_role_cpu_cap =
+                    Some(inferred_role_cpu_cap.map_or(cap, |cur: u64| cur.min(cap)));
+            }
+            let has_role_rule = reason_blob.contains("rolemaximumresource")
+                || parsed_gpu_cap.is_some()
+                || parsed_cpu_cap.is_some()
+                || reason_blob.contains("current limit is cpu:");
+            let has_subquota_fail = reason_blob.contains("guaranteedcheckselffail");
+            let has_generic_self_fail = reason_blob.contains("checkselfquotafailed");
+
+            if has_role_rule || has_subquota_fail || has_generic_self_fail {
+                let cpu_cap_check = configured_self_cpu_cap.or(parsed_cpu_cap);
+                let gpu_cap_check = configured_self_cap.or(parsed_gpu_cap);
+                let cpu_overflow = cpu_cap_check.is_some_and(|cap| {
+                    self_running_cpus >= cap
+                        || req_c.is_some_and(|c| self_running_cpus.saturating_add(c) > cap)
+                });
+                let gpu_overflow = gpu_cap_check.is_some_and(|cap| {
+                    self_guaranteed_running_gpus >= cap
+                        || req_g
+                            .is_some_and(|g| self_guaranteed_running_gpus.saturating_add(g) > cap)
+                });
+                let cpu_only_msg = (parsed_cpu_cap.is_some()
+                    || reason_blob.contains("current limit is cpu:"))
+                    && parsed_gpu_cap.is_none()
+                    && !has_subquota_fail
+                    && !reason_blob.contains("gpu");
+
+                if cpu_only_msg || (parsed_cpu_cap.is_some() && cpu_overflow) {
+                    self_cpu_quota_blocked = true;
+                }
+
+                let gpu_blocked_row = if cpu_only_msg {
+                    false
+                } else if has_subquota_fail {
+                    self_subquota_signal = true;
+                    true
+                } else if has_role_rule {
+                    if cpu_overflow && !gpu_overflow && parsed_cpu_cap.is_some() {
+                        false
+                    } else {
+                        self_role_gpu_blocked = true;
+                        true
+                    }
+                } else {
+                    self_subquota_signal = true;
+                    true
+                };
+                if let (true, Some(g)) = (gpu_blocked_row, req_g) {
+                    min_self_blocked_gpus =
+                        Some(min_self_blocked_gpus.map_or(g, |cur: u64| cur.min(g)));
+                }
+            }
+        }
+        if let Some(g) = gpus.filter(|g| *g > 0) {
+            min_queued_gpus = Some(min_queued_gpus.map_or(g, |cur| cur.min(g)));
+            let is_self_cap_only = reason_blob.contains("checkselfquotafailed")
+                || reason_blob.contains("guaranteedcheckselffail");
+            if reason_blob.contains("fragment")
+                || (!is_self_cap_only && free_gpus >= g && (queued > 0 || max_position > 0))
+            {
+                min_fragment_gpus = Some(min_fragment_gpus.map_or(g, |cur| cur.min(g)));
+            }
+        }
+    }
+
+    // Never fabricate `guaranteed_cap_gpus = self_guaranteed_running_gpus` from
+    // `GuaranteedCheckSelfFail`: in an oversubscribed shared sub-quota (e.g. 10 users × 8g
+    // sharing a 64g pool), `GuaranteedCheckSelfFail` fires whenever the 64g sub-quota pool
+    // is exhausted OR when `running + queued_req > personal_cap`.
+    let effective_self_cap = configured_self_cap.or(inferred_role_gpu_cap);
     let effective_self_cpu_cap = configured_self_cpu_cap.or(inferred_role_cpu_cap);
     if effective_self_cpu_cap.is_some_and(|cap| self_running_cpus >= cap) {
         self_cpu_quota_blocked = true;
     }
+
+    let self_free = effective_self_cap.map(|cap| cap.saturating_sub(self_guaranteed_running_gpus));
+    let self_free_cpus = effective_self_cpu_cap.map(|cap| cap.saturating_sub(self_running_cpus));
+
+    let personal_cap_insufficient_for_queued = effective_self_cap.is_some_and(|cap| {
+        (self_role_gpu_blocked || self_subquota_signal)
+            && (self_guaranteed_running_gpus >= cap
+                || min_self_blocked_gpus
+                    .is_some_and(|req| self_guaranteed_running_gpus.saturating_add(req) > cap))
+    });
+    let personal_gpu_quota_blocked = self_role_gpu_blocked || personal_cap_insufficient_for_queued;
+
+    let pool_short_for_queued = workspace_guaranteed_free_gpus
+        .is_some_and(|pf| min_self_blocked_gpus.is_some_and(|req| req > pf))
+        || min_self_blocked_gpus.is_some_and(|req| effective_free < req);
+    let subquota_guaranteed_blocked =
+        self_subquota_signal && (!personal_gpu_quota_blocked || pool_short_for_queued);
+    let self_quota_blocked = personal_gpu_quota_blocked || subquota_guaranteed_blocked;
+
     let self_quota = if inferred_user_id.is_some()
         || effective_self_cap.is_some()
         || effective_self_cpu_cap.is_some()
     {
-        let self_free =
-            effective_self_cap.map(|cap| cap.saturating_sub(self_guaranteed_running_gpus));
-        let self_free_cpus =
-            effective_self_cpu_cap.map(|cap| cap.saturating_sub(self_running_cpus));
         json!({
             "user_id": inferred_user_id,
             "guaranteed_cap_gpus": effective_self_cap,
@@ -467,12 +566,18 @@ pub fn quota_capacity_summary_with_caps(
             "running_jobs": self_running_jobs,
             "queued_workloads": self_queued,
             "self_quota_blocked": self_quota_blocked,
+            "personal_gpu_quota_blocked": personal_gpu_quota_blocked,
+            "subquota_guaranteed_blocked": subquota_guaranteed_blocked,
+            "min_blocked_request_gpus": min_self_blocked_gpus,
         })
     } else {
         Value::Null
     };
 
-    let effective_free = if has_nodes { usable_free } else { free_gpus };
+    let pool_desc = match pool_total_gpus {
+        Some(total) => format!("{workspace_guaranteed_gpus}/{total}g guaranteed"),
+        None => format!("{workspace_guaranteed_gpus}g guaranteed"),
+    };
     let hint = if self_cpu_quota_blocked {
         if let Some(cap) = effective_self_cpu_cap {
             format!(
@@ -484,19 +589,30 @@ pub fn quota_capacity_summary_with_caps(
             )
         }
     } else if self_quota_blocked {
-        if self_guaranteed_running_gpus == 0 {
+        let you_desc = match (effective_self_cap, self_free) {
+            (Some(cap), Some(free)) => {
+                format!("you: {self_guaranteed_running_gpus}/{cap}g running, {free}g free")
+            }
+            _ => format!("you: {self_guaranteed_running_gpus}g running"),
+        };
+        let req_note = min_self_blocked_gpus
+            .map(|req| format!(" for queued {req}g job"))
+            .unwrap_or_default();
+        if personal_gpu_quota_blocked && subquota_guaranteed_blocked {
             format!(
-                "shared sub-quota guaranteed pool full (you: 0g running; quota using {workspace_guaranteed_gpus}g); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "personal guaranteed cap & shared sub-quota pool blocked{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
             )
-        } else if let Some(cap) =
-            effective_self_cap.filter(|&cap| self_guaranteed_running_gpus < cap)
-        {
+        } else if personal_gpu_quota_blocked {
             format!(
-                "shared sub-quota guaranteed pool full (you: {self_guaranteed_running_gpus}/{cap}g running; quota using {workspace_guaranteed_gpus}g); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "personal guaranteed cap reached{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+            )
+        } else if effective_self_cap.is_some() {
+            format!(
+                "shared sub-quota guaranteed pool full{req_note} (shared pool: {pool_desc}; {you_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
             )
         } else {
             format!(
-                "guaranteed quota reached (you: {self_guaranteed_running_gpus}g running); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "guaranteed quota blocked{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
             )
         }
     } else if has_nodes
@@ -536,6 +652,10 @@ pub fn quota_capacity_summary_with_caps(
         "workspace_guaranteed_gpus": workspace_guaranteed_gpus,
         "dispatch_hint": hint,
     });
+    if let Some(pool_total) = pool_total_gpus {
+        out["workspace_guaranteed_total_gpus"] = json!(pool_total);
+        out["workspace_guaranteed_free_gpus"] = json!(workspace_guaranteed_free_gpus.unwrap_or(0));
+    }
     if !self_quota.is_null() {
         out["self_quota"] = self_quota;
     }
