@@ -701,6 +701,17 @@ mod tests {
         );
         assert_eq!(
             planning_error(ml_exp_core::cloud::Error("cloud dataset scope")).code,
+            "CLOUD_DATASET_SCOPE_MISMATCH"
+        );
+        assert_eq!(
+            planning_error(ml_exp_core::cloud::Error("cloud checkpoint scope")).code,
+            "CLOUD_CHECKPOINT_SCOPE_MISMATCH"
+        );
+        assert_eq!(
+            planning_error(ml_exp_core::cloud::Error(
+                "cloud Run authority or unsupported input"
+            ))
+            .code,
             cloud::Error::evidence().code
         );
     }
