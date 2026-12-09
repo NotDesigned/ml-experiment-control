@@ -13,15 +13,27 @@ fn launch_error(error: ml_exp_core::cloud::Error) -> cloud::Error {
 /// A planning refusal the caller can act on keeps its code. Anything else about the
 /// frozen authority stays the generic evidence refusal.
 fn planning_error(error: ml_exp_core::cloud::Error) -> cloud::Error {
-    if error.0 == ml_exp_core::datasets::ManifestsTooLarge::CAUSE {
-        cloud::Error {
-            code: "DATASET_MANIFESTS_TOO_LARGE".into(),
-            http_status: Some(422),
-            uncertain: false,
+    let code = match error.0 {
+        ml_exp_core::datasets::ManifestsTooLarge::CAUSE => {
+            return cloud::Error {
+                code: "DATASET_MANIFESTS_TOO_LARGE".into(),
+                http_status: Some(422),
+                uncertain: false,
+            };
         }
-    } else {
-        crate::why::record(file!(), line!(), &error);
-        cloud::Error::evidence()
+        "cloud checkpoint scope" => "CLOUD_CHECKPOINT_SCOPE_MISMATCH",
+        "cloud restore evidence" => "CLOUD_CHECKPOINT_RESTORE_INVALID",
+        "cloud dataset scope" => "CLOUD_DATASET_SCOPE_MISMATCH",
+        _ => {
+            crate::why::record(file!(), line!(), &error);
+            return cloud::Error::evidence();
+        }
+    };
+    crate::why::record(file!(), line!(), &error);
+    cloud::Error {
+        code: code.into(),
+        http_status: Some(409),
+        uncertain: false,
     }
 }
 /// A Run made on the retired SenseCore backend: readable from the registry, but the
@@ -247,27 +259,46 @@ impl Service {
                 self.undelivered_receipt(&backend, project, &request.executor, &input.asset_id)
             })
             .collect::<cloud::Result<Vec<_>>>()?;
-        let checkpoint = if request.resume_from.is_some() {
+        let (checkpoint, checkpoint_source_scope) = if let Some(reference) = &request.resume_from {
             let root = self.authority(project, &request.run_id)?;
             if root.entry_exists(OsStr::new(&request.run_id)).map_err(io)? {
-                let value = read(
+                let saved_manifest = read(
                     &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
                     "manifest.json",
-                )?["native_checkpoint"]
-                    .clone();
+                )?;
+                let value = saved_manifest["native_checkpoint"].clone();
                 if value.is_null() {
                     return Err(cloud::Error::evidence());
                 }
-                Some(value)
+                let cross_scope = if saved_manifest["native_cloud"]["checkpoint_archive"] == true {
+                    match self.saved_attempt(project, &reference.run_id, &reference.attempt_id)? {
+                        Some(prepared) if prepared.execution.backend_id != request.executor => {
+                            let ctx = self.checkpoint_context(&prepared)?;
+                            Some((ctx.storage_scope, ctx.state_root))
+                        }
+                        Some(_) => None,
+                        None => ml_exp_core::checkpoints::validate_document(
+                            &value,
+                            None,
+                            Some(&reference.checkpoint_id),
+                        )
+                        .ok()
+                        .and_then(|(ctx, _)| {
+                            (ctx.storage_scope != target.storage_scope)
+                                .then_some((ctx.storage_scope, ctx.state_root))
+                        }),
+                    }
+                } else {
+                    None
+                };
+                (Some(value), cross_scope)
             } else {
-                request
-                    .resume_from
-                    .as_ref()
-                    .map(|reference| self.restore_reference(project, &request.executor, reference))
-                    .transpose()?
+                let (doc, scope) =
+                    self.restore_reference_with_scope(project, &request.executor, reference)?;
+                (Some(doc), scope)
             }
         } else {
-            None
+            (None, None)
         };
         if let Some(src) = &request.resume_state_from {
             let src_proj = src.project.as_deref().unwrap_or(project);
@@ -302,6 +333,9 @@ impl Service {
                 data_root: &data_root,
                 datasets: &datasets,
                 checkpoint: checkpoint.as_ref(),
+                checkpoint_source_scope: checkpoint_source_scope
+                    .as_ref()
+                    .map(|(s, r)| (s.as_str(), r.as_str())),
             },
             now,
         )
@@ -667,6 +701,17 @@ mod tests {
         );
         assert_eq!(
             planning_error(ml_exp_core::cloud::Error("cloud dataset scope")).code,
+            "CLOUD_DATASET_SCOPE_MISMATCH"
+        );
+        assert_eq!(
+            planning_error(ml_exp_core::cloud::Error("cloud checkpoint scope")).code,
+            "CLOUD_CHECKPOINT_SCOPE_MISMATCH"
+        );
+        assert_eq!(
+            planning_error(ml_exp_core::cloud::Error(
+                "cloud Run authority or unsupported input"
+            ))
+            .code,
             cloud::Error::evidence().code
         );
     }

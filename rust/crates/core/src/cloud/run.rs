@@ -64,6 +64,10 @@ pub struct Authority<'a> {
     pub data_root: &'a str,
     pub datasets: &'a [crate::datasets::Receipt],
     pub checkpoint: Option<&'a Value>,
+    /// Verified source `(storage_scope, state_root)` when restoring an OSS-archived
+    /// checkpoint across executors (`source_executor != target_executor`). When `None`,
+    /// the checkpoint must belong to `target.storage_scope` and `run_root`.
+    pub checkpoint_source_scope: Option<(&'a str, &'a str)>,
 }
 pub fn documents(
     project: &str,
@@ -102,15 +106,23 @@ pub fn documents(
     match (&request.resume_from, authority.checkpoint) {
         (None, None) => {}
         (Some(reference), Some(value)) => {
+            let local_state_root = format!(
+                "{}/{}/{}/{}/state",
+                authority.run_root, project, reference.run_id, reference.attempt_id
+            );
+            let (expected_scope, expected_state_root) = match authority.checkpoint_source_scope {
+                Some((scope, state_root)) => (scope, state_root),
+                None => (
+                    authority.target.storage_scope.as_str(),
+                    local_state_root.as_str(),
+                ),
+            };
             crate::checkpoints::selected_at(
                 reference,
                 value,
                 project,
-                &authority.target.storage_scope,
-                &format!(
-                    "{}/{}/{}/{}/state",
-                    authority.run_root, project, reference.run_id, reference.attempt_id
-                ),
+                expected_scope,
+                expected_state_root,
             )
             .map_err(|_| Error("cloud checkpoint scope"))?;
         }

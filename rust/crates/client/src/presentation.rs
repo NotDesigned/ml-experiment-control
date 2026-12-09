@@ -3391,6 +3391,51 @@ pub fn preflight_summary(value: &Value) -> String {
             lines.push(format!("Shared Data: {}", items.join(", ")));
         }
     }
+    if let Some(rf) = get(value, "resume_from").as_object() {
+        let run_id = rf.get("run_id").and_then(Value::as_str).unwrap_or("-");
+        let cid = rf
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let short_cid = if cid.len() > 24 {
+            format!("{}…", &cid[..24])
+        } else {
+            cid.to_owned()
+        };
+        let step_part = rf
+            .get("step")
+            .and_then(Value::as_u64)
+            .map(|s| format!("step {s}, "))
+            .unwrap_or_default();
+        let cross = rf
+            .get("cross_executor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let src = rf
+            .get("source_executor")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let dst = rf
+            .get("target_executor")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let oss = rf
+            .get("oss_archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mode = if cross {
+            if oss {
+                format!("cross-executor {src} -> {dst} via OSS archive: OK")
+            } else {
+                format!("cross-executor {src} -> {dst}: NOT archived in OSS")
+            }
+        } else if oss {
+            format!("same-executor {dst}, OSS archived: yes")
+        } else {
+            format!("same-executor {dst}, local storage")
+        };
+        lines.push(format!("Resume: {run_id}:{short_cid} ({step_part}{mode})"));
+    }
     if let Some(cmd) = get(value, "resolved_command")
         .as_array()
         .filter(|a| !a.is_empty())

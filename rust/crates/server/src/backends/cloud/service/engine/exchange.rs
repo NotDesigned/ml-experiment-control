@@ -228,6 +228,19 @@ impl Service {
         executor: &str,
         reference: &ml_exp_core::checkpoints::Reference,
     ) -> cloud::Result<Value> {
+        Ok(self
+            .restore_reference_with_scope(project, executor, reference)?
+            .0)
+    }
+    /// Validate a `--resume-from` reference, returning the registered checkpoint document
+    /// and (when restoring across executors via a verified OSS archive receipt) the source
+    /// Attempt's verified `(storage_scope, state_root)`.
+    pub(super) fn restore_reference_with_scope(
+        &self,
+        project: &str,
+        executor: &str,
+        reference: &ml_exp_core::checkpoints::Reference,
+    ) -> cloud::Result<(Value, Option<(String, String)>)> {
         reference
             .validate()
             .map_err(why!(cloud::Error::evidence()))?;
@@ -260,7 +273,8 @@ impl Service {
                 uncertain: false,
             });
         }
-        Ok(document)
+        let cross_scope = cross_executor.then_some((context.storage_scope, context.state_root));
+        Ok((document, cross_scope))
     }
     /// The frozen package of exactly the Attempt this token was issued for.
     pub(super) fn worker_authorized(

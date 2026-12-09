@@ -350,6 +350,46 @@ impl From<crate::backends::cloud::Error> for Error {
                     "RETRY_SOURCE_NOT_THIS_ATTEMPT",
                     "a retry continues the Attempt it retries, from a checkpoint that Attempt registered; this checkpoint or Attempt is another one",
                 ),
+                ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", _) => (
+                    409,
+                    "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED",
+                    "cross-executor --resume-from requires an OSS-archived checkpoint and OSS artifacts enabled on the server; this checkpoint does not have a verified OSS archive receipt yet",
+                ),
+                ("RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE", _) => (
+                    409,
+                    "RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE",
+                    "resuming from an OSS-archived or cross-executor checkpoint requires the target Run to support OSS checkpoint restore (enable OSS artifacts and use an archive-capable worker or agent)",
+                ),
+                ("CLOUD_CHECKPOINT_SCOPE_MISMATCH", _) => (
+                    409,
+                    "CLOUD_CHECKPOINT_SCOPE_MISMATCH",
+                    "checkpoint storage scope does not match the target executor; cross-executor --resume-from requires a verified OSS archive receipt",
+                ),
+                ("CLOUD_CHECKPOINT_RESTORE_INVALID", _) => (
+                    409,
+                    "CLOUD_CHECKPOINT_RESTORE_INVALID",
+                    "checkpoint restore evidence is missing or inconsistent with the requested --resume-from reference",
+                ),
+                ("CLOUD_DATASET_SCOPE_MISMATCH", _) => (
+                    409,
+                    "CLOUD_DATASET_SCOPE_MISMATCH",
+                    "one or more requested datasets do not belong to the target executor's storage scope",
+                ),
+                ("CLOUD_STORAGE_LOW", _) => (
+                    409,
+                    "CLOUD_STORAGE_LOW",
+                    "target executor shared storage has critically low free space (< 20 GiB); inspect with `ml-exp storage --live` or purge old Runs before submitting",
+                ),
+                ("CHECKPOINT_ARCHIVE_UNAVAILABLE", _) => (
+                    409,
+                    "CHECKPOINT_ARCHIVE_UNAVAILABLE",
+                    "checkpoint OSS archive is unavailable for this Attempt or server (check OSS artifacts configuration and archive receipt)",
+                ),
+                ("CHECKPOINT_ARCHIVE_MISMATCH", _) => (
+                    409,
+                    "CHECKPOINT_ARCHIVE_MISMATCH",
+                    "checkpoint OSS archive parts or checksums do not match the registered checkpoint manifest",
+                ),
                 ("DIAGNOSTIC_PARENT_NOT_TERMINAL", _) => (
                     409,
                     "DIAGNOSTIC_PARENT_NOT_TERMINAL",
@@ -517,6 +557,14 @@ mod tests {
             ("WANDB_REBUILD_NAMES_INVALID", 422),
             ("OSS_DATASET_READ_FAILED", 503),
             ("OSS_DATASET_VERIFICATION_FAILED", 422),
+            ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", 409),
+            ("RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE", 409),
+            ("CLOUD_CHECKPOINT_SCOPE_MISMATCH", 409),
+            ("CLOUD_CHECKPOINT_RESTORE_INVALID", 409),
+            ("CLOUD_DATASET_SCOPE_MISMATCH", 409),
+            ("CLOUD_STORAGE_LOW", 409),
+            ("CHECKPOINT_ARCHIVE_UNAVAILABLE", 409),
+            ("CHECKPOINT_ARCHIVE_MISMATCH", 409),
         ] {
             let public = Error::from(cloud::Error {
                 code: code.into(),
