@@ -2370,8 +2370,15 @@ fn preflight_capacity_warnings(
             .pointer("/data/storage/fs_total_bytes")
             .or_else(|| cap_doc.pointer("/storage/fs_total_bytes"))
             .and_then(Value::as_u64);
-        let pct_low = total.is_some_and(|t| t > 0 && (avail as f64 / t as f64) < 0.10);
-        if avail < 200 * 1024 * 1024 * 1024 || pct_low {
+        let is_agent = cap_doc.pointer("/data/kind").and_then(Value::as_str) == Some("agent")
+            || cap_doc.pointer("/data/agent").is_some();
+        let warn_bytes: u64 = if is_agent {
+            20 * 1024 * 1024 * 1024
+        } else {
+            200 * 1024 * 1024 * 1024
+        };
+        let pct_low = !is_agent && total.is_some_and(|t| t > 0 && (avail as f64 / t as f64) < 0.10);
+        if avail < warn_bytes || pct_low {
             let total_str = total
                 .map(|t| format!(" / {:.2} TiB", t as f64 / TIB))
                 .unwrap_or_default();
@@ -3091,6 +3098,7 @@ fn run_with_archive(
                 client,
                 spec,
                 archive,
+                "Code",
                 "uploading code",
                 health,
                 hooks.progress,
@@ -3099,15 +3107,36 @@ fn run_with_archive(
         } else {
             match delivery.environment {
                 Some(environment) => {
-                    let what = "uploading code";
-                    let code = publish(client, spec, archive, what, health, hooks.progress)?;
-                    let what = "uploading what the Dockerfile uses";
-                    let source = publish(client, spec, environment, what, health, hooks.progress)?;
+                    let code = publish(
+                        client,
+                        spec,
+                        archive,
+                        "Code",
+                        "uploading code",
+                        health,
+                        hooks.progress,
+                    )?;
+                    let source = publish(
+                        client,
+                        spec,
+                        environment,
+                        "Dockerfile context",
+                        "uploading what the Dockerfile uses",
+                        health,
+                        hooks.progress,
+                    )?;
                     (source, Some(code))
                 }
                 None => {
-                    let what = "uploading source";
-                    let source = publish(client, spec, archive, what, health, hooks.progress)?;
+                    let source = publish(
+                        client,
+                        spec,
+                        archive,
+                        "Source",
+                        "uploading source",
+                        health,
+                        hooks.progress,
+                    )?;
                     (source, None)
                 }
             }
@@ -3830,27 +3859,66 @@ fn saved_environment(view: &Value, files: usize) -> String {
     }
 }
 
+fn format_upload_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    if (bytes as f64) >= MIB {
+        format!("{:.2} MiB", bytes as f64 / MIB)
+    } else if (bytes as f64) >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_archive_publish_progress(
+    label: &str,
+    source_id: &str,
+    files: usize,
+    bytes: u64,
+    reused: bool,
+) -> String {
+    let short = &source_id[..source_id.len().min(20)];
+    let file_noun = if files == 1 { "file" } else { "files" };
+    if reused {
+        format!("{label}: reused existing {short} ({files} {file_noun} unchanged, 0 B uploaded)")
+    } else {
+        let sz = format_upload_bytes(bytes);
+        format!("{label}: uploaded new {short} ({files} {file_noun}, {sz} uploaded)")
+    }
+}
+
 /// Identical bytes have one receipt, so a previous upload is simply reused.
 fn publish(
     client: &Client,
     spec: &Spec,
     archive: sources::PreparedArchive,
+    label: &str,
     what: &str,
     health: &Value,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
+    let files = archive.paths.len();
+    let bytes = archive.bytes;
     let receipt = match sources::lookup_archive(client, &spec.project, &archive.sha256, health) {
         Ok(receipt) => {
             if let Some(sid) = receipt["source_id"].as_str() {
-                let short = &sid[..sid.len().min(20)];
-                progress(&format!("Code: reused existing {short} (0 B uploaded)"));
+                progress(&format_archive_publish_progress(
+                    label, sid, files, bytes, true,
+                ));
             }
             receipt
         }
         Err(Error::Http(failure)) if failure.status == 404 => {
             progress(what);
-            let plan = sources::plan_archive(&spec.project, &archive.sha256, archive.bytes)?;
-            sources::upload(client, &plan, archive.file, health)?
+            let plan = sources::plan_archive(&spec.project, &archive.sha256, bytes)?;
+            let uploaded = sources::upload(client, &plan, archive.file, health)?;
+            if let Some(sid) = uploaded["source_id"].as_str() {
+                progress(&format_archive_publish_progress(
+                    label, sid, files, bytes, false,
+                ));
+            }
+            uploaded
         }
         Err(error) => return Err(error),
     };
@@ -5093,5 +5161,62 @@ mod tests {
             err_slurm.contains("not supported on `slurm`"),
             "{err_slurm}"
         );
+    }
+
+    #[test]
+    fn upload_progress_separates_code_archive_from_dockerfile_context_and_agent_disk_threshold() {
+        let code_msg = format_archive_publish_progress(
+            "Code",
+            "source.9a4f1c8e2b70d111222333",
+            148,
+            319_898,
+            false,
+        );
+        assert_eq!(
+            code_msg,
+            "Code: uploaded new source.9a4f1c8e2b70d (148 files, 312.4 KiB uploaded)"
+        );
+        let env_msg = format_archive_publish_progress(
+            "Dockerfile context",
+            "source.2ecf8df35ba8a999888777",
+            2,
+            1024,
+            true,
+        );
+        assert_eq!(
+            env_msg,
+            "Dockerfile context: reused existing source.2ecf8df35ba8a (2 files unchanged, 0 B uploaded)"
+        );
+
+        // Agent host with 88 GiB free on a 1.8 TiB SSD (< 10% free, > 20 GiB) must NOT trigger CPFS 200 GiB warning.
+        let agent_88g = json!({
+            "executor_id": "local-5090",
+            "status": "ONLINE",
+            "data": {
+                "kind": "agent",
+                "agent": {"session_count": 1},
+                "storage": {
+                    "fs_avail_bytes": 88_u64 * 1024 * 1024 * 1024,
+                    "fs_total_bytes": 1800_u64 * 1024 * 1024 * 1024
+                }
+            }
+        });
+        let w_ok = preflight_capacity_warnings("local-5090", None, 1, &agent_88g);
+        assert!(w_ok.is_empty(), "{w_ok:?}");
+
+        let agent_12g = json!({
+            "executor_id": "local-5090",
+            "status": "ONLINE",
+            "data": {
+                "kind": "agent",
+                "agent": {"session_count": 1},
+                "storage": {
+                    "fs_avail_bytes": 12_u64 * 1024 * 1024 * 1024,
+                    "fs_total_bytes": 1800_u64 * 1024 * 1024 * 1024
+                }
+            }
+        });
+        let w_low = preflight_capacity_warnings("local-5090", None, 1, &agent_12g);
+        assert!(w_low.iter().any(|w| w.contains("storage low")), "{w_low:?}");
     }
 }
