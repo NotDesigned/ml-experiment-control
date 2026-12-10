@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.28.3 (2026-12-10)
+
+- **Disambiguate `Code` vs `Dockerfile context` upload logs on `ml-exp submit`**:
+  - Fixed a misleading CLI progress message where `publish()` hardcoded the `"Code: reused existing ... (0 B uploaded)"` prefix for both the project code archive and the `Dockerfile` build-context archive (`Dockerfile` + `requirements.txt`), and omitted a post-upload confirmation line when new code was uploaded — making a modified-code submission with an unchanged `Dockerfile` print `"uploading code"` followed by `"Code: reused existing source.<dockerfile_ctx> (0 B uploaded)"`.
+  - `ml-exp submit` now logs each archive under its exact role and confirms newly uploaded archives explicitly (e.g. `Code: uploaded new source.<id> (148 files, 312.4 KiB uploaded)` + `Dockerfile context: reused existing source.<id> (2 files unchanged, 0 B uploaded)`).
+- **Align `--preflight` storage warning threshold for Agent hosts**:
+  - Updated `preflight_capacity_warnings` to use the `20 GiB` local-SSD threshold (matching `ml-exp submit`) instead of the `200 GiB` / `10%` shared-CPFS threshold when targeting `kind == "agent"` hosts.
+
 ## 0.28.2 (2026-12-09)
 
 - **Fix cross-executor `submit --resume-from` to Agent / other Cloud executors (`pai-h200` -> `local-5090` / `colab-*`)**:
