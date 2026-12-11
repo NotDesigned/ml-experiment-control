@@ -9,14 +9,28 @@ pub const MAX_JOB_SECONDS: u64 = 86400;
 #[serde(rename_all = "snake_case")]
 pub enum Allocation {
     #[default]
+    #[serde(alias = "dedicated", alias = "on_demand", alias = "on-demand")]
     Guaranteed,
+    #[serde(alias = "spot", alias = "preemptible", alias = "idle")]
     AllowIdle,
+    #[serde(alias = "spot_only", alias = "spot-only", alias = "idle-only")]
     IdleOnly,
-    /// Prefer `guaranteed` when self-quota has headroom, automatically falling back
-    /// to `allow_idle` when self-quota is exhausted (`CheckSelfQuotaFailed`).
+    /// Prefer `dedicated` (`guaranteed`) when self-quota has headroom, automatically falling
+    /// back to `spot`/`preemptible` (`allow_idle`) when self-quota is exhausted (`CheckSelfQuotaFailed`).
     Auto,
 }
 impl Allocation {
+    /// Parse universal (`dedicated`, `on-demand`, `spot`, `preemptible`, `auto`) or
+    /// Alibaba PAI (`guaranteed`, `allow_idle`, `idle_only`) allocation tier names.
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "guaranteed" | "dedicated" | "on_demand" | "on-demand" => Some(Self::Guaranteed),
+            "allow_idle" | "allow-idle" | "spot" | "preemptible" | "idle" => Some(Self::AllowIdle),
+            "idle_only" | "idle-only" | "spot_only" | "spot-only" => Some(Self::IdleOnly),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
     /// What a new Run asks for when nobody chose. This is read only where a Run is
     /// authored, which then freezes it. `Default` stays `Guaranteed`, because a stored
     /// Run or preparation with no `scheduling` ran as, and keeps meaning, exactly that.

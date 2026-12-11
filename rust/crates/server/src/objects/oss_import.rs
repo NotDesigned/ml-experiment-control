@@ -28,8 +28,9 @@ impl Store {
     /// OSS and the verifier must share a region; only verifier GET tickets use
     /// the internal endpoint. The control plane can remain outside that region.
     pub fn import_region(&self, region: &str) -> bool {
-        self.settings.endpoint == format!("oss-{region}.aliyuncs.com")
-            || self.settings.endpoint == format!("oss-{region}-internal.aliyuncs.com")
+        self.settings.provider == ObjectProvider::Oss
+            && (self.settings.endpoint == format!("oss-{region}.aliyuncs.com")
+                || self.settings.endpoint == format!("oss-{region}-internal.aliyuncs.com"))
     }
 
     fn import_key(
@@ -419,10 +420,13 @@ mod tests {
             }
         });
         let mut store = Store::open(Settings {
+            provider: ObjectProvider::Oss,
             endpoint: "oss-us-southeast-1.aliyuncs.com".into(),
             bucket: "bucket".into(),
             prefix: "users/alice/ml-expd/".into(),
             credentials_file: credentials,
+            region: None,
+            path_style: false,
         })
         .unwrap();
         store.redirect_for_tests(origin);

@@ -207,7 +207,13 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
         "cpus" => d.cpus = Some(parse_u32(val, key)?),
         "memory" => d.memory = Some(parse_u32(val, key)?),
         "time" => d.time = Some(parse_string(val)?),
-        "allocation" => d.allocation = Some(parse_string(val)?),
+        "allocation" => {
+            let raw = parse_string(val)?;
+            let norm = ml_exp_core::cloud::pai::Allocation::parse_flexible(&raw)
+                .map(|a| a.name().to_owned())
+                .unwrap_or(raw);
+            d.allocation = Some(norm);
+        }
         "priority" => d.priority = Some(parse_u32(val, key)? as u8),
         "keep_state" => d.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => d.auto_purge_state_on_success = Some(parse_bool(val)?),
@@ -252,7 +258,13 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "cpus" => r.cpus = Some(parse_u32(val, key)?),
         "memory" => r.memory = Some(parse_u32(val, key)?),
         "time" => r.time = Some(parse_string(val)?),
-        "allocation" => r.allocation = Some(parse_string(val)?),
+        "allocation" => {
+            let raw = parse_string(val)?;
+            let norm = ml_exp_core::cloud::pai::Allocation::parse_flexible(&raw)
+                .map(|a| a.name().to_owned())
+                .unwrap_or(raw);
+            r.allocation = Some(norm);
+        }
         "priority" => r.priority = Some(parse_u32(val, key)? as u8),
         "keep_state" => r.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => r.auto_purge_state_on_success = Some(parse_bool(val)?),

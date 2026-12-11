@@ -98,12 +98,17 @@ impl Client {
         expected: u64,
     ) -> Result<reqwest::blocking::Response, Error> {
         let uri = url::Url::parse(url).map_err(|_| Error::Response)?;
-        if uri.scheme() != "https"
-            || !uri.host_str().is_some_and(|h| h.ends_with(".aliyuncs.com"))
-            || !uri.username().is_empty()
-            || uri.password().is_some()
-            || uri.fragment().is_some()
-            || expected > ml_exp_core::multipart::PART_BYTES
+        if expected > ml_exp_core::multipart::PART_BYTES
+            || ml_exp_core::multipart::classify_presigned_object_url(
+                uri.scheme(),
+                uri.port_or_known_default(),
+                !uri.username().is_empty() || uri.password().is_some(),
+                uri.fragment().is_some(),
+                uri.host_str(),
+                uri.query(),
+                None,
+            )
+            .is_none()
         {
             return Err(Error::Response);
         }
@@ -126,10 +131,17 @@ impl Client {
         uri: &url::Url,
         part: &crate::datasets::Part,
     ) -> Result<u16, String> {
-        self.object_http
-            .put(uri.clone())
-            .header("x-oss-forbid-overwrite", "true")
-            .timeout(Duration::from_secs(600))
+        let is_sigv4 = uri
+            .query()
+            .is_some_and(|q| q.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        let mut req = self.object_http.put(uri.clone());
+        if is_sigv4 {
+            let crc = ml_exp_core::checkpoints::archive::crc64(part.as_ref());
+            req = req.header("x-amz-meta-crc64ecma", crc.to_string());
+        } else {
+            req = req.header("x-oss-forbid-overwrite", "true");
+        }
+        req.timeout(Duration::from_secs(600))
             .body(reqwest::blocking::Body::sized(part.reader(), part.len()))
             .send()
             .map(|response| response.status().as_u16())

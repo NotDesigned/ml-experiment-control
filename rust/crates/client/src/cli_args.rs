@@ -3,6 +3,16 @@ use clap::{Parser, Subcommand};
 use ml_exp_client::{observation, projects, submissions};
 use std::path::PathBuf;
 
+pub(crate) fn parse_allocation_tier(raw: &str) -> Result<String, String> {
+    ml_exp_core::cloud::pai::Allocation::parse_flexible(raw)
+        .map(|a| a.name().to_owned())
+        .ok_or_else(|| {
+            format!(
+                "invalid allocation tier '{raw}' (expected `auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, or `spot-only`/`idle_only`)"
+            )
+        })
+}
+
 #[derive(Parser)]
 #[command(
     name = "ml-exp",
@@ -267,7 +277,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, hide = true)]
         yes: bool,
     },
-    /// Explicitly reclaim backend CPFS `state/` of ended Run(s) (or batch-purge with `--failed` / `--cancelled` / `--terminal` + `--older-than 1d`).
+    /// Explicitly reclaim backend workspace `state/` of ended Run(s) (or batch-purge with `--failed` / `--cancelled` / `--terminal` + `--older-than 1d`).
     Purge {
         /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--failed` / `--cancelled` / `--terminal`).
         #[arg(required_unless_present_any = ["failed", "cancelled", "terminal"], value_delimiter = ',')]
@@ -297,11 +307,11 @@ Repeating the same command finds the same job and sends nothing new."
         /// Allow purging an unfinished/preempted Attempt after its state has been synced.
         #[arg(long)]
         unfinished: bool,
-        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim CPFS quota (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
+        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim workspace storage (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
         #[arg(long, alias = "discard")]
         force: bool,
     },
-    /// Run a zero-GPU ephemeral diagnostic command on CPFS / shared storage without creating a Run (`ml-exp ls` stays clean).
+    /// Run a zero-GPU ephemeral diagnostic command on backend workspace / shared storage without creating a Run (`ml-exp ls` stays clean).
     Exec {
         /// Target executor (defaults to `ml-exp.toml` or saved default executor).
         #[arg(long)]
@@ -319,10 +329,10 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional local script file to upload inline (up to 512 KiB) and run (`$ML_EXP_SCRIPT`).
         #[arg(long)]
         script: Option<PathBuf>,
-        /// CPU count for PAI zero-GPU pod (default 4).
+        /// CPU count for the zero-GPU diagnostic container/task (default 4).
         #[arg(long, default_value_t = 4)]
         cpus: u32,
-        /// Memory in GB for PAI zero-GPU pod (default 8).
+        /// Memory in GB for the zero-GPU diagnostic container/task (default 8).
         #[arg(long, default_value_t = 8)]
         memory: u32,
         /// Maximum runtime, e.g. `5m`, `15m` (default `10m`).
@@ -341,7 +351,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Inspect backend CPFS `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
+    /// Inspect backend workspace `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
     Storage {
         #[arg(long)]
         project: Option<String>,
@@ -395,10 +405,10 @@ Repeating the same command finds the same job and sends nothing new."
         /// Override walltime, e.g. 2h or 6h (creates an idempotent continuation Run inheriting state/).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
-        /// Override PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
-        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        /// Override scheduling tier (`auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, `spot-only`/`idle_only`).
+        #[arg(long, value_parser = parse_allocation_tier)]
         allocation: Option<String>,
-        /// Override PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        /// Override queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
         priority: Option<u8>,
         /// Override minimum acceptable GPU floor for elastic step-down.
@@ -472,10 +482,10 @@ Repeating the same command finds the same job and sends nothing new."
         /// New walltime, e.g. `4h` or `12h`.
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
-        /// New PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
-        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        /// New scheduling tier (`auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, `spot-only`/`idle_only`).
+        #[arg(long, value_parser = parse_allocation_tier)]
         allocation: Option<String>,
-        /// New PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        /// New queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
         priority: Option<u8>,
         /// New automatic preemption retry count (`0..=20`).
@@ -541,10 +551,10 @@ Repeating the same command finds the same job and sends nothing new."
         run: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        /// Optional PAI queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        /// Optional queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
         priority: Option<u8>,
-        /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
+        /// Optional target executor for cross-executor checkpoint resume (e.g. `pai-h200` -> `runpod-h100` or `local-5090`).
         #[arg(long)]
         executor: Option<String>,
         /// Optional target runtime ID or prebuilt alias when switching executors.
@@ -556,8 +566,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional new walltime (e.g. `12h`, `24h`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
-        /// Optional new PAI allocation (`auto`, `guaranteed`, `allow_idle`, `idle_only`).
-        #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+        /// Optional new scheduling tier (`auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, `spot-only`/`idle_only`).
+        #[arg(long, value_parser = parse_allocation_tier)]
         allocation: Option<String>,
         /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
         #[arg(long)]
@@ -582,7 +592,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: StateCmd,
     },
-    /// Enroll and manage reverse-pull GPU agents (Google Colab, local multi-GPU workstations, spot VMs).
+    /// Enroll and manage elastic & BYO compute agents (RunPod, Modal Serverless, Google Colab GPU/TPU, local workstations).
     Agent {
         #[command(subcommand)]
         command: AgentCmd,
@@ -966,6 +976,16 @@ pub(crate) enum AgentCmd {
         #[command(subcommand)]
         command: AgentColabCmd,
     },
+    /// Native RunPod On-Demand & Spot GPU Cloud provisioner, live marketplace pricing (`quote`), and queue-driven auto-scaler.
+    Runpod {
+        #[command(subcommand)]
+        command: AgentRunpodCmd,
+    },
+    /// Serverless per-second GPU container provisioner and queue-driven auto-scaler via official `modal` (`H100`, `A100`, `L40S`, `L4`, `B200`).
+    Modal {
+        #[command(subcommand)]
+        command: AgentModalCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1081,6 +1101,280 @@ pub(crate) enum AgentColabCmd {
         /// Path to official `colab` CLI binary.
         #[arg(long, env = "COLAB_CLI_BIN", default_value = "colab")]
         colab_bin: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentRunpodCmd {
+    /// Query live RunPod GPU marketplace stock, On-Demand `$/hr`, and Spot `$/hr` pricing (`RUNPOD_API_KEY`).
+    Quote {
+        /// Optional GPU filter (e.g. `H100`, `A100`, `L40S`, `4090`, `5090`).
+        #[arg(long)]
+        gpu: Option<String>,
+        /// GPU count per Pod for stock & minimum bid lookup (default `1`).
+        #[arg(long, default_value_t = 1)]
+        gpus: u32,
+        /// Cloud tier filter: `all`, `secure`, or `community` (default `all`).
+        #[arg(long, default_value = "all")]
+        cloud: String,
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Show RunPod USD account balance, live burn rate (`$/hr`), and active GPU Pods.
+    Usage {
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// List active RunPod GPU Pods alongside `ml-exp` `runpod-*` agent pools.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Provision an On-Demand or `--spot` RunPod GPU Pod, attach it to `ml-exp`, and auto-terminate on idle/exit.
+    Up {
+        /// GPU model selector (e.g. `H100`, `H200`, `B200`, `A100`, `L40S`, `L4`, `5090`, `4090`).
+        #[arg(long)]
+        gpu: String,
+        /// Number of GPUs inside the Pod (`1..=8`, default `1`).
+        #[arg(long, default_value_t = 1)]
+        gpus: u32,
+        /// Rent an interruptible Spot GPU Pod (`podRentInterruptable`) instead of On-Demand.
+        #[arg(long)]
+        spot: bool,
+        /// Maximum Spot bid in USD/GPU-hr (defaults to 1.05x current `minimumBidPrice`).
+        #[arg(long)]
+        max_bid: Option<f64>,
+        /// Cloud tier: `secure`, `community`, or `all` (default `secure`).
+        #[arg(long, default_value = "secure")]
+        cloud: String,
+        /// Container image URI (default PyTorch 2.4 CUDA 12.4 Ubuntu 22.04).
+        #[arg(long, default_value = ml_exp_client::runpod::DEFAULT_RUNPOD_IMAGE)]
+        image: String,
+        /// Ephemeral container disk size in GB (default `80`).
+        #[arg(long, default_value_t = 80)]
+        disk_gb: u32,
+        /// Optional persistent `/workspace` volume size in GB (default `0`).
+        #[arg(long, default_value_t = 0)]
+        volume_gb: u32,
+        /// Target executor ID or `auto` (resolves `runpod-h100`, `runpod-rtx4090`, etc.).
+        #[arg(long, default_value = "auto")]
+        executor: String,
+        /// Workspace root inside the Pod.
+        #[arg(long, default_value = ml_exp_client::runpod::DEFAULT_RUNPOD_WORK_ROOT)]
+        work_root: String,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Auto-exit and terminate Pod after this many idle minutes (default `10`).
+        #[arg(long, default_value_t = 10)]
+        idle_shutdown_minutes: u64,
+        /// Claim and run a single queued job, then exit and terminate the Pod immediately.
+        #[arg(long)]
+        once: bool,
+        /// Return immediately after deploying the Pod without waiting for teardown.
+        #[arg(long)]
+        detach: bool,
+        /// Keep the RunPod Pod alive when this command exits instead of calling `podTerminate`.
+        #[arg(long)]
+        keep: bool,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Terminate one or more RunPod GPU Pods (`--all` terminates all `ml-exp-*` Pods).
+    Down {
+        /// RunPod Pod IDs to terminate (from `ml-exp agent runpod ls`).
+        pods: Vec<String>,
+        /// Terminate all active `ml-exp-*` RunPod Pods.
+        #[arg(long)]
+        all: bool,
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Run a queue-driven RunPod auto-scaler: advertises `STANDBY` + live USD balance/price, boots Pods on queued jobs, and terminates when idle.
+    Autoscale {
+        /// Comma-separated `runpod-*` executors to auto-scale.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "runpod-rtx4090,runpod-l40s,runpod-a100,runpod-h100"
+        )]
+        executors: Vec<String>,
+        /// Use interruptible Spot GPU Pods instead of On-Demand.
+        #[arg(long)]
+        spot: bool,
+        /// Optional Spot bid cap in USD/GPU-hr.
+        #[arg(long)]
+        max_bid: Option<f64>,
+        /// Cloud tier: `secure`, `community`, or `all` (default `secure`).
+        #[arg(long, default_value = "secure")]
+        cloud: String,
+        /// Container image URI.
+        #[arg(long, default_value = ml_exp_client::runpod::DEFAULT_RUNPOD_IMAGE)]
+        image: String,
+        /// Container disk size in GB (default `80`).
+        #[arg(long, default_value_t = 80)]
+        disk_gb: u32,
+        /// Maximum concurrent RunPod Pods managed by this autoscaler (default `2`).
+        #[arg(long, default_value_t = 2)]
+        max_pods: u32,
+        /// Stop launching new Pods if RunPod account balance drops below this USD floor (default `2.0`).
+        #[arg(long, default_value_t = 2.0)]
+        min_balance_usd: f64,
+        /// Workspace root inside each Pod.
+        #[arg(long, default_value = ml_exp_client::runpod::DEFAULT_RUNPOD_WORK_ROOT)]
+        work_root: String,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Auto-exit and terminate each Pod after this many idle minutes (default `5`).
+        #[arg(long, default_value_t = 5)]
+        idle_shutdown_minutes: u64,
+        /// Queue poll & STANDBY heartbeat interval in seconds (5..=60, default `10`).
+        #[arg(long, default_value_t = 10)]
+        poll_secs: u64,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// RunPod API key (defaults to `RUNPOD_API_KEY` or `~/.runpod/config.toml`).
+        #[arg(long, hide_env_values = true, env = "RUNPOD_API_KEY")]
+        api_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AgentModalCmd {
+    /// List active `ml-exp-*` Modal serverless apps alongside `ml-exp` `modal-*` agent pools.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// Path to official `modal` CLI binary (default `modal` or `MODAL_CLI_BIN`).
+        #[arg(long, env = "MODAL_CLI_BIN", default_value = "modal")]
+        modal_bin: String,
+    },
+    /// Launch a sub-5s cold-start, per-second-billed Modal Serverless GPU container (`H100`, `H200`, `B200`, `A100`, `A100-80GB`, `L40S`, `L4`, `T4`).
+    Up {
+        /// Modal GPU model (`T4`, `L4`, `A10G`, `L40S`, `A100`, `A100-80GB`, `H100`, `H200`, `B200`).
+        #[arg(long)]
+        gpu: String,
+        /// GPUs per container (`1..=8`, default `1`).
+        #[arg(long, default_value_t = 1)]
+        gpus: u32,
+        /// CPU cores per container (default `8`).
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        /// Memory in GB per container (default `64`).
+        #[arg(long, default_value_t = 64)]
+        memory_gb: u32,
+        /// Maximum container lifetime (e.g. `4h`, `24h`; default `12h`).
+        #[arg(long, default_value = "12h", value_parser = ml_exp_client::submit::parse_time)]
+        timeout: u64,
+        /// Target executor ID or `auto` (resolves `modal-h100`, `modal-a100-80gb`, etc.).
+        #[arg(long, default_value = "auto")]
+        executor: String,
+        /// Ephemeral workspace root inside the Modal container.
+        #[arg(long, default_value = ml_exp_client::modal::DEFAULT_MODAL_WORK_ROOT)]
+        work_root: String,
+        /// Optional custom container registry image (defaults to Debian Python 3.11 + PyTorch + `uv`).
+        #[arg(long)]
+        image: Option<String>,
+        /// Optional persistent `modal.Volume` name mounted at `/vol` for dataset/HF caches.
+        #[arg(long)]
+        volume: Option<String>,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Auto-exit container after this many idle minutes (default `2` to save per-second credits).
+        #[arg(long, default_value_t = 2)]
+        idle_shutdown_minutes: u64,
+        /// Run a single queued job and immediately tear down the Modal container.
+        #[arg(long)]
+        once: bool,
+        /// Pass `--detach` to `modal run` so the serverless container continues independently.
+        #[arg(long)]
+        detach: bool,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Path to official `modal` CLI binary.
+        #[arg(long, env = "MODAL_CLI_BIN", default_value = "modal")]
+        modal_bin: String,
+    },
+    /// Stop one or more active Modal serverless apps (`--all` stops all `ml-exp-*` apps).
+    Down {
+        /// Modal App IDs to stop (from `ml-exp agent modal ls`).
+        apps: Vec<String>,
+        /// Stop all active `ml-exp-*` Modal apps.
+        #[arg(long)]
+        all: bool,
+        /// Path to official `modal` CLI binary.
+        #[arg(long, env = "MODAL_CLI_BIN", default_value = "modal")]
+        modal_bin: String,
+    },
+    /// Run a queue-driven Modal Serverless auto-scaler: advertises `STANDBY`, launches `--once` GPU containers on queued jobs, and bills strictly per second.
+    Autoscale {
+        /// Comma-separated `modal-*` executors to auto-scale.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "modal-l4,modal-l40s,modal-a100,modal-h100"
+        )]
+        executors: Vec<String>,
+        /// Maximum concurrent Modal containers spawned by this autoscaler (default `4`).
+        #[arg(long, default_value_t = 4)]
+        max_containers: u32,
+        /// CPU cores per spawned container (default `8`).
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        /// Memory in GB per spawned container (default `64`).
+        #[arg(long, default_value_t = 64)]
+        memory_gb: u32,
+        /// Maximum container walltime (default `12h`).
+        #[arg(long, default_value = "12h", value_parser = ml_exp_client::submit::parse_time)]
+        timeout: u64,
+        /// Workspace root inside each Modal container.
+        #[arg(long, default_value = ml_exp_client::modal::DEFAULT_MODAL_WORK_ROOT)]
+        work_root: String,
+        /// Optional custom container registry image.
+        #[arg(long)]
+        image: Option<String>,
+        /// Optional persistent `modal.Volume` name mounted at `/vol`.
+        #[arg(long)]
+        volume: Option<String>,
+        /// Environment variable holding an existing `ml_exp_agt_...` token (auto-mints & revokes if unset).
+        #[arg(long, default_value = "ML_EXP_AGENT_TOKEN")]
+        token_env: String,
+        /// Optional private file (`0600`) holding an existing `ml_exp_agt_...` token.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Idle timeout in minutes if no job claims immediately (default `2`).
+        #[arg(long, default_value_t = 2)]
+        idle_shutdown_minutes: u64,
+        /// Queue poll & STANDBY heartbeat interval in seconds (5..=60, default `8`).
+        #[arg(long, default_value_t = 8)]
+        poll_secs: u64,
+        /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Path to official `modal` CLI binary.
+        #[arg(long, env = "MODAL_CLI_BIN", default_value = "modal")]
+        modal_bin: String,
     },
 }
 
@@ -1712,10 +2006,10 @@ pub(crate) struct SubmitArgs {
     /// Environment variable for the job, as `KEY=VALUE`.
     #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
     pub(crate) env: Vec<(String, String)>,
-    /// PAI allocation: `auto`, `allow_idle`, `idle_only`, or `guaranteed`.
-    #[arg(long, value_parser = ["auto", "guaranteed", "allow_idle", "idle_only"])]
+    /// Scheduling tier: `auto`, `dedicated` (PAI: `guaranteed`), `spot` / `preemptible` (PAI: `allow_idle`), or `spot-only` (`idle_only`).
+    #[arg(long, value_parser = parse_allocation_tier)]
     pub(crate) allocation: Option<String>,
-    /// PAI queue priority (`1..=9`, default `5`; higher schedules earlier within quota).
+    /// Queue priority (`1..=9`, default `5`; higher schedules earlier within quota).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
     pub(crate) priority: Option<u8>,
     /// Where the server publishes metrics: `mlflow,wandb`, `mlflow`, `wandb` or `none`.
@@ -1915,6 +2209,73 @@ mod v025_cli_alias_tests {
                 assert!(matches!(
                     f.command,
                     Command::Data { command: Data::Sync { name: Some(n), .. } } if n == "fineweb_edu"
+                ));
+
+                // universal allocation tier aliases (dedicated -> guaranteed, spot -> allow_idle)
+                let g1 = Args::try_parse_from([
+                    "ml-exp",
+                    "submit",
+                    "run-ded",
+                    "--allocation",
+                    "dedicated",
+                    "--",
+                    "python",
+                    "train.py",
+                ])
+                .unwrap();
+                assert!(
+                    matches!(g1.command, Command::Submit(s) if s.allocation.as_deref() == Some("guaranteed"))
+                );
+                let g2 = Args::try_parse_from([
+                    "ml-exp",
+                    "submit",
+                    "run-spot",
+                    "--allocation",
+                    "spot",
+                    "--",
+                    "python",
+                    "train.py",
+                ])
+                .unwrap();
+                assert!(
+                    matches!(g2.command, Command::Submit(s) if s.allocation.as_deref() == Some("allow_idle"))
+                );
+
+                // agent runpod & agent modal subcommands
+                let rp = Args::try_parse_from([
+                    "ml-exp", "agent", "runpod", "up", "--gpu", "H100", "--spot", "--once",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    rp.command,
+                    Command::Agent {
+                        command: AgentCmd::Runpod {
+                            command: AgentRunpodCmd::Up {
+                                spot: true,
+                                once: true,
+                                ..
+                            }
+                        }
+                    }
+                ));
+                let md = Args::try_parse_from([
+                    "ml-exp",
+                    "agent",
+                    "modal",
+                    "autoscale",
+                    "--executors",
+                    "modal-h100,modal-l40s",
+                    "--volume",
+                    "ml-exp-cache",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    md.command,
+                    Command::Agent {
+                        command: AgentCmd::Modal {
+                            command: AgentModalCmd::Autoscale { .. }
+                        }
+                    }
                 ));
             })
             .unwrap()

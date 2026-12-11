@@ -522,16 +522,13 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
         "allocation" => {
             let s =
                 parse_string(rhs).ok_or_else(|| parse_err(line, "allocation must be string"))?;
-            if !matches!(
-                s.as_str(),
-                "auto" | "guaranteed" | "allow_idle" | "idle_only"
-            ) {
+            let Some(parsed) = ml_exp_core::cloud::pai::Allocation::parse_flexible(&s) else {
                 return Err(parse_err(
                     line,
-                    "allocation must be auto, guaranteed, allow_idle, or idle_only",
+                    "allocation must be auto, dedicated (or guaranteed), spot/preemptible (or allow_idle), or spot-only (or idle_only)",
                 ));
-            }
-            cfg.allocation = Some(s);
+            };
+            cfg.allocation = Some(parsed.name().to_owned());
         }
         "retry_on_preempt" => {
             cfg.retry_on_preempt = Some(

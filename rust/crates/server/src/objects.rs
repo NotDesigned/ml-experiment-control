@@ -1,5 +1,6 @@
-//! Private OSS object effects. Large archives are immutable 16MiB objects;
-//! the API retains receipts only, never payload files or full archive buffers.
+//! Private object storage effects (`AlibabaOss` + `S3Compatible` AWS SigV4 for AWS S3,
+//! Cloudflare R2, MinIO, etc.). Large archives are immutable 16MiB objects; the API
+//! retains receipts only, never payload files or full archive buffers.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use ml_exp_core::{
@@ -15,13 +16,30 @@ use std::{
     path::Path,
     time::Duration,
 };
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectProvider {
+    #[default]
+    #[serde(alias = "alibaba_oss")]
+    Oss,
+    #[serde(alias = "s3_compatible", alias = "r2", alias = "minio")]
+    S3,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub provider: ObjectProvider,
     pub endpoint: String,
     pub bucket: String,
     pub prefix: String,
     pub credentials_file: std::path::PathBuf,
+    /// S3 signing region (e.g. `"us-east-1"`, or `"auto"` for Cloudflare R2).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Use path-style S3 URLs (`https://<endpoint>/<bucket>/<key>`) instead of virtual-hosted.
+    #[serde(default)]
+    pub path_style: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,27 +84,77 @@ impl Store {
         request.bind(&self.settings.prefix).map_err(why!(invalid()))
     }
     pub fn open(settings: Settings) -> io::Result<Self> {
-        let expected = format!("https://{}.{}", settings.bucket, settings.endpoint);
-        let url = url::Url::parse(&expected).map_err(why!(invalid()))?;
-        if !settings.endpoint.starts_with("oss-")
-            || !settings.endpoint.ends_with(".aliyuncs.com")
-            || !settings
-                .endpoint
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
-            || !safe_component(&settings.bucket)
-            || url.host_str() != Some(format!("{}.{}", settings.bucket, settings.endpoint).as_str())
-            || !settings.prefix.starts_with("users/")
+        let valid_host_chars = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 253
+                && !s.starts_with('.')
+                && !s.ends_with('.')
+                && !s.contains("..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
+        };
+        if !safe_component(&settings.bucket)
             || !settings.prefix.ends_with('/')
+            || settings.prefix == "/"
             || settings
                 .prefix
                 .trim_end_matches('/')
                 .split('/')
                 .any(|v| !safe_component(v))
-            || settings.prefix.split('/').count() < 4
         {
             return Err(invalid());
         }
+        let expected = match settings.provider {
+            ObjectProvider::Oss => {
+                let origin = format!("https://{}.{}", settings.bucket, settings.endpoint);
+                let url = url::Url::parse(&origin).map_err(why!(invalid()))?;
+                if !settings.endpoint.starts_with("oss-")
+                    || !settings.endpoint.ends_with(".aliyuncs.com")
+                    || !valid_host_chars(&settings.endpoint)
+                    || url.host_str()
+                        != Some(format!("{}.{}", settings.bucket, settings.endpoint).as_str())
+                    || !settings.prefix.starts_with("users/")
+                    || settings.prefix.split('/').count() < 4
+                    || settings.path_style
+                {
+                    return Err(invalid());
+                }
+                origin
+            }
+            ObjectProvider::S3 => {
+                if !valid_host_chars(&settings.endpoint)
+                    || settings.endpoint == "localhost"
+                    || settings.endpoint.starts_with("127.")
+                {
+                    return Err(invalid());
+                }
+                if let Some(region) = &settings.region {
+                    if region.is_empty()
+                        || region.len() > 64
+                        || !region
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    {
+                        return Err(invalid());
+                    }
+                }
+                let origin = if settings.path_style {
+                    format!("https://{}/{}", settings.endpoint, settings.bucket)
+                } else {
+                    format!("https://{}.{}", settings.bucket, settings.endpoint)
+                };
+                let url = url::Url::parse(&origin).map_err(why!(invalid()))?;
+                let expected_host = if settings.path_style {
+                    settings.endpoint.clone()
+                } else {
+                    format!("{}.{}", settings.bucket, settings.endpoint)
+                };
+                if url.host_str() != Some(expected_host.as_str()) {
+                    return Err(invalid());
+                }
+                origin
+            }
+        };
         let bytes = ml_exp_io::read_private(Path::new(&settings.credentials_file), 16384, true)?;
         let credentials: Credentials = serde_json::from_value(serde_json::Value::Object(
             ml_exp_core::json::mapping(&bytes).map_err(why!(
@@ -145,7 +213,25 @@ impl Store {
     ) -> io::Result<String> {
         self.signed_url(method, &self.key(archive, part)?, expires)
     }
+    fn upload_headers(&self) -> serde_json::Value {
+        match self.settings.provider {
+            ObjectProvider::Oss => serde_json::json!({"x-oss-forbid-overwrite": "true"}),
+            ObjectProvider::S3 => serde_json::json!({}),
+        }
+    }
     fn signed_url(&self, method: &str, key: &str, expires: i64) -> io::Result<String> {
+        match self.settings.provider {
+            ObjectProvider::Oss => self.signed_url_oss(method, key, expires, true),
+            ObjectProvider::S3 => self.signed_url_s3(method, key, expires),
+        }
+    }
+    fn signed_url_oss(
+        &self,
+        method: &str,
+        key: &str,
+        expires: i64,
+        forbid_overwrite_on_put: bool,
+    ) -> io::Result<String> {
         let mut query = BTreeMap::new();
         if let Some(token) = &self.credentials.security_token {
             query.insert("security-token", token.clone());
@@ -159,7 +245,7 @@ impl Store {
                 .map(|t| format!("?security-token={t}"))
                 .unwrap_or_default()
         );
-        let headers = if method == "PUT" {
+        let headers = if method == "PUT" && forbid_overwrite_on_put {
             "x-oss-forbid-overwrite:true\n"
         } else {
             ""
@@ -176,6 +262,93 @@ impl Store {
         url.query_pairs_mut().extend_pairs(query);
         Ok(url.into())
     }
+    fn signed_url_s3(&self, method: &str, key: &str, expires: i64) -> io::Result<String> {
+        fn sigv4_encode(input: &str, encode_slash: bool) -> String {
+            use std::fmt::Write;
+            let mut out = String::with_capacity(input.len() + 16);
+            for &b in input.as_bytes() {
+                if b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'_' | b'.' | b'~')
+                    || (!encode_slash && b == b'/')
+                {
+                    out.push(b as char);
+                } else {
+                    let _ = write!(&mut out, "%{b:02X}");
+                }
+            }
+            out
+        }
+        fn hmac_sha256(key: &[u8], data: &[u8]) -> io::Result<Vec<u8>> {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key)
+                .map_err(why!(invalid(), "s3 signing key rejected"))?;
+            mac.update(data);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+        const TTL_SECS: i64 = 300;
+        let sign_unix = expires.checked_sub(TTL_SECS).ok_or_else(invalid)?;
+        let dt = time::OffsetDateTime::from_unix_timestamp(sign_unix).map_err(why!(invalid()))?;
+        let date_stamp = format!("{:04}{:02}{:02}", dt.year(), u8::from(dt.month()), dt.day());
+        let amz_date = format!(
+            "{date_stamp}T{:02}{:02}{:02}Z",
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        );
+        let region = self.settings.region.as_deref().unwrap_or("auto");
+        let base_url = url::Url::parse(&format!(
+            "{}/{}",
+            self.origin.trim_end_matches('/'),
+            key.trim_start_matches('/')
+        ))
+        .map_err(why!(invalid()))?;
+        let host = base_url.host_str().ok_or_else(invalid)?;
+        let host_header = match base_url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let canonical_uri = sigv4_encode(base_url.path(), false);
+        let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+        let credential = format!("{}/{scope}", self.credentials.access_key_id);
+        let mut params: Vec<(&str, String)> = vec![
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".into()),
+            ("X-Amz-Credential", credential),
+            ("X-Amz-Date", amz_date.clone()),
+            ("X-Amz-Expires", TTL_SECS.to_string()),
+        ];
+        if let Some(token) = &self.credentials.security_token {
+            params.push(("X-Amz-Security-Token", token.clone()));
+        }
+        params.push(("X-Amz-SignedHeaders", "host".into()));
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_qs = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", sigv4_encode(k, true), sigv4_encode(v, true)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let canonical_headers = format!("host:{}\n", host_header.to_ascii_lowercase());
+        let canonical_req = format!(
+            "{method}\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let req_hash = format!("{:x}", Sha256::digest(canonical_req.as_bytes()));
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+        let k_secret = format!("AWS4{}", self.credentials.access_key_secret);
+        let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
+        let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+        let k_service = hmac_sha256(&k_region, b"s3")?;
+        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+        let sig_bytes = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
+        let mut sig_hex = String::with_capacity(64);
+        for b in sig_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut sig_hex, "{b:02x}");
+        }
+        Ok(format!(
+            "{}://{}{}?{canonical_qs}&X-Amz-Signature={sig_hex}",
+            base_url.scheme(),
+            host_header,
+            base_url.path()
+        ))
+    }
     pub fn ticket(
         &self,
         archive: &ArchiveReceipt,
@@ -190,7 +363,7 @@ impl Store {
             (archive.bytes - part.checked_mul(PART_BYTES).ok_or_else(invalid)?).min(PART_BYTES);
         Ok(
             serde_json::json!({"url":self.url(if upload{"PUT"}else{"GET"},archive,part,now.checked_add(300).ok_or_else(invalid)?)?,"part":part,"bytes":bytes,
-            "headers":if upload{serde_json::json!({"x-oss-forbid-overwrite":"true"})}else{serde_json::json!({})},"expires_in_seconds":300}),
+            "headers":if upload{self.upload_headers()}else{serde_json::json!({})},"expires_in_seconds":300}),
         )
     }
     /// Read the whole archive back through this host. Only for a worker too old to
@@ -284,10 +457,15 @@ impl Store {
         };
         match response.status().as_u16() {
             404 => Ok(None),
-            200 => Ok(Some((
-                header("content-length")?,
-                header("x-oss-hash-crc64ecma")?,
-            ))),
+            200 => {
+                let len = header("content-length")?;
+                let crc = match self.settings.provider {
+                    ObjectProvider::Oss => header("x-oss-hash-crc64ecma")?,
+                    ObjectProvider::S3 => header("x-amz-meta-crc64ecma")
+                        .or_else(|_| header("x-oss-hash-crc64ecma"))?,
+                };
+                Ok(Some((len, crc)))
+            }
             _ => Err(invalid()),
         }
     }
@@ -370,7 +548,7 @@ impl Store {
             "part": part,
             "bytes": definition.part_size(part).map_err(why!(invalid()))?,
             "url": self.signed_url("PUT", &key, time::OffsetDateTime::now_utc().unix_timestamp() + 300)?,
-            "headers": {"x-oss-forbid-overwrite": "true"},
+            "headers": self.upload_headers(),
             "expires_in_seconds": 300,
         }))
     }
@@ -398,30 +576,10 @@ impl Store {
             self.settings.prefix.trim_end_matches('/'),
             key.trim_start_matches('/')
         );
-        let mut query = BTreeMap::new();
-        if let Some(token) = &self.credentials.security_token {
-            query.insert("security-token", token.clone());
+        match self.settings.provider {
+            ObjectProvider::Oss => self.signed_url_oss(method, &full_key, expires, false),
+            ObjectProvider::S3 => self.signed_url_s3(method, &full_key, expires),
         }
-        let canonical_resource = format!(
-            "/{}/{}{}",
-            self.settings.bucket,
-            full_key,
-            query
-                .get("security-token")
-                .map(|t| format!("?security-token={t}"))
-                .unwrap_or_default()
-        );
-        let canonical = format!("{method}\n\n\n{expires}\n{canonical_resource}");
-        let mut mac = Hmac::<Sha1>::new_from_slice(self.credentials.access_key_secret.as_bytes())
-            .map_err(why!(invalid(), "object store signing key rejected"))?;
-        mac.update(canonical.as_bytes());
-        query.insert("OSSAccessKeyId", self.credentials.access_key_id.clone());
-        query.insert("Expires", expires.to_string());
-        query.insert("Signature", STANDARD.encode(mac.finalize().into_bytes()));
-        let mut url =
-            url::Url::parse(&format!("{}/{full_key}", self.origin)).map_err(why!(invalid()))?;
-        url.query_pairs_mut().extend_pairs(query);
-        Ok(url.into())
     }
     /// Best-effort DELETE of a temporary transfer staging object under the configured prefix.
     pub(crate) fn delete_transfer_key(&self, key: &str) -> io::Result<()> {
@@ -519,21 +677,27 @@ impl Store {
             return Err(invalid());
         }
         let key = self.data_key(project, executor, definition, part)?;
-        let response = self
-            .http
-            .put(self.signed_url(
-                "PUT",
-                &key,
-                time::OffsetDateTime::now_utc().unix_timestamp() + 300,
-            )?)
-            .header("x-oss-forbid-overwrite", "true")
+        let crc = ml_exp_core::checkpoints::archive::crc64(bytes);
+        let mut req = self.http.put(self.signed_url(
+            "PUT",
+            &key,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 300,
+        )?);
+        match self.settings.provider {
+            ObjectProvider::Oss => {
+                req = req.header("x-oss-forbid-overwrite", "true");
+            }
+            ObjectProvider::S3 => {
+                req = req.header("x-amz-meta-crc64ecma", crc.to_string());
+            }
+        }
+        let response = req
             .body(bytes.to_vec())
             .send()
             .map_err(why_chain!(invalid()))?;
-        if !matches!(response.status().as_u16(), 200 | 409) {
+        if !matches!(response.status().as_u16(), 200 | 409 | 412) {
             return Err(invalid());
         }
-        let crc = ml_exp_core::checkpoints::archive::crc64(bytes);
         match self.head(&key)? {
             Some(found) if found == (bytes.len() as u64, crc) => Ok(crc),
             // A 200 or 409 with nothing there says nothing about the bytes.
@@ -616,7 +780,7 @@ impl Store {
                 "offset": part.offset,
                 "bytes": part.bytes,
                 "url": self.signed_url(if upload { "PUT" } else { "GET" }, &key, expires)?,
-                "headers": if upload { serde_json::json!({"x-oss-forbid-overwrite":"true"}) } else { serde_json::json!({}) },
+                "headers": if upload { self.upload_headers() } else { serde_json::json!({}) },
             });
             if let Some(values) = crc64 {
                 ticket["crc64"] = serde_json::json!(values[part.index as usize]);
@@ -796,10 +960,13 @@ mod tests {
         )
         .unwrap();
         let mut store = Store::open(Settings {
+            provider: ObjectProvider::Oss,
             endpoint: "oss-cn-example.aliyuncs.com".into(),
             bucket: "bucket".into(),
             prefix: "users/alice/ml-expd/".into(),
             credentials_file: credentials,
+            region: None,
+            path_style: false,
         })
         .unwrap();
         store.redirect_for_tests(serve(oss.clone()));
@@ -1120,5 +1287,154 @@ mod tests {
             crc
         );
         assert!(no_get(&oss));
+    }
+
+    #[test]
+    fn s3_compatible_sigv4_presigns_and_verifies_parts_on_r2_and_path_style_minio() {
+        struct FakeS3Object {
+            bytes: Vec<u8>,
+            crc64: Option<String>,
+        }
+        #[derive(Default)]
+        struct FakeS3 {
+            objects: Mutex<Map<String, FakeS3Object>>,
+        }
+        let s3 = Arc::new(FakeS3::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/mybucket", listener.local_addr().unwrap());
+        let s3_bg = s3.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let mut socket = socket;
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut words = line.split_whitespace();
+                let method = words.next().unwrap_or_default().to_owned();
+                let target = words.next().unwrap_or_default().to_owned();
+                let mut length = 0usize;
+                let mut meta_crc: Option<String> = None;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let trimmed = header.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    } else if let Some(v) = lower.strip_prefix("x-amz-meta-crc64ecma:") {
+                        meta_crc = Some(v.trim().to_owned());
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                let key = target.split('?').next().unwrap().to_owned();
+                let mut objs = s3_bg.objects.lock().unwrap();
+                let (status, reply, size, crc_hdr) = match method.as_str() {
+                    "PUT" => {
+                        objs.insert(
+                            key,
+                            FakeS3Object {
+                                bytes: body,
+                                crc64: meta_crc,
+                            },
+                        );
+                        ("200 OK", Vec::new(), 0usize, String::new())
+                    }
+                    "DELETE" => {
+                        objs.remove(&key);
+                        ("204 No Content", Vec::new(), 0usize, String::new())
+                    }
+                    "HEAD" | "GET" => match objs.get(&key) {
+                        None => ("404 Not Found", Vec::new(), 0usize, String::new()),
+                        Some(obj) => {
+                            let hdr = obj
+                                .crc64
+                                .as_ref()
+                                .map(|c| format!("x-amz-meta-crc64ecma: {c}\r\n"))
+                                .unwrap_or_default();
+                            let payload = if method == "HEAD" {
+                                Vec::new()
+                            } else {
+                                obj.bytes.clone()
+                            };
+                            ("200 OK", payload, obj.bytes.len(), hdr)
+                        }
+                    },
+                    _ => ("400 Bad Request", Vec::new(), 0usize, String::new()),
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {size}\r\n{crc_hdr}Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(&reply);
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let credentials = temp.path().join("s3-creds.json");
+        ml_exp_io::write_atomic(
+            &credentials,
+            br#"{"access_key_id":"AKIAEXAMPLE","access_key_secret":"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}"#,
+            true,
+        )
+        .unwrap();
+        let mut store = Store::open(Settings {
+            provider: ObjectProvider::S3,
+            endpoint: "acc123.r2.cloudflarestorage.com".into(),
+            bucket: "mybucket".into(),
+            prefix: "ml-expd/".into(),
+            credentials_file: credentials,
+            region: Some("auto".into()),
+            path_style: true,
+        })
+        .unwrap();
+
+        // Check HTTPS presigned ticket before redirecting to localhost socket.
+        let (archive, state) = asset();
+        let https_ticket = store
+            .data_upload_ticket("demo", "pai", &state.definition, 0)
+            .unwrap();
+        assert_eq!(https_ticket["headers"], serde_json::json!({}));
+        let parsed = url::Url::parse(https_ticket["url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ml_exp_core::multipart::classify_presigned_object_url(
+                parsed.scheme(),
+                parsed.port_or_known_default(),
+                !parsed.username().is_empty() || parsed.password().is_some(),
+                parsed.fragment().is_some(),
+                parsed.host_str(),
+                parsed.query(),
+                Some(&https_ticket["headers"]),
+            ),
+            Some(ml_exp_core::multipart::ObjectTicketKind::S3SigV4)
+        );
+
+        // Redirect to local TCP fake S3 and verify put_data + HEAD CRC64 check + DELETE.
+        store.redirect_for_tests(origin);
+        let sha = format!("{:x}", Sha256::digest(&archive));
+        let crc = store
+            .put_data("demo", "pai", &state.definition, 0, &sha, &archive)
+            .unwrap();
+        assert_eq!(crc, ml_exp_core::checkpoints::archive::crc64(&archive));
+        assert!(
+            store
+                .wrong_data_parts("demo", "pai", &state.definition, &Map::from([(0, crc)]))
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .delete_data("demo", "pai", &state.definition, 0)
+            .unwrap();
+        assert_eq!(
+            store
+                .data_part_head("demo", "pai", &state.definition, 0)
+                .unwrap(),
+            None
+        );
     }
 }

@@ -2446,11 +2446,21 @@ pub fn backend_summary(value: &Value) -> String {
                     .and_then(Value::as_str)
                     .unwrap_or("autoscaler");
                 let mut p_info = Vec::new();
+                if let Some(usd) = prov.get("balance_usd").and_then(Value::as_f64) {
+                    p_info.push(format!("${usd:.2} balance"));
+                }
                 if let Some(cu) = prov.get("balance_cu").and_then(Value::as_f64) {
                     p_info.push(format!("{cu:.2} CU"));
                 }
+                if let Some(price) = prov.get("price_per_hr_usd").and_then(Value::as_f64) {
+                    p_info.push(format!("${price:.2}/hr"));
+                }
                 if let Some(rate) = prov.get("usage_rate_hr").and_then(Value::as_f64) {
-                    p_info.push(format!("{rate:.2}/hr"));
+                    if prov.get("balance_usd").is_some_and(|v| !v.is_null()) {
+                        p_info.push(format!("burn ${rate:.2}/hr"));
+                    } else {
+                        p_info.push(format!("{rate:.2}/hr"));
+                    }
                 }
                 if let (Some(act), Some(max)) = (
                     prov.get("active_vms").and_then(Value::as_u64),
@@ -2731,7 +2741,12 @@ pub fn backend_summary(value: &Value) -> String {
                     },
                 ),
             };
-            lines.push(format!("CPFS Free: {}{pct_str}{low_warn}", fmt_sz(avail)));
+            let fs_label = if is_slurm {
+                "Shared FS Free"
+            } else {
+                "Shared Storage Free"
+            };
+            lines.push(format!("{fs_label}: {}{pct_str}{low_warn}", fmt_sz(avail)));
         }
         if let Some(queue_summary) = queue_summary_val.as_object() {
             if let Some(slots) = queue_summary
@@ -2972,7 +2987,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         "SLOTS(8/4/2/1)".to_owned(),
         "SELF(GUAR|IDLE|CPU)".to_owned(),
         "Q".to_owned(),
-        "CPFS".to_owned(),
+        "STORAGE".to_owned(),
         "NOTE".to_owned(),
     ];
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(results.len());
