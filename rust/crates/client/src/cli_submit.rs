@@ -154,7 +154,7 @@ pub(crate) fn handle(
                 let allocation_from_config = eff_alloc.is_none() && repo_cfg.allocation.is_some();
 
                 let mut merged_env: Vec<(String, String)> =
-                    repo_cfg.effective_env().into_iter().collect();
+                    repo_cfg.env.clone().into_iter().collect();
                 for (k, v) in &defs.env {
                     merged_env.retain(|(ek, _)| ek != k);
                     merged_env.push((k.clone(), v.clone()));
@@ -271,6 +271,7 @@ pub(crate) fn handle(
                             }
                             e
                         },
+                        path_prepend: repo_cfg.path_prepend.clone(),
                         allocation: eff_alloc.or(repo_cfg.allocation),
                         allocation_from_config,
                         priority: item
@@ -487,8 +488,7 @@ pub(crate) fn handle(
                 .or(settings.executor.as_deref());
             let repo_cfg = profiled_cfg.for_executor(target_executor);
             let allocation_from_config = allocation.is_none() && repo_cfg.allocation.is_some();
-            let mut merged_env: Vec<(String, String)> =
-                repo_cfg.effective_env().into_iter().collect();
+            let mut merged_env: Vec<(String, String)> = repo_cfg.env.clone().into_iter().collect();
             for (k, v) in env {
                 merged_env.retain(|(ek, _)| ek != &k);
                 merged_env.push((k, v));
@@ -561,6 +561,7 @@ pub(crate) fn handle(
                         sd
                     },
                     env: merged_env,
+                    path_prepend: repo_cfg.path_prepend.clone(),
                     allocation: allocation.or(repo_cfg.allocation),
                     allocation_from_config,
                     priority: priority.or(repo_cfg.priority),

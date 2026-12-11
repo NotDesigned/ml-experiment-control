@@ -624,12 +624,10 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         }
     }
     environment.extend(held.runtime(config)?);
-    if !Path::new(&manifest.argv[0]).is_absolute() && !environment.contains_key("PATH") {
-        environment.insert(
-            "PATH".into(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-        );
-    }
+    normalize_runtime_path(
+        &mut environment,
+        !Path::new(&manifest.argv[0]).is_absolute(),
+    );
     if !ml_exp_core::managed::environment(&environment) {
         return Err(Error::Configuration);
     }
@@ -792,6 +790,14 @@ fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>)
                 continue;
             }
             let dst = parent.join(name);
+            if dst
+                .symlink_metadata()
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && std::fs::read_dir(&dst).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = std::fs::remove_dir(&dst);
+            }
             if dst.symlink_metadata().is_err() {
                 let _ = std::os::unix::fs::symlink(target, dst);
             }
@@ -816,4 +822,80 @@ fn link_workspace_inputs(workdir: &Path, environment: &BTreeMap<String, String>)
         }
     }
     let _ = std::fs::set_permissions(workdir, std::fs::Permissions::from_mode(orig_work_mode));
+}
+
+fn prepend_path_entry(path: &mut String, entry: &str) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return;
+    }
+    let rest: Vec<&str> = path
+        .split(':')
+        .filter(|seg| !seg.is_empty() && *seg != trimmed)
+        .collect();
+    if rest.is_empty() {
+        *path = trimmed.to_owned();
+    } else {
+        *path = format!("{trimmed}:{}", rest.join(":"));
+    }
+}
+
+fn normalize_runtime_path(environment: &mut BTreeMap<String, String>, relative_argv0: bool) {
+    if relative_argv0 && !environment.contains_key("PATH") {
+        environment.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+    }
+    if let Some(prepend_raw) = environment.get("ML_EXP_PATH_PREPEND").cloned() {
+        let mut current = environment.get("PATH").cloned().unwrap_or_default();
+        let entries: Vec<&str> = prepend_raw
+            .split(':')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        for entry in entries.into_iter().rev() {
+            prepend_path_entry(&mut current, entry);
+        }
+        if !current.is_empty() {
+            environment.insert("PATH".into(), current);
+        }
+    }
+    for prefix_var in ["CONDA_PREFIX", "VIRTUAL_ENV"] {
+        if let Some(prefix) = environment
+            .get(prefix_var)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bin = format!("{}/bin", prefix.trim_end_matches('/'));
+            let mut current = environment.get("PATH").cloned().unwrap_or_default();
+            prepend_path_entry(&mut current, &bin);
+            if !current.is_empty() {
+                environment.insert("PATH".into(), current);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_path_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_env_and_path_prepend_preserve_host_path_with_venv_first() {
+        let mut env = BTreeMap::from([
+            ("PATH".into(), "/usr/local/cuda/bin:/usr/bin:/bin".into()),
+            (
+                "ML_EXP_PATH_PREPEND".into(),
+                "/opt/venv/bin:/custom/bin".into(),
+            ),
+            ("CONDA_PREFIX".into(), "/home/u/miniconda3/envs/base".into()),
+            ("VIRTUAL_ENV".into(), "/home/u/work/R-GDN/.venv".into()),
+        ]);
+        normalize_runtime_path(&mut env, true);
+        assert_eq!(
+            env["PATH"],
+            "/home/u/work/R-GDN/.venv/bin:/home/u/miniconda3/envs/base/bin:/opt/venv/bin:/custom/bin:/usr/local/cuda/bin:/usr/bin:/bin"
+        );
+    }
 }

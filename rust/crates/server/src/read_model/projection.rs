@@ -495,6 +495,8 @@ fn layers(
             &[
                 "exit_code",
                 "return_code",
+                "termination_signal",
+                "launch_error",
                 "observed",
                 "pid",
                 "process_running",
@@ -743,6 +745,29 @@ fn stream_view(
         "diagnostics":tail.diagnostics,"file_modified_at_unix":tail.modified_at_unix}),
     )
 }
+fn spawned_argv0(run_meta: &Map<String, Value>) -> Option<String> {
+    let is_torchrun = run_meta
+        .get("native_cloud")
+        .and_then(|v| v.get("torchrun"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || run_meta
+            .get("native_creation")
+            .and_then(|v| v.get("torchrun"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    if is_torchrun {
+        return Some("torchrun".into());
+    }
+    run_meta
+        .get("command")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(experiment_redact::redact_line)
+}
+
 pub fn attempt_logs(snapshot: &Snapshot, attempt_id: &str, query: &LogQuery) -> Result<Value> {
     query.validate()?;
     let attempt = exact(snapshot, attempt_id)?;
@@ -769,10 +794,22 @@ pub fn attempt_logs(snapshot: &Snapshot, attempt_id: &str, query: &LogQuery) -> 
             );
         }
     }
-    finish(
-        json!({"project":snapshot.project,"run_id":snapshot.run_id,"attempt_id":attempt_id,"streams":streams,
-        "follow_supported":false,"read_mode":"bounded_exact_attempt","diagnostics":snapshot.diagnostics}),
-    )
+    let mut payload = json!({
+        "project": snapshot.project,
+        "run_id": snapshot.run_id,
+        "attempt_id": attempt_id,
+        "streams": streams,
+        "follow_supported": false,
+        "read_mode": "bounded_exact_attempt",
+        "diagnostics": snapshot.diagnostics
+    });
+    if collected["process_evidence"]["launch_error"].is_object() {
+        payload["launch_error"] = sanitize(&collected["process_evidence"]["launch_error"]);
+        if let Some(cmd) = spawned_argv0(&snapshot.run.metadata) {
+            payload["launch_command"] = json!(cmd);
+        }
+    }
+    finish(payload)
 }
 
 pub fn attempt_metrics(
@@ -892,20 +929,24 @@ pub fn attempt_collection(snapshot: &Snapshot, attempt_id: &str, now_unix: f64) 
         } else {
             None
         };
+    let has_launch_error = process["launch_error"].is_object();
     let training = if let Some(managed) = managed_training {
         match managed {
             ml_exp_core::managed::evidence::Training::Completed
-                if exit_code == Some(0) && !conflicting =>
+                if exit_code == Some(0) && !conflicting && !has_launch_error =>
             {
                 "COMPLETED"
             }
             ml_exp_core::managed::evidence::Training::Failed => "FAILED",
             ml_exp_core::managed::evidence::Training::TimedOut => "TIMED_OUT",
             ml_exp_core::managed::evidence::Training::Cancelled => "CANCELLED",
+            _ if has_launch_error => "FAILED",
             _ => "UNKNOWN",
         }
     } else if conflicting {
         "UNKNOWN"
+    } else if has_launch_error {
+        "FAILED"
     } else if terminal && exit_code.is_some() {
         if exit_code == Some(0) {
             "COMPLETED"
@@ -929,6 +970,12 @@ pub fn attempt_collection(snapshot: &Snapshot, attempt_id: &str, now_unix: f64) 
         "evidence_availability":evidence_view(&attempt.collection),"evidence":evidence,
         "process":process,"diagnostics":snapshot.diagnostics}),
     );
+    if has_launch_error {
+        value["training"]["launch_error"] = sanitize(&process["launch_error"]);
+        if let Some(cmd) = spawned_argv0(&snapshot.run.metadata) {
+            value["training"]["launch_command"] = json!(cmd);
+        }
+    }
     value["evidence"]["model"]["detail"] = detail;
     if let Some(native) = map(&attempt.collection).get("native_artifacts") {
         let state: ml_exp_core::artifacts::publication::State =

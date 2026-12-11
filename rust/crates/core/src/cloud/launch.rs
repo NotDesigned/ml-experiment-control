@@ -131,6 +131,43 @@ impl Package {
             .into();
         self.validate()
     }
+    /// Attach operator/Agent-registered pre-staged shared dataset mounts (`DATASETS_JSON`,
+    /// `SHARED_DATASETS_JSON`, and `ML_EXP_SHARED_<ALIAS>`).
+    pub fn attach_shared_datasets(&mut self, shared: BTreeMap<String, String>) -> Result<()> {
+        if shared.is_empty() {
+            return Ok(());
+        }
+        if shared.len() > 32 {
+            return Err(Error("cloud shared datasets"));
+        }
+        let mut normalized = BTreeMap::new();
+        for (name, raw_path) in shared {
+            crate::identity::validate_id(&name).map_err(|_| Error("cloud shared datasets"))?;
+            let path = crate::datasets::normalize_shared_path(&raw_path)
+                .map_err(|_| Error("cloud shared datasets"))?;
+            normalized.insert(name, path);
+        }
+        let merged = crate::datasets::merged_paths_json(&self.config.datasets, &normalized)
+            .map_err(|_| Error("dataset mapping"))?;
+        self.manifest
+            .environment
+            .insert("DATASETS_JSON".into(), merged);
+        crate::environment::inject_shared_dataset_env(&mut self.manifest.environment, &normalized)
+            .map_err(|_| Error("dataset mapping"))?;
+        self.config.shared_datasets = normalized;
+        self.config
+            .local_binding
+            .as_mut()
+            .ok_or(Error("local binding"))?
+            .sha256 = helper::sha256_bytes(
+            &self
+                .manifest
+                .encode()
+                .map_err(|_| Error("launch manifest"))?,
+        )[7..]
+            .into();
+        self.validate()
+    }
     pub fn validate(&self) -> Result<()> {
         self.storage.validate()?;
         if self.storage.runs != self.root
@@ -397,6 +434,7 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
         ],
         checkpoint_restore: None,
         datasets: Vec::new(),
+        shared_datasets: BTreeMap::new(),
         data_preparation: None,
         code_source_id: None,
     };

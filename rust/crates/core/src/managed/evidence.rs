@@ -45,9 +45,12 @@ pub fn training(process: &ProcessEvidence) -> Training {
         Training::TimedOut
     } else if process.cancelled {
         Training::Cancelled
-    } else if process.exit_code == Some(0) {
+    } else if process.exit_code == Some(0) && process.error.is_none() {
         Training::Completed
-    } else if process.exit_code.is_some() || process.termination_signal.is_some() {
+    } else if process.exit_code.is_some()
+        || process.termination_signal.is_some()
+        || process.error.is_some()
+    {
         Training::Failed
     } else {
         Training::Unknown

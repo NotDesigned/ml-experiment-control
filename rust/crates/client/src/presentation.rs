@@ -365,6 +365,34 @@ fn startup_failure_line(value: &Value) -> Option<String> {
     }
     Some(line)
 }
+pub fn format_launch_error(launch_error: &Value, command: Option<&str>) -> Option<String> {
+    let obj = launch_error.as_object()?;
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let cmd_clean = command.map(clean_log_line).filter(|s| !s.trim().is_empty());
+    let detail = match (stage, code, cmd_clean.as_deref()) {
+        ("SPAWN", "NOT_FOUND", Some(cmd)) => format!("executable '{cmd}' not found in PATH"),
+        ("SPAWN", "NOT_FOUND", None) => "executable not found in PATH".to_owned(),
+        ("SPAWN", "PERMISSION_DENIED", Some(cmd)) => {
+            format!("executable '{cmd}' lacks execute permission")
+        }
+        ("SPAWN", "PERMISSION_DENIED", None) => "executable lacks execute permission".to_owned(),
+        (_, _, Some(cmd)) => format!("command '{cmd}'"),
+        (_, _, None) => String::new(),
+    };
+    if detail.is_empty() {
+        Some(format!("{stage}: {code}"))
+    } else {
+        Some(format!("{stage}: {code} ({detail})"))
+    }
+}
+
 fn training_line(training: &Value) -> Result<String> {
     let mut parts = vec![
         show(get(training, "status")),
@@ -375,6 +403,18 @@ fn training_line(training: &Value) -> Result<String> {
     ];
     if !get(training, "exit_code").is_null() {
         parts.push(format!("exit {}", show(get(training, "exit_code"))));
+    }
+    if !get(training, "termination_signal").is_null() {
+        parts.push(format!(
+            "signal {}",
+            show(get(training, "termination_signal"))
+        ));
+    }
+    if let Some(err) = format_launch_error(
+        get(training, "launch_error"),
+        get(training, "launch_command").as_str(),
+    ) {
+        parts.push(err);
     }
     let observed = observed(training)?;
     if !observed.is_empty() {
@@ -945,6 +985,17 @@ pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> Strin
             "(no stderr lines yet; stdout has {out_avail} line(s) — pass --stream stdout)"
         );
     }
+    let launch_err = if value["launch_error"].is_object() {
+        &value["launch_error"]
+    } else {
+        &value["data"]["launch_error"]
+    };
+    let launch_cmd = value["launch_command"]
+        .as_str()
+        .or_else(|| value["data"]["launch_command"].as_str());
+    if let Some(msg) = format_launch_error(launch_err, launch_cmd) {
+        return format!("(no stdout/stderr captured — process failed before starting — {msg})");
+    }
     format!("(no log output yet; mode={mode}, stdout={out_avail} lines, stderr={err_avail} lines)")
 }
 
@@ -1290,21 +1341,29 @@ pub fn logs_summary_structured(
 
     // 4. Anomalies / collapsed stderr count
     let folded_err = fold_repeated_stderr(&stderr);
-    let anomalies_out: Vec<String> = stdout
-        .iter()
-        .chain(folded_err.iter())
-        .map(String::as_str)
-        .filter(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("traceback")
-                || low.contains("out of memory")
-                || low.contains("cuda error")
-                || low.contains("nan")
-                || low.contains("runtimeerror")
-        })
-        .take(3)
-        .map(|a| truncate_cell(a.trim(), 160))
-        .collect();
+    let mut anomalies_out: Vec<String> = Vec::new();
+    if let Some(msg) = format_launch_error(
+        &logs_val["launch_error"],
+        logs_val["launch_command"].as_str(),
+    ) {
+        anomalies_out.push(truncate_cell(&msg, 160));
+    }
+    anomalies_out.extend(
+        stdout
+            .iter()
+            .chain(folded_err.iter())
+            .map(String::as_str)
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                low.contains("traceback")
+                    || low.contains("out of memory")
+                    || low.contains("cuda error")
+                    || low.contains("nan")
+                    || low.contains("runtimeerror")
+            })
+            .take(3)
+            .map(|a| truncate_cell(a.trim(), 160)),
+    );
     if !anomalies_out.is_empty() {
         out_lines.push("Alerts:".into());
         for a in &anomalies_out {
@@ -1826,6 +1885,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     root(value)?;
     let preparation = object(get(value, "preparation"));
     let scheduler = object(get(value, "scheduler"));
+    let training = object(get(value, "training"));
     let publication = object(get(value, "publication"));
     let verification = object(get(value, "verification"));
     let progress = object(get(value, "progress"));
@@ -2061,11 +2121,43 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     }
 
     if is_terminal {
+        if state == "FAILED" || state == "PREEMPTED" {
+            let mut emitted_reason = false;
+            if let Some(launch_err) = format_launch_error(
+                get(training, "launch_error"),
+                get(training, "launch_command").as_str(),
+            ) {
+                lines.push(format!("Reason: {launch_err}"));
+                emitted_reason = true;
+            } else {
+                for item in [
+                    get(scheduler, "reason"),
+                    get(progress, "diagnostic"),
+                    get(publication, "error"),
+                ] {
+                    let diag = diagnostic(item);
+                    if !diag.is_empty() && !diag.contains("NOT_OBSERVED") {
+                        lines.push(format!("Reason: {diag}"));
+                        emitted_reason = true;
+                        break;
+                    }
+                }
+            }
+            if !emitted_reason {
+                if let Some(sig) = get(training, "termination_signal").as_i64() {
+                    lines.push(format!("Reason: terminated by signal {sig}"));
+                } else if let Some(code) = get(training, "exit_code").as_i64().filter(|&c| c != 0) {
+                    lines.push(format!("Reason: process exited with code {code}"));
+                }
+            }
+        }
         let verified_raw = get(verification, "state");
-        let verified = if verified_raw.is_null() {
-            get(publication, "verification")
-        } else {
+        let verified = if !verified_raw.is_null() {
             verified_raw
+        } else if !get(verification, "status").is_null() {
+            get(verification, "status")
+        } else {
+            get(publication, "verification")
         };
         let available = get(publication, "status") == "AVAILABLE"
             && verified == "SHA256_VERIFIED"
@@ -2075,18 +2167,6 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
                 "Results: ready (`ml-exp results {}`)",
                 show(get(value, "run_id"))
             ));
-        } else if state == "FAILED" || state == "PREEMPTED" {
-            for item in [
-                get(scheduler, "reason"),
-                get(progress, "diagnostic"),
-                get(publication, "error"),
-            ] {
-                let diag = diagnostic(item);
-                if !diag.is_empty() && !diag.contains("NOT_OBSERVED") {
-                    lines.push(format!("Reason: {diag}"));
-                    break;
-                }
-            }
         }
     }
 
@@ -3381,7 +3461,10 @@ pub fn preflight_summary(value: &Value) -> String {
             .filter_map(|d| {
                 let name = d["name"].as_str()?;
                 if d["available"] == true {
-                    Some(format!("{name}={} (OK)", d["path"].as_str().unwrap_or("-")))
+                    Some(format!(
+                        "{name}={} -> ./data/{name} (OK)",
+                        d["path"].as_str().unwrap_or("-")
+                    ))
                 } else {
                     Some(format!("{name} (MISSING)"))
                 }
@@ -4698,5 +4781,53 @@ mod tests {
         assert!(summary.contains("State: RUNNING"), "{summary}");
         let table = compact_status_table(&[doc]);
         assert!(table.contains("RUNNING"), "{table}");
+    }
+
+    #[test]
+    fn concise_status_and_empty_logs_surface_spawn_not_found_diagnostic() {
+        let doc = json!({
+            "project": "pc-rgdn-clean",
+            "run_id": "probe-local-5090-py",
+            "attempt_id": "attempt-001",
+            "scheduler": {
+                "state": "FAILED",
+                "backend": "local-5090",
+                "job_id": "agent-f4391ed",
+                "native_state": "Failed"
+            },
+            "training": {
+                "status": "FAILED",
+                "exit_code": null,
+                "launch_error": {"stage": "SPAWN", "code": "NOT_FOUND"},
+                "launch_command": "python"
+            },
+            "publication": {
+                "status": "AVAILABLE",
+                "download_available": true
+            },
+            "verification": {
+                "status": "SHA256_VERIFIED"
+            }
+        });
+        let summary = concise_status_for(&doc, false).unwrap();
+        assert!(
+            summary.contains("Reason: SPAWN: NOT_FOUND (executable 'python' not found in PATH)"),
+            "{summary}"
+        );
+        assert!(summary.contains("Results: ready"), "{summary}");
+
+        let logs_doc = json!({
+            "streams": {
+                "stdout": {"mode": "collected_tail", "lines": [], "available_lines": 0},
+                "stderr": {"mode": "collected_tail", "lines": [], "available_lines": 0}
+            },
+            "launch_error": {"stage": "SPAWN", "code": "NOT_FOUND"},
+            "launch_command": "python"
+        });
+        let hint = empty_logs_hint(&logs_doc, "both", None);
+        assert!(
+            hint.contains("SPAWN: NOT_FOUND (executable 'python' not found in PATH)"),
+            "{hint}"
+        );
     }
 }

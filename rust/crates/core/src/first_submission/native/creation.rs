@@ -80,6 +80,9 @@ pub struct Request {
     pub artifacts: Option<crate::artifacts::publication::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<crate::datasets::Input>,
+    /// Operator/Agent-registered pre-staged shared dataset names (`DATASETS_JSON` & `./data/<name>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_data: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wandb: Option<crate::tracking::WandbOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +244,16 @@ impl Request {
         }
         if self.mount_runs.len() > 16 {
             return Err(Error("mount_runs exceeds maximum 16"));
+        }
+        if self.shared_data.len() > 32 {
+            return Err(Error("shared_data exceeds maximum 32"));
+        }
+        let mut shared_names = std::collections::BTreeSet::new();
+        for name in &self.shared_data {
+            identity::validate_id(name).map_err(|_| Error("shared_data name"))?;
+            if !shared_names.insert(name.as_str()) || self.data.iter().any(|d| d.name == *name) {
+                return Err(Error("shared_data duplicate or conflicts with data"));
+            }
         }
         let mut mount_names = std::collections::BTreeSet::new();
         for m in &self.mount_runs {
@@ -460,6 +473,9 @@ pub fn plan(
     }
     if !request.mount_runs.is_empty() {
         protocol["mount_runs"] = json!(request.mount_runs);
+    }
+    if !request.shared_data.is_empty() {
+        protocol["shared_data"] = json!(request.shared_data);
     }
     match (&request.resume_from, authority.checkpoint) {
         (Some(reference), Some(value)) => {

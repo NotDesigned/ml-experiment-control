@@ -31,6 +31,7 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
                     | "RESUME_STEP"
                     | "PROJECT_CACHE_DIR"
                     | "MOUNTED_RUNS_JSON"
+                    | "SHARED_DATASETS_JSON"
             )
         {
             return Err(Error);
@@ -65,6 +66,38 @@ pub fn inject_mount_env(
         env.insert(mount_env_key(alias), state_path.clone());
     }
     env.insert("MOUNTED_RUNS_JSON".into(), serde_json::to_string(mounts)?);
+    Ok(true)
+}
+
+/// Canonical environment variable name for a shared dataset alias (e.g. `fineweb_500m` -> `ML_EXP_SHARED_FINEWEB_500M`).
+pub fn shared_dataset_env_key(alias: &str) -> String {
+    let mut out = String::from("ML_EXP_SHARED_");
+    for ch in alias.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Export `ML_EXP_SHARED_<ALIAS>` and `SHARED_DATASETS_JSON` into `env` for every shared dataset.
+/// No-ops and returns `Ok(false)` when `shared` is empty.
+pub fn inject_shared_dataset_env(
+    env: &mut BTreeMap<String, String>,
+    shared: &BTreeMap<String, String>,
+) -> serde_json::Result<bool> {
+    if shared.is_empty() {
+        return Ok(false);
+    }
+    for (alias, host_path) in shared {
+        env.insert(shared_dataset_env_key(alias), host_path.clone());
+    }
+    env.insert(
+        "SHARED_DATASETS_JSON".into(),
+        serde_json::to_string(shared)?,
+    );
     Ok(true)
 }
 

@@ -101,6 +101,7 @@ fn evidence_requires_exact_sealed_identity_and_immutable_terminal_receipt() {
         runtime_environment: Vec::new(),
         checkpoint_restore: None,
         datasets: Vec::new(),
+        shared_datasets: BTreeMap::new(),
         data_preparation: None,
         code_source_id: None,
     };

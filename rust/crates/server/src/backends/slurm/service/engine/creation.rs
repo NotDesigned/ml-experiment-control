@@ -211,6 +211,40 @@ impl Service {
             documents.run["native_creation"]["project_cache"] = pc.clone();
             documents.attempt["native_creation"]["project_cache"] = pc;
         }
+        if !request.shared_data.is_empty() {
+            let resolved_shared: BTreeMap<String, String> = if existing.is_some() {
+                let published = root
+                    .child(OsStr::new(&request.run_id), false)
+                    .map_err(why!(Error::Authority))?;
+                let saved_manifest = read_json(&published, "manifest.json")?;
+                let map: BTreeMap<String, String> = serde_json::from_value(
+                    saved_manifest["native_creation"]["shared_datasets"].clone(),
+                )
+                .map_err(why!(Error::Authority))?;
+                if map.len() != request.shared_data.len()
+                    || request.shared_data.iter().any(|k| !map.contains_key(k))
+                {
+                    return Err(Error::Conflict);
+                }
+                map
+            } else {
+                let available =
+                    self.merged_shared_datasets(&request.executor, &backend.shared_datasets);
+                let mut map = BTreeMap::new();
+                for wanted in &request.shared_data {
+                    let found = available
+                        .iter()
+                        .find(|d| d.name == *wanted)
+                        .ok_or(Error::DatasetUnavailable)?;
+                    let clean_path = ml_exp_core::datasets::normalize_shared_path(&found.path)
+                        .map_err(|_| Error::Configuration)?;
+                    map.insert(wanted.clone(), clean_path);
+                }
+                map
+            };
+            documents.run["native_creation"]["shared_datasets"] = json!(resolved_shared);
+            documents.attempt["native_creation"]["shared_datasets"] = json!(resolved_shared);
+        }
         if let Some(existing) = existing {
             if existing.reference.root_index != 0
                 || existing.reference.relative_components != [request.run_id.clone()]

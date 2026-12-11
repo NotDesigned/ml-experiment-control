@@ -148,6 +148,9 @@ pub fn documents(
     if !request.mount_runs.is_empty() {
         protocol["mount_runs"] = json!(request.mount_runs);
     }
+    if !request.shared_data.is_empty() {
+        protocol["shared_data"] = json!(request.shared_data);
+    }
     if request.torchrun {
         protocol["torchrun"] = json!(true);
     }
@@ -510,6 +513,13 @@ pub fn execution(
             .filter(|value| !value.is_null())
             .cloned(),
     )?;
+    if let Some(shared_val) = run["native_cloud"].get("shared_datasets") {
+        let shared: BTreeMap<String, String> = serde_json::from_value(shared_val.clone())
+            .map_err(|_| Error("frozen shared_datasets"))?;
+        if !shared.is_empty() {
+            package.attach_shared_datasets(shared)?;
+        }
+    }
     if runtime.prebuilt {
         package.enable_host_runtime_env()?;
     }

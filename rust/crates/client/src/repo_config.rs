@@ -7,7 +7,8 @@ use std::{
 };
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const DEFAULT_CONTAINER_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepoConfig {

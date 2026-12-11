@@ -596,6 +596,7 @@ pub fn prepare(
         let dataset_roots: Vec<String> = datasets
             .iter()
             .map(|m| m.receipt.root.clone())
+            .chain(package.config.shared_datasets.values().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -621,8 +622,13 @@ pub fn prepare(
         };
         plan.encode().map_err(|_| Error("baremetal launch plan"))?
     } else {
-        let script = slurm::render_job_with_datasets(&launch_spec, Some(token), &datasets)
-            .map_err(|_| Error("script"))?;
+        let script = slurm::render_job_with_dataset_roots(
+            &launch_spec,
+            Some(token),
+            &datasets,
+            &package.config.shared_datasets,
+        )
+        .map_err(|_| Error("script"))?;
         let attempt_path = format!(
             "{}/attempts/{}/attempt.json",
             spec.storage.run_dir, binding.attempt_id

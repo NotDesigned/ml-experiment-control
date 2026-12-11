@@ -36,6 +36,10 @@ pub struct Config {
     pub checkpoint_restore: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<crate::datasets::Mount>,
+    /// Operator/Agent-registered pre-staged shared dataset directories (`name -> absolute_path`)
+    /// merged into `DATASETS_JSON` and linked at `./data/<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_datasets: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_preparation: Option<crate::data_preparation::Plan>,
     /// Code a Slurm job reads from shared storage. The working directory is that
@@ -129,6 +133,7 @@ pub fn environment_policy(base: &BTreeMap<String, String>, runtime: &[String]) -
                     "RUN_ID",
                     "ATTEMPT_ID",
                     "DATASETS_JSON",
+                    "SHARED_DATASETS_JSON",
                     "RESUME_DIR",
                     "RESUME_CHECKPOINT_ID",
                     "RESUME_STEP",
@@ -177,6 +182,15 @@ impl Config {
         let project = self.binding()?.identity.project;
         if self.datasets.iter().any(|v| v.receipt.project != project) {
             return Err(Error);
+        }
+        if self.shared_datasets.len() > 32 {
+            return Err(Error);
+        }
+        for (name, path) in &self.shared_datasets {
+            crate::identity::validate_id(name).map_err(|_| Error)?;
+            if !crate::datasets::root_path(path) || self.datasets.iter().any(|d| d.name == *name) {
+                return Err(Error);
+            }
         }
         if let Some(value) = &self.checkpoint_restore {
             crate::checkpoints::restore_plan(value, None).map_err(|_| Error)?;
@@ -300,9 +314,10 @@ pub fn execution_environment(
             return Err(AdmissionError::Binding);
         }
     }
-    if !config.datasets.is_empty() {
+    if !config.datasets.is_empty() || !config.shared_datasets.is_empty() {
         let expected =
-            crate::datasets::paths_json(&config.datasets).map_err(|_| AdmissionError::Binding)?;
+            crate::datasets::merged_paths_json(&config.datasets, &config.shared_datasets)
+                .map_err(|_| AdmissionError::Binding)?;
         if values.get("DATASETS_JSON") != Some(&expected) {
             return Err(AdmissionError::Binding);
         }

@@ -157,6 +157,7 @@ pub fn plan_with_inputs(
             })
             .transpose()?,
         datasets: datasets.to_vec(),
+        shared_datasets: BTreeMap::new(),
         data_preparation: None,
         code_source_id: None,
     };
@@ -347,6 +348,32 @@ pub fn plan_for_document(
             {
                 env_mutated = true;
             }
+        }
+    }
+    if let Some(shared_val) = document["native_creation"].get("shared_datasets") {
+        let shared: BTreeMap<String, String> =
+            serde_json::from_value(shared_val.clone()).map_err(|_| helper::Error::Metadata)?;
+        if !shared.is_empty() {
+            let mut normalized = BTreeMap::new();
+            for (name, raw_path) in shared {
+                crate::identity::validate_id(&name).map_err(|_| helper::Error::Metadata)?;
+                let path = crate::datasets::normalize_shared_path(&raw_path)
+                    .map_err(|_| helper::Error::Metadata)?;
+                normalized.insert(name, path);
+            }
+            let merged = crate::datasets::merged_paths_json(&package.config.datasets, &normalized)
+                .map_err(|_| helper::Error::Metadata)?;
+            package
+                .manifest
+                .environment
+                .insert("DATASETS_JSON".into(), merged);
+            crate::environment::inject_shared_dataset_env(
+                &mut package.manifest.environment,
+                &normalized,
+            )
+            .map_err(|_| helper::Error::Metadata)?;
+            package.config.shared_datasets = normalized;
+            env_mutated = true;
         }
     }
     if env_mutated {

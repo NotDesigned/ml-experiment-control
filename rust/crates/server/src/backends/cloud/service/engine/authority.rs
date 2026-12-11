@@ -430,6 +430,40 @@ impl Service {
             documents.run["native_cloud"]["checkpoint_archive"] = archive.clone();
             documents.attempt["native_cloud"]["checkpoint_archive"] = archive;
         }
+        if !request.shared_data.is_empty() {
+            let resolved_shared: BTreeMap<String, String> = if let Some(saved_shared) = existing
+                .as_ref()
+                .and_then(|run| run["native_cloud"].get("shared_datasets"))
+            {
+                let map: BTreeMap<String, String> = serde_json::from_value(saved_shared.clone())
+                    .map_err(why!(cloud::Error::evidence()))?;
+                if map.len() != request.shared_data.len()
+                    || request.shared_data.iter().any(|k| !map.contains_key(k))
+                {
+                    return Err(cloud::Error::evidence());
+                }
+                map
+            } else {
+                let available = self.merged_shared_datasets(&request.executor);
+                let mut map = BTreeMap::new();
+                for wanted in &request.shared_data {
+                    let found = available
+                        .iter()
+                        .find(|d| d.name == *wanted)
+                        .ok_or_else(|| cloud::Error {
+                            code: "SHARED_DATASET_NOT_FOUND".into(),
+                            http_status: Some(409),
+                            uncertain: false,
+                        })?;
+                    let clean_path = ml_exp_core::datasets::normalize_shared_path(&found.path)
+                        .map_err(|_| cloud::Error::configuration())?;
+                    map.insert(wanted.clone(), clean_path);
+                }
+                map
+            };
+            documents.run["native_cloud"]["shared_datasets"] = json!(resolved_shared);
+            documents.attempt["native_cloud"]["shared_datasets"] = json!(resolved_shared);
+        }
         let consumer_ref = format!("{project}/{}", request.run_id);
         for m in &request.mount_runs {
             let src_proj = m.project.as_deref().unwrap_or(project);

@@ -519,12 +519,14 @@ pub fn runtime_env_overlay(python: &Path, ambient_path: &str) -> BTreeMap<String
     };
     let bin_str = bin_dir.to_string_lossy();
     if !bin_str.is_empty() {
-        let new_path = if ambient_path.is_empty() {
+        let rest: Vec<&str> = ambient_path
+            .split(':')
+            .filter(|p| !p.is_empty() && *p != bin_str.as_ref())
+            .collect();
+        let new_path = if rest.is_empty() {
             bin_str.into_owned()
-        } else if ambient_path.split(':').any(|p| p == bin_str.as_ref()) {
-            ambient_path.to_owned()
         } else {
-            format!("{bin_str}:{ambient_path}")
+            format!("{bin_str}:{}", rest.join(":"))
         };
         env.insert("PATH".into(), new_path);
     }
@@ -1841,8 +1843,15 @@ mod tests {
         let venv = tmp.path().join("myvenv");
         fs::create_dir_all(venv.join("bin")).unwrap();
         fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
-        let env2 = runtime_env_overlay(&venv.join("bin/python"), "/usr/bin");
+        let env2 = runtime_env_overlay(
+            &venv.join("bin/python"),
+            &format!("/usr/bin:{}", venv.join("bin").display()),
+        );
         assert_eq!(env2["VIRTUAL_ENV"], venv.to_string_lossy());
+        assert_eq!(
+            env2["PATH"],
+            format!("{}:/usr/bin", venv.join("bin").display())
+        );
     }
 
     #[test]
