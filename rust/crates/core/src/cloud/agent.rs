@@ -505,6 +505,8 @@ pub struct RegisterRequest {
     pub session_deadline_unix: Option<i64>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_leases: Vec<ActiveLeaseReport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -845,5 +847,30 @@ mod tests {
         };
         let encoded = serde_json::to_string(&resp).unwrap();
         assert!(!encoded.contains("exec"));
+        // Backward compatibility: RegisterRequest with empty `active_leases` omits field on wire,
+        // and payloads without `active_leases` deserialize cleanly.
+        let reg = RegisterRequest {
+            executor_id: "local-5090".into(),
+            hostname: "box".into(),
+            agent_version: "0.29.2".into(),
+            worker_sha256: format!("sha256:{}", "a".repeat(64)),
+            work_root: "/work".into(),
+            ephemeral: false,
+            max_concurrent_jobs: 1,
+            gpus: Vec::new(),
+            cpu_count: 16,
+            memory_total_mb: 65536,
+            disk_total_bytes: 1000,
+            disk_avail_bytes: 500,
+            runtimes: Vec::new(),
+            shared_datasets: Vec::new(),
+            session_deadline_unix: None,
+            labels: BTreeMap::new(),
+            active_leases: Vec::new(),
+        };
+        let reg_json = serde_json::to_string(&reg).unwrap();
+        assert!(!reg_json.contains("active_leases"));
+        let decoded: RegisterRequest = serde_json::from_str(&reg_json).unwrap();
+        assert!(decoded.active_leases.is_empty());
     }
 }

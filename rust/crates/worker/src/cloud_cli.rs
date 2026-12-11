@@ -25,6 +25,9 @@ struct Args {
     /// Retry only retained metadata delivery; never start or initialize training.
     #[arg(long, conflicts_with = "inspect")]
     sync: bool,
+    /// Detached background checkpoint archiver spawned after persistent Agent teardown.
+    #[arg(long, hide = true, conflicts_with_all = ["inspect", "sync"])]
+    archive_checkpoints_only: bool,
     /// Reverse-pull agent mode: skip rigid worker_sha256 self-bootstrap check and
     /// preserve SIGUSR1 graceful drain window while keeping full package SHA256 verification.
     #[arg(long, hide = true)]
@@ -93,6 +96,16 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             let drain_flag = Arc::new(AtomicBool::new(false));
             let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR1, drain_flag);
         }
+        if args.archive_checkpoints_only {
+            if package.checkpoint_archive {
+                match ml_exp_worker::cloud_checkpoints::archive_serialized(&package, &cancelled) {
+                    Ok(true) => {}
+                    Ok(false) => eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=INCOMPLETE"),
+                    Err(error) => eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED {error}"),
+                }
+            }
+            return ml_exp_worker::managed::inspect(&package.config);
+        }
         if args.sync {
             if package.checkpoint_archive {
                 ml_exp_worker::checkpoint_scanner::scan_final(&package);
@@ -141,7 +154,23 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         if args.agent_mode {
             ml_exp_worker::agent_venv::prepare_delta_venv(&package, &mut runtime, &cancelled)?;
         }
-        ml_exp_worker::cloud::run(&package, &runtime, &cancelled)
+        let persistent_agent = args.agent_mode
+            && std::env::var_os("ML_EXP_AGENT_EPHEMERAL").as_deref()
+                != Some(std::ffi::OsStr::new("1"));
+        let detach_archiver = || -> bool {
+            spawn_detached_checkpoint_archiver(
+                &package.config.attempt_root,
+                &args.package_url,
+                &package_token,
+                &args.package_sha256,
+            )
+        };
+        ml_exp_worker::cloud::run_with_options(
+            &package,
+            &runtime,
+            &cancelled,
+            persistent_agent.then_some(&detach_archiver as &dyn Fn() -> bool),
+        )
     };
     match work() {
         Ok(receipt) => {
@@ -156,7 +185,9 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
         // An inspection or a collector is not the launch, so neither reports one.
-        Err(error) if args.inspect || args.sync => failed(&error, |_| None),
+        Err(error) if args.inspect || args.sync || args.archive_checkpoints_only => {
+            failed(&error, |_| None)
+        }
         Err(error) => failed(&error, |text| {
             ml_exp_worker::cloud_startup::report(&args.package_url, &package_token, text)
         }),
@@ -172,6 +203,74 @@ fn failed(
         eprintln!("ML_EXPD_STARTUP_FAILURE_REPORT={delivery}");
     }
     ExitCode::FAILURE
+}
+
+fn spawn_detached_checkpoint_archiver(
+    attempt_root: &std::path::Path,
+    package_url: &str,
+    package_token: &str,
+    package_sha256: &str,
+) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const TOKEN_ENV: &str = "ML_EXP_PACKAGE_TOKEN";
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let log_path = attempt_root.join("checkpoint-archive.log");
+    let Ok(out_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    else {
+        return false;
+    };
+    let Ok(err_file) = out_file.try_clone() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "cloud-launch",
+        "--agent-mode",
+        "--archive-checkpoints-only",
+        "--package-url",
+        package_url,
+        "--package-token-env",
+        TOKEN_ENV,
+        "--package-sha256",
+        package_sha256,
+    ]);
+    cmd.env(TOKEN_ENV, package_token);
+    cmd.env("CUDA_VISIBLE_DEVICES", "");
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::from(out_file));
+    cmd.stderr(Stdio::from(err_file));
+    // SAFETY: `setsid()` is async-signal-safe and detaches the background archiver
+    // from `cloud-launch`'s process group so GPU lease teardown completes immediately.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            eprintln!(
+                "ML_EXPD_CHECKPOINT_ARCHIVE=DETACHED pid={} log={}",
+                child.id(),
+                log_path.display()
+            );
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "ML_EXPD_CHECKPOINT_ARCHIVE=DETACH_FAILED ({err}); falling back to inline upload"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]

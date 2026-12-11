@@ -253,6 +253,14 @@ pub fn run(
     runtime: &BTreeMap<String, String>,
     cancelled: &AtomicBool,
 ) -> managed::Result<Observation> {
+    run_with_options(package, runtime, cancelled, None)
+}
+pub fn run_with_options(
+    package: &Package,
+    runtime: &BTreeMap<String, String>,
+    cancelled: &AtomicBool,
+    detach_checkpoint_archive: Option<&dyn Fn() -> bool>,
+) -> managed::Result<Observation> {
     prepare(package, runtime)?;
     let original = managed::inspect(&package.config)?;
     if original.phase == managed::Phase::Finished {
@@ -352,10 +360,24 @@ pub fn run(
         collect_lightweight_results(package);
         report_deferred(crate::cloud_artifacts::publish(package));
     }
-    // At the latest when the Attempt ends: whatever the training's outcome, block until
-    // the latest registered checkpoint finishes uploading to OSS and becomes VERIFIED.
+    // At the latest when the Attempt ends: on ephemeral containers/VMs, block until the
+    // latest registered checkpoint finishes uploading to OSS and becomes VERIFIED. On
+    // persistent Agent hosts (`detach_checkpoint_archive`), hand off pending OSS part
+    // uploads to a detached background process so the GPU slot and terminal status release
+    // immediately; fall back to synchronous upload if spawning the background worker fails.
     if should_flush_checkpoints {
-        report_archive(crate::cloud_checkpoints::archive(package, &flush_cancel));
+        let detached = match detach_checkpoint_archive {
+            Some(spawn_detached)
+                if crate::cloud_checkpoints::has_pending(package).unwrap_or(true) =>
+            {
+                spawn_detached()
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !detached {
+            report_archive(crate::cloud_checkpoints::archive(package, &flush_cancel));
+        }
     }
     result
 }

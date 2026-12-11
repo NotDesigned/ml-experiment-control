@@ -747,7 +747,9 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
     }
 
-    let register_once = |client: &reqwest::blocking::Client| -> Result<RegisterResponse, ApiError> {
+    let register_once = |client: &reqwest::blocking::Client,
+                         active_leases: Vec<ActiveLeaseReport>|
+     -> Result<RegisterResponse, ApiError> {
         let gpus_now = probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
         let (mem_total_mb, _) = probe_meminfo_mb();
         let (disk_total_bytes, disk_avail_bytes) = probe_disk_bytes(&work_root);
@@ -777,13 +779,15 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             shared_datasets: config.shared_datasets.clone(),
             session_deadline_unix,
             labels: labels.clone(),
+            active_leases,
         };
         let url = format!("{server}/api/agent/v1/register");
         post_json::<_, RegisterResponse>(client, &url, &config.token, &req)?
             .ok_or_else(|| ApiError::Transport("empty register response".into()))
     };
 
-    let reg = register_once(&api_client).map_err(|e| format!("agent registration failed: {e}"))?;
+    let reg = register_once(&api_client, Vec::new())
+        .map_err(|e| format!("agent registration failed: {e}"))?;
     eprintln!(
         "ml-exp-agent: ONLINE executor={} session={} gpus={} slots={} work_root={} ephemeral={}",
         reg.executor_id,
@@ -998,6 +1002,11 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                     hb_stop.store(true, Ordering::Relaxed);
                     break;
                 }
+                Err(ApiError::NotFound(_)) | Err(ApiError::Conflict(_)) => {
+                    if let Ok(mut st) = hb_shared.lock() {
+                        st.need_reregister = true;
+                    }
+                }
                 Err(err) => {
                     eprintln!("ml-exp-agent: heartbeat warning: {err}");
                 }
@@ -1032,8 +1041,22 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             eprintln!("ml-exp-agent: --once job finished; exiting cleanly");
             break;
         }
-        if need_rereg && running_count == 0 {
-            match register_once(&api_client) {
+        if need_rereg {
+            let active_leases: Vec<ActiveLeaseReport> = shared
+                .lock()
+                .map(|st| {
+                    st.running
+                        .values()
+                        .map(|job| ActiveLeaseReport {
+                            job_id: job.job_id.clone(),
+                            lease_id: job.lease_id.clone(),
+                            state: job.state,
+                            pid_alive: pid_is_alive(job.pid),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            match register_once(&api_client, active_leases) {
                 Ok(new_reg) => {
                     eprintln!(
                         "ml-exp-agent: re-registered executor={} session={}",
@@ -1310,6 +1333,9 @@ fn spawn_claimed_job(
     if use_proxy {
         cmd.env("ML_EXP_USE_PROXY", "1");
     }
+    if ephemeral {
+        cmd.env("ML_EXP_AGENT_EPHEMERAL", "1");
+    }
     if let Some(py_path) = runtime_map
         .get(&job.runtime_name)
         .or_else(|| runtime_map.get("host"))
@@ -1394,7 +1420,7 @@ fn spawn_claimed_job(
         token,
         &job.job_id,
         &JobStateReport {
-            session_id: session_id.clone(),
+            session_id,
             lease_id: job.lease_id.clone(),
             state: AgentJobState::Running,
             exit_code: None,
@@ -1410,7 +1436,7 @@ fn spawn_claimed_job(
     let waiter_work_root = work_root.to_path_buf();
     thread::spawn(move || {
         let status = child.wait();
-        let (was_cancel, was_drain, active_rel_paths) = {
+        let (latest_session_id, was_cancel, was_drain, active_rel_paths) = {
             let Ok(mut st) = waiter_shared.lock() else {
                 return;
             };
@@ -1427,6 +1453,7 @@ fn spawn_claimed_job(
                 })
                 .collect();
             (
+                st.session_id.clone(),
                 removed.as_ref().is_some_and(|r| r.cancel_requested),
                 removed.as_ref().is_some_and(|r| r.drain_requested),
                 active,
@@ -1468,7 +1495,7 @@ fn spawn_claimed_job(
             &waiter_token,
             &job.job_id,
             &JobStateReport {
-                session_id,
+                session_id: latest_session_id,
                 lease_id: job.lease_id,
                 state: final_state,
                 exit_code,

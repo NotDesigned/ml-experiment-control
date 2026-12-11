@@ -3,6 +3,17 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.29.2 (2026-12-11)
+
+- **Preserve prebuilt Agent Run compatibility across `builds.worker_sha256` (`/api/agent/v1/worker-binary`) upgrades**:
+  - `Service::documents` and `Service::current_execution` in `authority.rs` now bind an existing prebuilt Agent Run's frozen `native_cloud.worker_sha256` (and `default` flag) onto dynamically resolved prebuilt `Runtime` values, allowing `builds.worker_sha256` (served by `GET /api/agent/v1/worker-binary`) to upgrade cleanly without invalidating active or historical Agent Runs.
+- **Fix Agent `session expired on server; re-registering` loop, persist `sessions.json` across `ml-expd` restarts, and reconcile orphaned jobs**:
+  - `ml-exp-worker-rs agent` now re-registers immediately on `need_reregister` even while child `cloud-launch` jobs are running, carrying `active_leases` so `ml-expd` seamlessly rebinds active jobs onto the new `session_id`, and waiter threads report terminal states using the latest `session_id`.
+  - `AgentBroker` now persists `sessions.json` across `ml-expd` restarts, accepts terminal/running `/api/agent/v1/jobs/<id>/state` reports authenticated by valid `(token, lease_id)` even if `session_id` rotated or expired, and reconciles expired/orphaned jobs against their sealed `.exchange.json` worker receipts (`Succeeded` / `Failed` / `Timeout` / `Cancelled`) before falling back to `Preempted`.
+- **Detached background OSS checkpoint archiving on persistent Agent hosts + 4-way parallel part upload**:
+  - On persistent Agent hosts (`--agent-mode` with `ephemeral = false`), `cloud-launch` now finishes `scan_final`, `cloud_exchange::drain`, and lightweight result upload synchronously, then hands off multi-GB OSS checkpoint uploads to a detached serialized background process (`--archive-checkpoints-only`, logged to `<attempt_root>/checkpoint-archive.log`) so the GPU slot and terminal `SUCCEEDED` state release immediately instead of blocking teardown for 15–20 minutes over residential uplinks.
+  - `cloud_checkpoints::upload` now uploads up to 4 presigned OSS parts concurrently per batch with periodic `ML_EXPD_CHECKPOINT_ARCHIVE=PROGRESS` logs while preserving deterministic sequential CRC-64, SHA256, and rate-pacing invariants.
+
 ## 0.29.1 (2026-12-11)
 
 - **Fix `ml-exp wait --any --until terminal` not returning immediately when a watched Run enters `FAILED` (or `CANCELLED` / `PREEMPTED` / `TIMEOUT`)**:

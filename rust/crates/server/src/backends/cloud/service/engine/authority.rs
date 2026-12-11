@@ -45,6 +45,42 @@ pub(super) fn retired_backend() -> cloud::Error {
         uncertain: false,
     }
 }
+
+/// Restore an existing Run's frozen prebuilt Agent worker digest (and `default` flag if
+/// offline/online status toggled it) onto a dynamically synthesized prebuilt `Runtime`.
+/// Containerized Build runtimes (`!runtime.prebuilt`) are never modified, and real
+/// identity drift (`runtime_id`, `image`, `source_id`, `name`, `worker_path`) still
+/// fails `runtime_sha256` verification.
+fn bind_frozen_prebuilt_runtime(runtime: &mut run::Runtime, existing_run: &Value) {
+    if !runtime.prebuilt {
+        return;
+    }
+    if let Some(frozen_worker) = existing_run["native_cloud"]["worker_sha256"].as_str() {
+        if helper::valid_digest(frozen_worker) {
+            runtime.worker_sha256 = frozen_worker.to_owned();
+        }
+    }
+    let Some(expected_sha) = existing_run["native_creation"]["runtime_sha256"].as_str() else {
+        return;
+    };
+    if canonical::digest(&json!(runtime)).ok().as_deref() == Some(expected_sha) {
+        return;
+    }
+    let zero_worker = format!("sha256:{}", "0".repeat(64));
+    for (worker_candidate, default_candidate) in [
+        (runtime.worker_sha256.clone(), !runtime.default),
+        (zero_worker.clone(), runtime.default),
+        (zero_worker, !runtime.default),
+    ] {
+        let mut candidate = runtime.clone();
+        candidate.worker_sha256 = worker_candidate;
+        candidate.default = default_candidate;
+        if canonical::digest(&json!(candidate)).ok().as_deref() == Some(expected_sha) {
+            *runtime = candidate;
+            return;
+        }
+    }
+}
 impl Service {
     /// The receipt an undelivered input will have: its import recipe, or else its
     /// verified upload, under this backend's data root. A missing input is evidence.
@@ -218,8 +254,20 @@ impl Service {
         now: &str,
     ) -> cloud::Result<creation::Documents> {
         let backend = self.backend(&request.executor)?;
-        let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
+        let mut runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
         self.refuse_frozen_profile(project, &request.run_id)?;
+        let root = self.authority(project, &request.run_id)?;
+        let existing = if root.entry_exists(OsStr::new(&request.run_id)).map_err(io)? {
+            Some(read(
+                &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
+                "manifest.json",
+            )?)
+        } else {
+            None
+        };
+        if let Some(saved_run) = &existing {
+            bind_frozen_prebuilt_runtime(&mut runtime, saved_run);
+        }
         let profile = &backend.adapter.profile;
         let source_id = if runtime.prebuilt {
             request
@@ -260,12 +308,7 @@ impl Service {
             })
             .collect::<cloud::Result<Vec<_>>>()?;
         let (checkpoint, checkpoint_source_scope) = if let Some(reference) = &request.resume_from {
-            let root = self.authority(project, &request.run_id)?;
-            if root.entry_exists(OsStr::new(&request.run_id)).map_err(io)? {
-                let saved_manifest = read(
-                    &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
-                    "manifest.json",
-                )?;
+            if let Some(saved_manifest) = &existing {
                 let value = saved_manifest["native_checkpoint"].clone();
                 if value.is_null() {
                     return Err(cloud::Error::evidence());
@@ -347,15 +390,6 @@ impl Service {
             documents.run["native_cloud"]["data_preparation_before_job"] = json!(false);
             documents.attempt["native_cloud"]["data_preparation_before_job"] = json!(false);
         }
-        let root = self.authority(project, &request.run_id)?;
-        let existing = if root.entry_exists(OsStr::new(&request.run_id)).map_err(io)? {
-            Some(read(
-                &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
-                "manifest.json",
-            )?)
-        } else {
-            None
-        };
         // Authorship freezes this provisioning plan. A missing or conflicting plan
         // in an existing Run is evidence of a problem and is never repaired.
         if existing
@@ -569,7 +603,8 @@ impl Service {
                 }
             }
         }
-        let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
+        let mut runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
+        bind_frozen_prebuilt_runtime(&mut runtime, &run);
         let binding = Binding {
             project: project.into(),
             run_id: run_id.into(),
@@ -799,5 +834,52 @@ mod tests {
             launch_error(ml_exp_core::cloud::Error("cloud storage binding")).code,
             cloud::Error::evidence().code
         );
+    }
+
+    #[test]
+    fn bind_frozen_prebuilt_runtime_preserves_existing_run_across_worker_upgrade_and_rejects_real_drift()
+     {
+        let old_worker = format!("sha256:{}", "1".repeat(64));
+        let new_worker = format!("sha256:{}", "2".repeat(64));
+        let authored = ml_exp_core::cloud::agent::prebuilt_runtime(
+            "local-5090",
+            "rgdn",
+            Some(&old_worker),
+            false,
+        )
+        .unwrap();
+        let authored_sha = canonical::digest(&json!(authored)).unwrap();
+        let existing_run = json!({
+            "native_creation": {
+                "runtime_sha256": authored_sha,
+            },
+            "native_cloud": {
+                "worker_sha256": old_worker,
+            }
+        });
+
+        // Upgrade `builds.worker_sha256` to `new_worker` and flip `default` -> restores exact authored Runtime!
+        let mut upgraded = ml_exp_core::cloud::agent::prebuilt_runtime(
+            "local-5090",
+            "rgdn",
+            Some(&new_worker),
+            true,
+        )
+        .unwrap();
+        assert_ne!(canonical::digest(&json!(upgraded)).unwrap(), authored_sha);
+        bind_frozen_prebuilt_runtime(&mut upgraded, &existing_run);
+        assert_eq!(json!(upgraded), json!(authored));
+        assert_eq!(canonical::digest(&json!(upgraded)).unwrap(), authored_sha);
+
+        // Real runtime drift (different runtime name/image) is never masked!
+        let mut wrong_rt = ml_exp_core::cloud::agent::prebuilt_runtime(
+            "local-5090",
+            "host",
+            Some(&new_worker),
+            true,
+        )
+        .unwrap();
+        bind_frozen_prebuilt_runtime(&mut wrong_rt, &existing_run);
+        assert_ne!(canonical::digest(&json!(wrong_rt)).unwrap(), authored_sha);
     }
 }
