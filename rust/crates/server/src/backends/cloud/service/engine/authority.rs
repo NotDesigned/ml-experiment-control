@@ -868,7 +868,7 @@ mod tests {
         .unwrap();
         assert_ne!(canonical::digest(&json!(upgraded)).unwrap(), authored_sha);
         bind_frozen_prebuilt_runtime(&mut upgraded, &existing_run);
-        assert_eq!(upgraded, authored);
+        assert_eq!(json!(upgraded), json!(authored));
         assert_eq!(canonical::digest(&json!(upgraded)).unwrap(), authored_sha);
 
         // Real runtime drift (different runtime name/image) is never masked!
