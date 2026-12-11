@@ -4,7 +4,9 @@ use crate::{
     cloud,
     managed::{self, Error, Result},
 };
-use ml_exp_core::multipart::{MAX_PARTS, PART_BYTES};
+use ml_exp_core::multipart::{
+    MAX_PARTS, ObjectTicketKind, PART_BYTES, classify_presigned_object_url,
+};
 use ml_exp_core::{
     artifacts::{self, publication::Bundle},
     cloud::{
@@ -14,7 +16,7 @@ use ml_exp_core::{
     slurm::helper,
 };
 use ml_exp_io::directory::{Directory, LockOptions};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     ffi::OsStr,
     io::{Read, Seek, SeekFrom},
@@ -280,39 +282,45 @@ fn publish_inner(package: &Package, allow_unfinished: bool) -> Result<()> {
         for part in 0..count {
             let ticket = send(&http, package, ArtifactOperation::Ticket { part })?;
             let bytes = (bundle.archive.bytes - part * PART_BYTES).min(PART_BYTES);
-            if ticket["part"] != part
-                || ticket["bytes"] != bytes
-                || ticket["headers"] != json!({"x-oss-forbid-overwrite":"true"})
-            {
+            if ticket["part"] != part || ticket["bytes"] != bytes {
                 return Err(Error::Binding);
             }
             let url = ticket["url"].as_str().ok_or(Error::Binding)?;
             let uri = reqwest::Url::parse(url).map_err(|_| Error::Binding)?;
-            if uri.scheme() != "https"
-                || !uri.host_str().is_some_and(|h| h.ends_with(".aliyuncs.com"))
-                || !uri.username().is_empty()
-                || uri.password().is_some()
-            {
-                return Err(Error::Binding);
-            }
+            let kind = classify_presigned_object_url(
+                uri.scheme(),
+                uri.port_or_known_default(),
+                !uri.username().is_empty() || uri.password().is_some(),
+                uri.fragment().is_some(),
+                uri.host_str(),
+                uri.query(),
+                Some(&ticket["headers"]),
+            )
+            .ok_or(Error::Binding)?;
             file.seek(SeekFrom::Start(part * PART_BYTES))
                 .map_err(crate::managed::storage_failure!())?;
             file.read_exact(&mut buffer[..bytes as usize])
                 .map_err(crate::managed::storage_failure!())?;
-            part_crc64.push(ml_exp_core::checkpoints::archive::crc64(
-                &buffer[..bytes as usize],
-            ));
+            let crc = ml_exp_core::checkpoints::archive::crc64(&buffer[..bytes as usize]);
+            part_crc64.push(crc);
             // A duplicate immutable part is never overwritten on retry. Its stored CRC
             // must still be this one before the server publishes.
             repeated("a part", || {
-                let response = http
-                    .put(uri.clone())
-                    .header("x-oss-forbid-overwrite", "true")
+                let mut req = http.put(uri.clone());
+                match kind {
+                    ObjectTicketKind::AlibabaOss => {
+                        req = req.header("x-oss-forbid-overwrite", "true");
+                    }
+                    ObjectTicketKind::S3SigV4 => {
+                        req = req.header("x-amz-meta-crc64ecma", crc.to_string());
+                    }
+                }
+                let response = req
                     .body(buffer[..bytes as usize].to_vec())
                     .send()
                     .map_err(|error| Some(error.without_url().to_string()))?;
                 let status = response.status().as_u16();
-                if matches!(status, 200 | 409) {
+                if matches!(status, 200 | 409 | 412) {
                     Ok(())
                 } else {
                     Err(status_failure(status))

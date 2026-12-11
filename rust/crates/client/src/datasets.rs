@@ -95,20 +95,22 @@ fn repeated<T>(
 }
 /// The checks the worker makes on a result ticket, and that it names this very part.
 fn ticket_url(ticket: &Value, part: u64, bytes: u64, tail: &str) -> Result<url::Url, Error> {
-    if ticket["part"] != part
-        || ticket["bytes"] != bytes
-        || ticket["headers"] != serde_json::json!({"x-oss-forbid-overwrite":"true"})
-    {
+    if ticket["part"] != part || ticket["bytes"] != bytes {
         return Err(Error::Response);
     }
     let uri = url::Url::parse(ticket["url"].as_str().ok_or(Error::Response)?)
         .map_err(|_| Error::Response)?;
-    if uri.scheme() != "https"
-        || !uri.host_str().is_some_and(|h| h.ends_with(".aliyuncs.com"))
-        || !uri.username().is_empty()
-        || uri.password().is_some()
-        || uri.fragment().is_some()
-        || !uri.path().ends_with(tail)
+    if !uri.path().ends_with(tail)
+        || ml_exp_core::multipart::classify_presigned_object_url(
+            uri.scheme(),
+            uri.port_or_known_default(),
+            !uri.username().is_empty() || uri.password().is_some(),
+            uri.fragment().is_some(),
+            uri.host_str(),
+            uri.query(),
+            Some(&ticket["headers"]),
+        )
+        .is_none()
     {
         return Err(Error::Response);
     }
@@ -160,7 +162,7 @@ impl Direct<'_> {
             match store.put(&uri, part) {
                 // 409: already stored and never replaced. The server compares the stored
                 // object's CRC-64 with this part's before it records it.
-                Ok(200 | 409) => Ok(()),
+                Ok(200 | 409 | 412) => Ok(()),
                 Ok(status) if ml_exp_core::retry::may_pass(status) => Err(Attempt::Again(format!(
                     "object storage answered HTTP {status}"
                 ))),

@@ -3,6 +3,18 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.30.0 (2026-12-11)
+
+- **Multi-cloud object storage (`AlibabaOss` + AWS SigV4 `S3Compatible` for AWS S3, Cloudflare R2, MinIO)**:
+  - `ml_exp_server::objects::Store` now abstracts object storage providers behind `ObjectProvider::Oss` (default, preserving zero-copy Alibaba OSS `x-oss-hash-crc64ecma` and `x-oss-forbid-overwrite` invariants) and `ObjectProvider::S3` (pure-Rust AWS SigV4 presigned URLs supporting virtual-hosted and `path_style` endpoints, custom `region` / `prefix`, and zero-copy `HEAD` CRC-64 verification via `x-amz-meta-crc64ecma`).
+  - Generalized presigned URL & upload header validation across `ml-exp-core`, `ml-exp-worker` (`cloud_checkpoints`, `cloud_artifacts`, `data_import`), and `ml-exp-client` (`datasets`, `transport`), removing `.aliyuncs.com` hardcoding while keeping strict HTTPS/443 and signature-structure validation.
+- **First-class RunPod (`ml-exp agent runpod`) and Modal Serverless (`ml-exp agent modal`) GPU Cloud provisioners**:
+  - Added `ml-exp agent runpod {quote, usage, ls, up, down, autoscale}`: pure-Rust RunPod GraphQL integration supporting live GPU marketplace stock & On-Demand vs Spot pricing (`quote`), USD balance & burn-rate telemetry (`usage`), On-Demand and `--spot` interruptible multi-GPU Pod deployment (`up`), and queue-driven autoscaling with automatic `podTerminate` teardown on idle/completion.
+  - Added `ml-exp agent modal {ls, up, down, autoscale}`: zero-code-intrusion Serverless GPU container provisioning (`T4`, `L4`, `A10G`, `L40S`, `A100`, `A100-80GB`, `H100`, `H200`, `B200`), optional persistent `modal.Volume` cache mounts, per-second billing, and queue-driven autoscaling.
+- **Universal scheduling tier aliases & backend-neutral CLI UX**:
+  - `--allocation` and `ml-exp.toml` `allocation` now accept universal tier names (`dedicated` / `on-demand`, `spot` / `preemptible`, `spot-only`, `auto`) alongside Alibaba PAI names (`guaranteed`, `allow_idle`, `idle_only`), and CLI help/backend storage labels use backend-neutral terminology (`Shared Storage` / `Workspace` instead of `CPFS`).
+  - Extended `ProvisionerHeartbeatRequest`, `ml-exp backend`, and `ml-exp agent ls` to display USD account balance (`$`) and hourly pricing (`$/hr`) alongside Colab Compute Units (`CU`).
+
 ## 0.29.2 (2026-12-11)
 
 - **Preserve prebuilt Agent Run compatibility across `builds.worker_sha256` (`/api/agent/v1/worker-binary`) upgrades**:

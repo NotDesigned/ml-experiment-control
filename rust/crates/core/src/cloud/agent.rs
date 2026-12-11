@@ -680,9 +680,15 @@ pub struct ProvisionerHeartbeatRequest {
     /// Optional Colab Compute Units balance reported by `colab usage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_cu: Option<f64>,
-    /// Optional hourly burn rate reported by `colab usage`.
+    /// Optional hourly burn rate reported by `colab usage` (or USD/hr when `balance_usd` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_rate_hr: Option<f64>,
+    /// Optional cloud account balance in USD (e.g. RunPod `clientBalance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_usd: Option<f64>,
+    /// Optional per-instance / per-GPU hourly price in USD (e.g. RunPod / Modal `$/hr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_hr_usd: Option<f64>,
     /// Currently active VMs managed by this provisioner.
     #[serde(default)]
     pub active_vms: u32,

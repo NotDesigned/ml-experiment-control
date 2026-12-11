@@ -83,12 +83,23 @@ pub fn format_agent_list(value: &Value) -> String {
         }
         if let Some(prov) = a["provisioner"].as_object() {
             let mut p_parts = Vec::new();
+            if let Some(usd) = prov.get("balance_usd").and_then(Value::as_f64) {
+                p_parts.push(format!("${usd:.2}"));
+            }
             if let Some(cu) = prov.get("balance_cu").and_then(Value::as_f64) {
                 p_parts.push(format!("{cu:.1} CU"));
             }
-            if let Some(rate) = prov.get("usage_rate_hr").and_then(Value::as_f64) {
+            if let Some(price) = prov.get("price_per_hr_usd").and_then(Value::as_f64) {
+                if price > 0.0 {
+                    p_parts.push(format!("${price:.2}/hr"));
+                }
+            } else if let Some(rate) = prov.get("usage_rate_hr").and_then(Value::as_f64) {
                 if rate > 0.0 {
-                    p_parts.push(format!("{rate:.2}/hr"));
+                    if prov.get("balance_usd").is_some_and(|v| !v.is_null()) {
+                        p_parts.push(format!("${rate:.2}/hr"));
+                    } else {
+                        p_parts.push(format!("{rate:.2}/hr"));
+                    }
                 }
             }
             if let (Some(act), Some(max)) = (

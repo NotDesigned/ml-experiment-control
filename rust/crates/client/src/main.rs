@@ -372,6 +372,99 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    if let Command::Agent {
+        command: AgentCmd::Runpod { command },
+    } = &args.command
+    {
+        match command {
+            AgentRunpodCmd::Quote {
+                gpu,
+                gpus,
+                cloud,
+                api_key,
+            } => {
+                let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                let cloud_kind = ml_exp_client::runpod::RunPodCloudKind::parse(cloud)?;
+                let value =
+                    ml_exp_client::runpod::quote_view(&key, gpu.as_deref(), *gpus, cloud_kind)?;
+                if args.json {
+                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    write_stdout_line(&ml_exp_client::runpod::format_quotes(&value))?;
+                }
+                return Ok(());
+            }
+            AgentRunpodCmd::Usage { api_key } => {
+                let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                let value = ml_exp_client::runpod::usage_view(&key)?;
+                if args.json {
+                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    write_stdout_line(&ml_exp_client::runpod::format_usage(&value))?;
+                }
+                return Ok(());
+            }
+            AgentRunpodCmd::Down { pods, all, api_key } => {
+                if pods.is_empty() && !*all {
+                    return Err("specify RunPod Pod ID(s) or pass `--all`".into());
+                }
+                let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                let value = ml_exp_client::runpod::stop_pods(&key, pods, *all)?;
+                if args.json {
+                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+                } else {
+                    let stopped: Vec<&str> = value["terminated"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    if stopped.is_empty() {
+                        write_stdout_line("No matching RunPod instances terminated.")?;
+                    } else {
+                        write_stdout_line(&format!(
+                            "Terminated RunPod instance(s): {}",
+                            stopped.join(", ")
+                        ))?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if let Command::Agent {
+        command:
+            AgentCmd::Modal {
+                command:
+                    AgentModalCmd::Down {
+                        apps,
+                        all,
+                        modal_bin,
+                    },
+            },
+    } = &args.command
+    {
+        if apps.is_empty() && !*all {
+            return Err("specify Modal App ID(s) or pass `--all`".into());
+        }
+        let value = ml_exp_client::modal::stop_apps(modal_bin, apps, *all)?;
+        if args.json {
+            write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
+        } else {
+            let stopped: Vec<&str> = value["stopped"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if stopped.is_empty() {
+                write_stdout_line("No matching Modal serverless apps stopped.")?;
+            } else {
+                write_stdout_line(&format!(
+                    "Stopped Modal serverless app(s): {}",
+                    stopped.join(", ")
+                ))?;
+            }
+        }
+        return Ok(());
+    }
     if let Command::Version = &args.command {
         if args.json {
             write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
@@ -2829,6 +2922,235 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 },
                             )?;
                             Output::Text("Colab autoscaler stopped.".into())
+                        }
+                    },
+                    AgentCmd::Runpod { command } => match command {
+                        AgentRunpodCmd::Quote { .. }
+                        | AgentRunpodCmd::Usage { .. }
+                        | AgentRunpodCmd::Down { .. } => {
+                            unreachable!("handled before network setup")
+                        }
+                        AgentRunpodCmd::Ls { api_key } => {
+                            let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                            let value = ml_exp_client::runpod::list_pods_view(&client, &key)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(ml_exp_client::runpod::format_pods_view(&value))
+                            }
+                        }
+                        AgentRunpodCmd::Up {
+                            gpu,
+                            gpus,
+                            spot,
+                            max_bid,
+                            cloud,
+                            image,
+                            disk_gb,
+                            volume_gb,
+                            executor,
+                            work_root,
+                            token_env,
+                            token_file,
+                            idle_shutdown_minutes,
+                            once,
+                            detach,
+                            keep,
+                            server,
+                            api_key,
+                        } => {
+                            let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                            let cloud_kind = ml_exp_client::runpod::RunPodCloudKind::parse(&cloud)?;
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            let value = ml_exp_client::runpod::up(
+                                &client,
+                                ml_exp_client::runpod::RunPodUpOptions {
+                                    api_key: key,
+                                    server_url,
+                                    gpu,
+                                    gpus,
+                                    spot,
+                                    max_bid,
+                                    cloud: cloud_kind,
+                                    image,
+                                    container_disk_gb: disk_gb,
+                                    volume_gb,
+                                    executor,
+                                    work_root,
+                                    token_env,
+                                    token_file,
+                                    idle_shutdown_minutes,
+                                    once,
+                                    detach,
+                                    keep,
+                                },
+                            )?;
+                            if args.json {
+                                Output::Json(value)
+                            } else if detach {
+                                Output::Text(format!(
+                                    "RunPod instance '{}' deployed in background for executor '{}'.",
+                                    value["pod_id"].as_str().unwrap_or("-"),
+                                    value["executor"].as_str().unwrap_or("-"),
+                                ))
+                            } else {
+                                Output::Text(format!(
+                                    "RunPod session '{}' finished cleanly ({}).",
+                                    value["pod_id"].as_str().unwrap_or("-"),
+                                    value["executor"].as_str().unwrap_or("-"),
+                                ))
+                            }
+                        }
+                        AgentRunpodCmd::Autoscale {
+                            executors,
+                            spot,
+                            max_bid,
+                            cloud,
+                            image,
+                            disk_gb,
+                            max_pods,
+                            min_balance_usd,
+                            work_root,
+                            token_env,
+                            token_file,
+                            idle_shutdown_minutes,
+                            poll_secs,
+                            server,
+                            api_key,
+                        } => {
+                            let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
+                            let cloud_kind = ml_exp_client::runpod::RunPodCloudKind::parse(&cloud)?;
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            ml_exp_client::runpod::autoscale(
+                                &client,
+                                ml_exp_client::runpod::RunPodAutoscaleOptions {
+                                    api_key: key,
+                                    server_url,
+                                    executors,
+                                    spot,
+                                    max_bid,
+                                    cloud: cloud_kind,
+                                    image,
+                                    container_disk_gb: disk_gb,
+                                    max_pods,
+                                    min_balance_usd,
+                                    work_root,
+                                    token_env,
+                                    token_file,
+                                    idle_shutdown_minutes,
+                                    poll_secs,
+                                },
+                            )?;
+                            Output::Text("RunPod autoscaler stopped.".into())
+                        }
+                    },
+                    AgentCmd::Modal { command } => match command {
+                        AgentModalCmd::Down { .. } => {
+                            unreachable!("handled before network setup")
+                        }
+                        AgentModalCmd::Ls { modal_bin } => {
+                            let value = ml_exp_client::modal::list_apps_view(&client, &modal_bin)?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(ml_exp_client::modal::format_apps_view(&value))
+                            }
+                        }
+                        AgentModalCmd::Up {
+                            gpu,
+                            gpus,
+                            cpus,
+                            memory_gb,
+                            timeout,
+                            executor,
+                            work_root,
+                            image,
+                            volume,
+                            token_env,
+                            token_file,
+                            idle_shutdown_minutes,
+                            once,
+                            detach,
+                            server,
+                            modal_bin,
+                        } => {
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            let value = ml_exp_client::modal::up(
+                                &client,
+                                ml_exp_client::modal::ModalUpOptions {
+                                    modal_bin,
+                                    server_url,
+                                    gpu,
+                                    gpus,
+                                    cpus,
+                                    memory_gb,
+                                    timeout_secs: timeout,
+                                    executor,
+                                    work_root,
+                                    image,
+                                    volume,
+                                    token_env,
+                                    token_file,
+                                    idle_shutdown_minutes,
+                                    once,
+                                    detach,
+                                },
+                            )?;
+                            if args.json {
+                                Output::Json(value)
+                            } else {
+                                Output::Text(format!(
+                                    "Modal serverless container '{}' finished ({}).",
+                                    value["app_name"].as_str().unwrap_or("-"),
+                                    value["executor"].as_str().unwrap_or("-"),
+                                ))
+                            }
+                        }
+                        AgentModalCmd::Autoscale {
+                            executors,
+                            max_containers,
+                            cpus,
+                            memory_gb,
+                            timeout,
+                            work_root,
+                            image,
+                            volume,
+                            token_env,
+                            token_file,
+                            idle_shutdown_minutes,
+                            poll_secs,
+                            server,
+                            modal_bin,
+                        } => {
+                            let server_url = server
+                                .or_else(|| settings.url.clone())
+                                .ok_or("missing server URL (configure via `ml-exp config` or pass `--server`)")?;
+                            ml_exp_client::modal::autoscale(
+                                &client,
+                                ml_exp_client::modal::ModalAutoscaleOptions {
+                                    modal_bin,
+                                    server_url,
+                                    executors,
+                                    max_containers,
+                                    cpus,
+                                    memory_gb,
+                                    timeout_secs: timeout,
+                                    work_root,
+                                    image,
+                                    volume,
+                                    token_env,
+                                    token_file,
+                                    idle_shutdown_minutes,
+                                    poll_secs,
+                                },
+                            )?;
+                            Output::Text("Modal autoscaler stopped.".into())
                         }
                     },
                 },

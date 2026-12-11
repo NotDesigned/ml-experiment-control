@@ -750,6 +750,8 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
             executors: opts.executors.clone(),
             balance_cu: cached_usage.balance_cu,
             usage_rate_hr: cached_usage.usage_rate_hr,
+            balance_usd: None,
+            price_per_hr_usd: None,
             active_vms: current_active,
             max_vms: opts.max_vms.max(1),
             ttl_secs: (opts.poll_secs.clamp(5, 60) * 3).max(45),

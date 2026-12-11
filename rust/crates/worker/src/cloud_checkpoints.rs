@@ -21,11 +21,11 @@ use ml_exp_core::{
         archive::{self, Operation, Request},
     },
     cloud::launch::Package,
-    multipart::PART_BYTES,
+    multipart::{ObjectTicketKind, PART_BYTES, classify_presigned_object_url},
     retry,
 };
 use ml_exp_io::directory::Directory;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -119,20 +119,21 @@ fn send(
     }
 }
 
-/// An object-store URL, never another origin with the platform's token.
-fn object_url(ticket: &Value) -> Result<reqwest::Url> {
+/// A verified presigned object-store URL (`AlibabaOss` or `S3SigV4`), never another origin.
+fn object_url(ticket: &Value, upload: bool) -> Result<(reqwest::Url, ObjectTicketKind)> {
     let uri = reqwest::Url::parse(ticket["url"].as_str().ok_or(Error::Binding)?)
         .map_err(|_| Error::Binding)?;
-    if uri.scheme() != "https"
-        || uri.port_or_known_default() != Some(443)
-        || !uri.host_str().is_some_and(|h| h.ends_with(".aliyuncs.com"))
-        || !uri.username().is_empty()
-        || uri.password().is_some()
-        || uri.fragment().is_some()
-    {
-        return Err(Error::Binding);
-    }
-    Ok(uri)
+    let kind = classify_presigned_object_url(
+        uri.scheme(),
+        uri.port_or_known_default(),
+        !uri.username().is_empty() || uri.password().is_some(),
+        uri.fragment().is_some(),
+        uri.host_str(),
+        uri.query(),
+        upload.then_some(&ticket["headers"]),
+    )
+    .ok_or(Error::Binding)?;
+    Ok((uri, kind))
 }
 
 /// The directory that holds `path` below `root`, and the file's name.
@@ -255,15 +256,23 @@ fn stored_crc64(response: &reqwest::blocking::Response) -> Option<u64> {
 fn put(
     http: &reqwest::blocking::Client,
     uri: &reqwest::Url,
+    kind: ObjectTicketKind,
     bytes: &[u8],
     crc64: u64,
 ) -> Result<bool> {
     let mut count = 0;
     loop {
         count += 1;
-        let status = http
-            .put(uri.clone())
-            .header("x-oss-forbid-overwrite", "true")
+        let mut req = http.put(uri.clone());
+        match kind {
+            ObjectTicketKind::AlibabaOss => {
+                req = req.header("x-oss-forbid-overwrite", "true");
+            }
+            ObjectTicketKind::S3SigV4 => {
+                req = req.header("x-amz-meta-crc64ecma", crc64.to_string());
+            }
+        }
+        let status = req
             .body(bytes.to_vec())
             .send()
             .map(|response| (response.status().as_u16(), stored_crc64(&response)));
@@ -274,7 +283,7 @@ fn put(
                 return Err(Error::Uncertain);
             }
             // An object that is already there is checked by the server like any other.
-            Ok((200 | 409, _)) => return Ok(true),
+            Ok((200 | 409 | 412, _)) => return Ok(true),
             // A ticket that expired while earlier parts were sent: ask for new ones.
             Ok((403, _)) => return Ok(false),
             Ok((status, _)) if !retry::may_pass(status) => {
@@ -358,11 +367,10 @@ fn upload(
                     || ticket["part"] != part.part
                     || ticket["offset"] != part.offset
                     || ticket["bytes"] != part.bytes
-                    || ticket["headers"] != json!({"x-oss-forbid-overwrite":"true"})
                 {
                     return Err(Error::Binding);
                 }
-                let uri = object_url(ticket)?;
+                let (uri, kind) = object_url(ticket, true)?;
                 if open.as_ref().is_none_or(|(file, _)| *file != part.file) {
                     let Some(file) = open_for_upload(state_root, &manifest, &record.path)? else {
                         return Ok(UploadOutcome::Vanished(generation));
@@ -384,20 +392,21 @@ fn upload(
                 file.read_exact(&mut chunk)
                     .map_err(crate::managed::storage_failure!())?;
                 let crc = archive::crc64(&chunk);
-                prepared_batch.push((part, uri, chunk, crc));
+                prepared_batch.push((part, uri, kind, chunk, crc));
             }
             let outcomes: Vec<Result<bool>> = if prepared_batch.len() <= 1 {
                 prepared_batch
                     .iter()
-                    .map(|(_, uri, chunk, crc)| put(http, uri, chunk, *crc))
+                    .map(|(_, uri, kind, chunk, crc)| put(http, uri, *kind, chunk, *crc))
                     .collect()
             } else {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = prepared_batch
                         .iter()
-                        .map(|(_, uri, chunk, crc)| {
+                        .map(|(_, uri, kind, chunk, crc)| {
+                            let kind = *kind;
                             let crc = *crc;
-                            scope.spawn(move || put(http, uri, chunk, crc))
+                            scope.spawn(move || put(http, uri, kind, chunk, crc))
                         })
                         .collect();
                     handles
@@ -407,7 +416,7 @@ fn upload(
                 })
             };
             let mut batch_expired = false;
-            for ((part, _, chunk, crc), outcome) in prepared_batch.into_iter().zip(outcomes) {
+            for ((part, _, _, chunk, crc), outcome) in prepared_batch.into_iter().zip(outcomes) {
                 if !outcome? {
                     expired += 1;
                     if expired > 3 {
@@ -702,7 +711,7 @@ fn download(
             {
                 break;
             }
-            let uri = object_url(ticket)?;
+            let (uri, _) = object_url(ticket, false)?;
             let mut count = 0;
             let bytes = loop {
                 count += 1;
@@ -970,6 +979,7 @@ pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn context(root: &Path, attempt: &str) -> checkpoints::Context {

@@ -200,12 +200,16 @@ impl Reader {
                 .map_err(|_| failed("DATA_TICKET_INVALID"))?;
                 if ticket["part"] != offset / ml_exp_core::multipart::PART_BYTES
                     || ticket["bytes"] != count as u64
-                    || uri.scheme() != "https"
-                    || uri.port_or_known_default() != Some(443)
-                    || !uri.host_str().is_some_and(|h| h.ends_with(".aliyuncs.com"))
-                    || !uri.username().is_empty()
-                    || uri.password().is_some()
-                    || uri.fragment().is_some()
+                    || ml_exp_core::multipart::classify_presigned_object_url(
+                        uri.scheme(),
+                        uri.port_or_known_default(),
+                        !uri.username().is_empty() || uri.password().is_some(),
+                        uri.fragment().is_some(),
+                        uri.host_str(),
+                        uri.query(),
+                        None,
+                    )
+                    .is_none()
                 {
                     return Err(failed("DATA_TICKET_INVALID"));
                 }
