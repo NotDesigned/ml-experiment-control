@@ -624,6 +624,47 @@ impl Flow {
             "verification":{"status":get_or(&self.collection,"verification",json!("NOT_OBSERVED"))},"progress":progress,
             "queue":otherwise(&queue,Value::Null),"worker":{"state":worker["state"],"observed_at":worker["as_of"],"stale":get_or(&worker,"stale",json!(true))},
             "model":model_view,"input_delivery":self.progress["input_delivery"],"worker_phase":self.progress["worker_phase"]});
+        let launch_error = [
+            &training["launch_error"],
+            &self.collection["process"]["launch_error"],
+            &process["detail"]["launch_error"],
+        ]
+        .into_iter()
+        .find(|v| v.is_object())
+        .cloned();
+        if let Some(err_obj) = launch_error {
+            if value["training"]["status"] == "UNKNOWN" {
+                value["training"]["status"] = json!("FAILED");
+            }
+            value["training"]["launch_error"] = err_obj;
+            let run_meta = &self.run["manifest"]["metadata"];
+            let cmd_opt = training["launch_command"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    let is_tr = run_meta["native_cloud"]["torchrun"] == true
+                        || run_meta["native_creation"]["torchrun"] == true;
+                    if is_tr {
+                        Some("torchrun".into())
+                    } else {
+                        run_meta["command"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    }
+                });
+            if let Some(cmd) = cmd_opt {
+                value["training"]["launch_command"] = json!(cmd);
+            }
+        }
+        if let Some(sig) = self.collection["process"]["termination_signal"]
+            .as_i64()
+            .or_else(|| process["detail"]["termination_signal"].as_i64())
+        {
+            value["training"]["termination_signal"] = json!(sig);
+        }
         // Only a worker that never reported says this, so it is no Run state.
         if self.progress["startup_failure"].is_object() {
             value["startup_failure"] = self.progress["startup_failure"].clone();

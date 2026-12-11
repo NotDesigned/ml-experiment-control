@@ -465,6 +465,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "PREPARATION_ID_REQUIRED",
                     "multiple preparations refer to this Run; query the exact saved preparation identity",
                 ),
+                ("SHARED_DATASET_NOT_FOUND", _) => (
+                    409,
+                    "SHARED_DATASET_NOT_FOUND",
+                    "one or more requested --shared-data names are not registered on the target executor; inspect `ml-exp data ls --shared`",
+                ),
                 (_, Some(422)) => (
                     422,
                     "INVALID_CLOUD_REQUEST",

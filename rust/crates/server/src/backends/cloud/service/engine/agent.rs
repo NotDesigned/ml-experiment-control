@@ -152,6 +152,8 @@ pub struct SavedAgentExecutor {
     pub draining: bool,
     #[serde(default)]
     pub known_runtime_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_shared_datasets: Vec<SharedDataset>,
     pub created_at: String,
 }
 
@@ -407,6 +409,7 @@ impl AgentBroker {
                     profile: profile.clone(),
                     draining: false,
                     known_runtime_names: vec!["host".into()],
+                    known_shared_datasets: Vec::new(),
                     created_at: now,
                 },
             );
@@ -606,6 +609,7 @@ impl AgentBroker {
                         profile: sample_profile.clone(),
                         draining: false,
                         known_runtime_names: vec!["host".into()],
+                        known_shared_datasets: Vec::new(),
                         created_at: now_rfc.clone(),
                     },
                 );
@@ -792,6 +796,7 @@ impl AgentBroker {
                     profile: profile.clone(),
                     draining: false,
                     known_runtime_names: vec!["host".into()],
+                    known_shared_datasets: Vec::new(),
                     created_at: now_rfc.clone(),
                 },
             );
@@ -879,14 +884,29 @@ impl AgentBroker {
             });
         }
         if let Some(ex_mut) = guard.executors.get_mut(&resolved_executor) {
-            let mut rt_changed = false;
+            let mut meta_changed = false;
             for rt in &runtimes {
                 if !ex_mut.known_runtime_names.contains(&rt.name) {
                     ex_mut.known_runtime_names.push(rt.name.clone());
-                    rt_changed = true;
+                    meta_changed = true;
                 }
             }
-            if rt_changed {
+            for ds in &req.shared_datasets {
+                if let Some(existing) = ex_mut
+                    .known_shared_datasets
+                    .iter_mut()
+                    .find(|x| x.name == ds.name)
+                {
+                    if *existing != *ds {
+                        *existing = ds.clone();
+                        meta_changed = true;
+                    }
+                } else {
+                    ex_mut.known_shared_datasets.push(ds.clone());
+                    meta_changed = true;
+                }
+            }
+            if meta_changed {
                 let _ = self.save_executors_locked(&guard);
             }
         }
@@ -1550,6 +1570,11 @@ impl AgentBroker {
             .get(executor)
             .map(|e| e.known_runtime_names.clone())
             .unwrap_or_else(|| vec!["host".into()]);
+        let known_shared_ds = guard
+            .executors
+            .get(executor)
+            .map(|e| e.known_shared_datasets.clone())
+            .unwrap_or_default();
         let sessions: Vec<&LiveSession> = guard
             .sessions
             .values()
@@ -1660,6 +1685,11 @@ impl AgentBroker {
         if !runtimes.iter().any(|r| r.default) {
             if let Some(first) = runtimes.first_mut() {
                 first.default = true;
+            }
+        }
+        for ds in known_shared_ds {
+            if !shared_datasets.iter().any(|x| x.name == ds.name) {
+                shared_datasets.push(ds);
             }
         }
 
@@ -1862,6 +1892,7 @@ impl AgentBroker {
                         profile: profile.clone(),
                         draining: false,
                         known_runtime_names: vec!["host".into()],
+                        known_shared_datasets: Vec::new(),
                         created_at: now_rfc.clone(),
                     },
                 );

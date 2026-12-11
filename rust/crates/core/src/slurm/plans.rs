@@ -102,11 +102,30 @@ pub fn render_job_with_datasets(
     token: Option<&str>,
     datasets: &[crate::datasets::Mount],
 ) -> Result<String, Error> {
+    render_job_with_dataset_roots(spec, token, datasets, &std::collections::BTreeMap::new())
+}
+
+pub fn render_job_with_dataset_roots(
+    spec: &JobSpec,
+    token: Option<&str>,
+    datasets: &[crate::datasets::Mount],
+    shared_datasets: &std::collections::BTreeMap<String, String>,
+) -> Result<String, Error> {
     spec.validate()?;
     crate::datasets::mounts(datasets).map_err(|_| Error::Configuration("dataset bindings"))?;
+    for (name, path) in shared_datasets {
+        crate::identity::validate_id(name).map_err(|_| Error::Configuration("dataset bindings"))?;
+        if !crate::datasets::root_path(path) {
+            return Err(Error::Configuration("dataset bindings"));
+        }
+    }
     // Two names may select one asset, so each receipt root is bound once.
     let mut dataset_binds = String::new();
-    let roots: std::collections::BTreeSet<_> = datasets.iter().map(|m| &m.receipt.root).collect();
+    let roots: std::collections::BTreeSet<&str> = datasets
+        .iter()
+        .map(|m| m.receipt.root.as_str())
+        .chain(shared_datasets.values().map(String::as_str))
+        .collect();
     for root in roots {
         dataset_binds.push_str(&format!(
             "  --bind {} \\\n",

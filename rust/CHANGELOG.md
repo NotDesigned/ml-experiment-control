@@ -3,6 +3,17 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.29.0 (2026-12-11)
+
+- **Preserve Agent/host `--runtime` `$VIRTUAL_ENV/bin` & `$CONDA_PREFIX/bin` on `PATH` when `ml-exp.toml` sets `path_prepend`**:
+  - Fixed a bug where top-level `path_prepend = ["/opt/venv/bin"]` in `ml-exp.toml` synthesized a container `PATH` (`<path_prepend>:/usr/local/sbin:...`) into `request.env` before executor resolution, causing `enable_host_runtime_env()` on Agent executors to drop `"PATH"` from `runtime_environment` while keeping `"VIRTUAL_ENV"` (resulting in `SPAWN: NOT_FOUND` when invoking `python`).
+  - Prebuilt host/Agent runtimes now forward `ML_EXP_PATH_PREPEND` without clobbering host `PATH`, `runtime_env_overlay` always moves the selected runtime's `bin/` to the front of `PATH`, and the worker guarantees `$VIRTUAL_ENV/bin` / `$CONDA_PREFIX/bin` take precedence at the front of `PATH`.
+- **Surface `SPAWN` / process launch diagnostics in `ml-exp status` and `ml-exp logs`**:
+  - `ml_exp_core::managed::evidence::training` and `read_model::projection` now classify receipts with `launch_error` (such as `{"stage": "SPAWN", "code": "NOT_FOUND"}`) as `FAILED` (including retroactively for historical runs) and attach `launch_error` + `launch_command` to collection and `/logs` projections.
+  - `ml-exp status` now displays `Reason: SPAWN: NOT_FOUND (executable '<cmd>' not found in PATH)` even when empty output artifacts were published, and `ml-exp logs` explains empty 0-line stdout/stderr when the process failed before starting.
+- **Mount `--shared-data <name>` into `DATASETS_JSON`, `SHARED_DATASETS_JSON`, `ML_EXP_SHARED_<ALIAS>`, and `./data/<name>` workspace symlinks**:
+  - `ml-exp submit --shared-data <name>` (and `ml-exp.toml` `shared_datasets`) now freezes verified `shared_datasets` bindings on Cloud, Agent, and Slurm Runs, merges them into `DATASETS_JSON` alongside `--data`, creates `./data/<name>` workspace symlinks on Cloud/Agent jobs, bind-mounts `:ro` into Apptainer on Slurm, and checks that target Agent sessions run `ml-exp-worker-rs >= 0.29.0`.
+
 ## 0.28.3 (2026-12-10)
 
 - **Disambiguate `Code` vs `Dockerfile context` upload logs on `ml-exp submit`**:

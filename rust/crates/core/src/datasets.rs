@@ -383,6 +383,32 @@ pub fn paths_json(values: &[Mount]) -> Result<String> {
         .collect();
     serde_json::to_string(&paths).map_err(|_| Error)
 }
+/// Normalize a pre-staged `SharedDataset` host path (trimming trailing slashes) and check `root_path`.
+pub fn normalize_shared_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let cleaned = if trimmed == "/" {
+        trimmed
+    } else {
+        trimmed.trim_end_matches('/')
+    };
+    if !root_path(cleaned) {
+        return Err(Error);
+    }
+    Ok(cleaned.to_owned())
+}
+/// `DATASETS_JSON` combining immutable `--data` mounts and pre-staged `--shared-data` roots.
+pub fn merged_paths_json(values: &[Mount], shared: &BTreeMap<String, String>) -> Result<String> {
+    let mut paths: BTreeMap<&str, &str> = values
+        .iter()
+        .map(|v| (v.name.as_str(), v.receipt.root.as_str()))
+        .collect();
+    for (name, path) in shared {
+        if paths.insert(name.as_str(), path.as_str()).is_some() {
+            return Err(Error);
+        }
+    }
+    serde_json::to_string(&paths).map_err(|_| Error)
+}
 pub fn select(
     inputs_: &[Input],
     receipts: &[Receipt],

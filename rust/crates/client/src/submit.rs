@@ -39,6 +39,7 @@ pub struct Spec {
     pub data: Vec<(String, String)>,
     pub shared_datasets: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub path_prepend: Vec<String>,
     /// Further Run fields from a configuration file, such as `metrics_schema`.
     pub extra: Map<String, Value>,
     pub max_gpu_hours: Option<f64>,
@@ -73,6 +74,7 @@ pub struct Options {
     pub data: Vec<(String, String)>,
     pub shared_datasets: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub path_prepend: Vec<String>,
     /// `--allocation`, as a name clap has already checked.
     pub allocation: Option<String>,
     /// True when `allocation` was inherited from `ml-exp.toml` rather than explicit CLI `--allocation`.
@@ -524,6 +526,27 @@ pub fn spec(
             "total command length is {total_cmd_bytes} bytes (Run request JSON limit is 64 KiB); move inline scripts or long argument lists into a file in your workspace"
         )));
     }
+    if options.shared_datasets.len() > 32 {
+        return Err(Error::Submit(
+            "--shared-data accepts at most 32 shared dataset names per Run".into(),
+        ));
+    }
+    let mut seen_shared = std::collections::BTreeSet::new();
+    for sd in &options.shared_datasets {
+        identity::validate_id(sd).map_err(|_| {
+            Error::Submit(format!("`{sd}` is not a valid --shared-data dataset name"))
+        })?;
+        if !seen_shared.insert(sd.as_str()) {
+            return Err(Error::Submit(format!(
+                "duplicate --shared-data name `{sd}`"
+            )));
+        }
+        if data.iter().any(|(n, _)| n == sd) {
+            return Err(Error::Submit(format!(
+                "--shared-data `{sd}` conflicts with --data `{sd}`; use distinct input names"
+            )));
+        }
+    }
     Ok(Spec {
         project: options
             .project
@@ -561,6 +584,7 @@ pub fn spec(
         data,
         shared_datasets: options.shared_datasets,
         env,
+        path_prepend: options.path_prepend,
         extra,
         max_gpu_hours: file.approval.max_gpu_hours,
         reason: file.approval.reason,
@@ -1049,28 +1073,31 @@ pub fn identify_prebuilt(
     image: &str,
     directory_name: &str,
 ) -> Result<Identity, Error> {
-    let identity = canonical::digest(&json!([
-        "ml-exp-submit-prebuilt.v1",
-        spec.project,
-        spec.executor,
-        directory_name,
-        content_sha256,
-        runtime_id,
-        image,
-        spec.command,
-        spec.gpus,
-        spec.cpus,
-        spec.memory_gb,
-        spec.walltime_seconds,
-        spec.seed,
-        spec.run_id,
-        spec.data,
-        spec.env,
-        spec.extra,
-        spec.max_gpu_hours.map(|hours| hours.to_string()),
-        spec.reason,
-    ]))
-    .map_err(|_| Error::Response)?;
+    let mut fields = vec![
+        json!("ml-exp-submit-prebuilt.v1"),
+        json!(spec.project),
+        json!(spec.executor),
+        json!(directory_name),
+        json!(content_sha256),
+        json!(runtime_id),
+        json!(image),
+        json!(spec.command),
+        json!(spec.gpus),
+        json!(spec.cpus),
+        json!(spec.memory_gb),
+        json!(spec.walltime_seconds),
+        json!(spec.seed),
+        json!(spec.run_id),
+        json!(spec.data),
+        json!(spec.env),
+        json!(spec.extra),
+        json!(spec.max_gpu_hours.map(|hours| hours.to_string())),
+        json!(spec.reason),
+    ];
+    if !spec.shared_datasets.is_empty() {
+        fields.push(json!(spec.shared_datasets));
+    }
+    let identity = canonical::digest(&Value::Array(fields)).map_err(|_| Error::Response)?;
     let request_id = identity[..32].to_owned();
     let run_id = match &spec.run_id {
         Some(run) => run.clone(),
@@ -1098,28 +1125,31 @@ pub fn identify(
     // repeat finds the same job even if the operator has changed them since. The server
     // is left out: preparations are already per server, and it can have many spellings.
     // The content, not the archive, so that a change of compression changes nothing.
-    let identity = canonical::digest(&json!([
-        "ml-exp-submit.v2",
-        spec.project,
-        spec.executor,
-        directory_name,
-        content_sha256,
-        spec.dockerfile,
-        base_image,
-        spec.command,
-        spec.gpus,
-        spec.cpus,
-        spec.memory_gb,
-        spec.walltime_seconds,
-        spec.seed,
-        spec.run_id,
-        spec.data,
-        spec.env,
-        spec.extra,
-        spec.max_gpu_hours.map(|hours| hours.to_string()),
-        spec.reason,
-    ]))
-    .map_err(|_| Error::Response)?;
+    let mut fields = vec![
+        json!("ml-exp-submit.v2"),
+        json!(spec.project),
+        json!(spec.executor),
+        json!(directory_name),
+        json!(content_sha256),
+        json!(spec.dockerfile),
+        json!(base_image),
+        json!(spec.command),
+        json!(spec.gpus),
+        json!(spec.cpus),
+        json!(spec.memory_gb),
+        json!(spec.walltime_seconds),
+        json!(spec.seed),
+        json!(spec.run_id),
+        json!(spec.data),
+        json!(spec.env),
+        json!(spec.extra),
+        json!(spec.max_gpu_hours.map(|hours| hours.to_string())),
+        json!(spec.reason),
+    ];
+    if !spec.shared_datasets.is_empty() {
+        fields.push(json!(spec.shared_datasets));
+    }
+    let identity = canonical::digest(&Value::Array(fields)).map_err(|_| Error::Response)?;
     let request_id = identity[..32].to_owned();
     let run_id = match &spec.run_id {
         Some(run) => run.clone(),
@@ -1254,6 +1284,34 @@ fn frozen(identity: Identity, view: &Value) -> Result<Plan, Error> {
         prebuilt_runtime_id: identity.prebuilt_runtime_id,
     })
 }
+pub const PATH_PREPEND_ENV: &str = "ML_EXP_PATH_PREPEND";
+
+/// Apply `ml-exp.toml` `path_prepend` according to target runtime kind:
+/// - Container builds (`prebuilt_host == false`): synthesize `PATH = "<prepend>:<DEFAULT_CONTAINER_PATH>"`
+///   when `PATH` is not explicitly set, preserving exact container behavior and hashes.
+/// - Prebuilt host/Agent runtimes (`prebuilt_host == true`): never clobber `PATH` with a
+///   container `PATH` (so `enable_host_runtime_env()` forwards the Agent's runtime `$VIRTUAL_ENV/bin`
+///   and ambient host `PATH`), and pass `ML_EXP_PATH_PREPEND` for worker-side prepending.
+pub fn apply_path_prepend(spec: &Spec, prebuilt_host: bool) -> Spec {
+    if spec.path_prepend.is_empty() {
+        return spec.clone();
+    }
+    let mut out = spec.clone();
+    out.path_prepend.clear();
+    if !out.env.contains_key("PATH") {
+        if prebuilt_host {
+            out.env
+                .entry(PATH_PREPEND_ENV.into())
+                .or_insert_with(|| spec.path_prepend.join(":"));
+        } else {
+            let mut parts: Vec<&str> = spec.path_prepend.iter().map(String::as_str).collect();
+            parts.push(crate::repo_config::DEFAULT_CONTAINER_PATH);
+            out.env.insert("PATH".into(), parts.join(":"));
+        }
+    }
+    out
+}
+
 pub fn plan(
     spec: &Spec,
     content_sha256: &str,
@@ -1261,9 +1319,10 @@ pub fn plan(
     executor: &Value,
     directory_name: &str,
 ) -> Result<Plan, Error> {
+    let spec = apply_path_prepend(spec, false);
     resolve(
-        spec,
-        identify(spec, content_sha256, dockerfile, directory_name)?,
+        &spec,
+        identify(&spec, content_sha256, dockerfile, directory_name)?,
         executor,
     )
 }
@@ -1323,6 +1382,9 @@ pub fn summary(spec: &Spec, plan: &Plan, files: usize, environment: &str) -> Str
         let names: Vec<&str> = spec.data.iter().map(|(name, _)| name.as_str()).collect();
         lines.push(format!("  data      {}", names.join(", ")));
     }
+    if !spec.shared_datasets.is_empty() {
+        lines.push(format!("  shared    {}", spec.shared_datasets.join(", ")));
+    }
     if !spec.env.is_empty() {
         let names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
         lines.push(format!("  env       {}", names.join(", ")));
@@ -1357,6 +1419,9 @@ fn request(
             .iter()
             .map(|(name, asset)| json!({"name": name, "asset_id": asset}))
             .collect();
+    }
+    if !spec.shared_datasets.is_empty() {
+        run["shared_data"] = json!(spec.shared_datasets);
     }
     if let Value::Object(run) = &mut run {
         run.extend(spec.extra.clone());
@@ -2233,6 +2298,7 @@ pub fn run(
         },
         Err(_) => None,
     };
+    let resolved = apply_path_prepend(&resolved, prebuilt.is_some());
     let dockerfile = if prebuilt.is_some() {
         None
     } else {
@@ -2389,6 +2455,71 @@ fn preflight_capacity_warnings(
         }
     }
     warnings
+}
+
+fn agent_version_supports_shared_mounts(ver: &str) -> bool {
+    let mut parts = ver.trim().trim_start_matches('v').split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+    match (major, minor) {
+        (Some(maj), Some(min)) => (maj, min) >= (0, 29),
+        _ => false,
+    }
+}
+
+fn pre_029_agent_session_version(cap_doc: &Value) -> Option<String> {
+    if cap_doc.pointer("/data/kind").and_then(Value::as_str) != Some("agent") {
+        return None;
+    }
+    let sessions = cap_doc
+        .pointer("/data/agent/sessions")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())?;
+    if sessions.iter().any(|s| {
+        s["agent_version"]
+            .as_str()
+            .is_some_and(agent_version_supports_shared_mounts)
+    }) {
+        return None;
+    }
+    sessions
+        .iter()
+        .find_map(|s| s["agent_version"].as_str().map(str::to_owned))
+}
+
+fn validate_shared_datasets_on_executor(
+    spec: &Spec,
+    executor_id: &str,
+    executor: &Value,
+) -> Result<(), Error> {
+    if spec.shared_datasets.is_empty() {
+        return Ok(());
+    }
+    let available_shared = executor
+        .pointer("/capabilities/shared_datasets")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for wanted in &spec.shared_datasets {
+        if !available_shared
+            .iter()
+            .any(|d| d["name"].as_str().is_some_and(|n| n == wanted))
+        {
+            let names: Vec<&str> = available_shared
+                .iter()
+                .filter_map(|d| d["name"].as_str())
+                .collect();
+            let avail_note = if names.is_empty() {
+                "none registered on this executor".to_owned()
+            } else {
+                format!("available: {}", names.join(", "))
+            };
+            return Err(Error::Submit(format!(
+                "shared dataset `{wanted}` is not registered on {executor_id} ({avail_note}; run `ml-exp data ls --shared`)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn run_executor_from_doc(run_doc: &Value) -> Option<&str> {
@@ -2621,6 +2752,7 @@ pub fn preflight_with_seeds(
         }
     }
     let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
+    let spec = apply_path_prepend(&spec, prebuilt.is_some());
     let (base, prebuilt_runtime_id) = match prebuilt {
         Some((rt_id, image)) => (image, Some(rt_id)),
         None => {
@@ -2689,6 +2821,8 @@ pub fn preflight_with_seeds(
             resolved_shared.push(json!({
                 "name": wanted,
                 "path": found["path"],
+                "workspace_link": format!("./data/{wanted}"),
+                "env_var": ml_exp_core::environment::shared_dataset_env_key(wanted),
                 "available": true,
             }));
         } else {
@@ -2709,6 +2843,13 @@ pub fn preflight_with_seeds(
                 "path": Value::Null,
                 "available": false,
             }));
+        }
+    }
+    if !spec.shared_datasets.is_empty() {
+        if let Some(old_ver) = backend.as_ref().and_then(pre_029_agent_session_version) {
+            warnings.push(format!(
+                "shared dataset mount on {chosen_id} requires ml-exp-worker-rs >= 0.29.0, but online agent session reports {old_ver}; upgrade ml-exp-worker-rs on {chosen_id} before submitting"
+            ));
         }
     }
     let is_torchrun = spec.extra.get("torchrun") == Some(&json!(true));
@@ -2806,6 +2947,7 @@ pub fn run_seeds(
         },
         Err(_) => None,
     };
+    let resolved_base = apply_path_prepend(&resolved_base, prebuilt.is_some());
     let dockerfile = if prebuilt.is_some() {
         None
     } else {
@@ -2924,6 +3066,14 @@ fn run_with_archive(
                     }
                 }
             }
+            if !spec.shared_datasets.is_empty() {
+                if let Some(old_ver) = pre_029_agent_session_version(&cap_doc) {
+                    return Err(Error::Submit(format!(
+                        "executor '{}' is currently running ml-exp-worker-rs {old_ver} (< 0.29.0), which predates --shared-data mounting (DATASETS_JSON & ./data/<name>); upgrade ml-exp-worker-rs to >= 0.29.0 on that host and retry",
+                        spec.executor
+                    )));
+                }
+            }
         }
     }
     let name = spec
@@ -3030,6 +3180,11 @@ fn run_with_archive(
                 .ok_or(Error::Response)?
                 .as_slice();
             let executor = choose(spec, rows)?;
+            validate_shared_datasets_on_executor(
+                spec,
+                executor["executor_id"].as_str().unwrap_or(&spec.executor),
+                executor,
+            )?;
             let plan = resolve(spec, identity, executor)?;
             if executor["enabled"] != true || executor["run_creation"] != true {
                 return Err(Error::Submit(format!(
@@ -5218,5 +5373,72 @@ mod tests {
         });
         let w_low = preflight_capacity_warnings("local-5090", None, 1, &agent_12g);
         assert!(w_low.iter().any(|w| w.contains("storage low")), "{w_low:?}");
+    }
+
+    #[test]
+    fn apply_path_prepend_preserves_host_path_for_prebuilt_agent_runtimes() {
+        let mut s = spec();
+        s.path_prepend = vec!["/opt/venv/bin".into()];
+
+        let container = apply_path_prepend(&s, false);
+        assert_eq!(
+            container.env.get("PATH").map(String::as_str),
+            Some("/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        );
+        assert!(!container.env.contains_key(PATH_PREPEND_ENV));
+
+        let agent = apply_path_prepend(&s, true);
+        assert!(!agent.env.contains_key("PATH"));
+        assert_eq!(
+            agent.env.get(PATH_PREPEND_ENV).map(String::as_str),
+            Some("/opt/venv/bin")
+        );
+    }
+
+    #[test]
+    fn shared_datasets_populate_request_shared_data_and_check_agent_version() {
+        let mut s = spec();
+        let baseline_plan = planned(&s);
+        let baseline_req = request(
+            &s,
+            &baseline_plan,
+            "source.1111111111111111111111111111111111111111111111111111111111111111",
+            None,
+        )
+        .unwrap();
+        assert!(baseline_req.run.get("shared_data").is_none());
+
+        s.shared_datasets = vec!["fineweb_500m".into()];
+        let sd_plan = planned(&s);
+        assert_ne!(sd_plan.request_id, baseline_plan.request_id);
+        let sd_req = request(
+            &s,
+            &sd_plan,
+            "source.1111111111111111111111111111111111111111111111111111111111111111",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sd_req.run.get("shared_data"),
+            Some(&json!(["fineweb_500m"]))
+        );
+
+        let old_cap = json!({
+            "data": {
+                "kind": "agent",
+                "agent": { "sessions": [{"agent_version": "0.28.0"}] }
+            }
+        });
+        assert_eq!(
+            pre_029_agent_session_version(&old_cap).as_deref(),
+            Some("0.28.0")
+        );
+        let new_cap = json!({
+            "data": {
+                "kind": "agent",
+                "agent": { "sessions": [{"agent_version": "0.29.0"}] }
+            }
+        });
+        assert_eq!(pre_029_agent_session_version(&new_cap), None);
     }
 }
