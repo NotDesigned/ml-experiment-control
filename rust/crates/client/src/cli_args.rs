@@ -13,6 +13,14 @@ pub(crate) fn parse_allocation_tier(raw: &str) -> Result<String, String> {
         })
 }
 
+fn parse_checkpoint_archive_mode(s: &str) -> Result<String, String> {
+    ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::parse_flexible(s)
+        .map(|m| m.as_str().to_owned())
+        .ok_or_else(|| {
+            format!("invalid --checkpoint-archive '{s}' (expected `all`, `final`, or `off`)")
+        })
+}
+
 #[derive(Parser)]
 #[command(
     name = "ml-exp",
@@ -133,6 +141,17 @@ Repeating the same command finds the same job and sends nothing new."
         /// Observation budget; an in-flight HTTP read keeps its own timeout.
         #[arg(long, default_value_t = 1800.0)]
         seconds: f64,
+        /// Show the frozen submission specification, source/git hash, datasets, overrides, and copy-pasteable `ml-exp submit` command.
+        #[arg(long)]
+        spec: bool,
+    },
+    /// Show the frozen submission specification, command, overrides, datasets, source hash, and copy-pasteable `ml-exp submit` command for `<RUN>`.
+    #[command(visible_alias = "describe")]
+    Show {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        #[command(flatten)]
+        target: Target,
     },
     /// Stream plain-text logs of `<RUN>` (`-n` tail, `--head`, `--summary`, `--no-stderr`, `--grep`).
     Logs {
@@ -329,6 +348,17 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional local script file to upload inline (up to 512 KiB) and run (`$ML_EXP_SCRIPT`).
         #[arg(long)]
         script: Option<PathBuf>,
+        /// Incrementally bundle & deliver local workspace code (`--with-code` or `--with-code <DIR>`; sets `SOURCE_DIR` & `PYTHONPATH` so 0-GPU X-Ray scripts can `import src...` directly).
+        #[arg(
+            long = "with-code",
+            visible_alias = "code",
+            num_args = 0..=1,
+            default_missing_value = "."
+        )]
+        with_code: Option<PathBuf>,
+        /// Extra path/glob pattern(s) excluded when packing `--with-code` (also honors `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
         /// CPU count for the zero-GPU diagnostic container/task (default 4).
         #[arg(long, default_value_t = 4)]
         cpus: u32,
@@ -603,6 +633,9 @@ Repeating the same command finds the same job and sends nothing new."
         executors: Vec<String>,
         #[arg(long)]
         refresh: bool,
+        /// Per-backend query timeout (e.g. `3s`, `5s`; prevents unreachable SSH gateways from slowing down inspections).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        timeout: Option<u64>,
     },
     /// Plan and execute administrative payload removal or Run retirement.
     #[command(hide = true)]
@@ -955,6 +988,13 @@ pub(crate) enum AgentCmd {
         /// Re-enable claiming on a previously drained agent executor.
         #[arg(long)]
         resume: bool,
+    },
+    /// Remotely trigger a zero-downtime worker binary upgrade (`drain` -> SHA-256 download -> in-place `exec()`) on online agent session(s).
+    #[command(visible_alias = "update")]
+    Upgrade {
+        /// One or more agent executor IDs (e.g. `local-5090`).
+        #[arg(required = true)]
+        executors: Vec<String>,
     },
     /// Print a ready-to-paste Google Colab 1-cell bootstrap script (uses Colab Secrets, zero hardcoded tokens).
     ColabSnippet {
@@ -1794,6 +1834,8 @@ pub(crate) enum Run {
         concise: bool,
         #[arg(skip)]
         verbose_json: bool,
+        #[arg(long)]
+        spec: bool,
     },
     /// Read bounded logs from the bound Attempt.
     Logs {
@@ -2037,6 +2079,12 @@ pub(crate) struct SubmitArgs {
     /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
     #[arg(long)]
     pub(crate) checkpoint_glob: Option<String>,
+    /// Object-store checkpoint upload policy (`all`, `final`, or `off`; set `off` or `final` on local agents to save uplink bandwidth).
+    #[arg(long, value_parser = parse_checkpoint_archive_mode)]
+    pub(crate) checkpoint_archive: Option<String>,
+    /// Extra path/glob pattern(s) excluded when packing the local code archive (repeatable; also reads `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
+    #[arg(long = "exclude")]
+    pub(crate) exclude: Vec<String>,
     /// Declare that this Run writes no checkpoints (e.g. eval/benchmark/diagnostic jobs) when server enforces checkpoint management.
     #[arg(long, conflicts_with_all = ["keep_state", "checkpoint_glob"])]
     pub(crate) no_checkpoints: bool,

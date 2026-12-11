@@ -37,6 +37,8 @@ pub(crate) fn handle(
         keep_state,
         auto_purge_state_on_success,
         checkpoint_glob,
+        checkpoint_archive,
+        exclude,
         no_checkpoints,
         retry_on_preempt,
         max_continuations,
@@ -309,6 +311,21 @@ pub(crate) fn handle(
                             .or_else(|| defs.checkpoint_glob.clone())
                             .or_else(|| checkpoint_glob.clone())
                             .or(repo_cfg.checkpoint_glob),
+                        checkpoint_archive: item
+                            .checkpoint_archive
+                            .clone()
+                            .or_else(|| defs.checkpoint_archive.clone())
+                            .or_else(|| checkpoint_archive.clone())
+                            .or(repo_cfg.checkpoint_archive),
+                        exclude: {
+                            let mut ex = repo_cfg.exclude;
+                            for p in &exclude {
+                                if !ex.contains(p) {
+                                    ex.push(p.clone());
+                                }
+                            }
+                            ex
+                        },
                         no_checkpoints: item
                             .no_checkpoints
                             .or(defs.no_checkpoints)
@@ -573,6 +590,16 @@ pub(crate) fn handle(
                     auto_purge_state_on_success: auto_purge_state_on_success
                         || repo_cfg.auto_purge_state_on_success == Some(true),
                     checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
+                    checkpoint_archive: checkpoint_archive.or(repo_cfg.checkpoint_archive),
+                    exclude: {
+                        let mut ex = repo_cfg.exclude;
+                        for p in exclude {
+                            if !ex.contains(&p) {
+                                ex.push(p);
+                            }
+                        }
+                        ex
+                    },
                     no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                     max_continuations: effective_max_continuations,

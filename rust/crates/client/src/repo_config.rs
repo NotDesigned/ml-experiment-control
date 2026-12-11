@@ -30,6 +30,7 @@ pub struct RepoConfig {
     pub keep_state: Option<bool>,
     pub auto_purge_state_on_success: Option<bool>,
     pub checkpoint_glob: Option<String>,
+    pub checkpoint_archive: Option<String>,
     pub no_checkpoints: Option<bool>,
     pub torchrun: Option<bool>,
     pub auto_update: Option<bool>,
@@ -46,6 +47,7 @@ pub struct RepoConfig {
     pub env: BTreeMap<String, String>,
     pub data: Vec<(String, String)>,
     pub shared_datasets: Vec<String>,
+    pub exclude: Vec<String>,
     /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
     /// `[tool.ml-exp.executors.<name>]` in `pyproject.toml`).
     pub executors: BTreeMap<String, RepoConfig>,
@@ -107,6 +109,9 @@ impl RepoConfig {
         if ov.checkpoint_glob.is_some() {
             self.checkpoint_glob = ov.checkpoint_glob.clone();
         }
+        if ov.checkpoint_archive.is_some() {
+            self.checkpoint_archive = ov.checkpoint_archive.clone();
+        }
         if ov.no_checkpoints.is_some() {
             self.no_checkpoints = ov.no_checkpoints;
         }
@@ -156,6 +161,11 @@ impl RepoConfig {
         for name in &ov.shared_datasets {
             if !self.shared_datasets.iter().any(|n| n == name) {
                 self.shared_datasets.push(name.clone());
+            }
+        }
+        for pat in &ov.exclude {
+            if !self.exclude.iter().any(|p| p == pat) {
+                self.exclude.push(pat.clone());
             }
         }
     }
@@ -597,6 +607,30 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                 )
             })?;
             cfg.checkpoint_glob = Some(s);
+        }
+        "checkpoint_archive" => {
+            let raw = if let Some(s) = parse_string(rhs) {
+                s
+            } else if let Some(b) = parse_bool(rhs) {
+                if b { "all".into() } else { "off".into() }
+            } else {
+                return Err(parse_err(
+                    line,
+                    "checkpoint_archive must be \"all\", \"final\", or \"off\"",
+                ));
+            };
+            let mode = ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::parse_flexible(&raw)
+                .ok_or_else(|| {
+                    parse_err(
+                        line,
+                        "checkpoint_archive must be \"all\", \"final\", or \"off\"",
+                    )
+                })?;
+            cfg.checkpoint_archive = Some(mode.as_str().to_owned());
+        }
+        "exclude" => {
+            cfg.exclude = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "exclude must be array of strings"))?;
         }
         "no_checkpoints" => {
             cfg.no_checkpoints = Some(

@@ -211,8 +211,13 @@ impl Client {
         endpoint: reqwest::Url,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, Error> {
+        let max_retries = if timeout.is_some_and(|t| t <= Duration::from_secs(5)) {
+            0
+        } else {
+            READ_GET_RETRIES
+        };
         let mut last_err = Error::Transport;
-        for attempt in 0..=READ_GET_RETRIES {
+        for attempt in 0..=max_retries {
             let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
             if let Some(t) = timeout {
                 req = req.timeout(t);
@@ -224,7 +229,7 @@ impl Client {
             match outcome {
                 Ok(val) => return Ok(val),
                 Err(err) => {
-                    if attempt < READ_GET_RETRIES && is_retryable_read_error(&err) {
+                    if attempt < max_retries && is_retryable_read_error(&err) {
                         last_err = err;
                         std::thread::sleep(read_retry_backoff(attempt));
                         continue;
@@ -240,20 +245,46 @@ impl Client {
         let endpoint = api_url(&self.base, path)?;
         self.get_with_retry(endpoint, None)
     }
+
+    pub fn get_timeout(&self, path: &str, timeout: Duration) -> Result<serde_json::Value, Error> {
+        let endpoint = api_url(&self.base, path)?;
+        self.get_with_retry(endpoint, Some(timeout))
+    }
+
     pub fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, Error> {
+        self.post_inner(path, body, None)
+    }
+
+    pub fn post_timeout(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, Error> {
+        self.post_inner(path, body, Some(timeout))
+    }
+
+    fn post_inner(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, Error> {
         let endpoint = api_url(&self.base, path)?;
         let bytes = serde_json::to_vec(body).map_err(|_| Error::Response)?;
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(Error::Response);
         }
-        let response = self
+        let mut req = self
             .http
             .post(endpoint)
             .bearer_auth(&self.token)
             .header("content-type", "application/json")
-            .body(bytes)
-            .send()
-            .map_err(|_| Error::Transport)?;
+            .body(bytes);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let response = req.send().map_err(|_| Error::Transport)?;
         self.decode(response)
     }
 

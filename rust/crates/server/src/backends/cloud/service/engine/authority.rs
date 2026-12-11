@@ -420,6 +420,13 @@ impl Service {
         // Attempt keeps what the Run was created with.
         let archive = match &existing {
             Some(run) => run["native_cloud"].get("checkpoint_archive").cloned(),
+            None if request.checkpoint_archive
+                == Some(
+                    ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::Off,
+                ) =>
+            {
+                None
+            }
             None if is_agent && self.has_artifacts() => Some(json!(true)),
             None => match worker.as_ref().and_then(Value::as_str) {
                 Some(worker) if self.has_artifacts() && self.worker_can_archive(worker)? => {

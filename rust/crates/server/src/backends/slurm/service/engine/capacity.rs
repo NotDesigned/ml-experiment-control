@@ -179,6 +179,34 @@ impl Service {
             }
             return Ok(out);
         }
+        let gw_before = self.backend_health(backend);
+        if gw_before.is_offline() {
+            let checked_recently = gw_before
+                .last_checked_at
+                .as_deref()
+                .and_then(|ts| {
+                    let prev = time::OffsetDateTime::parse(
+                        ts,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?;
+                    let curr = time::OffsetDateTime::parse(
+                        now,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?;
+                    Some((curr - prev).whole_seconds())
+                })
+                .is_some_and(|age| (0..20).contains(&age));
+            if checked_recently {
+                let mut out = json!(capacity::view(old, now).map_err(why!(Error::Authority))?);
+                out["gateway_health"] = json!(gw_before);
+                out["status"] = json!("OFFLINE");
+                out["diagnostic"] = json!("BACKEND_OFFLINE");
+                return Ok(out);
+            }
+        }
+        let ssh_probe_budget_secs = if gw_before.is_offline() { 4 } else { 12 };
         let data = if backend.profile.kind.is_baremetal() {
             (|| {
                 let mut argv = backend.ssh.argv();
@@ -202,7 +230,8 @@ impl Service {
                     stdin: ml_exp_io::process::Input::Null,
                     stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
                     stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
+                    deadline: std::time::Instant::now()
+                        + std::time::Duration::from_secs(ssh_probe_budget_secs),
                     termination_grace: std::time::Duration::from_secs(2),
                     drain_grace: std::time::Duration::from_secs(2),
                     cancelled: &std::sync::atomic::AtomicBool::new(false),
@@ -250,7 +279,8 @@ impl Service {
                     stdin: ml_exp_io::process::Input::Null,
                     stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
                     stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(12),
+                    deadline: std::time::Instant::now()
+                        + std::time::Duration::from_secs(ssh_probe_budget_secs),
                     termination_grace: std::time::Duration::from_secs(2),
                     drain_grace: std::time::Duration::from_secs(2),
                     cancelled: &std::sync::atomic::AtomicBool::new(false),

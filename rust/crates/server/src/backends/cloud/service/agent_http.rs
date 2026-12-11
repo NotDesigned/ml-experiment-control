@@ -47,6 +47,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/agents/tokens", post(create_token).get(list_tokens))
         .route("/api/agents/tokens/{token_id}", delete(revoke_token))
         .route("/api/agents/{executor}/drain", post(drain_executor))
+        .route("/api/agents/{executor}/upgrade", post(upgrade_executor))
         .route(
             "/api/agents/provisioner/heartbeat",
             post(provisioner_heartbeat),
@@ -476,6 +477,17 @@ async fn drain_executor(
         cloud
             .agent_set_draining(&executor, req.draining)
             .map_err(Into::into)
+    })
+    .await
+}
+
+async fn upgrade_executor(
+    State(state): State<Arc<AppState>>,
+    Path(executor): Path<String>,
+) -> Response {
+    http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        let cloud = api.cloud_only()?;
+        cloud.agent_request_upgrade(&executor).map_err(Into::into)
     })
     .await
 }

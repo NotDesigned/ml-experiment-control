@@ -12,6 +12,10 @@ pub(super) struct Saved {
     request_sha256: String,
     observed_at: String,
     pub(super) evidence: Evidence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) stdout_head: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) stderr_head: Vec<String>,
 }
 impl Service {
     fn observation_name(prepared: &Prepared) -> Result<String> {
@@ -137,12 +141,17 @@ impl Service {
             return Err(Error::ObservationUnavailable);
         };
         self.validate_observation(&prepared, &evidence)?;
-        if let Some(previous) = self.observation(&prepared)? {
+        let (prev_out_head, prev_err_head) = if let Some(previous) = self.observation(&prepared)? {
             evidence
                 .follows(&previous.evidence)
                 .map_err(why!(Error::ObservationConflict))?;
             evidence.retain_windows(&previous.evidence);
-        }
+            (previous.stdout_head, previous.stderr_head)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let stdout_head = crate::read_model::update_pinned_head(&prev_out_head, &evidence.stdout);
+        let stderr_head = crate::read_model::update_pinned_head(&prev_err_head, &evidence.stderr);
         let saved = Saved {
             request_sha256: prepared
                 .request
@@ -151,6 +160,8 @@ impl Service {
                 .request_sha256,
             observed_at: now.into(),
             evidence: *evidence,
+            stdout_head,
+            stderr_head,
         };
         let bytes = serde_json::to_vec(&saved).map_err(why!(Error::Authority))?;
         let name = Self::observation_name(&prepared)?;
@@ -202,10 +213,12 @@ impl Service {
             let Some(saved) = self.observation(&prepared)? else {
                 continue;
             };
-            crate::read_model::project_worker(
+            crate::read_model::project_worker_with_heads(
                 snapshot,
                 &prepared.binding,
                 &saved.evidence,
+                &saved.stdout_head,
+                &saved.stderr_head,
                 prepared.plan["action_id"]
                     .as_str()
                     .ok_or(Error::Authority)?,

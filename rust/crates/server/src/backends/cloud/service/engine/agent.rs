@@ -37,14 +37,22 @@ const MAX_RETAINED_AGENT_EXECS: usize = 200;
 const MAX_EXEC_LOG_LINES: usize = 4000;
 const MAX_EXEC_LOG_BYTES: usize = 512 * 1024;
 
-fn version_supports_exec(ver: &str) -> bool {
+pub(crate) fn version_at_least(ver: &str, min_major: u32, min_minor: u32) -> bool {
     let mut parts = ver.trim().split('.');
     let major = parts.next().and_then(|s| s.parse::<u32>().ok());
     let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
     match (major, minor) {
-        (Some(maj), Some(min)) => (maj, min) >= (0, 27),
+        (Some(maj), Some(min)) => (maj, min) >= (min_major, min_minor),
         _ => false,
     }
+}
+
+fn version_supports_exec(ver: &str) -> bool {
+    version_at_least(ver, 0, 27)
+}
+
+fn version_supports_remote_upgrade(ver: &str) -> bool {
+    version_at_least(ver, 0, 31)
 }
 
 fn now_utc() -> (i64, String) {
@@ -265,6 +273,8 @@ pub struct LiveSession {
     pub force_disconnect: bool,
     #[serde(default)]
     pub supports_exec: bool,
+    #[serde(default)]
+    pub upgrade_requested: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +289,9 @@ pub struct AgentExecRecord {
     pub script: Option<String>,
     pub mounted_runs: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
+    pub code_source_id: Option<String>,
+    pub code_url: Option<String>,
+    pub code_token: Option<String>,
     pub state: String,
     pub exit_code: Option<i32>,
     pub logs: Vec<String>,
@@ -874,6 +887,60 @@ impl AgentBroker {
         }))
     }
 
+    pub fn request_executor_upgrade(
+        &self,
+        executor: &str,
+        target_worker_sha256: Option<String>,
+    ) -> cloud::Result<Value> {
+        let (now_unix, now_rfc) = now_utc();
+        let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+        if !guard.executors.contains_key(executor) {
+            return Err(agent_err(404, "AGENT_EXECUTOR_NOT_FOUND"));
+        }
+        let mut upgrading_sessions = Vec::new();
+        let mut legacy_draining_sessions = Vec::new();
+        let mut already_current_sessions = Vec::new();
+        for sess in guard.sessions.values_mut() {
+            if sess.executor_id != executor || sess.force_disconnect {
+                continue;
+            }
+            if target_worker_sha256.as_deref().is_some_and(|sha| {
+                sha == sess.worker_sha256 && sess.agent_version == env!("CARGO_PKG_VERSION")
+            }) {
+                already_current_sessions.push(sess.session_id.clone());
+                continue;
+            }
+            if version_supports_remote_upgrade(&sess.agent_version) {
+                sess.upgrade_requested = true;
+                upgrading_sessions.push(sess.session_id.clone());
+            } else {
+                sess.draining = true;
+                legacy_draining_sessions
+                    .push(format!("{} (v{})", sess.session_id, sess.agent_version));
+            }
+        }
+        let active_jobs = guard
+            .jobs
+            .values()
+            .filter(|j| {
+                j.executor == executor && !j.is_terminal() && j.provider_state != "QueuedForAgent"
+            })
+            .count();
+        let _ = self.save_sessions_locked(&mut guard, now_unix);
+        drop(guard);
+        self.wake(executor);
+        Ok(json!({
+            "executor_id": executor,
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "target_worker_sha256": target_worker_sha256,
+            "upgrading_sessions": upgrading_sessions,
+            "legacy_draining_sessions": legacy_draining_sessions,
+            "already_current_sessions": already_current_sessions,
+            "active_jobs": active_jobs,
+        }))
+    }
+
     pub fn authenticate_token(&self, bearer: &str) -> cloud::Result<AuthorizedToken> {
         let denied = || agent_err(401, "AGENT_AUTH_REQUIRED");
         let (tid, secret) = agent::parse_agent_token(bearer).ok_or_else(denied)?;
@@ -1161,6 +1228,7 @@ impl AgentBroker {
                 seconds_until_deadline: secs_until,
                 force_disconnect: false,
                 supports_exec,
+                upgrade_requested: false,
             },
         );
         let _ = self.save_sessions_locked(&mut guard, now_unix);
@@ -1184,6 +1252,7 @@ impl AgentBroker {
         &self,
         auth: &AuthorizedToken,
         req: HeartbeatRequest,
+        expected_worker_sha256: Option<String>,
     ) -> cloud::Result<HeartbeatResponse> {
         let (now_unix, now_rfc) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
@@ -1198,6 +1267,8 @@ impl AgentBroker {
                 drain_job_ids: Vec::new(),
                 executor_draining: false,
                 disconnect: true,
+                upgrade_requested: false,
+                target_worker_sha256: None,
             });
         };
         if sess.token_id != auth.token_id {
@@ -1212,12 +1283,14 @@ impl AgentBroker {
                 drain_job_ids: Vec::new(),
                 executor_draining: true,
                 disconnect: true,
+                upgrade_requested: false,
+                target_worker_sha256: None,
             });
         }
         let draining_changed = sess.draining != req.draining;
         sess.last_heartbeat_unix = now_unix;
         sess.last_heartbeat_at = now_rfc.clone();
-        sess.draining = req.draining;
+        sess.draining = req.draining || sess.upgrade_requested;
         sess.uptime_secs = req.uptime_secs;
         sess.seconds_until_deadline = req.seconds_until_deadline.or_else(|| {
             sess.session_deadline_unix
@@ -1228,6 +1301,8 @@ impl AgentBroker {
         }
         sess.disk_avail_bytes = req.disk_avail_bytes;
         let executor_id = sess.executor_id.clone();
+        let emit_upgrade =
+            sess.upgrade_requested && version_supports_remote_upgrade(&sess.agent_version);
 
         let executor_draining = guard
             .executors
@@ -1314,6 +1389,12 @@ impl AgentBroker {
             drain_job_ids,
             executor_draining,
             disconnect: false,
+            upgrade_requested: emit_upgrade,
+            target_worker_sha256: if emit_upgrade {
+                expected_worker_sha256
+            } else {
+                None
+            },
         })
     }
 
@@ -1505,6 +1586,28 @@ impl AgentBroker {
         (any_online, any_exec)
     }
 
+    pub fn exec_with_code_online_status(&self, executor: &str) -> bool {
+        let (now_unix, now_rfc) = now_utc();
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
+        guard.sessions.values().any(|s| {
+            s.executor_id == executor
+                && !s.force_disconnect
+                && !s.draining
+                && version_at_least(&s.agent_version, 0, 31)
+        })
+    }
+
+    pub fn exec_code_source(&self, exec_id: &str) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        guard
+            .execs
+            .get(exec_id)
+            .and_then(|e| e.code_source_id.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_exec(
         &self,
@@ -1517,6 +1620,7 @@ impl AgentBroker {
         script: Option<String>,
         mounted_runs: BTreeMap<String, String>,
         env: BTreeMap<String, String>,
+        code_grant: Option<(String, String, String)>,
     ) -> cloud::Result<()> {
         let (now_unix, _) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
@@ -1535,6 +1639,10 @@ impl AgentBroker {
                 guard.execs.remove(&id);
             }
         }
+        let (code_source_id, code_url, code_token) = match code_grant {
+            Some((sid, url, tok)) => (Some(sid), Some(url), Some(tok)),
+            None => (None, None, None),
+        };
         guard.execs.insert(
             exec_id.clone(),
             AgentExecRecord {
@@ -1548,6 +1656,9 @@ impl AgentBroker {
                 script,
                 mounted_runs,
                 env,
+                code_source_id,
+                code_url,
+                code_token,
                 state: "QUEUED".into(),
                 exit_code: None,
                 logs: Vec::new(),
@@ -1620,6 +1731,9 @@ impl AgentBroker {
             script: ex.script.clone(),
             mounted_runs: ex.mounted_runs.clone(),
             env: ex.env.clone(),
+            code_source_id: ex.code_source_id.clone(),
+            code_url: ex.code_url.clone(),
+            code_token: ex.code_token.clone(),
         }))
     }
 
@@ -1747,6 +1861,34 @@ impl AgentBroker {
                 });
             }
             return Err(agent_err(409, "JOB_ALREADY_TERMINAL"));
+        }
+        if req.state == AgentJobState::Requeued {
+            if job.worker_receipt_delivered {
+                return Err(agent_err(409, "JOB_ALREADY_STARTED"));
+            }
+            if job.cancel_requested {
+                job.provider_state = AgentJobState::Cancelled.provider_state().into();
+            } else {
+                job.provider_state = "QueuedForAgent".into();
+                job.session_id = None;
+                job.lease_id = None;
+                job.assigned_gpu_indices.clear();
+            }
+            if req.reason.is_some() {
+                job.reason = req.reason;
+            }
+            job.updated_at = now_rfc;
+            job.updated_unix = now_unix;
+            let executor = job.executor.clone();
+            let out = JobStateResponse {
+                ok: true,
+                job_id: job.job_id.clone(),
+                provider_state: job.provider_state.clone(),
+            };
+            self.save_jobs_locked(&mut guard)?;
+            drop(guard);
+            self.wake(&executor);
+            return Ok(out);
         }
         // If server requested cancellation and agent exits cleanly/non-zero during stop, record Cancelled.
         let effective = if job.cancel_requested && req.state.is_terminal() {
@@ -2449,6 +2591,12 @@ impl Service {
         self.agent_broker.set_executor_draining(executor, draining)
     }
 
+    pub fn agent_request_upgrade(&self, executor: &str) -> cloud::Result<Value> {
+        let expected_worker = self.builds.as_ref().map(|b| b.worker_sha256.clone());
+        self.agent_broker
+            .request_executor_upgrade(executor, expected_worker)
+    }
+
     pub fn agent_provisioner_heartbeat(
         &self,
         req: ProvisionerHeartbeatRequest,
@@ -2492,7 +2640,8 @@ impl Service {
         auth: &AuthorizedToken,
         req: HeartbeatRequest,
     ) -> cloud::Result<HeartbeatResponse> {
-        self.agent_broker.heartbeat(auth, req)
+        let expected_worker = self.builds.as_ref().map(|b| b.worker_sha256.clone());
+        self.agent_broker.heartbeat(auth, req, expected_worker)
     }
 
     pub fn agent_claim_once(

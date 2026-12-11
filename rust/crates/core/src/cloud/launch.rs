@@ -35,6 +35,10 @@ pub struct Package {
     /// object store, and a restore reads its own delivered copy of the generation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint_archive: bool,
+    /// When `true` alongside `checkpoint_archive`, skip mid-training OSS/S3 uploads and
+    /// archive ONLY the highest-step final checkpoint when training finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_archive_final_only: bool,
     /// Optional `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`)
     /// watched by the worker's background sidecar thread to hash, register, and archive
     /// checkpoints off the training thread.
@@ -451,6 +455,7 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
         result_upload: false,
         code_source_id: None,
         checkpoint_archive: false,
+        checkpoint_archive_final_only: false,
         checkpoint_glob: None,
     };
     package.validate()?;

@@ -80,6 +80,9 @@ fn main() -> ExitCode {
             Some("agent") => {
                 return agent_cli::main_from(std::iter::once(binary).chain(arguments));
             }
+            Some("update" | "upgrade") => {
+                return agent_cli::run_update_from(std::iter::once(binary).chain(arguments));
+            }
             Some("data-copy") => {
                 return data_copy_cli::main_from(std::iter::once(binary).chain(arguments));
             }

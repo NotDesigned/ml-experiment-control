@@ -48,6 +48,42 @@ pub struct StateSource {
     pub attempt_id: String,
 }
 
+/// Policy controlling whether registered checkpoints are uploaded to OSS / S3 object storage:
+/// - `all` (default): upload checkpoints continuously beside training and flush on exit.
+/// - `final`: register checkpoints locally during training without uploading intermediate steps,
+///   then upload ONLY the highest-step final checkpoint when training finishes.
+/// - `off`: register checkpoints locally on backend storage without uploading any bytes to OSS/S3
+///   (ideal for fast local-5090 ablations over residential uplink).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckpointArchiveMode {
+    #[default]
+    #[serde(alias = "true", alias = "always")]
+    All,
+    #[serde(alias = "last")]
+    Final,
+    #[serde(alias = "false", alias = "none")]
+    Off,
+}
+
+impl CheckpointArchiveMode {
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "true" | "always" => Some(Self::All),
+            "final" | "last" => Some(Self::Final),
+            "off" | "false" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Final => "final",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -101,6 +137,9 @@ pub struct Request {
     /// checkpoints to OSS off the training thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_glob: Option<String>,
+    /// Optional object-store checkpoint upload policy (`all`, `final`, or `off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_archive: Option<CheckpointArchiveMode>,
     /// Explicitly declare that this Run produces no checkpoints (e.g. eval/benchmark/diagnostic
     /// jobs), allowing it to pass server-enforced checkpoint lifecycle policies without setting
     /// `checkpoint_glob`. Cannot be combined with `keep_state` or `checkpoint_glob`.
@@ -163,9 +202,16 @@ impl Request {
                 "keep_state and auto_purge_state_on_success cannot both be true",
             ));
         }
-        if self.no_checkpoints && (self.keep_state || self.checkpoint_glob.is_some()) {
+        if self.no_checkpoints
+            && (self.keep_state
+                || self.checkpoint_glob.is_some()
+                || matches!(
+                    self.checkpoint_archive,
+                    Some(CheckpointArchiveMode::All | CheckpointArchiveMode::Final)
+                ))
+        {
             return Err(Error(
-                "no_checkpoints cannot be combined with keep_state or checkpoint_glob",
+                "no_checkpoints cannot be combined with keep_state, checkpoint_glob, or checkpoint_archive=all|final",
             ));
         }
         if let Some(code) = &self.code_source_id {

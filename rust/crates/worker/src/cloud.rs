@@ -297,7 +297,11 @@ pub fn run_with_options(
             }
         });
         // Registered checkpoints go to the object store beside training, never in its way.
-        let archiver = package.checkpoint_archive.then(|| {
+        // Even when `checkpoint_archive` is disabled (`"off"`) or `"final"`, keep scanning
+        // `checkpoint_glob` so local step/checkpoint registrations stay live.
+        let run_checkpoint_sidecar =
+            package.checkpoint_archive || package.checkpoint_glob.is_some();
+        let archiver = run_checkpoint_sidecar.then(|| {
             scope.spawn(move || {
                 crate::cloud_checkpoints::beside_training(package, stop_ref, cancelled, wake_ref)
             })
@@ -335,11 +339,13 @@ pub fn run_with_options(
     });
     // Final off-thread scan after training exits (whether normally or via SIGTERM)
     // so the latest checkpoint written right before exit is registered and flushed.
-    let should_flush_checkpoints =
-        package.checkpoint_archive && !matches!(result, Err(managed::Error::Cancelled));
-    if should_flush_checkpoints {
+    if (package.checkpoint_archive || package.checkpoint_glob.is_some())
+        && !matches!(result, Err(managed::Error::Cancelled))
+    {
         crate::checkpoint_scanner::scan_final(package);
     }
+    let should_flush_checkpoints =
+        package.checkpoint_archive && !matches!(result, Err(managed::Error::Cancelled));
     // Always use an uncancelled flush flag for the bounded final exchange drain so a
     // cancellation or preemption SIGTERM still delivers the final `Phase::Finished`
     // (`Training::Cancelled`) receipt and registers/uploads any final checkpoint.
