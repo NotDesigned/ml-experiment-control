@@ -340,6 +340,7 @@ impl Drop for EphemeralTokenGuard<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_or_mint_modal_token<'a>(
     client: &'a Client,
     token_file: Option<&PathBuf>,
