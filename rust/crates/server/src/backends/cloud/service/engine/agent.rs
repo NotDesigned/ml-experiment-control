@@ -1763,6 +1763,7 @@ impl AgentBroker {
             return Err(agent_err(409, "STALE_LEASE"));
         }
         let mapped = match req.state {
+            AgentJobState::Requeued => "QUEUED",
             AgentJobState::Starting => "STARTING",
             AgentJobState::Running => "RUNNING",
             AgentJobState::Succeeded => "SUCCEEDED",

@@ -714,9 +714,7 @@ fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
         }
     }
     while pi < pat.len() {
-        if pat[pi] == b'*' {
-            pi += 1;
-        } else if pi + 1 == pat.len() && pat[pi] == b'/' {
+        if pat[pi] == b'*' || (pi + 1 == pat.len() && pat[pi] == b'/') {
             pi += 1;
         } else {
             break;
