@@ -526,6 +526,25 @@ fn pass(
             complete = false;
             continue;
         }
+        if package.checkpoint_archive_final_only && step < highest_step {
+            match send(
+                &http,
+                package,
+                Operation::WithdrawVanished {
+                    checkpoint_id: id.clone(),
+                },
+            ) {
+                Ok(_) => {
+                    eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=SKIPPED_FINAL_ONLY step={step} {id}");
+                }
+                Err(error) => {
+                    complete = false;
+                    given_up.insert(id.clone());
+                    eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED step={step} {id}: {error}");
+                }
+            }
+            continue;
+        }
         match upload(&http, package, &state_root, &id, rate, cancelled) {
             Ok(UploadOutcome::Archived(generation)) => {
                 crate::checkpoint_scanner::cleanup_staging(state_path, &generation);
@@ -652,7 +671,10 @@ pub fn beside_training(
                 seconds_since_pass = PASS_SECONDS;
             }
         }
-        if seconds_since_pass >= PASS_SECONDS {
+        if package.checkpoint_archive
+            && !package.checkpoint_archive_final_only
+            && seconds_since_pass >= PASS_SECONDS
+        {
             if let Err(error) = pass(package, cancelled, &mut given_up) {
                 eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED {error}");
             }

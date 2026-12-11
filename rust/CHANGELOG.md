@@ -3,6 +3,24 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.31.0 (2026-12-11)
+
+- **Zero-downtime Worker self-upgrade (`ml-exp agent upgrade` & `ml-exp-worker-rs update --graceful`)**:
+  - Added `POST /api/agents/{executor}/upgrade` and `ml-exp agent upgrade <executor>...` to remotely trigger a graceful worker binary upgrade on online Agent sessions, plus local `ml-exp-worker-rs update [--graceful]` (auto-discovering `--server`, `--token-file`, and target binary from installed `ml-exp-agent-*.service` units).
+  - Running `ml-exp-worker-rs agent` daemons automatically drain new claims, download and verify `GET /api/agent/v1/worker-binary` (`x-ml-exp-worker-sha256`), atomically swap the binary on disk, wait for active child jobs to finish undisturbed, and `execv()` in-place into the new binary.
+- **Configurable checkpoint object-store upload policy (`checkpoint_archive = "off" | "final" | "all"`) & persistent Agent disk GC**:
+  - Added `--checkpoint-archive <all|final|off>` and `checkpoint_archive = "off" | "final" | "all"` in `ml-exp.toml` / `[profiles.<name>]` so fast local workstation ablations can skip mid-training or all OSS/S3 uploads while still scanning and registering checkpoints locally.
+  - Added `--max-work-gb` and `--gc-older-than` (e.g. `48h`, `7d`) to `ml-exp-worker-rs agent` and `install-systemd` for automatic LRU pruning of completed attempts on persistent hosts while preserving active attempts and `.code-cache/`.
+- **Real-time free-VRAM guard (`--min-free-vram-gb`) & pre-spawn NVML TOCTOU requeue**:
+  - Added `--min-free-vram-gb <GiB>` to `ml-exp-worker-rs agent` & `install-systemd` and re-verified assigned GPUs immediately before spawning `cloud-launch`, losslessly returning jobs to `QUEUED` (`AgentJobState::Requeued`) if an external baremetal script occupied VRAM during the long-poll claim window.
+- **`.mlexpignore`, `ml-exp.toml` `exclude = [...]`, and large code bundle warnings**:
+  - Source packing now honors `.mlexpignore` (with negation `!`, directory `/`, and glob rules), `exclude = [...]` in `ml-exp.toml`, and CLI `--exclude`, and emits a top-3 largest directories hint whenever an unpacked bundle exceeds `5 MiB`.
+- **`ml-exp show <RUN>` (`describe` / `status --spec`) & pinned `logs --head` buffer**:
+  - Added `ml-exp show <RUN>` (alias `describe`, plus `ml-exp status <RUN> --spec`) outputting frozen submission resources, source/runtime hashes, datasets, overrides, and a copy-pasteable `ml-exp submit` reproduction command.
+  - Pinned byte-0 `stdout_head` / `stderr_head` buffers on the server across rolling worker observations and local truncated log files so `ml-exp logs <RUN> --head` always returns the true startup lines even on multi-hour runs.
+- **`ml-exp exec --with-code` & `ml-exp backend --timeout`**:
+  - Added `--with-code [<DIR>]` to `ml-exp exec` (reusing content-addressed `source.<hash>` uploads and `.code-cache/` on PAI and Agent hosts with `SOURCE_DIR` & `PYTHONPATH` preconfigured), plus `--timeout <DURATION>` on `ml-exp backend` and fast server-side short-circuiting for offline SSH gateways.
+
 ## 0.30.0 (2026-12-11)
 
 - **Multi-cloud object storage (`AlibabaOss` + AWS SigV4 `S3Compatible` for AWS S3, Cloudflare R2, MinIO)**:

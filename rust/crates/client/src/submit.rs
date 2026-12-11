@@ -40,6 +40,7 @@ pub struct Spec {
     pub shared_datasets: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub path_prepend: Vec<String>,
+    pub exclude: Vec<String>,
     /// Further Run fields from a configuration file, such as `metrics_schema`.
     pub extra: Map<String, Value>,
     pub max_gpu_hours: Option<f64>,
@@ -88,6 +89,8 @@ pub struct Options {
     pub keep_state: bool,
     pub auto_purge_state_on_success: bool,
     pub checkpoint_glob: Option<String>,
+    pub checkpoint_archive: Option<String>,
+    pub exclude: Vec<String>,
     pub no_checkpoints: bool,
     pub retry_on_preempt: Option<u32>,
     pub max_continuations: Option<u32>,
@@ -322,6 +325,30 @@ pub fn spec(
     }
     if options.no_checkpoints {
         extra.insert("no_checkpoints".into(), json!(true));
+    }
+    if let Some(mode_raw) = options.checkpoint_archive {
+        let trimmed = mode_raw.trim();
+        if !trimmed.is_empty() {
+            let mode = ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::parse_flexible(trimmed)
+                .ok_or_else(|| {
+                    Error::Submit(
+                        "--checkpoint-archive must be `all`, `final`, or `off`".into(),
+                    )
+                })?;
+            if options.no_checkpoints
+                && matches!(
+                    mode,
+                    ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::All
+                        | ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::Final
+                )
+            {
+                return Err(Error::Submit(
+                    "--no-checkpoints cannot be combined with --checkpoint-archive all|final"
+                        .into(),
+                ));
+            }
+            extra.insert("checkpoint_archive".into(), json!(mode));
+        }
     }
     if let Some(glob) = options.checkpoint_glob {
         let trimmed = glob.trim();
@@ -585,6 +612,7 @@ pub fn spec(
         shared_datasets: options.shared_datasets,
         env,
         path_prepend: options.path_prepend,
+        exclude: options.exclude,
         extra,
         max_gpu_hours: file.approval.max_gpu_hours,
         reason: file.approval.reason,
@@ -2304,7 +2332,10 @@ pub fn run(
     } else {
         Some(read_dockerfile(&resolved.directory, &resolved.dockerfile)?)
     };
-    let archive = sources::pack_directory(&resolved.directory)?;
+    let archive = sources::pack_directory_with_excludes(&resolved.directory, &resolved.exclude)?;
+    if let Some(warn) = archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES) {
+        (hooks.progress)(&format!("WARNING: {warn}"));
+    }
     run_with_archive(
         client,
         &resolved,
@@ -2852,6 +2883,14 @@ pub fn preflight_with_seeds(
             ));
         }
     }
+    if let Ok(preflight_archive) =
+        sources::pack_directory_with_excludes(&spec.directory, &spec.exclude)
+    {
+        if let Some(warn) = preflight_archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES)
+        {
+            warnings.push(warn);
+        }
+    }
     let is_torchrun = spec.extra.get("torchrun") == Some(&json!(true));
     let resolved_command = if is_torchrun {
         ml_exp_core::cloud::run::wrap_torchrun(&spec.command, gpus.max(1))
@@ -2956,7 +2995,11 @@ pub fn run_seeds(
             &resolved_base.dockerfile,
         )?)
     };
-    let first_archive = sources::pack_directory(&resolved_base.directory)?;
+    let first_archive =
+        sources::pack_directory_with_excludes(&resolved_base.directory, &resolved_base.exclude)?;
+    if let Some(warn) = first_archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES) {
+        (hooks.progress)(&format!("WARNING: {warn}"));
+    }
     let mut results = Vec::with_capacity(seeds.len());
 
     for &seed in seeds {

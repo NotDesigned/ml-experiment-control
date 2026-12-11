@@ -1158,9 +1158,18 @@ impl Service {
                 uncertain: false,
             });
         }
+        let is_agent_archive_off = request.checkpoint_archive
+            == Some(ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::Off)
+            && self
+                .try_backend(&request.executor)
+                .is_some_and(|b| b.adapter.profile.is_agent());
         let requires_mgmt = request.resources.gpus >= policy.min_gpus
             && request.walltime_seconds >= policy.min_walltime_seconds;
-        if requires_mgmt && request.checkpoint_glob.is_none() && !request.no_checkpoints {
+        if requires_mgmt
+            && request.checkpoint_glob.is_none()
+            && !request.no_checkpoints
+            && !is_agent_archive_off
+        {
             return Err(cloud::Error {
                 code: "CHECKPOINT_MANAGEMENT_REQUIRED".into(),
                 http_status: Some(422),

@@ -13,10 +13,56 @@ use ml_exp_core::{
     slurm::helper,
 };
 use serde_json::{Value, json};
+pub const PINNED_HEAD_LINES: usize = 500;
+pub const PINNED_HEAD_BYTES: usize = 64 * 1024;
+
+/// Capture and pin the true byte-0 head lines of a worker log stream while `offset_bytes == 0`.
+/// Once the rolling window advances (`offset_bytes > 0`), the previously captured byte-0 head
+/// remains pinned forever so `ml-exp logs <RUN> --head` never returns mid-run tail fragments.
+pub(crate) fn update_pinned_head(prev_head: &[String], window: &Window) -> Vec<String> {
+    if window.offset_bytes == 0 && !window.text.is_empty() {
+        let slice = if window.text.len() <= PINNED_HEAD_BYTES {
+            window.text.as_str()
+        } else {
+            let mut end = PINNED_HEAD_BYTES;
+            while end > 0 && !window.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &window.text[..end]
+        };
+        let mut captured: Vec<String> = slice
+            .lines()
+            .take(PINNED_HEAD_LINES)
+            .map(str::to_owned)
+            .collect();
+        if slice.len() < window.text.len() && !slice.ends_with('\n') && captured.len() > 1 {
+            captured.pop();
+        }
+        if captured.len() >= prev_head.len() {
+            return captured;
+        }
+    }
+    prev_head.to_vec()
+}
+
+#[cfg(test)]
 pub(crate) fn project_worker(
     snapshot: &mut Snapshot,
     binding: &Binding,
     evidence: &Evidence,
+    action: &str,
+    observed_at: &str,
+) -> Result<()> {
+    project_worker_with_heads(snapshot, binding, evidence, &[], &[], action, observed_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_worker_with_heads(
+    snapshot: &mut Snapshot,
+    binding: &Binding,
+    evidence: &Evidence,
+    stdout_head: &[String],
+    stderr_head: &[String],
     action: &str,
     observed_at: &str,
 ) -> Result<()> {
@@ -50,8 +96,16 @@ pub(crate) fn project_worker(
         metadata: metadata.as_object().ok_or(Error::Identity)?.clone(),
         modified_at_unix: None,
     };
-    attempt.stdout = log_tail(&evidence.stdout, &format!("{source}/stdout.log"));
-    attempt.stderr = log_tail(&evidence.stderr, &format!("{source}/stderr.log"));
+    attempt.stdout = log_tail_with_head(
+        &evidence.stdout,
+        stdout_head,
+        &format!("{source}/stdout.log"),
+    );
+    attempt.stderr = log_tail_with_head(
+        &evidence.stderr,
+        stderr_head,
+        &format!("{source}/stderr.log"),
+    );
     let (records, incomplete, invalid, foreign) = evidence.metric_records();
     let mut diagnostics = diagnostic(&evidence.metrics, &format!("{source}/metrics.jsonl"));
     if invalid > 0 {
@@ -102,7 +156,12 @@ fn diagnostic(window: &Window, source: &str) -> Vec<Diagnostic> {
         .into_iter()
         .collect()
 }
+#[cfg(test)]
 fn log_tail(window: &Window, source: &str) -> LogTail {
+    log_tail_with_head(window, &[], source)
+}
+
+fn log_tail_with_head(window: &Window, pinned_head: &[String], source: &str) -> LogTail {
     let raw_lines: Vec<&str> = window.text.lines().collect();
     let skip_first = usize::from(window.offset_bytes > 0 && raw_lines.len() > 1);
     let lines: Vec<String> = raw_lines
@@ -114,6 +173,7 @@ fn log_tail(window: &Window, source: &str) -> LogTail {
         source: Some(source.into()),
         available_lines: lines.len(),
         lines,
+        head_lines: pinned_head.to_vec(),
         truncated: window.problem.is_some(),
         offset_bytes: window.offset_bytes,
         sampled_bytes: window.text.len() as u64,
@@ -187,6 +247,7 @@ mod tests {
         let log = || LogTail {
             source: None,
             lines: vec![],
+            head_lines: vec![],
             available_lines: 0,
             truncated: false,
             offset_bytes: 0,
@@ -306,5 +367,21 @@ mod tests {
         let tail2 = log_tail(&multi, "native-worker-observation:a/stdout.log");
         assert_eq!(tail2.lines, vec!["complete line"]);
         assert_eq!(tail2.available_lines, 1);
+
+        // Verify pinned head survives once offset_bytes advances past 0!
+        let early = Window {
+            text: "config: lr=3e-4\nstep 0 loss=10.2\nstep 10 loss=9.8\n".into(),
+            offset_bytes: 0,
+            total_bytes: 51,
+            problem: None,
+        };
+        let pinned = update_pinned_head(&[], &early);
+        assert_eq!(pinned[0], "config: lr=3e-4");
+        let rolled = update_pinned_head(&pinned, &multi);
+        assert_eq!(rolled, pinned);
+        let projected =
+            log_tail_with_head(&multi, &rolled, "native-worker-observation:a/stdout.log");
+        assert_eq!(projected.head_lines[0], "config: lr=3e-4");
+        assert_eq!(projected.lines, vec!["complete line"]);
     }
 }

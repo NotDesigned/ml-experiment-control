@@ -209,6 +209,9 @@ pub fn documents(
     if let Some(glob) = &request.checkpoint_glob {
         run["native_cloud"]["checkpoint_glob"] = json!(glob);
     }
+    if let Some(mode) = request.checkpoint_archive {
+        run["native_cloud"]["checkpoint_archive_mode"] = json!(mode);
+    }
     if request.retry_on_preempt > 0 {
         run["native_cloud"]["retry_on_preempt"] = json!(request.retry_on_preempt);
     }
@@ -423,6 +426,11 @@ pub fn execution(
         .map(|value| value.as_bool().ok_or(Error("frozen checkpoint archive")))
         .transpose()?
         .unwrap_or(false);
+    package.checkpoint_archive_final_only = package.checkpoint_archive
+        && run["native_cloud"]
+            .get("checkpoint_archive_mode")
+            .and_then(Value::as_str)
+            == Some("final");
     package.checkpoint_glob = run["native_cloud"]
         .get("checkpoint_glob")
         .map(|value| {

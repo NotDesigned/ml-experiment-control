@@ -419,6 +419,20 @@ fn deliver_from(
     Ok(())
 }
 
+/// Deliver and verify a frozen code tree for an ephemeral `ml-exp exec --with-code` task,
+/// reusing `<work_root>/runs/.code-cache/<source_id>` via hardlinks when present.
+pub fn deliver_ephemeral_code(
+    url: &str,
+    token: &str,
+    attempt_root: &Path,
+    source: &str,
+    cancelled: &AtomicBool,
+) -> std::result::Result<std::path::PathBuf, String> {
+    deliver_from(url, token, attempt_root, source, cancelled)
+        .map(|()| attempt_root.join(CODE))
+        .map_err(|e| format!("code delivery failed for {source}: {e:?}"))
+}
+
 /// Read a single file (e.g. `requirements-agent.txt`) from the package's code source
 /// before `attempt_root` is initialized, preferring `.code-cache` and verifying exact SHA-256.
 pub fn read_package_code_file(

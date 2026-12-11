@@ -64,6 +64,8 @@ impl EvidenceDocument {
 pub struct LogTail {
     pub source: Option<String>,
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub head_lines: Vec<String>,
     pub available_lines: usize,
     pub truncated: bool,
     pub offset_bytes: u64,
@@ -342,10 +344,34 @@ fn tail_bytes(
         modified: modified(&before),
     })
 }
+fn head_lines_from_file(directory: &Directory, filename: &str) -> Vec<String> {
+    const MAX_HEAD_BYTES: u64 = 64 * 1024;
+    const MAX_HEAD_LINES: usize = 500;
+    let Ok(mut file) = directory.open_regular_read(OsStr::new(filename)) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if (&mut file)
+        .take(MAX_HEAD_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text_lines(&text).into_iter().map(str::to_owned).collect();
+    if bytes.len() as u64 == MAX_HEAD_BYTES && !bytes.ends_with(b"\n") && lines.len() > 1 {
+        lines.pop();
+    }
+    lines.truncate(MAX_HEAD_LINES);
+    lines
+}
+
 fn missing_log(not_loaded: bool) -> LogTail {
     LogTail {
         source: None,
         lines: Vec::new(),
+        head_lines: Vec::new(),
         available_lines: 0,
         truncated: false,
         offset_bytes: 0,
@@ -398,12 +424,20 @@ fn log(directory: &Directory, stream: &str, prefix: &str) -> Result<LogTail, Err
                 .collect::<Vec<_>>();
             let available_lines = lines.len();
             let line_truncated = available_lines > MAX_TAIL_LINES;
+            let head_lines = if tail.truncated {
+                head_lines_from_file(directory, &filename)
+            } else if line_truncated {
+                lines.iter().take(500).cloned().collect()
+            } else {
+                Vec::new()
+            };
             if line_truncated {
                 lines.drain(..available_lines - MAX_TAIL_LINES);
             }
             LogTail {
                 source: Some(source),
                 lines,
+                head_lines,
                 available_lines,
                 truncated: tail.truncated || line_truncated,
                 offset_bytes: tail.offset,

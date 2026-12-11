@@ -29,6 +29,8 @@ pub struct EphemeralExecRequest {
     pub image: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub code_source_id: Option<String>,
 }
 
 fn default_cpus() -> u32 {
@@ -48,6 +50,8 @@ struct SavedExec {
     created_at: String,
     job: Job,
     mounted_runs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_source_id: Option<String>,
 }
 
 fn sanitize_env_alias(alias: &str) -> String {
@@ -74,12 +78,56 @@ fn exec_slot_name(exec_id: &str) -> cloud::Result<String> {
 /// `--script`, executes the user command streaming stdout/stderr live, and
 /// emits `ML_EXPD_EXEC_EXIT=<code>` as its final line.
 pub(crate) fn build_exec_launcher_python() -> &'static str {
-    r#"import json, os, pathlib, subprocess, sys
+    r#"import hashlib, json, os, pathlib, shutil, subprocess, sys, urllib.request
 cfg = json.loads(sys.argv[1])
 work = pathlib.Path(f"/tmp/ml-exp-exec-{cfg['exec_id']}")
+work.mkdir(parents=True, exist_ok=True)
+env = os.environ.copy()
+code_src = cfg.get("code_source_id")
+if code_src:
+    cache_root = cfg.get("code_cache_dir")
+    cache_code = pathlib.Path(cache_root) / "code" if cache_root else None
+    cache_manifest = pathlib.Path(cache_root) / ".code-manifest.json" if cache_root else None
+    if cache_code and cache_manifest and cache_manifest.is_file() and cache_code.is_dir():
+        shutil.copytree(cache_code, work, dirs_exist_ok=True)
+    else:
+        code_url = cfg["code_url"]
+        tok = cfg["code_token"]
+        hdrs = {"Authorization": f"Bearer {tok}"}
+        m_req = urllib.request.Request(f"{code_url}/code", headers=hdrs)
+        with urllib.request.urlopen(m_req, timeout=120) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+        for d in manifest.get("directories") or []:
+            (work / d).mkdir(parents=True, exist_ok=True)
+        c_req = urllib.request.Request(f"{code_url}/code-content", headers=hdrs)
+        with urllib.request.urlopen(c_req, timeout=600) as stream:
+            for fmeta in manifest.get("files") or []:
+                rel = fmeta["path"]
+                nbytes = int(fmeta["bytes"])
+                exp_sha = fmeta["sha256"]
+                if exp_sha.startswith("sha256:"):
+                    exp_sha = exp_sha[7:]
+                dst = work / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                rem = nbytes
+                h = hashlib.sha256()
+                with open(dst, "wb") as out_f:
+                    while rem > 0:
+                        chunk = stream.read(min(65536, rem))
+                        if not chunk:
+                            raise RuntimeError(f"truncated code download for {rel}")
+                        h.update(chunk)
+                        out_f.write(chunk)
+                        rem -= len(chunk)
+                if h.hexdigest() != exp_sha:
+                    raise RuntimeError(f"code sha256 mismatch for {rel}")
+                if fmeta.get("executable"):
+                    os.chmod(dst, 0o755)
+    env["SOURCE_DIR"] = str(work)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{work}:{prev_pp}" if prev_pp else str(work)
 mounts_dir = work / "mounted_runs"
 mounts_dir.mkdir(parents=True, exist_ok=True)
-env = os.environ.copy()
 mounts = cfg.get("mounted_runs") or {}
 for alias, path in mounts.items():
     link = mounts_dir / alias
@@ -168,6 +216,13 @@ impl Service {
 
     pub(crate) fn slots_dir(&self) -> &Directory {
         &self.slots
+    }
+
+    pub(super) fn saved_exec_code_source(&self, exec_id: &str) -> Option<String> {
+        let slot_name = exec_slot_name(exec_id).ok()?;
+        let val = read(&self.slots, &slot_name).ok()?;
+        let saved: SavedExec = serde_json::from_value(val).ok()?;
+        saved.code_source_id
     }
 
     /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download.
@@ -383,6 +438,26 @@ impl Service {
             .map_err(why!(cloud::Error::evidence()))?[..32]
             .to_owned();
 
+        let code_grant = if let Some(ref code_src) = req.code_source_id {
+            ml_exp_core::sources::validate_source_id(code_src)
+                .map_err(why!(cloud::Error::configuration()))?;
+            self.sources
+                .code_manifest(&project, code_src)
+                .map_err(why!(cloud::Error {
+                    code: "SOURCE_NOT_FOUND".into(),
+                    http_status: Some(404),
+                    uncertain: false,
+                }))?;
+            let ch = self
+                .exchange
+                .as_ref()
+                .ok_or_else(cloud::Error::configuration)?
+                .exec_code_channel(&self.workspace, &project, &exec_id, code_src)?;
+            Some((code_src.clone(), ch.url, ch.token))
+        } else {
+            None
+        };
+
         if backend.adapter.profile.is_agent() {
             let (any_online, any_exec) = self.agent_broker.exec_online_status(&req.executor);
             if !any_online {
@@ -392,7 +467,12 @@ impl Service {
                     uncertain: false,
                 });
             }
-            if !any_exec {
+            if !any_exec
+                || (code_grant.is_some()
+                    && !self
+                        .agent_broker
+                        .exec_with_code_online_status(&req.executor))
+            {
                 return Err(cloud::Error {
                     code: "AGENT_UPGRADE_REQUIRED".into(),
                     http_status: Some(409),
@@ -409,6 +489,7 @@ impl Service {
                 req.script,
                 mounted_runs.clone(),
                 req.env,
+                code_grant,
             )?;
             return Ok(json!({
                 "exec_id": exec_id,
@@ -416,6 +497,7 @@ impl Service {
                 "kind": "agent",
                 "state": "QUEUED",
                 "job_id": Value::Null,
+                "code_source_id": req.code_source_id,
                 "mounted_runs": mounted_runs,
                 "logs": [],
                 "exit_code": Value::Null,
@@ -425,15 +507,24 @@ impl Service {
         let image =
             self.resolve_exec_image(&req.executor, req.image.as_deref(), &mounted_targets)?;
 
-        let cfg_json = serde_json::to_string(&json!({
+        let mut cfg_obj = json!({
             "exec_id": exec_id,
             "mounted_runs": mounted_runs,
             "env_aliases": env_aliases,
             "env": req.env,
             "command": req.command,
             "script": req.script,
-        }))
-        .map_err(why!(cloud::Error::evidence()))?;
+        });
+        if let Some((ref src_id, ref code_url, ref code_tok)) = code_grant {
+            cfg_obj["code_source_id"] = json!(src_id);
+            cfg_obj["code_url"] = json!(code_url);
+            cfg_obj["code_token"] = json!(code_tok);
+            cfg_obj["code_cache_dir"] = json!(format!(
+                "{}/.code-cache/{src_id}",
+                backend.definition.run_root.trim_end_matches('/')
+            ));
+        }
+        let cfg_json = serde_json::to_string(&cfg_obj).map_err(why!(cloud::Error::evidence()))?;
 
         let job = Job {
             project,
@@ -465,6 +556,7 @@ impl Service {
             created_at: now.to_owned(),
             job: job.clone(),
             mounted_runs: mounted_runs.clone(),
+            code_source_id: req.code_source_id.clone(),
         };
         let slot_name = exec_slot_name(&exec_id)?;
         self.slots

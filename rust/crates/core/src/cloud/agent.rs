@@ -59,6 +59,9 @@ fn default_max_sessions() -> u32 {
 fn default_lease_ttl_secs() -> u64 {
     DEFAULT_LEASE_TTL_SECS
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Immutable structural profile of a reverse-pull Agent executor.
 ///
@@ -452,6 +455,7 @@ pub struct ActiveLeaseReport {
 pub enum AgentJobState {
     Starting,
     Running,
+    Requeued,
     Succeeded,
     Failed,
     Cancelled,
@@ -470,6 +474,7 @@ impl AgentJobState {
         match self {
             Self::Starting => "Starting",
             Self::Running => "Running",
+            Self::Requeued => "QueuedForAgent",
             Self::Succeeded => "Succeeded",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
@@ -510,7 +515,6 @@ pub struct RegisterRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegisterResponse {
     pub session_id: String,
     pub executor_id: String,
@@ -540,7 +544,6 @@ pub struct HeartbeatRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HeartbeatResponse {
     pub ok: bool,
     pub server_time: String,
@@ -553,6 +556,10 @@ pub struct HeartbeatResponse {
     pub executor_draining: bool,
     #[serde(default)]
     pub disconnect: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub upgrade_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,7 +581,6 @@ pub struct ClaimRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClaimedExec {
     pub exec_id: String,
     pub lease_id: String,
@@ -590,6 +596,12 @@ pub struct ClaimedExec {
     pub mounted_runs: BTreeMap<String, String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_token: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,5 +890,22 @@ mod tests {
         assert!(!reg_json.contains("active_leases"));
         let decoded: RegisterRequest = serde_json::from_str(&reg_json).unwrap();
         assert!(decoded.active_leases.is_empty());
+        // Backward compatibility: HeartbeatResponse with upgrade_requested=false omits new keys.
+        let hb = HeartbeatResponse {
+            ok: true,
+            server_time: "2026-12-11T00:00:00Z".into(),
+            queued_matching_jobs: 0,
+            cancel_job_ids: Vec::new(),
+            drain_job_ids: Vec::new(),
+            executor_draining: false,
+            disconnect: false,
+            upgrade_requested: false,
+            target_worker_sha256: None,
+        };
+        let hb_json = serde_json::to_string(&hb).unwrap();
+        assert!(!hb_json.contains("upgrade_requested"));
+        assert!(!hb_json.contains("target_worker_sha256"));
+        assert!(!AgentJobState::Requeued.is_terminal());
+        assert_eq!(AgentJobState::Requeued.provider_state(), "QueuedForAgent");
     }
 }

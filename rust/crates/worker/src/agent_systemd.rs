@@ -21,6 +21,9 @@ pub struct SystemdInstallConfig {
     pub allow_gpus: Option<String>,
     pub require_gpu_model: Option<String>,
     pub external_vram_threshold_mb: u64,
+    pub min_free_vram_gb: Option<f64>,
+    pub max_work_gb: Option<u64>,
+    pub gc_older_than: Option<String>,
     pub runtimes: Vec<String>,
     pub shared_data: Vec<String>,
     pub labels: Vec<String>,
@@ -91,6 +94,18 @@ pub fn render_unit_file(cfg: &SystemdInstallConfig) -> String {
     if let Some(req_gpu) = &cfg.require_gpu_model {
         argv.push("--require-gpu-model".into());
         argv.push(req_gpu.clone());
+    }
+    if let Some(vram_gb) = cfg.min_free_vram_gb {
+        argv.push("--min-free-vram-gb".into());
+        argv.push(vram_gb.to_string());
+    }
+    if let Some(max_gb) = cfg.max_work_gb {
+        argv.push("--max-work-gb".into());
+        argv.push(max_gb.to_string());
+    }
+    if let Some(older) = &cfg.gc_older_than {
+        argv.push("--gc-older-than".into());
+        argv.push(older.clone());
     }
     for rt in &cfg.runtimes {
         argv.push("--runtime".into());
@@ -255,6 +270,9 @@ mod tests {
             allow_gpus: Some("0,1".into()),
             require_gpu_model: Some("RTX 5090".into()),
             external_vram_threshold_mb: 1024,
+            min_free_vram_gb: Some(16.0),
+            max_work_gb: Some(100),
+            gc_older_than: Some("7d".into()),
             runtimes: vec!["py311=/opt/conda/envs/pt26/bin/python".into()],
             shared_data: vec!["fineweb=/data/fineweb".into()],
             labels: vec!["rack=home".into()],

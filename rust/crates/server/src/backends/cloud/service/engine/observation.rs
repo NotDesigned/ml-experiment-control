@@ -33,10 +33,12 @@ impl Service {
                 continue;
             };
             if let Some(saved) = self.exchange_saved(&prepared)? {
-                crate::read_model::project_worker(
+                crate::read_model::project_worker_with_heads(
                     snapshot,
                     &prepared.execution.binding,
                     &saved.evidence,
+                    &saved.stdout_head,
+                    &saved.stderr_head,
                     prepared.plan["action_id"]
                         .as_str()
                         .ok_or_else(cloud::Error::evidence)?,

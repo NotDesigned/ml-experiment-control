@@ -97,6 +97,34 @@ impl Authority {
             token,
         })
     }
+
+    pub(super) fn exec_code_channel(
+        &self,
+        workspace: &str,
+        project: &str,
+        exec_id: &str,
+        source_id: &str,
+    ) -> cloud::Result<Channel> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(why!(
+            cloud::Error::configuration(),
+            "exchange signing key rejected"
+        ))?;
+        mac.update(&encode(&json!([
+            "native-exec-code-exchange.v1",
+            workspace,
+            project,
+            exec_id,
+            source_id
+        ]))?);
+        let token = format!("{:x}", mac.finalize().into_bytes());
+        Ok(Channel {
+            url: format!(
+                "{}/api/worker-exchange/{project}/exec-{exec_id}/attempt-001",
+                self.url
+            ),
+            token,
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +140,10 @@ pub(super) struct Saved {
     pub complete: bool,
     pub inputs: Vec<ml_exp_core::input_progress::Record>,
     pub checkpoint_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stdout_head: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr_head: Vec<String>,
 }
 /// The journal's lifecycle state for what the worker's sealed receipt says.
 pub(super) fn training_state(worker: &ml_exp_core::managed::evidence::Observation) -> &'static str {
@@ -325,6 +357,29 @@ impl Service {
         attempt: &str,
         token: &str,
     ) -> cloud::Result<String> {
+        if attempt == "attempt-001" {
+            if let Some(exec_id) = run.strip_prefix("exec-") {
+                let denied = || cloud::Error {
+                    code: "WORKER_AUTH_DENIED".into(),
+                    http_status: Some(403),
+                    uncertain: false,
+                };
+                let source_id = self
+                    .agent_broker
+                    .exec_code_source(exec_id)
+                    .or_else(|| self.saved_exec_code_source(exec_id))
+                    .ok_or_else(denied)?;
+                let expected = self
+                    .exchange
+                    .as_ref()
+                    .ok_or_else(denied)?
+                    .exec_code_channel(&self.workspace, project, exec_id, &source_id)?;
+                if !bool::from(expected.token.as_bytes().ct_eq(token.as_bytes())) {
+                    return Err(denied());
+                }
+                return Ok(source_id);
+            }
+        }
         self.worker_authorized(project, run, attempt, token)?
             .code_source_id
             .ok_or_else(missing)
@@ -620,18 +675,28 @@ impl Service {
             .map_err(why!(cloud::Error::evidence()))?
             .ok_or_else(cloud::Error::evidence)?["config"]
             .clone();
-        let (mut cursor, mut importer, mut counts, mut complete) = match previous {
-            Some(saved) => (saved.cursor, saved.importer, saved.counts, saved.complete),
-            None => (
-                None,
-                Some(
-                    JsonlImporter::new("metrics.jsonl", config)
-                        .map_err(why!(cloud::Error::evidence()))?,
+        let (mut cursor, mut importer, mut counts, mut complete, prev_out_head, prev_err_head) =
+            match previous {
+                Some(saved) => (
+                    saved.cursor,
+                    saved.importer,
+                    saved.counts,
+                    saved.complete,
+                    saved.stdout_head,
+                    saved.stderr_head,
                 ),
-                ImportCounts::default(),
-                false,
-            ),
-        };
+                None => (
+                    None,
+                    Some(
+                        JsonlImporter::new("metrics.jsonl", config)
+                            .map_err(why!(cloud::Error::evidence()))?,
+                    ),
+                    ImportCounts::default(),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
         if let Some(page) = &packet.history {
             let mut value = importer.take().ok_or_else(cloud::Error::evidence)?;
             // One transaction for the whole page. Each journal transaction costs
@@ -692,6 +757,10 @@ impl Service {
         records
             .append(&record_guard, &scope, &[event])
             .map_err(why!(cloud::Error::evidence()))?;
+        let stdout_head =
+            crate::read_model::update_pinned_head(&prev_out_head, &packet.evidence.stdout);
+        let stderr_head =
+            crate::read_model::update_pinned_head(&prev_err_head, &packet.evidence.stderr);
         let saved = Saved {
             sequence: packet.sequence,
             packet_sha256: ack.packet_sha256.clone(),
@@ -704,6 +773,8 @@ impl Service {
             complete,
             inputs: packet.inputs.clone(),
             checkpoint_error: packet.checkpoint_error.clone(),
+            stdout_head,
+            stderr_head,
         };
         guard
             .require_observed_live(project, run)

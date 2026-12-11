@@ -706,7 +706,12 @@ fn stream_view(
         .and_then(Value::as_array);
     let selected = if local {
         if head {
-            tail.lines.iter().take(lines).cloned().collect::<Vec<_>>()
+            let src = if tail.head_lines.is_empty() {
+                &tail.lines
+            } else {
+                &tail.head_lines
+            };
+            src.iter().take(lines).cloned().collect::<Vec<_>>()
         } else {
             tail.lines
                 .iter()

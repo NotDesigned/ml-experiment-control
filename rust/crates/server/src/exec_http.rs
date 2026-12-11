@@ -46,6 +46,8 @@ struct ExecBody {
     image: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    code_source_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +136,7 @@ async fn start_exec(
                 max_time_seconds: req.max_time_seconds,
                 image: req.image,
                 env: req.env,
+                code_source_id: req.code_source_id,
             };
             return cloud
                 .start_ephemeral_exec(creq, &now, &cancelled)

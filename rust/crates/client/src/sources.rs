@@ -26,7 +26,10 @@ pub struct PreparedArchive {
     pub content_sha256: String,
     /// The sum of the file sizes when this side packed it.
     pub expanded_bytes: u64,
+    /// Top directories by unpacked byte size `(dir_label, bytes)` for bundle size hints.
+    pub top_dirs: Vec<(String, u64)>,
 }
+pub const LARGE_BUNDLE_WARN_BYTES: u64 = 5 * 1024 * 1024;
 impl PreparedArchive {
     pub fn try_clone(&self) -> Result<Self, Error> {
         let mut file = self.file.try_clone().map_err(|_| packing())?;
@@ -38,7 +41,33 @@ impl PreparedArchive {
             paths: self.paths.clone(),
             content_sha256: self.content_sha256.clone(),
             expanded_bytes: self.expanded_bytes,
+            top_dirs: self.top_dirs.clone(),
         })
+    }
+
+    /// Human warning when the unpacked source bundle exceeds `threshold_bytes` (e.g. 5 MiB),
+    /// listing the top-3 largest directories so accidental `scratch/` / figure bloat is obvious.
+    pub fn large_bundle_warning(&self, threshold_bytes: u64) -> Option<String> {
+        if self.expanded_bytes <= threshold_bytes {
+            return None;
+        }
+        let fmt_mib = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
+        let top: Vec<String> = self
+            .top_dirs
+            .iter()
+            .take(3)
+            .map(|(dir, sz)| format!("{dir} ({})", fmt_mib(*sz)))
+            .collect();
+        let top_part = if top.is_empty() {
+            String::new()
+        } else {
+            format!("; largest dirs: {}", top.join(", "))
+        };
+        Some(format!(
+            "large code bundle ({} across {} files{top_part}) — tip: exclude non-code dirs in `.mlexpignore` or `exclude = [...]` in `ml-exp.toml`",
+            fmt_mib(self.expanded_bytes),
+            self.paths.len()
+        ))
     }
 }
 /// Callers cannot replace the route, length, or archive identity after planning.
@@ -196,6 +225,38 @@ pub fn import_directory(
     let plan = plan_archive(project, &prepared.sha256, prepared.bytes)?;
     upload(client, &plan, prepared.file, health)
 }
+/// Ensure a local source directory (respecting `.gitignore`, `.mlexpignore`, and `extra_excludes`)
+/// is published under `project`, reusing an already-uploaded `source.<hash>` with `0 B` transfer
+/// when unchanged. Returns `(source_id, reused_existing, prepared_archive)`.
+pub fn ensure_published_directory(
+    client: &Client,
+    project: &str,
+    directory: &Path,
+    extra_excludes: &[String],
+    health: &Value,
+) -> Result<(String, bool, PreparedArchive), Error> {
+    identity::validate_id(project).map_err(|_| invalid())?;
+    enabled(health)?;
+    let prepared = pack_directory_with_excludes(directory, extra_excludes)?;
+    let predicted_id = format!("source.{}", prepared.content_sha256);
+    if read(client, project, &predicted_id, health).is_ok() {
+        return Ok((predicted_id, true, prepared));
+    }
+    if let Ok(existing) = lookup_archive(client, project, &prepared.sha256, health) {
+        if let Some(sid) = existing["source"]["source_id"].as_str() {
+            return Ok((sid.to_owned(), true, prepared));
+        }
+    }
+    let clone = prepared.try_clone()?;
+    let plan = plan_archive(project, &prepared.sha256, prepared.bytes)?;
+    let uploaded = upload(client, &plan, clone.file, health)?;
+    let sid = uploaded["source"]["source_id"]
+        .as_str()
+        .ok_or(Error::Response)?
+        .to_owned();
+    Ok((sid, false, prepared))
+}
+
 pub fn read(
     client: &Client,
     project: &str,
@@ -259,6 +320,7 @@ pub fn inspect_archive(mut file: File) -> Result<PreparedArchive, Error> {
         bytes,
         paths: Vec::new(),
         expanded_bytes: 0,
+        top_dirs: Vec::new(),
     })
 }
 fn same_metadata(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
@@ -597,11 +659,170 @@ pub fn local_source_id(directory: &Path, files: &[String]) -> std::io::Result<St
         Ok(bytes)
     })
 }
+struct ExcludeRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+struct ExcludeMatcher {
+    rules: Vec<ExcludeRule>,
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    let (mut dstar_pi, mut dstar_ti) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            if pi < pat.len() && pat[pi] == b'/' {
+                pi += 1;
+            }
+            dstar_pi = Some(pi);
+            dstar_ti = ti;
+            star_pi = None;
+        } else if pi < pat.len() && (pat[pi] == b'?' && text[ti] != b'/' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi + 1);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            if text[star_ti] != b'/' {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp;
+            } else if let Some(dp) = dstar_pi {
+                star_pi = None;
+                dstar_ti += 1;
+                ti = dstar_ti;
+                pi = dp;
+            } else {
+                return false;
+            }
+        } else if let Some(dp) = dstar_pi {
+            dstar_ti += 1;
+            ti = dstar_ti;
+            pi = dp;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() {
+        if pat[pi] == b'*' || (pi + 1 == pat.len() && pat[pi] == b'/') {
+            pi += 1;
+        } else {
+            break;
+        }
+    }
+    pi == pat.len()
+}
+
+impl ExcludeMatcher {
+    fn from_root_and_extra(root_dir: &Path, extra: &[String]) -> Self {
+        let mut lines: Vec<String> = Vec::new();
+        let ignore_path = root_dir.join(".mlexpignore");
+        if let Ok(meta) = std::fs::symlink_metadata(&ignore_path) {
+            if meta.is_file() && meta.len() <= 256 * 1024 {
+                if let Ok(content) = std::fs::read_to_string(&ignore_path) {
+                    for line in content.lines() {
+                        lines.push(line.to_owned());
+                    }
+                }
+            }
+        }
+        for pat in extra {
+            lines.push(pat.clone());
+        }
+        Self::from_lines(&lines)
+    }
+
+    fn from_lines(lines: &[String]) -> Self {
+        let mut rules = Vec::new();
+        for raw in lines {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, trimmed),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let dir_only = rest.ends_with('/');
+            let stripped_end = rest.trim_end_matches('/');
+            let (anchored, clean) = match stripped_end.strip_prefix('/') {
+                Some(c) => (true, c),
+                None => {
+                    let clean = stripped_end.strip_prefix("./").unwrap_or(stripped_end);
+                    (clean.contains('/'), clean)
+                }
+            };
+            if clean.is_empty() {
+                continue;
+            }
+            rules.push(ExcludeRule {
+                negated,
+                dir_only,
+                anchored,
+                pattern: clean.to_owned(),
+            });
+        }
+        Self { rules }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn is_excluded(&self, rel_path: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let mut excluded = false;
+        let basename = rel_path.rsplit_once('/').map_or(rel_path, |(_, b)| b);
+        for rule in &self.rules {
+            let matched = if rule.dir_only && !is_dir {
+                // Also match files inside an excluded directory prefix if tested directly.
+                rel_path
+                    .strip_prefix(&rule.pattern)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            } else if rule.anchored {
+                glob_match_bytes(rule.pattern.as_bytes(), rel_path.as_bytes())
+                    || rel_path
+                        .strip_prefix(&rule.pattern)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            } else {
+                glob_match_bytes(rule.pattern.as_bytes(), basename.as_bytes())
+                    || glob_match_bytes(rule.pattern.as_bytes(), rel_path.as_bytes())
+            };
+            if matched {
+                excluded = !rule.negated;
+            }
+        }
+        excluded
+    }
+}
+
 /// Pack regular files only, with stable order, gzip mtime zero and normalized
 /// tar ownership/timestamps. Executable intent is retained; repository code is
 /// never run. The initial names and file metadata are rechecked before success,
 /// so an edit during packing fails rather than producing a torn archive.
 pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
+    pack_directory_with_excludes(path, &[])
+}
+
+pub fn pack_directory_with_excludes(
+    path: &Path,
+    extra_excludes: &[String],
+) -> Result<PreparedArchive, Error> {
     use ml_exp_io::directory::Directory;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -634,6 +855,7 @@ pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
     }
     let root = Directory::open(&normalized, false).map_err(|_| packing())?;
     let limits = policy();
+    let exclude_matcher = ExcludeMatcher::from_root_and_extra(&normalized, extra_excludes);
     let selection = git_selection(&normalized)?;
     if selection.as_ref().is_some_and(|s| s.files.is_empty()) {
         return Err(Error::Submit(format!(
@@ -643,8 +865,8 @@ pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
         )));
     }
     // Ignored names are not part of the source, so they neither count nor must stay still.
-    let visible = |relative: &str, names: Vec<OsString>| -> Vec<OsString> {
-        match &selection {
+    let visible = |dir: &Directory, relative: &str, names: Vec<OsString>| -> Vec<OsString> {
+        let git_filtered: Vec<OsString> = match &selection {
             None => names,
             Some(selection) => names
                 .into_iter()
@@ -653,10 +875,24 @@ pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
                         .is_some_and(|name| selection.includes(&member(relative, name)))
                 })
                 .collect(),
+        };
+        if exclude_matcher.is_empty() {
+            return git_filtered;
         }
+        git_filtered
+            .into_iter()
+            .filter(|name| {
+                let Some(name_str) = name.to_str() else {
+                    return true;
+                };
+                let rel = member(relative, name_str);
+                let is_dir = dir.child(name, false).is_ok();
+                !exclude_matcher.is_excluded(&rel, is_dir)
+            })
+            .collect()
     };
     let read_limit = |remaining: usize| {
-        if selection.is_some() {
+        if selection.is_some() || !exclude_matcher.is_empty() {
             usize::MAX
         } else {
             remaining
@@ -679,7 +915,7 @@ pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
         let names = directory
             .entry_names_limited(read_limit(limits.max_source_files.saturating_sub(nodes)))
             .map_err(|_| too_many())?;
-        let names = visible(&relative, names);
+        let names = visible(&directory, &relative, names);
         nodes += names.len();
         if nodes > limits.max_source_files {
             return Err(too_many());
@@ -808,13 +1044,64 @@ pub fn pack_directory(path: &Path) -> Result<PreparedArchive, Error> {
             .parent
             .entry_names_limited(read_limit(limits.max_source_files))
             .map_err(|_| packing())?;
-        if visible(&proof.relative, names) != proof.names {
+        if visible(&proof.parent, &proof.relative, names) != proof.names {
             return Err(packing());
         }
     }
+    let mut dir_totals: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for entry in &entries {
+        let key = match entry.path.split_once('/') {
+            Some((top, _)) => format!("{top}/"),
+            None => "(root)".to_owned(),
+        };
+        *dir_totals.entry(key).or_insert(0) += entry.metadata.len();
+    }
+    let mut top_dirs: Vec<(String, u64)> = dir_totals.into_iter().collect();
+    top_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_dirs.truncate(5);
     let mut prepared = inspect_archive(writer.file)?;
     prepared.paths = entries.into_iter().map(|entry| entry.path).collect();
     prepared.content_sha256 = format!("{:x}", content.finalize());
     prepared.expanded_bytes = expanded;
+    prepared.top_dirs = top_dirs;
     Ok(prepared)
+}
+
+#[cfg(test)]
+mod exclude_tests {
+    use super::*;
+
+    #[test]
+    fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("scratch/big")).unwrap();
+        std::fs::create_dir_all(root.join("paper/figs")).unwrap();
+        std::fs::write(root.join("src/train.py"), vec![b'a'; 2048]).unwrap();
+        std::fs::write(root.join("scratch/big/dump.bin"), vec![b'x'; 8192]).unwrap();
+        std::fs::write(root.join("paper/figs/plot.png"), vec![b'p'; 4096]).unwrap();
+        std::fs::write(root.join("paper/keep.png"), vec![b'k'; 512]).unwrap();
+        std::fs::write(root.join("paper/notes.md"), b"# notes\n").unwrap();
+        std::fs::write(
+            root.join(".mlexpignore"),
+            "# comment\nscratch/\n*.png\n!paper/keep.png\n",
+        )
+        .unwrap();
+
+        let packed = pack_directory(root).unwrap();
+        assert!(packed.paths.contains(&"src/train.py".to_owned()));
+        assert!(packed.paths.contains(&"paper/keep.png".to_owned()));
+        assert!(packed.paths.contains(&"paper/notes.md".to_owned()));
+        assert!(!packed.paths.iter().any(|p| p.starts_with("scratch/")));
+        assert!(!packed.paths.contains(&"paper/figs/plot.png".to_owned()));
+        assert_eq!(packed.top_dirs[0].0, "src/");
+
+        let warn = packed.large_bundle_warning(1024).unwrap();
+        assert!(warn.contains("src/"));
+        assert!(warn.contains(".mlexpignore"));
+
+        let packed2 = pack_directory_with_excludes(root, &["paper/".to_owned()]).unwrap();
+        assert!(!packed2.paths.iter().any(|p| p.starts_with("paper/")));
+    }
 }
