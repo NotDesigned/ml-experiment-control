@@ -1291,9 +1291,13 @@ mod tests {
 
     #[test]
     fn s3_compatible_sigv4_presigns_and_verifies_parts_on_r2_and_path_style_minio() {
+        struct FakeS3Object {
+            bytes: Vec<u8>,
+            crc64: Option<String>,
+        }
         #[derive(Default)]
         struct FakeS3 {
-            objects: Mutex<Map<String, (Vec<u8>, Option<String>)>>,
+            objects: Mutex<Map<String, FakeS3Object>>,
         }
         let s3 = Arc::new(FakeS3::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1332,7 +1336,13 @@ mod tests {
                 let mut objs = s3_bg.objects.lock().unwrap();
                 let (status, reply, size, crc_hdr) = match method.as_str() {
                     "PUT" => {
-                        objs.insert(key, (body, meta_crc));
+                        objs.insert(
+                            key,
+                            FakeS3Object {
+                                bytes: body,
+                                crc64: meta_crc,
+                            },
+                        );
                         ("200 OK", Vec::new(), 0usize, String::new())
                     }
                     "DELETE" => {
@@ -1341,17 +1351,18 @@ mod tests {
                     }
                     "HEAD" | "GET" => match objs.get(&key) {
                         None => ("404 Not Found", Vec::new(), 0usize, String::new()),
-                        Some((bytes, stored_crc)) => {
-                            let hdr = stored_crc
+                        Some(obj) => {
+                            let hdr = obj
+                                .crc64
                                 .as_ref()
                                 .map(|c| format!("x-amz-meta-crc64ecma: {c}\r\n"))
                                 .unwrap_or_default();
                             let payload = if method == "HEAD" {
                                 Vec::new()
                             } else {
-                                bytes.clone()
+                                obj.bytes.clone()
                             };
-                            ("200 OK", payload, bytes.len(), hdr)
+                            ("200 OK", payload, obj.bytes.len(), hdr)
                         }
                     },
                     _ => ("400 Bad Request", Vec::new(), 0usize, String::new()),
