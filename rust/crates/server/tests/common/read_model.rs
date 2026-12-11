@@ -27,6 +27,7 @@ pub fn empty_log() -> LogTail {
     LogTail {
         source: None,
         lines: vec![],
+        head_lines: vec![],
         available_lines: 0,
         truncated: false,
         offset_bytes: 0,
