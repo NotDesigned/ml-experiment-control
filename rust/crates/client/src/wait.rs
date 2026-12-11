@@ -69,11 +69,37 @@ pub enum RunOutcome {
     FailedEarly,
 }
 
-fn scheduler_state(val: &Value) -> &str {
-    val["scheduler"]["state"]
+fn scheduler_state(val: &Value) -> String {
+    let raw = val["scheduler"]["state"]
         .as_str()
         .or_else(|| val["status"].as_str())
-        .unwrap_or("UNKNOWN")
+        .unwrap_or("UNKNOWN");
+    if !raw.is_empty() && !matches!(raw, "NOT_OBSERVED" | "NOT_SUBMITTED" | "UNKNOWN") {
+        return raw.to_owned();
+    }
+    let prep = &val["preparation"];
+    if prep.is_object() {
+        let prep_status = prep["status"].as_str().unwrap_or("");
+        if matches!(
+            prep_status,
+            "PREPARED"
+                | "PREPARING"
+                | "AWAITING_CONFIRMATION"
+                | "BUILDING"
+                | "READY"
+                | "ABANDONED"
+                | "FAILED"
+                | "BLOCKED"
+        ) || prep["abandoned"] == true
+            || val["preparation_id"].is_string()
+        {
+            let classified = ml_exp_core::preparation::classify_pending(prep, None);
+            if !classified.state.is_empty() {
+                return classified.state.to_owned();
+            }
+        }
+    }
+    raw.to_owned()
 }
 
 fn current_step(val: &Value) -> Option<i64> {
@@ -97,7 +123,8 @@ fn is_failure(state: &str) -> bool {
 }
 
 pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
-    let state = scheduler_state(val);
+    let state_str = scheduler_state(val);
+    let state = state_str.as_str();
     match until {
         WaitUntil::Running => {
             if state == "RUNNING" || state == "SUCCEEDED" {
@@ -110,7 +137,7 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
         }
         WaitUntil::Terminal => {
             if is_terminal(state) {
-                if state == "FAILED" {
+                if is_failure(state) {
                     RunOutcome::FailedEarly
                 } else {
                     RunOutcome::Satisfied
@@ -138,6 +165,39 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
             }
         }
     }
+}
+
+/// Decide `(done_ok, done_fail)` for the current batch of `RunOutcome`s.
+/// Under `--any --until terminal`, ANY terminal state (including `FAILED`, `CANCELLED`,
+/// `PREEMPTED`, or `TIMEOUT`) satisfies the "a watched Run became terminal" wakeup condition
+/// immediately without waiting for sibling still-running jobs to finish.
+pub fn decide_batch(until: WaitUntil, any: bool, outcomes: &[RunOutcome]) -> (bool, bool) {
+    let satisfied_count = outcomes
+        .iter()
+        .filter(|&&o| o == RunOutcome::Satisfied)
+        .count();
+    let has_failed = outcomes.contains(&RunOutcome::FailedEarly);
+    let all_done = outcomes.iter().all(|&o| o != RunOutcome::Pending);
+
+    let done_ok = if any {
+        match until {
+            WaitUntil::Terminal => satisfied_count > 0 && !has_failed,
+            _ => satisfied_count > 0,
+        }
+    } else {
+        satisfied_count == outcomes.len()
+    };
+
+    let done_fail = if any {
+        match until {
+            WaitUntil::Terminal => has_failed,
+            _ => !done_ok && all_done && has_failed,
+        }
+    } else {
+        has_failed
+    };
+
+    (done_ok, done_fail)
 }
 
 pub struct Options {
@@ -246,32 +306,13 @@ pub fn run(
         }
         poll_round = poll_round.saturating_add(1);
 
-        let satisfied_count = outcomes
-            .iter()
-            .filter(|&&o| o == RunOutcome::Satisfied)
-            .count();
-        let failed_indices: Vec<usize> = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &o)| (o == RunOutcome::FailedEarly).then_some(i))
-            .collect();
-        let all_done = outcomes.iter().all(|&o| o != RunOutcome::Pending);
+        let (done_ok, done_fail) = decide_batch(options.until, options.any, &outcomes);
+        let timed_out = !done_ok
+            && !done_fail
+            && options.timeout > Duration::ZERO
+            && started.elapsed() >= options.timeout;
 
-        let done_ok = if options.any {
-            satisfied_count > 0
-        } else {
-            satisfied_count == targets.len()
-        };
-        let done_fail = if options.any {
-            !done_ok && all_done && !failed_indices.is_empty()
-        } else {
-            !failed_indices.is_empty()
-        };
-
-        if done_ok
-            || done_fail
-            || (options.timeout > Duration::ZERO && started.elapsed() >= options.timeout)
-        {
+        if done_ok || done_fail || timed_out {
             let mut rows = Vec::with_capacity(targets.len());
             for (idx, target) in targets.iter().enumerate() {
                 let st = &latest_status[idx];
@@ -280,12 +321,13 @@ pub fn run(
                     "project": target.project,
                     "run_id": target.run_id,
                     "attempt_id": st["attempt_id"],
-                    "state": state,
+                    "state": state.as_str(),
                     "step": current_step(st),
                     "outcome": match outcomes[idx] {
                         RunOutcome::Satisfied => "SATISFIED",
                         RunOutcome::FailedEarly => "FAILED",
-                        RunOutcome::Pending => "TIMEOUT",
+                        RunOutcome::Pending if timed_out => "TIMEOUT",
+                        RunOutcome::Pending => "PENDING",
                     },
                 });
                 if outcomes[idx] == RunOutcome::FailedEarly && options.tail_lines > 0 {
@@ -304,7 +346,10 @@ pub fn run(
                             head: false,
                         },
                     ) {
-                        let rendered = presentation::logs(&logs, "both");
+                        let mut rendered = presentation::logs(&logs, "both");
+                        if rendered.trim().is_empty() && logs["launch_error"].is_object() {
+                            rendered = presentation::empty_logs_hint(&logs, "both", None);
+                        }
                         if !rendered.trim().is_empty() {
                             on_event(&format!(
                                 "[wait] {} failed ({state}); tail logs:\n{rendered}",
@@ -412,6 +457,66 @@ mod tests {
         assert_eq!(
             evaluate_run(&failed, WaitUntil::Terminal),
             RunOutcome::FailedEarly
+        );
+        let timed_out_run = json!({"scheduler": {"state": "TIMEOUT"}, "model": {"step": 80}});
+        assert_eq!(
+            evaluate_run(&timed_out_run, WaitUntil::Terminal),
+            RunOutcome::FailedEarly
+        );
+        let image_failed = json!({
+            "scheduler": {"state": "NOT_SUBMITTED"},
+            "preparation": {
+                "status": "PREPARED",
+                "runtime": {
+                    "status": "RECONCILE_REQUIRED",
+                    "build_error": {"code": "PAI_DSW_BUILD_FAILED"}
+                }
+            }
+        });
+        assert_eq!(
+            evaluate_run(&image_failed, WaitUntil::Terminal),
+            RunOutcome::FailedEarly
+        );
+    }
+
+    #[test]
+    fn any_until_terminal_returns_immediately_when_a_subtask_fails() {
+        // One sub-task FAILED while two long training jobs remain RUNNING:
+        // `--any --until terminal` must wake up immediately with `done_fail = true`.
+        let outcomes = [
+            RunOutcome::Pending,
+            RunOutcome::Pending,
+            RunOutcome::FailedEarly,
+        ];
+        assert_eq!(
+            decide_batch(WaitUntil::Terminal, true, &outcomes),
+            (false, true)
+        );
+
+        // One sub-task SUCCEEDED while others remain RUNNING:
+        let ok_outcomes = [
+            RunOutcome::Pending,
+            RunOutcome::Satisfied,
+            RunOutcome::Pending,
+        ];
+        assert_eq!(
+            decide_batch(WaitUntil::Terminal, true, &ok_outcomes),
+            (true, false)
+        );
+
+        // Under `--any --until succeeded`, one early failure does NOT abort while sibling candidates run,
+        // unless all candidates fail.
+        assert_eq!(
+            decide_batch(WaitUntil::Succeeded, true, &outcomes),
+            (false, false)
+        );
+        assert_eq!(
+            decide_batch(
+                WaitUntil::Succeeded,
+                true,
+                &[RunOutcome::FailedEarly, RunOutcome::FailedEarly]
+            ),
+            (false, true)
         );
     }
 }

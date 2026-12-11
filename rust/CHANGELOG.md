@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.29.1 (2026-12-11)
+
+- **Fix `ml-exp wait --any --until terminal` not returning immediately when a watched Run enters `FAILED` (or `CANCELLED` / `PREEMPTED` / `TIMEOUT`)**:
+  - Fixed a bug in `ml_exp_client::wait` where `WaitUntil::Terminal` mapped `FAILED` to `RunOutcome::FailedEarly` while `--any` gated `done_fail` on `all_done` (requiring every watched Run to terminate before waking up, causing multi-run `wait --any --until terminal` to block until `--timeout` whenever long training runs were still `RUNNING`).
+  - `WaitUntil::Terminal` with `--any` now returns immediately as soon as any watched Run reaches any terminal state (printing tail logs / launch diagnostics and exiting non-zero on failure), observes image-build preparation failures instead of staying at `NOT_SUBMITTED`, and marks still-running sibling Runs as `PENDING` instead of `TIMEOUT` on early exit.
+
 ## 0.29.0 (2026-12-11)
 
 - **Preserve Agent/host `--runtime` `$VIRTUAL_ENV/bin` & `$CONDA_PREFIX/bin` on `PATH` when `ml-exp.toml` sets `path_prepend`**:
