@@ -31,6 +31,7 @@ const AGENTS_DIR: &str = "agents";
 const TOKENS_FILE: &str = "tokens.json";
 const EXECUTORS_FILE: &str = "executors.json";
 const JOBS_FILE: &str = "jobs.json";
+const SESSIONS_FILE: &str = "sessions.json";
 const MAX_RETAINED_TERMINAL_JOBS: usize = 500;
 const MAX_RETAINED_AGENT_EXECS: usize = 200;
 const MAX_EXEC_LOG_LINES: usize = 4000;
@@ -144,6 +145,18 @@ pub struct AuthorizedToken {
     pub template: AgentExecutorTemplate,
 }
 
+impl AuthorizedToken {
+    fn allows_executor(&self, executor: &str) -> bool {
+        if let Some(bound) = &self.executor {
+            bound == executor
+        } else if let Some(prefix) = &self.executor_prefix {
+            executor.starts_with(prefix)
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedAgentExecutor {
@@ -202,7 +215,11 @@ impl AgentJobRecord {
     }
 }
 
-#[derive(Clone, Debug)]
+fn default_one_u32() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveSession {
     pub session_id: String,
     pub executor_id: String,
@@ -211,25 +228,42 @@ pub struct LiveSession {
     pub agent_version: String,
     pub worker_sha256: String,
     pub work_root: String,
+    #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default = "default_one_u32")]
     pub max_concurrent_jobs: u32,
+    #[serde(default)]
     pub gpus: Vec<GpuInventory>,
+    #[serde(default)]
     pub gpu_heartbeats: Vec<GpuHeartbeat>,
+    #[serde(default)]
     pub cpu_count: u32,
+    #[serde(default)]
     pub memory_total_mb: u64,
+    #[serde(default)]
     pub disk_total_bytes: u64,
+    #[serde(default)]
     pub disk_avail_bytes: u64,
+    #[serde(default)]
     pub runtimes: Vec<AgentRuntimeSpec>,
+    #[serde(default)]
     pub shared_datasets: Vec<SharedDataset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_deadline_unix: Option<i64>,
+    #[serde(default)]
     pub labels: BTreeMap<String, String>,
     pub registered_at: String,
     pub last_heartbeat_at: String,
     pub last_heartbeat_unix: i64,
+    #[serde(default)]
     pub draining: bool,
+    #[serde(default)]
     pub uptime_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds_until_deadline: Option<u64>,
+    #[serde(default)]
     pub force_disconnect: bool,
+    #[serde(default)]
     pub supports_exec: bool,
 }
 
@@ -306,6 +340,7 @@ struct BrokerState {
     executors: BTreeMap<String, SavedAgentExecutor>,
     jobs: BTreeMap<String, AgentJobRecord>,
     sessions: BTreeMap<String, LiveSession>,
+    sessions_saved_unix: i64,
     execs: BTreeMap<String, AgentExecRecord>,
     provisioners: BTreeMap<String, ProvisionerLease>,
 }
@@ -345,6 +380,7 @@ pub struct ExecutorSnapshot {
 
 pub struct AgentBroker {
     dir: Directory,
+    slots_dir: Option<Directory>,
     state: Mutex<BrokerState>,
     notifiers: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
 }
@@ -357,6 +393,7 @@ impl AgentBroker {
             let _ = fs::set_permissions(&agents_path, fs::Permissions::from_mode(0o700));
         }
         let dir = Directory::open(&agents_path, false).map_err(io)?;
+        let slots_dir = Directory::open(&cloud_dir.join("slots"), false).ok();
         let mut state = BrokerState::default();
         if dir.entry_exists(OsStr::new(TOKENS_FILE)).map_err(io)? {
             let bytes = dir
@@ -384,8 +421,28 @@ impl AgentBroker {
                 .map_err(io)?;
             state.jobs = serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
         }
+        if dir.entry_exists(OsStr::new(SESSIONS_FILE)).map_err(io)? {
+            if let Ok(bytes) = dir.read_regular(OsStr::new(SESSIONS_FILE), 8 * 1024 * 1024) {
+                if let Ok(loaded) = serde_json::from_slice::<BTreeMap<String, LiveSession>>(&bytes)
+                {
+                    let (now_unix, now_rfc) = now_utc();
+                    for (sid, mut sess) in loaded {
+                        if sess.force_disconnect {
+                            continue;
+                        }
+                        // Grant a fresh TTL window across daemon restarts so connected
+                        // agents continue heartbeating and claiming without session drops.
+                        sess.last_heartbeat_unix = now_unix;
+                        sess.last_heartbeat_at = now_rfc.clone();
+                        state.sessions.insert(sid, sess);
+                    }
+                    state.sessions_saved_unix = now_unix;
+                }
+            }
+        }
         Ok(Arc::new(Self {
             dir,
+            slots_dir,
             state: Mutex::new(state),
             notifiers: Mutex::new(BTreeMap::new()),
         }))
@@ -470,8 +527,64 @@ impl AgentBroker {
             .map_err(io)
     }
 
+    fn save_sessions_locked(&self, state: &mut BrokerState, now_unix: i64) -> cloud::Result<()> {
+        let bytes = serde_json::to_vec(&state.sessions).map_err(why!(cloud::Error::evidence()))?;
+        self.dir
+            .replace_regular(OsStr::new(SESSIONS_FILE), &bytes)
+            .map_err(io)?;
+        state.sessions_saved_unix = now_unix;
+        Ok(())
+    }
+
+    /// Inspect an Attempt's sealed worker-exchange receipt on disk, if any, so an expired
+    /// or orphaned agent session never marks an already-finished Attempt as `Preempted` or
+    /// leaves it stuck at `Running`.
+    fn worker_terminal_receipt(
+        &self,
+        job: &AgentJobRecord,
+    ) -> Option<(&'static str, Option<i32>, Option<String>)> {
+        use ml_exp_core::managed::evidence::{Phase, Training};
+        let slots = self.slots_dir.as_ref()?;
+        let name = format!(
+            "{}.json.exchange.json",
+            native::attempt_slot(&job.project, &job.run_id, &job.attempt_id).ok()?
+        );
+        if !slots.entry_exists(OsStr::new(&name)).ok()? {
+            return None;
+        }
+        let bytes = slots
+            .read_regular(OsStr::new(&name), 16 * 1024 * 1024)
+            .ok()?;
+        let saved: super::exchange::Saved = serde_json::from_slice(&bytes).ok()?;
+        if saved.evidence.worker.phase != Phase::Finished {
+            return None;
+        }
+        let receipt = saved.evidence.worker.receipt.as_ref()?;
+        let exit_code = receipt.process.exit_code;
+        match receipt.training {
+            Training::Completed => Some(("Succeeded", exit_code.or(Some(0)), None)),
+            Training::Failed => Some((
+                "Failed",
+                exit_code,
+                Some("reconciled from finished worker receipt".into()),
+            )),
+            Training::TimedOut => Some((
+                "Timeout",
+                exit_code,
+                Some("reconciled from timed-out worker receipt".into()),
+            )),
+            Training::Cancelled => Some((
+                "Cancelled",
+                exit_code,
+                Some("reconciled from cancelled worker receipt".into()),
+            )),
+            Training::Unknown => None,
+        }
+    }
+
     /// Reap sessions whose heartbeat exceeded their executor's `lease_ttl_secs`,
-    /// transitioning any non-terminal jobs leased by dead sessions to `Preempted`.
+    /// reconciling any non-terminal jobs leased by dead/orphaned sessions against their
+    /// sealed worker receipts (or transitioning unfinished ones to `Preempted`).
     fn reap_expired_locked(&self, state: &mut BrokerState, now_unix: i64, now_rfc: &str) -> bool {
         let mut expired_sessions: Vec<(String, u64)> = Vec::new();
         for (sid, sess) in &state.sessions {
@@ -487,16 +600,22 @@ impl AgentBroker {
         state
             .provisioners
             .retain(|_, lease| lease.expires_unix > now_unix);
-        if expired_sessions.is_empty() {
-            return false;
-        }
+        let mut sessions_dirty = false;
         let mut jobs_dirty = false;
         for (sid, ttl) in expired_sessions {
             state.sessions.remove(&sid);
+            sessions_dirty = true;
             for job in state.jobs.values_mut() {
                 if !job.is_terminal() && job.session_id.as_deref() == Some(sid.as_str()) {
-                    job.provider_state = "Preempted".into();
-                    job.reason = Some(format!("agent heartbeat expired ({ttl}s TTL)"));
+                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
+                        job.provider_state = prov_state.into();
+                        job.exit_code = code;
+                        job.reason = reason;
+                        job.worker_receipt_delivered = true;
+                    } else {
+                        job.provider_state = "Preempted".into();
+                        job.reason = Some(format!("agent heartbeat expired ({ttl}s TTL)"));
+                    }
                     job.updated_at = now_rfc.to_owned();
                     job.updated_unix = now_unix;
                     jobs_dirty = true;
@@ -512,6 +631,47 @@ impl AgentBroker {
                     ex.updated_unix = now_unix;
                 }
             }
+        }
+
+        // Also reconcile any non-terminal leased jobs whose `session_id` is already absent
+        // from `state.sessions` (e.g. orphaned across a prior restart without `sessions.json`).
+        let active_sids: std::collections::BTreeSet<String> =
+            state.sessions.keys().cloned().collect();
+        for job in state.jobs.values_mut() {
+            if job.is_terminal() || job.provider_state == "QueuedForAgent" {
+                continue;
+            }
+            let orphaned = match job.session_id.as_deref() {
+                Some(sid) => !active_sids.contains(sid),
+                None => true,
+            };
+            if !orphaned {
+                continue;
+            }
+            let ttl = state
+                .executors
+                .get(&job.executor)
+                .map(|e| e.profile.lease_ttl_secs)
+                .unwrap_or(agent::DEFAULT_LEASE_TTL_SECS);
+            if now_unix.saturating_sub(job.updated_unix) <= ttl as i64 {
+                continue;
+            }
+            if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
+                job.provider_state = prov_state.into();
+                job.exit_code = code;
+                job.reason = reason;
+                job.worker_receipt_delivered = true;
+            } else {
+                job.provider_state = "Preempted".into();
+                job.reason = Some(format!("orphaned agent session expired ({ttl}s TTL)"));
+            }
+            job.updated_at = now_rfc.to_owned();
+            job.updated_unix = now_unix;
+            jobs_dirty = true;
+        }
+
+        if sessions_dirty {
+            let _ = self.save_sessions_locked(state, now_unix);
         }
         if jobs_dirty {
             let _ = self.save_jobs_locked(state);
@@ -670,7 +830,7 @@ impl AgentBroker {
     }
 
     pub fn revoke_token(&self, token_id: &str) -> cloud::Result<Value> {
-        let (_, now_rfc) = now_utc();
+        let (now_unix, now_rfc) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
         let Some(tok) = guard.tokens.iter_mut().find(|t| t.token_id == token_id) else {
             return Err(agent_err(404, "AGENT_TOKEN_NOT_FOUND"));
@@ -687,6 +847,9 @@ impl AgentBroker {
             }
         }
         self.save_tokens_locked(&guard)?;
+        if disconnected_sessions > 0 {
+            let _ = self.save_sessions_locked(&mut guard, now_unix);
+        }
         Ok(json!({
             "token_id": token_id,
             "revoked_at": revoked_at,
@@ -825,49 +988,88 @@ impl AgentBroker {
             }
         }
 
-        // Enforce pool size (`max_sessions`):
-        // 1. Replace any prior session from the exact same hostname.
+        // Enforce pool size (`max_sessions`) before mutating sessions or jobs:
         let same_host_ids: Vec<String> = guard
             .sessions
             .values()
             .filter(|s| s.executor_id == resolved_executor && s.hostname == req.hostname)
             .map(|s| s.session_id.clone())
             .collect();
+        let other_active_sids: Vec<String> = guard
+            .sessions
+            .values()
+            .filter(|s| {
+                s.executor_id == resolved_executor
+                    && !s.force_disconnect
+                    && !same_host_ids.contains(&s.session_id)
+            })
+            .map(|s| s.session_id.clone())
+            .collect();
+        let victim_to_remove = if other_active_sids.len() >= profile.max_sessions as usize {
+            if profile.max_sessions == 1 {
+                let idle_victim = other_active_sids
+                    .iter()
+                    .find(|sid| {
+                        !guard.jobs.values().any(|j| {
+                            !j.is_terminal() && j.session_id.as_deref() == Some(sid.as_str())
+                        })
+                    })
+                    .cloned();
+                match idle_victim {
+                    Some(v) => Some(v),
+                    None => return Err(agent_err(409, "AGENT_POOL_FULL")),
+                }
+            } else {
+                return Err(agent_err(409, "AGENT_POOL_FULL"));
+            }
+        } else {
+            None
+        };
+        if let Some(victim) = victim_to_remove {
+            guard.sessions.remove(&victim);
+        }
+
+        let session_id = format!("sess_{}", random_hex(16)?);
+
+        // Adopt any live leases carried over by an agent re-registering with active children.
         let mut jobs_dirty = false;
-        for old_sid in same_host_ids {
-            guard.sessions.remove(&old_sid);
-            for job in guard.jobs.values_mut() {
-                if !job.is_terminal() && job.session_id.as_deref() == Some(old_sid.as_str()) {
-                    job.provider_state = "Preempted".into();
-                    job.reason = Some("agent host re-registered new session".into());
+        for active in &req.active_leases {
+            if !active.pid_alive {
+                continue;
+            }
+            if let Some(job) = guard.jobs.get_mut(&active.job_id) {
+                if !job.is_terminal()
+                    && job.executor == resolved_executor
+                    && job.lease_id.as_deref() == Some(active.lease_id.as_str())
+                    && !job.cancel_requested
+                {
+                    job.session_id = Some(session_id.clone());
                     job.updated_at = now_rfc.clone();
                     job.updated_unix = now_unix;
                     jobs_dirty = true;
                 }
             }
         }
-        // 2. If still at capacity, allow superseding an idle session when max_sessions == 1.
-        let active_sids: Vec<String> = guard
-            .sessions
-            .values()
-            .filter(|s| s.executor_id == resolved_executor && !s.force_disconnect)
-            .map(|s| s.session_id.clone())
-            .collect();
-        if active_sids.len() >= profile.max_sessions as usize {
-            let idle_victim = active_sids.iter().find(|sid| {
-                !guard
-                    .jobs
-                    .values()
-                    .any(|j| !j.is_terminal() && j.session_id.as_deref() == Some(sid.as_str()))
-            });
-            if profile.max_sessions == 1 {
-                if let Some(victim) = idle_victim.cloned() {
-                    guard.sessions.remove(&victim);
-                } else {
-                    return Err(agent_err(409, "AGENT_POOL_FULL"));
+
+        // Replace any prior session from the exact same hostname, reconciling any remaining
+        // non-adopted jobs against finished worker receipts before falling back to Preempted.
+        for old_sid in same_host_ids {
+            guard.sessions.remove(&old_sid);
+            for job in guard.jobs.values_mut() {
+                if !job.is_terminal() && job.session_id.as_deref() == Some(old_sid.as_str()) {
+                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
+                        job.provider_state = prov_state.into();
+                        job.exit_code = code;
+                        job.reason = reason;
+                        job.worker_receipt_delivered = true;
+                    } else {
+                        job.provider_state = "Preempted".into();
+                        job.reason = Some("agent host re-registered new session".into());
+                    }
+                    job.updated_at = now_rfc.clone();
+                    job.updated_unix = now_unix;
+                    jobs_dirty = true;
                 }
-            } else {
-                return Err(agent_err(409, "AGENT_POOL_FULL"));
             }
         }
 
@@ -911,7 +1113,6 @@ impl AgentBroker {
             }
         }
 
-        let session_id = format!("sess_{}", random_hex(16)?);
         let initial_heartbeats: Vec<GpuHeartbeat> = req
             .gpus
             .iter()
@@ -960,6 +1161,7 @@ impl AgentBroker {
                 supports_exec,
             },
         );
+        let _ = self.save_sessions_locked(&mut guard, now_unix);
         if jobs_dirty {
             self.save_jobs_locked(&mut guard)?;
         }
@@ -1010,6 +1212,7 @@ impl AgentBroker {
                 disconnect: true,
             });
         }
+        let draining_changed = sess.draining != req.draining;
         sess.last_heartbeat_unix = now_unix;
         sess.last_heartbeat_at = now_rfc.clone();
         sess.draining = req.draining;
@@ -1029,10 +1232,43 @@ impl AgentBroker {
             .get(&executor_id)
             .is_some_and(|e| e.draining);
 
+        let mut jobs_dirty = false;
         let mut cancel_job_ids = Vec::new();
+        // Adopt any valid active lease on this executor whose session_id rotated across
+        // a reconnect, and ask the agent to cancel any lease that is terminal/cancelled/mismatched.
+        for active in &req.active_leases {
+            let valid = if let Some(j) = guard.jobs.get_mut(&active.job_id) {
+                if !j.is_terminal()
+                    && j.executor == executor_id
+                    && j.lease_id.as_deref() == Some(active.lease_id.as_str())
+                    && !j.cancel_requested
+                {
+                    if j.session_id.as_deref() != Some(req.session_id.as_str()) {
+                        j.session_id = Some(req.session_id.clone());
+                        j.updated_at = now_rfc.clone();
+                        j.updated_unix = now_unix;
+                        jobs_dirty = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !valid && !cancel_job_ids.contains(&active.job_id) {
+                cancel_job_ids.push(active.job_id.clone());
+            }
+        }
+
+        let active_job_ids: std::collections::BTreeSet<&str> = req
+            .active_leases
+            .iter()
+            .map(|a| a.job_id.as_str())
+            .collect();
         let mut drain_job_ids = Vec::new();
         let mut queued_matching_jobs = 0usize;
-        for job in guard.jobs.values() {
+        for job in guard.jobs.values_mut() {
             if job.executor != executor_id || job.is_terminal() {
                 continue;
             }
@@ -1040,23 +1276,32 @@ impl AgentBroker {
                 queued_matching_jobs += 1;
             } else if job.session_id.as_deref() == Some(req.session_id.as_str()) {
                 if job.cancel_requested {
-                    cancel_job_ids.push(job.job_id.clone());
+                    if !cancel_job_ids.contains(&job.job_id) {
+                        cancel_job_ids.push(job.job_id.clone());
+                    }
                 } else if job.drain_requested {
                     drain_job_ids.push(job.job_id.clone());
+                } else if job.provider_state != "Claimed"
+                    && !active_job_ids.contains(job.job_id.as_str())
+                    && now_unix.saturating_sub(job.updated_unix) > 15
+                {
+                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
+                        job.provider_state = prov_state.into();
+                        job.exit_code = code;
+                        job.reason = reason;
+                        job.worker_receipt_delivered = true;
+                        job.updated_at = now_rfc.clone();
+                        job.updated_unix = now_unix;
+                        jobs_dirty = true;
+                    }
                 }
             }
         }
-        // Also tell the agent to cancel any active lease it thinks it owns that is no longer valid.
-        for active in &req.active_leases {
-            let valid = guard.jobs.get(&active.job_id).is_some_and(|j| {
-                !j.is_terminal()
-                    && j.session_id.as_deref() == Some(req.session_id.as_str())
-                    && j.lease_id.as_deref() == Some(active.lease_id.as_str())
-                    && !j.cancel_requested
-            });
-            if !valid && !cancel_job_ids.contains(&active.job_id) {
-                cancel_job_ids.push(active.job_id.clone());
-            }
+        if jobs_dirty {
+            let _ = self.save_jobs_locked(&mut guard);
+        }
+        if draining_changed || now_unix.saturating_sub(guard.sessions_saved_unix) >= 60 {
+            let _ = self.save_sessions_locked(&mut guard, now_unix);
         }
 
         Ok(HeartbeatResponse {
@@ -1391,15 +1636,14 @@ impl AgentBroker {
             }
             sess.last_heartbeat_unix = now_unix;
             sess.last_heartbeat_at = now_rfc;
-        } else {
-            return Err(agent_err(409, "STALE_LEASE"));
         }
         let Some(ex) = guard.execs.get_mut(exec_id) else {
             return Err(agent_err(404, "EXEC_NOT_FOUND"));
         };
-        if ex.session_id.as_deref() != Some(req.session_id.as_str())
-            || ex.lease_id.as_deref() != Some(req.lease_id.as_str())
-        {
+        if !auth.allows_executor(&ex.executor) {
+            return Err(agent_err(403, "AGENT_SCOPE_MISMATCH"));
+        }
+        if ex.lease_id.as_deref() != Some(req.lease_id.as_str()) {
             return Err(agent_err(409, "STALE_LEASE"));
         }
         let mapped = match req.state {
@@ -1480,16 +1724,15 @@ impl AgentBroker {
             }
             sess.last_heartbeat_unix = now_unix;
             sess.last_heartbeat_at = now_rfc.clone();
-        } else {
-            return Err(agent_err(409, "STALE_LEASE"));
         }
 
         let Some(job) = guard.jobs.get_mut(job_id) else {
             return Err(agent_err(404, "AGENT_JOB_NOT_FOUND"));
         };
-        if job.session_id.as_deref() != Some(req.session_id.as_str())
-            || job.lease_id.as_deref() != Some(req.lease_id.as_str())
-        {
+        if !auth.allows_executor(&job.executor) {
+            return Err(agent_err(403, "AGENT_SCOPE_MISMATCH"));
+        }
+        if job.lease_id.as_deref() != Some(req.lease_id.as_str()) {
             return Err(agent_err(409, "STALE_LEASE"));
         }
         let target_state = req.state.provider_state();

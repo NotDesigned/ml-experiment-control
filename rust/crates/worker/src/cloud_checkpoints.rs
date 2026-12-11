@@ -43,6 +43,7 @@ const PASS_SECONDS: u64 = 60;
 /// Between two sidecar scans of `$STATE_DIR` for `checkpoint_glob` / async queue.
 const SCAN_SECONDS: u64 = 5;
 const PARTIAL_SUFFIX: &str = ".ml-exp-partial";
+const PARALLEL_UPLOAD_PARTS: usize = 4;
 
 fn client() -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
@@ -313,7 +314,6 @@ fn upload(
             .map_err(|_| Error::Binding)?;
     let generation = manifest.generation.clone();
     let parts = archive::parts(&manifest.files).map_err(|_| Error::Binding)?;
-    let mut buffer = vec![0u8; PART_BYTES as usize];
     let mut open: Option<(usize, File)> = None;
     let started = Instant::now();
     let mut sent = 0u64;
@@ -340,54 +340,99 @@ fn upload(
         if reply["parts"] != parts.len() as u64 || tickets.is_empty() {
             return Err(Error::Binding);
         }
-        for ticket in tickets {
-            let part = parts.get(start as usize).ok_or(Error::Binding)?;
-            let record = &manifest.files[part.file];
-            if ticket["index"] != part.index
-                || ticket["file"] != record.path.as_str()
-                || ticket["part"] != part.part
-                || ticket["offset"] != part.offset
-                || ticket["bytes"] != part.bytes
-                || ticket["headers"] != json!({"x-oss-forbid-overwrite":"true"})
-            {
-                return Err(Error::Binding);
+        for batch in tickets.chunks(PARALLEL_UPLOAD_PARTS) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(UploadOutcome::Cancelled);
             }
-            let uri = object_url(ticket)?;
-            if open.as_ref().is_none_or(|(file, _)| *file != part.file) {
-                let Some(file) = open_for_upload(state_root, &manifest, &record.path)? else {
-                    return Ok(UploadOutcome::Vanished(generation));
-                };
-                if file
-                    .metadata()
-                    .map_err(crate::managed::storage_failure!())?
-                    .len()
-                    != record.bytes
+            let mut prepared_batch = Vec::with_capacity(batch.len());
+            for (offset_in_batch, ticket) in batch.iter().enumerate() {
+                let part_idx = (start as usize)
+                    .checked_add(offset_in_batch)
+                    .ok_or(Error::Binding)?;
+                let part = parts.get(part_idx).ok_or(Error::Binding)?;
+                let record = &manifest.files[part.file];
+                if part.bytes == 0
+                    || part.bytes > PART_BYTES
+                    || ticket["index"] != part.index
+                    || ticket["file"] != record.path.as_str()
+                    || ticket["part"] != part.part
+                    || ticket["offset"] != part.offset
+                    || ticket["bytes"] != part.bytes
+                    || ticket["headers"] != json!({"x-oss-forbid-overwrite":"true"})
                 {
                     return Err(Error::Binding);
                 }
-                open = Some((part.file, file));
-            }
-            let (_, file) = open.as_mut().ok_or(Error::Binding)?;
-            let chunk = &mut buffer[..part.bytes as usize];
-            file.seek(SeekFrom::Start(part.offset))
-                .map_err(crate::managed::storage_failure!())?;
-            file.read_exact(chunk)
-                .map_err(crate::managed::storage_failure!())?;
-            let crc = archive::crc64(chunk);
-            if !put(http, &uri, chunk, crc)? {
-                expired += 1;
-                if expired > 3 {
-                    return Err(Error::Uncertain);
+                let uri = object_url(ticket)?;
+                if open.as_ref().is_none_or(|(file, _)| *file != part.file) {
+                    let Some(file) = open_for_upload(state_root, &manifest, &record.path)? else {
+                        return Ok(UploadOutcome::Vanished(generation));
+                    };
+                    if file
+                        .metadata()
+                        .map_err(crate::managed::storage_failure!())?
+                        .len()
+                        != record.bytes
+                    {
+                        return Err(Error::Binding);
+                    }
+                    open = Some((part.file, file));
                 }
+                let (_, file) = open.as_mut().ok_or(Error::Binding)?;
+                let mut chunk = vec![0u8; part.bytes as usize];
+                file.seek(SeekFrom::Start(part.offset))
+                    .map_err(crate::managed::storage_failure!())?;
+                file.read_exact(&mut chunk)
+                    .map_err(crate::managed::storage_failure!())?;
+                let crc = archive::crc64(&chunk);
+                prepared_batch.push((part, uri, chunk, crc));
+            }
+            let outcomes: Vec<Result<bool>> = if prepared_batch.len() <= 1 {
+                prepared_batch
+                    .iter()
+                    .map(|(_, uri, chunk, crc)| put(http, uri, chunk, *crc))
+                    .collect()
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = prepared_batch
+                        .iter()
+                        .map(|(_, uri, chunk, crc)| {
+                            let crc = *crc;
+                            scope.spawn(move || put(http, uri, chunk, crc))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or(Err(Error::Uncertain)))
+                        .collect()
+                })
+            };
+            let mut batch_expired = false;
+            for ((part, _, chunk, crc), outcome) in prepared_batch.into_iter().zip(outcomes) {
+                if !outcome? {
+                    expired += 1;
+                    if expired > 3 {
+                        return Err(Error::Uncertain);
+                    }
+                    batch_expired = true;
+                    break;
+                }
+                // Counted once each, in part order, only after the store accepted the part.
+                part_crc64.push(crc);
+                hashes[part.file].update(&chunk);
+                expired = 0;
+                sent += part.bytes;
+                start += 1;
+                pace(started, sent, rate);
+                if start == parts.len() as u64 || start % 16 == 0 {
+                    eprintln!(
+                        "ML_EXPD_CHECKPOINT_ARCHIVE=PROGRESS {checkpoint_id} parts={start}/{} bytes={sent}",
+                        parts.len()
+                    );
+                }
+            }
+            if batch_expired {
                 break;
             }
-            // Counted once each, in part order, only after the store accepted the part.
-            part_crc64.push(crc);
-            hashes[part.file].update(&*chunk);
-            expired = 0;
-            sent += part.bytes;
-            start += 1;
-            pace(started, sent, rate);
         }
     }
     let file_sha256: Vec<String> = hashes
@@ -527,9 +572,42 @@ pub fn report_synced(package: &Package) -> Result<bool> {
     Ok(reply["recorded"] == true)
 }
 
+/// Whether this Attempt still has at least one registered checkpoint without a
+/// verified object-store copy.
+pub fn has_pending(package: &Package) -> Result<bool> {
+    if !package.checkpoint_archive || package.checkpoint_context.is_none() {
+        return Ok(false);
+    }
+    let http = client()?;
+    let listed = send(&http, package, Operation::List)?;
+    let rows = listed["checkpoints"].as_array().ok_or(Error::Binding)?;
+    Ok(rows.iter().any(|row| row["archived"] != true))
+}
+
 /// Copy every registered checkpoint that has no verified copy yet. True when all have one.
 pub fn archive(package: &Package, cancelled: &AtomicBool) -> Result<bool> {
     pass(package, cancelled, &mut BTreeSet::new())
+}
+
+/// Serialize detached background checkpoint uploads across consecutive Agent runs sharing
+/// `package.root` so multiple background archivers do not contend for uplink bandwidth.
+pub fn archive_serialized(package: &Package, cancelled: &AtomicBool) -> Result<bool> {
+    let _guard = Directory::open(&package.root, false).ok().and_then(|root| {
+        root.lock(
+            OsStr::new(".checkpoint-archive.lock"),
+            ml_exp_io::directory::LockOptions {
+                create: true,
+                shared: false,
+                write: false,
+                wait: ml_exp_io::directory::Wait::Until {
+                    deadline: Instant::now() + Duration::from_secs(12 * 3600),
+                    cancelled: Some(cancelled),
+                },
+            },
+        )
+        .ok()
+    });
+    archive(package, cancelled)
 }
 
 /// The copy beside training: watches `checkpoint_glob` and `.checkpoint-register-queue/`
