@@ -52,7 +52,7 @@ Repeating the same command finds the same job and sends nothing new."
     )]
     Submit(Box<SubmitArgs>),
     /// Show active Runs across ALL Projects with per-executor GPU/NPU usage summary.
-    #[command(visible_alias = "active")]
+    #[command(hide = true, visible_alias = "active")]
     Ps {
         /// Restrict to a single Project (default: all active Projects).
         #[arg(long)]
@@ -123,8 +123,8 @@ Repeating the same command finds the same job and sends nothing new."
         runs_pos: Vec<String>,
         #[command(flatten)]
         target: Target,
-        /// Show active Runs across ALL Projects (shorthand for `ml-exp ps`).
-        #[arg(long, short = 'A', conflicts_with_all = ["details", "watch"])]
+        /// Show active Runs across ALL Projects (shorthand for `ml-exp list -A`).
+        #[arg(long, short = 'A', conflicts_with_all = ["details", "watch", "spec", "checkpoints"])]
         all_projects: bool,
         /// Filter listed Runs by experiment group/campaign (defaults to `ML_EXP_GROUP` env var if set).
         #[arg(long, visible_alias = "campaign")]
@@ -139,7 +139,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         verbose_json: bool,
         /// Show a compact overview of recent Runs in the Project (`ml-exp list`).
-        #[arg(long, conflicts_with_all = ["details", "watch"])]
+        #[arg(long, conflicts_with_all = ["details", "watch", "spec", "checkpoints"])]
         all: bool,
         /// Observe the same Attempt until terminal.
         #[arg(long, short = 'w')]
@@ -150,12 +150,21 @@ Repeating the same command finds the same job and sends nothing new."
         /// Show the frozen submission specification, source/git hash, datasets, overrides, and copy-pasteable `ml-exp submit` command.
         #[arg(long)]
         spec: bool,
+        /// List registered checkpoints of `<RUN>` (or inspect one `--checkpoint` identity).
+        #[arg(
+            long,
+            conflicts_with_all = ["details", "watch", "spec", "all", "all_projects"]
+        )]
+        checkpoints: bool,
+        /// Inspect one exact checkpoint ID (`checkpoint.<sha256>`) with `--checkpoints`.
+        #[arg(long, requires = "checkpoints")]
+        checkpoint: Option<String>,
         /// Do not truncate long Run names in multi-run / overview tables.
         #[arg(long, visible_alias = "no-truncate")]
         wide: bool,
     },
     /// Show the frozen submission specification, command, overrides, datasets, source hash, and copy-pasteable `ml-exp submit` command for `<RUN>`.
-    #[command(visible_alias = "describe")]
+    #[command(hide = true, visible_alias = "describe")]
     Show {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -188,8 +197,8 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         grep: Option<String>,
     },
-    /// Query structured metrics and align curves across one or more Runs by step.
-    #[command(visible_alias = "compare")]
+    /// Compare and align structured metric curves across one or more Runs by step.
+    #[command(name = "compare", visible_alias = "metrics")]
     Metrics {
         /// Run name(s) (`RUN`, `A,B,C`, or `PROJECT/RUN`).
         #[arg(value_delimiter = ',')]
@@ -217,7 +226,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, default_value_t = 2000)]
         max_points: i64,
     },
-    /// Verify and unpack results of one or more Runs into local directories (read-only on server by default).
+    /// Verify and unpack results of one or more Runs, `--list` (`-l`), `--glob`, or `--cat` a single file.
     Results {
         /// Run name(s) (`RUN`, `A B`, `A,B`, or `PROJECT/RUN`).
         #[arg(value_delimiter = ',')]
@@ -228,7 +237,7 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional Project override.
         #[arg(long)]
         project: Option<String>,
-        /// Destination directory (`./results/<run>` by default), or `.tar` file if ending in `.tar` (single Run).
+        /// Destination directory (`./results/<run>` by default), `.tar` file if ending in `.tar`, or file path with `--cat`.
         #[arg(long, short = 'o', visible_aliases = ["out", "out-dir"])]
         output: Option<PathBuf>,
         /// Print compact one-line summary per Run (`<run>: N files OK`).
@@ -243,17 +252,34 @@ Repeating the same command finds the same job and sends nothing new."
         /// Also pin backend `state/` indefinitely against TTL auto-purge.
         #[arg(long, conflicts_with = "collect")]
         keep_state: bool,
-        /// Publish results an ended job could not upload, with a zero-GPU job.
-        #[arg(long, conflicts_with_all = ["output", "purge_server"])]
+        /// Publish results/state an ended job could not upload, with a zero-GPU collector job.
+        #[arg(long, conflicts_with = "purge_server")]
         collect: bool,
         /// Only download/extract result files matching glob pattern(s) (repeatable, e.g. `--glob '*eval_results.json'`).
-        #[arg(long = "glob", visible_aliases = ["filter", "include"], conflicts_with_all = ["purge_server", "collect"])]
+        #[arg(long = "glob", visible_aliases = ["filter", "include"], conflicts_with = "purge_server")]
         globs: Vec<String>,
         /// List available files in `<RUN>`'s verified result archive without downloading or extracting.
-        #[arg(long, visible_alias = "ls", conflicts_with_all = ["output", "purge_server", "collect"])]
+        #[arg(long, short = 'l', visible_alias = "ls", conflicts_with_all = ["output", "purge_server"])]
         list: bool,
+        /// Stream or save (`-o FILE`) a single file from `<RUN>`'s verified archive without unpacking.
+        #[arg(
+            long = "cat",
+            visible_alias = "file",
+            conflicts_with_all = ["purge_server", "globs", "list"]
+        )]
+        cat_file: Option<String>,
+        /// Maximum bytes printed by `--cat` (`4194304` = 4 MiB by default; `0` = unlimited).
+        #[arg(long, default_value_t = 4_194_304)]
+        max_bytes: usize,
+        /// Print complete `--cat` file with no byte limit (shorthand for `--max-bytes 0`).
+        #[arg(long)]
+        no_limit: bool,
+        /// Maximum time to wait when `--collect` triggers zero-GPU collection before `--list`, `--cat`, or `--glob` (e.g. `3m`).
+        #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
     },
     /// List registered checkpoints of `<RUN>` (or inspect one `--checkpoint` identity).
+    #[command(hide = true)]
     Checkpoints {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -295,6 +321,7 @@ Repeating the same command finds the same job and sends nothing new."
         tail: i64,
     },
     /// Print a single file (or list files) from a Run's verified result archive without unpacking.
+    #[command(hide = true)]
     Cat {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run: String,
@@ -316,7 +343,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         all: bool,
     },
-    /// Cancel one or more explicitly named Runs (`ml-exp cancel <RUN>...`).
+    /// Cancel one or more explicitly named Runs (`--pause` pins `state/` for later `ml-exp resume`).
     Cancel {
         /// Run(s) to cancel (`RUN`, `A,B`, or `PROJECT/RUN`). Required to prevent accidental kills.
         #[arg(value_delimiter = ',')]
@@ -326,24 +353,43 @@ Repeating the same command finds the same job and sends nothing new."
         run: Vec<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Pin `state/` (`keep_state = true`) and wait for clean stop so `<RUN>` can be resumed anytime with `ml-exp resume <RUN>`.
+        #[arg(long, visible_alias = "keep-state")]
+        pause: bool,
+        /// Maximum time to wait for clean stop when `--pause` is set (e.g. `5m`, `300`).
+        #[arg(long, default_value = "5m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
         /// Ask interactive confirmation before cancelling.
         #[arg(long)]
         confirm: bool,
         #[arg(long, hide = true)]
         yes: bool,
     },
-    /// Explicitly reclaim backend workspace `state/` of ended Run(s) (or batch-purge with `--failed` / `--cancelled` / `--terminal` + `--older-than 1d`).
+    /// Explicitly reclaim backend workspace `state/` of ended Run(s), batch-purge (`--failed` + `--older-than 1d`), or inspect `--usage`.
     Purge {
-        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--failed` / `--cancelled` / `--terminal`).
-        #[arg(required_unless_present_any = ["failed", "cancelled", "terminal"], value_delimiter = ',')]
+        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--usage` / `--failed` / `--cancelled` / `--terminal`).
+        #[arg(
+            required_unless_present_any = ["failed", "cancelled", "terminal", "usage"],
+            value_delimiter = ','
+        )]
         runs: Vec<String>,
         #[arg(long)]
         project: Option<String>,
-        /// Scan across all Projects when batch-purging with `--failed` / `--cancelled` / `--terminal`.
+        /// Scan across all Projects when batch-purging or inspecting `--usage`.
         #[arg(long, short = 'A')]
         all_projects: bool,
         #[arg(long)]
         attempt: Option<String>,
+        /// Inspect backend workspace `state/` storage inventory across Runs and Attempts without deleting anything.
+        #[arg(
+            long,
+            visible_aliases = ["list", "ls", "storage"],
+            conflicts_with_all = ["failed", "cancelled", "terminal", "dry_run", "force", "runs"]
+        )]
+        usage: bool,
+        /// Include already-`PURGED` Attempts when inspecting storage with `--usage`.
+        #[arg(long, requires = "usage")]
+        all: bool,
         /// Batch-select unpurged `FAILED` Runs (skips `keep_state` pinned checkpoints).
         #[arg(long)]
         failed: bool,
@@ -421,7 +467,7 @@ Repeating the same command finds the same job and sends nothing new."
         command: Vec<String>,
     },
     /// Run post-hoc evaluation against an ended Run's latest checkpoint and write `eval/*` metrics back onto `<RUN>` in-place (`ml-exp list` / `compare` stay unified).
-    #[command(name = "attach-eval", visible_alias = "re-eval")]
+    #[command(name = "attach-eval", visible_aliases = ["eval", "re-eval"])]
     AttachEval {
         /// Target Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -489,6 +535,7 @@ Repeating the same command finds the same job and sends nothing new."
         command: Vec<String>,
     },
     /// Inspect backend workspace `state/` inventory across Projects and Attempts (LIVE / ACTIVE / PENDING / PURGED, sizes, pins, checkpoint policy).
+    #[command(hide = true)]
     Storage {
         #[arg(long)]
         project: Option<String>,
@@ -503,6 +550,7 @@ Repeating the same command finds the same job and sends nothing new."
         all: bool,
     },
     /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger.
+    #[command(hide = true)]
     Reconcile {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -513,6 +561,7 @@ Repeating the same command finds the same job and sends nothing new."
         project: Option<String>,
     },
     /// Retry or continue `<RUN>` (supports `--gpus` / `--time` / `--allocation` overrides).
+    #[command(hide = true)]
     Retry {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -587,6 +636,7 @@ Repeating the same command finds the same job and sends nothing new."
         detach: bool,
     },
     /// Gracefully cancel an active Run, wait until stopped, and continue with a new GPU/time/allocation shape inheriting `state/`.
+    #[command(hide = true)]
     Rescale {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -662,6 +712,7 @@ Repeating the same command finds the same job and sends nothing new."
         yes: bool,
     },
     /// Pause an active Run: pin `state/` (`keep_state = true`) and cancel cleanly so it can be resumed anytime with `ml-exp resume <RUN>`.
+    #[command(hide = true)]
     Pause {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -679,7 +730,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, hide = true)]
         yes: bool,
     },
-    /// Resume a paused or ended Run inheriting its provenance-resolved `state/` (optionally bumping `--priority` or changing shape/code).
+    /// Continue or retry an ended/paused Run, or live-rescale an active Run (`--gpus` / `--time` / `--executor`).
     Resume {
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
@@ -688,24 +739,51 @@ Repeating the same command finds the same job and sends nothing new."
         run: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        /// Optional queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
-        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
-        priority: Option<u8>,
+        /// Explicit checkpoint ID to resume from (`ml-exp status <RUN> --checkpoints`).
+        #[arg(long)]
+        checkpoint: Option<String>,
         /// Optional target executor for cross-executor checkpoint resume (e.g. `pai-h200` -> `runpod-h100` or `local-5090`).
         #[arg(long)]
         executor: Option<String>,
         /// Optional target runtime ID or prebuilt alias when switching executors.
         #[arg(long)]
         runtime: Option<String>,
-        /// Optional new GPU/TPU/NPU count.
+        /// Optional new GPU/TPU/NPU count (live-rescales if `<RUN>` is currently active).
         #[arg(long, visible_aliases = ["npus", "tpus"])]
         gpus: Option<u32>,
+        /// Optional new CPU count when continuing with new resources.
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Optional new memory in GB when continuing with new resources.
+        #[arg(long)]
+        memory: Option<u32>,
         /// Optional new walltime (e.g. `12h`, `24h`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         time: Option<u64>,
         /// Optional new scheduling tier (`auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, `spot-only`/`idle_only`).
         #[arg(long, value_parser = parse_allocation_tier)]
         allocation: Option<String>,
+        /// Optional queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+        priority: Option<u8>,
+        /// Optional minimum GPU floor for elastic step-down.
+        #[arg(long)]
+        min_gpus: Option<u32>,
+        /// Optional queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        queue_timeout: Option<u64>,
+        /// Optional automatic preemption retry count (`0..=20`).
+        #[arg(long)]
+        retry_on_preempt: Option<u32>,
+        /// Optional automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
+        #[arg(long)]
+        max_continuations: Option<u32>,
+        /// Optional pre-expiry `SIGUSR1` drain lead time (e.g. `4m`, `10s..=1h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        drain_grace: Option<u64>,
+        /// Optional training stall watchdog timeout (e.g. `20m`, `1m..=24h`).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+        stall_timeout: Option<u64>,
         /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
         #[arg(long)]
         reupload_code: bool,
@@ -715,16 +793,28 @@ Repeating the same command finds the same job and sends nothing new."
         /// Explicit Run name when overriding shape/priority/code.
         #[arg(long)]
         new_run: Option<String>,
+        /// Explicitly cancel an active `<RUN>`, wait for stop, and dispatch continuation with overrides.
+        #[arg(long, conflicts_with = "reconcile")]
+        rescale: bool,
+        /// Reconcile an uncertain (`RECONCILE_REQUIRED`) Run against its scheduler ledger instead of dispatching.
+        #[arg(long, conflicts_with = "rescale")]
+        reconcile: bool,
+        /// Maximum time to wait for an active Run to stop when live-rescaling (e.g. `5m`, `300`).
+        #[arg(long, default_value = "5m", value_parser = ml_exp_client::submit::parse_timeout)]
+        timeout: u64,
         /// Follow the resumed job until completion (async return by default).
         #[arg(long, short = 'w')]
         wait: bool,
-        /// Ask interactive confirmation before resuming.
+        /// Ask interactive confirmation before resuming or live-rescaling.
         #[arg(long)]
         confirm: bool,
         #[arg(long, hide = true)]
         yes: bool,
+        #[arg(long, hide = true)]
+        detach: bool,
     },
     /// List or pull lightweight small files (JSON/logs/summaries) from a Run's collected outputs & `state/` (including `CANCELLED` Runs).
+    #[command(hide = true)]
     State {
         #[command(subcommand)]
         command: StateCmd,
@@ -760,22 +850,28 @@ Repeating the same command finds the same job and sends nothing new."
         command: ml_exp_client::debug::Command,
     },
     /// Build, inspect and reconcile a reusable Dockerfile environment (alias: `runtime`).
-    #[command(name = "env", visible_alias = "runtime")]
+    #[command(hide = true, name = "env", visible_alias = "runtime")]
     Environment {
         #[command(subcommand)]
         command: ml_exp_client::runtime::Command,
     },
-    /// Check or install a checksum-verified standalone native release.
+    /// Check or install a checksum-verified standalone native release (or view embedded `--changelog`).
     Update {
         /// Exact native version; omitted selects the latest stable native release.
         #[arg(long)]
         version: Option<String>,
         /// Check whether a newer release exists without replacing the binary.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "changelog")]
         check: bool,
+        /// Show offline release notes embedded in `ml-exp` instead of updating.
+        #[arg(long, visible_alias = "whatsnew")]
+        changelog: bool,
+        /// Show embedded release notes strictly newer than this version (implies `--changelog`).
+        #[arg(long, conflicts_with = "check")]
+        since: Option<String>,
     },
     /// Show offline release notes embedded in `ml-exp` (defaults to the 3 most recent releases).
-    #[command(visible_alias = "whatsnew")]
+    #[command(hide = true, visible_alias = "whatsnew")]
     Changelog {
         /// Show release notes for one exact version (e.g. `0.23.0` or `v0.23.0`).
         #[arg(long, conflicts_with_all = ["since", "all"])]
@@ -2332,7 +2428,7 @@ pub(crate) struct SubmitArgs {
 #[cfg(test)]
 mod v025_cli_alias_tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn high_frequency_aliases_and_new_commands_parse_cleanly() {
@@ -2554,6 +2650,176 @@ mod v025_cli_alias_tests {
                         command: Run::Checkpoints { run_pos: Some(r), .. }
                     } if r == "m8dec-s0"
                 ));
+
+                // v0.33.0 CLI simplification: clap invariant audit + unified flags & backwards-compatible legacy verbs
+                Args::command().debug_assert();
+
+                // 1. status --checkpoints & compare (primary) + metrics (alias) + eval (alias for attach-eval)
+                let st_ck = Args::try_parse_from([
+                    "ml-exp",
+                    "status",
+                    "m8dec-s0",
+                    "--checkpoints",
+                    "--checkpoint",
+                    "checkpoint.0123",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    st_ck.command,
+                    Command::Status {
+                        checkpoints: true,
+                        checkpoint: Some(c),
+                        ..
+                    } if c == "checkpoint.0123"
+                ));
+
+                let met_alias =
+                    Args::try_parse_from(["ml-exp", "metrics", "run-a,run-b", "-k", "val/loss"])
+                        .unwrap();
+                assert!(matches!(met_alias.command, Command::Metrics { .. }));
+
+                let eval_alias = Args::try_parse_from([
+                    "ml-exp",
+                    "eval",
+                    "m8dec-s0",
+                    "--",
+                    "python",
+                    "eval.py",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    eval_alias.command,
+                    Command::AttachEval { run_pos: Some(r), .. } if r == "m8dec-s0"
+                ));
+
+                // 2. results --cat / --file / -l --collect
+                let res_cat = Args::try_parse_from([
+                    "ml-exp",
+                    "results",
+                    "my-run",
+                    "--cat",
+                    "eval_results.json",
+                    "--no-limit",
+                    "--collect",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    res_cat.command,
+                    Command::Results {
+                        cat_file: Some(f),
+                        no_limit: true,
+                        collect: true,
+                        ..
+                    } if f == "eval_results.json"
+                ));
+
+                let res_ls =
+                    Args::try_parse_from(["ml-exp", "results", "my-run", "-l", "--collect"])
+                        .unwrap();
+                assert!(matches!(
+                    res_ls.command,
+                    Command::Results {
+                        list: true,
+                        collect: true,
+                        ..
+                    }
+                ));
+
+                // 3. cancel --pause, purge --usage / --ls, resume --rescale / --reconcile / --checkpoint, update --changelog
+                let can_pause = Args::try_parse_from([
+                    "ml-exp",
+                    "cancel",
+                    "my-run",
+                    "--pause",
+                    "--timeout",
+                    "3m",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    can_pause.command,
+                    Command::Cancel {
+                        pause: true,
+                        timeout: 180,
+                        ..
+                    }
+                ));
+
+                let purge_usage =
+                    Args::try_parse_from(["ml-exp", "purge", "--usage", "-A", "--all"]).unwrap();
+                assert!(matches!(
+                    purge_usage.command,
+                    Command::Purge {
+                        usage: true,
+                        all_projects: true,
+                        all: true,
+                        ..
+                    }
+                ));
+                assert!(Args::try_parse_from(["ml-exp", "purge"]).is_err());
+
+                let res_scale = Args::try_parse_from([
+                    "ml-exp",
+                    "resume",
+                    "my-run",
+                    "--gpus",
+                    "4",
+                    "--time",
+                    "12h",
+                    "--rescale",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    res_scale.command,
+                    Command::Resume {
+                        gpus: Some(4),
+                        rescale: true,
+                        ..
+                    }
+                ));
+
+                let res_rec =
+                    Args::try_parse_from(["ml-exp", "resume", "my-run", "--reconcile"]).unwrap();
+                assert!(matches!(
+                    res_rec.command,
+                    Command::Resume {
+                        reconcile: true,
+                        ..
+                    }
+                ));
+
+                let upd_cl = Args::try_parse_from([
+                    "ml-exp",
+                    "update",
+                    "--changelog",
+                    "--since",
+                    "0.30.0",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    upd_cl.command,
+                    Command::Update {
+                        changelog: true,
+                        since: Some(s),
+                        ..
+                    } if s == "0.30.0"
+                ));
+
+                // 4. Hidden legacy commands continue parsing 100% compatibly
+                assert!(Args::try_parse_from(["ml-exp", "ps"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "active"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "show", "my-run"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "describe", "my-run"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "cat", "my-run", "out.json"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "state", "ls", "my-run"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "pause", "my-run"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "storage", "-A"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "retry", "my-run", "--gpus", "2"]).is_ok());
+                assert!(
+                    Args::try_parse_from(["ml-exp", "rescale", "my-run", "--gpus", "4"]).is_ok()
+                );
+                assert!(Args::try_parse_from(["ml-exp", "reconcile", "my-run"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "changelog", "-n", "2"]).is_ok());
+                assert!(Args::try_parse_from(["ml-exp", "whatsnew"]).is_ok());
             })
             .unwrap()
             .join()

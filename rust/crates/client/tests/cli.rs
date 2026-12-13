@@ -1023,3 +1023,95 @@ fn explicit_proxy_config_redacts_secrets_and_routes_when_enabled() {
     );
     direct_server.join().unwrap();
 }
+
+#[test]
+fn grouped_help_and_consolidated_v033_commands_preserve_backwards_compatibility() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Top-level `--help`, `-h`, and `help` render the 4-group layout with 17 primary commands.
+    for flag in ["--help", "-h", "help"] {
+        let out = command(temp.path()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        for heading in [
+            "Execute & Evaluate:",
+            "Observe & Compare:",
+            "Lifecycle & Artifacts:",
+            "Compute, Data & Setup:",
+        ] {
+            assert!(text.contains(heading), "missing {heading} in {flag}");
+        }
+        for cmd in [
+            "submit",
+            "attach-eval",
+            "exec",
+            "list",
+            "status",
+            "logs",
+            "compare",
+            "wait",
+            "resume",
+            "cancel",
+            "results",
+            "purge",
+            "backend",
+            "agent",
+            "data",
+            "config",
+            "update",
+        ] {
+            assert!(text.contains(cmd), "missing {cmd} in {flag}");
+        }
+    }
+
+    // 2. `update --changelog` works offline in both human text and `--json` modes.
+    let cl_text = command(temp.path())
+        .args(["update", "--changelog"])
+        .output()
+        .unwrap();
+    assert!(cl_text.status.success());
+    assert!(String::from_utf8_lossy(&cl_text.stdout).contains("0.33.0"));
+
+    let cl_json = json_output(
+        command(temp.path())
+            .args(["--json", "update", "--changelog"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        cl_json["releases"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    // 3. Bare `resume` and `compare` refuse implicit targets with `<RUN>` / `<RUNS>`.
+    for bare in ["resume", "compare"] {
+        let out = command(temp.path()).arg(bare).output().unwrap();
+        assert!(!out.status.success(), "{bare}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("<RUN>") || err.contains("<RUNS>"), "{err}");
+    }
+
+    // 4. Folded legacy subcommands retain working `--help` pages for scripts & muscle memory.
+    for legacy in [
+        "ps",
+        "show",
+        "checkpoints",
+        "metrics",
+        "cat",
+        "state",
+        "pause",
+        "storage",
+        "retry",
+        "rescale",
+        "reconcile",
+        "env",
+        "changelog",
+    ] {
+        let out = command(temp.path())
+            .args([legacy, "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{legacy} --help failed");
+    }
+}
