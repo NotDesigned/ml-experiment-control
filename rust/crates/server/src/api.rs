@@ -261,6 +261,13 @@ impl Api {
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
+    /// Evict cached terminal `run_list` summary row when post-hoc derived metrics
+    /// are attached so `ml-exp list` immediately reflects updated metrics.
+    pub fn invalidate_run_list_cache(&self, project: &str, run: &str) {
+        if let Ok(mut guard) = self.run_list_cache.write() {
+            guard.remove(&(project.to_owned(), run.to_owned()));
+        }
+    }
     /// O(1) check whether a Run directory already exists on disk for `(project, run_id)`.
     pub fn run_exists(&self, project: &str, run_id: &str) -> bool {
         self.store
@@ -612,7 +619,7 @@ impl Api {
                 .into_iter()
                 .collect());
         }
-        records
+        let mut combined = records
             .metric_records_bounded(&guard, attempt, 8 * 1024 * 1024, 100_000)
             .map_err(|e| match e {
                 crate::records::Error::Invalid("metric history exceeds read budget") => error(
@@ -625,7 +632,21 @@ impl Api {
                     "JOURNAL_UNAVAILABLE",
                     "canonical experiment journal is unavailable",
                 ),
-            })
+            })?;
+        let remaining_records = 100_000usize.saturating_sub(combined.len());
+        if remaining_records > 0 {
+            if let Ok(derived) = records.derived_metric_records_bounded(
+                &guard,
+                attempt,
+                2 * 1024 * 1024,
+                remaining_records.min(10_000),
+            ) {
+                if !derived.is_empty() {
+                    combined.extend(derived);
+                }
+            }
+        }
+        Ok(combined)
     }
     fn native_view(
         &self,

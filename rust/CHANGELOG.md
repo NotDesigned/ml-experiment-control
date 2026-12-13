@@ -3,6 +3,23 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
 
+## 0.32.0 (2026-12-13)
+
+- **Resilient `ml-exp wait` & `status --watch` transient gateway backoff + `ml-exp compare --at-steps`**:
+  - `ml-exp wait` and `ml-exp status --watch` now ride through transient `HTTP 502 / 503 / 504`, `429`, `408`, and reverse-proxy/transport blips with exponential backoff (~105s resilience window) and clear `[wait] transient API error ... retrying` / `API connection recovered` notices instead of aborting long multi-hour waits.
+  - Added `--at-steps <S1,S2,...>` (aliases `--steps`, `--at-step`) to `ml-exp compare` (`metrics`), automatically expanding `max_points` to preserve early milestones on 10k+ step runs, annotating nearest-step observations (`(@step)`) when evaluation intervals differ slightly, prioritizing `val/*` & `eval/*` curves in multi-run comparisons, and emitting a structured JSON alignment matrix under `--json`.
+- **Smart disambiguating `RUN` truncation & `--wide` / `--no-truncate` (`ml-exp list`, `ps`, `status`)**:
+  - Added `--wide` (alias `--no-truncate`) to `ml-exp list` (`ls`), `ml-exp ps`, and multi-run `ml-exp status`.
+  - Replaced naive tail truncation on `RUN` columns with `smart_truncate_ids`, preserving campaign prefix, diverging middle variant tokens across sibling rows, and trailing size/seed suffixes (e.g. `recon-v2-vec…dec-sharp-125m-2p5b-s2` vs `recon-v2-vec…dec-sharew-125m-2p5b-s0`) with guaranteed zero row-label collisions.
+- **One-command post-hoc in-place re-evaluation (`ml-exp attach-eval <RUN> -- <CMD...>`)**:
+  - Added `ml-exp attach-eval <RUN> [--gpus 1] [--with-code] [--checkpoint <HINT>] [--metrics-file <JSON/JSONL>] -- <CMD...>` (alias `re-eval`), mounting `<RUN>`'s read-only `state/` & auto-discovered `$CHECKPOINT_PATH` on `<RUN>`'s executor (supporting 0-GPU and GPU evaluations on PAI and Agent hosts without creating a separate Run in `ml-exp list`) and appending `eval/*` scalar metrics directly back onto `<RUN>`'s Attempt.
+  - Extended `/api/attempts/{project}/{identity}/metrics`, `ml-exp list --cols`, `ml-exp status <RUN>` (`Eval:` summary & `eval_metrics`), and `ml-exp compare` to surface post-hoc derived evaluation metrics seamlessly alongside training metrics.
+- **Selective `ml-exp results --glob` & `ml-exp.toml` executor filtering (`ignore_executors`, `active_executors`, `backend_timeout`)**:
+  - Added repeatable `--glob <PATTERN>` (e.g. `ml-exp results <RUN> --glob '*eval_results.json'`) and `--list` (`--ls`) to `ml-exp results`, streaming and verifying only matching files without unpacking full result bundles.
+  - Added `ignore_executors = ["wyd-*"]`, `active_executors = [...]`, and `backend_timeout = "3s"` in `ml-exp.toml` (plus `ml-exp backend --all` and short default per-backend timeouts) so unreachable clusters never stall or clutter `ml-exp backend`.
+- **Unified positional `<RUN>` syntax across single-run subcommands**:
+  - Added top-level `ml-exp checkpoints <RUN>` and unified positional `<RUN>` (`RUN` or `PROJECT/RUN`) + automatic `ml-exp.toml` `project` inheritance across `ml-exp run checkpoints <RUN>`, `diagnose`, `tracking`, `preparation`, `purge-state`, `append-derived`, and `rebuild-wandb`, plus `--data-asset` alias and clearer `--data` vs `--shared-data` guidance.
+
 ## 0.31.0 (2026-12-11)
 
 - **Zero-downtime Worker self-upgrade (`ml-exp agent upgrade` & `ml-exp-worker-rs update --graceful`)**:

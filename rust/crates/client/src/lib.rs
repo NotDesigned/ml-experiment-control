@@ -2,6 +2,7 @@
 //! and HTTP transport are separate boundaries. No mutation replay.
 
 pub mod agent;
+pub mod attach_eval;
 pub mod batch;
 pub mod batch_submit;
 pub mod changelog;

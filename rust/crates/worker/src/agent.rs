@@ -2269,7 +2269,17 @@ fn spawn_claimed_exec(
             }
         }
         extra_env.insert("PYTHONUNBUFFERED".into(), "1".into());
-        extra_env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
+        if !ex.assigned_gpu_indices.is_empty() {
+            let cuda_csv = ex
+                .assigned_gpu_indices
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            extra_env.insert("CUDA_VISIBLE_DEVICES".into(), cuda_csv);
+        } else {
+            extra_env.insert("CUDA_VISIBLE_DEVICES".into(), String::new());
+        }
         extra_env.insert("ML_EXP_EXECUTOR_KIND".into(), "agent".into());
 
         let mut argv = ex.command.clone();

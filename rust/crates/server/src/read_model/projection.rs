@@ -622,6 +622,25 @@ pub fn run_detail(
         return Err(Error::Identity);
     }
     let history_limited = live.as_ref().is_some_and(|live| !live.complete);
+    let mut eval_metrics = Map::new();
+    if let Some(live_ref) = live.as_ref() {
+        for rec in live_ref.records {
+            let Some(name) = rec.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_eval_or_derived = rec.get("source").and_then(Value::as_str)
+                == Some("derived-post-hoc")
+                || name.starts_with("eval/");
+            if is_eval_or_derived {
+                if let Some(val) = rec
+                    .get("value")
+                    .filter(|v| v.is_number() && ml_exp_core::metrics::finite(v))
+                {
+                    eval_metrics.insert(name.to_owned(), val.clone());
+                }
+            }
+        }
+    }
     let evidence = if let Some(attempt) = current {
         layers(snapshot, attempt, now_unix, live)?
     } else {
@@ -639,7 +658,7 @@ pub fn run_detail(
         "is_terminal":matches!(state.as_str().map(str::to_uppercase).as_deref(),Some("SUCCEEDED"|"FAILED"|"CANCELLED"|"PREEMPTED")),
         "evidence":evidence,"attempts":listing["attempts"],"manifest":snapshot.run,
         "provenance":{"manifest_raw_sha256":snapshot.run.raw_sha256,"manifest_source":snapshot.run.source},
-        "latest_metrics":{},"eval_metrics":{},"diagnostics":snapshot.diagnostics,"scanned_at":now_unix});
+        "latest_metrics":{},"eval_metrics":eval_metrics,"diagnostics":snapshot.diagnostics,"scanned_at":now_unix});
     for key in ["campaign", "role"] {
         value[key] = snapshot
             .run

@@ -585,6 +585,10 @@ pub struct ClaimedExec {
     pub exec_id: String,
     pub lease_id: String,
     pub runtime_name: String,
+    #[serde(default)]
+    pub gpus: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned_gpu_indices: Vec<u32>,
     pub cpus: u32,
     pub memory_gb: u32,
     pub max_time_seconds: u64,

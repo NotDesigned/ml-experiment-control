@@ -214,6 +214,21 @@ pub struct WaitResult {
     pub exit_ok: bool,
 }
 
+/// Maximum consecutive transient API/gateway failures tolerated by `ml-exp wait`
+/// before giving up (~105s total exponential backoff window across reverse-proxy
+/// reloads, brief `HTTP 502/503/504` blips, or transient network drops).
+const MAX_TRANSIENT_POLL_ERRORS: u32 = 10;
+
+fn transient_poll_backoff(consecutive_errors: u32) -> Duration {
+    match consecutive_errors {
+        0 | 1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(4),
+        4 => Duration::from_secs(8),
+        _ => Duration::from_secs(15),
+    }
+}
+
 pub fn run(
     client: &Client,
     health: &Value,
@@ -238,6 +253,7 @@ pub fn run(
         .is_some_and(|caps| caps.iter().any(|v| v == "native-scheduler-observation.v1"));
     let mut submission_ids: Vec<Option<Option<String>>> = vec![None; targets.len()];
     let mut poll_round: u64 = 0;
+    let mut consecutive_transient_errors: u32 = 0;
 
     let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
         if !can_refresh {
@@ -265,6 +281,7 @@ pub fn run(
     };
 
     loop {
+        let mut transient_retry_scheduled = false;
         for (idx, target) in targets.iter().enumerate() {
             if outcomes[idx] != RunOutcome::Pending {
                 continue;
@@ -277,7 +294,46 @@ pub fn run(
                 run: Some(target.run_id.as_str()),
                 attempt: target.attempt.as_deref(),
             };
-            let mut val = status::observe(client, health, None, sel, false)?;
+            let mut val = match status::observe(client, health, None, sel, false) {
+                Ok(val) => {
+                    if consecutive_transient_errors > 0 {
+                        on_event(&format!(
+                            "[wait] API connection recovered after {consecutive_transient_errors} transient error(s)"
+                        ));
+                        consecutive_transient_errors = 0;
+                    }
+                    val
+                }
+                Err(err) => {
+                    let within_timeout =
+                        options.timeout == Duration::ZERO || started.elapsed() < options.timeout;
+                    if crate::transport::is_transient_poll_error(&err)
+                        && consecutive_transient_errors < MAX_TRANSIENT_POLL_ERRORS
+                        && within_timeout
+                    {
+                        consecutive_transient_errors += 1;
+                        let raw_backoff = transient_poll_backoff(consecutive_transient_errors);
+                        let sleep_for = if options.timeout > Duration::ZERO {
+                            options
+                                .timeout
+                                .saturating_sub(started.elapsed())
+                                .min(raw_backoff)
+                        } else {
+                            raw_backoff
+                        };
+                        on_event(&format!(
+                            "[wait] transient API error ({err}); retrying in {}s ({consecutive_transient_errors}/{MAX_TRANSIENT_POLL_ERRORS})...",
+                            sleep_for.as_secs().max(1)
+                        ));
+                        if !sleep_for.is_zero() {
+                            std::thread::sleep(sleep_for);
+                        }
+                        transient_retry_scheduled = true;
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
             // If cached status is UNKNOWN on the first poll (e.g. immediately
             // after cancel while the backend was still Stopping), trigger one
             // read-only scheduler refresh and re-read before printing/waiting.
@@ -303,6 +359,9 @@ pub fn run(
             }
             outcomes[idx] = evaluate_run(&val, options.until);
             latest_status[idx] = val;
+        }
+        if transient_retry_scheduled {
+            continue;
         }
         poll_round = poll_round.saturating_add(1);
 
@@ -518,5 +577,112 @@ mod tests {
             ),
             (false, true)
         );
+    }
+
+    #[test]
+    fn wait_rides_through_sustained_503_outage_beyond_single_get_retries() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_reqs = Arc::clone(&requests);
+
+        let server = std::thread::spawn(move || {
+            // Serve 4 consecutive 503s (exceeds Client::get's 1 + 2 = 3 attempts,
+            // forcing status::observe to return Err(Http(503)) into wait::run),
+            // then serve RUNNING on poll 1 after recovery, then SUCCEEDED on poll 2.
+            loop {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    break;
+                };
+                let idx = server_reqs.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") && socket.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                    if buf.len() > 8192 {
+                        break;
+                    }
+                }
+                let req_line = String::from_utf8_lossy(&buf);
+                let first_line = req_line.lines().next().unwrap_or("");
+                if idx < 4 {
+                    let body = br#"<html>503 Service Temporarily Unavailable</html>"#;
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(body);
+                    continue;
+                }
+                // After idx >= 4, first 3 GETs form poll round 0 (RUNNING), next 3 GETs form poll round 1 (SUCCEEDED).
+                let state = if idx < 7 { "RUNNING" } else { "SUCCEEDED" };
+                let json_body = if first_line.contains("/attempts/attempt-001/collection") {
+                    json!({"project":"p","run_id":"r","attempt_id":"attempt-001","status":"NOT_OBSERVED"})
+                } else if first_line.contains("/attempts ") {
+                    json!({
+                        "project":"p",
+                        "run_id":"r",
+                        "current_attempt_id":"attempt-001",
+                        "attempts":[{"attempt_id":"attempt-001","identity":"r::attempt-001","state":state}]
+                    })
+                } else {
+                    json!({
+                        "project":"p",
+                        "run_id":"r",
+                        "evidence":{"scheduler":{"attempt_id":"attempt-001","state":state}}
+                    })
+                };
+                let encoded = serde_json::to_vec(&json_body).unwrap();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    encoded.len()
+                );
+                let _ = socket.write_all(&encoded);
+                if idx >= 9 {
+                    break;
+                }
+            }
+        });
+
+        let client = Client::new(&base, "test-wait-token".into()).unwrap();
+        let targets = vec![WaitTarget {
+            project: "p".into(),
+            run_id: "r".into(),
+            attempt: None,
+        }];
+        let opts = Options {
+            until: WaitUntil::Terminal,
+            any: false,
+            timeout: Duration::from_secs(30),
+            interval: Duration::from_secs(2),
+            tail_lines: 0,
+        };
+        let mut events = Vec::new();
+        let res = run(&client, &json!({}), &targets, &opts, |e| {
+            events.push(e.to_owned())
+        })
+        .unwrap();
+        assert!(res.exit_ok, "expected exit_ok=true, got: {:?}", res.value);
+        assert_eq!(res.value["status"], "SATISFIED");
+        assert!(
+            events.iter().any(|e| e.contains("transient API error")),
+            "expected transient retry notice in events: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("API connection recovered")),
+            "expected recovery notice in events: {events:?}"
+        );
+        server.join().unwrap();
     }
 }

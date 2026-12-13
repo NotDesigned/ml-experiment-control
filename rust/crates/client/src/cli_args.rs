@@ -72,6 +72,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Maximum Runs to show (1..500).
         #[arg(long, short = 'n', default_value_t = 50)]
         limit: usize,
+        /// Do not truncate long Run names, groups, or queue notes.
+        #[arg(long, visible_alias = "no-truncate")]
+        wide: bool,
     },
     /// List recent Runs in the Project with state, GPUs, north-star metrics and queue note.
     #[command(visible_alias = "ls")]
@@ -109,6 +112,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Show up to 100 Runs (including unsubmitted `NOT_SUBMITTED` rows) unless `--limit` was given.
         #[arg(long)]
         all: bool,
+        /// Do not truncate long Run names, groups, or queue notes.
+        #[arg(long, visible_alias = "no-truncate")]
+        wide: bool,
     },
     /// Show recent Project Runs (when bare), concise status of `<RUN>`, or a compact table for multiple Runs / globs.
     Status {
@@ -144,6 +150,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Show the frozen submission specification, source/git hash, datasets, overrides, and copy-pasteable `ml-exp submit` command.
         #[arg(long)]
         spec: bool,
+        /// Do not truncate long Run names in multi-run / overview tables.
+        #[arg(long, visible_alias = "no-truncate")]
+        wide: bool,
     },
     /// Show the frozen submission specification, command, overrides, datasets, source hash, and copy-pasteable `ml-exp submit` command for `<RUN>`.
     #[command(visible_alias = "describe")]
@@ -194,8 +203,12 @@ Repeating the same command finds the same job and sends nothing new."
         /// Metric key(s) to display, e.g. `--metrics val/loss,eval/passkey_acc_mean`.
         #[arg(long, short = 'k', visible_aliases = ["metric", "metrics"], value_delimiter = ',')]
         keys: Vec<String>,
-        /// Exact milestone step(s) to align as a compact Markdown table, e.g. `--steps 500,1000,1908`.
-        #[arg(long, value_delimiter = ',')]
+        /// Milestone step(s) to align as a compact step-aligned comparison table, e.g. `--at-steps 500,1000,2000`.
+        #[arg(
+            long = "at-steps",
+            visible_aliases = ["steps", "at-step"],
+            value_delimiter = ','
+        )]
         steps: Vec<i64>,
         /// Maximum step rows to print.
         #[arg(long, short = 'n', default_value_t = 40)]
@@ -233,6 +246,29 @@ Repeating the same command finds the same job and sends nothing new."
         /// Publish results an ended job could not upload, with a zero-GPU job.
         #[arg(long, conflicts_with_all = ["output", "purge_server"])]
         collect: bool,
+        /// Only download/extract result files matching glob pattern(s) (repeatable, e.g. `--glob '*eval_results.json'`).
+        #[arg(long = "glob", visible_aliases = ["filter", "include"], conflicts_with_all = ["purge_server", "collect"])]
+        globs: Vec<String>,
+        /// List available files in `<RUN>`'s verified result archive without downloading or extracting.
+        #[arg(long, visible_alias = "ls", conflicts_with_all = ["output", "purge_server", "collect"])]
+        list: bool,
+    },
+    /// List registered checkpoints of `<RUN>` (or inspect one `--checkpoint` identity).
+    Checkpoints {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Attempt identity (`attempt-001` or short numeric `1`; defaults to `<RUN>`'s current Attempt).
+        #[arg(long, value_parser = parse_attempt_arg)]
+        attempt: Option<String>,
+        /// Inspect one exact checkpoint ID (`checkpoint.<sha256>`).
+        #[arg(long)]
+        checkpoint: Option<String>,
     },
     /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, or `step>=N`).
     Wait {
@@ -359,6 +395,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Extra path/glob pattern(s) excluded when packing `--with-code` (also honors `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Optional GPU count for ephemeral diagnostic execution (default 0).
+        #[arg(long, default_value_t = 0)]
+        gpus: u32,
         /// CPU count for the zero-GPU diagnostic container/task (default 4).
         #[arg(long, default_value_t = 4)]
         cpus: u32,
@@ -378,6 +417,74 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long)]
         detach: bool,
         /// Command to run after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Run post-hoc evaluation against an ended Run's latest checkpoint and write `eval/*` metrics back onto `<RUN>` in-place (`ml-exp list` / `compare` stay unified).
+    #[command(name = "attach-eval", visible_alias = "re-eval")]
+    AttachEval {
+        /// Target Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
+        /// Optional `--run` flag alias.
+        #[arg(long)]
+        run: Option<String>,
+        /// Uses `ml-exp.toml` or saved project unless given.
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional Attempt ID override (defaults to `<RUN>`'s current Attempt).
+        #[arg(long)]
+        attempt: Option<String>,
+        /// Target executor override (defaults to `<RUN>`'s executor where `state/` lives).
+        #[arg(long)]
+        executor: Option<String>,
+        /// GPU count for the evaluation job (default 1; pass `--gpus 0` for CPU-only eval).
+        #[arg(long, default_value_t = 1)]
+        gpus: u32,
+        /// Scheduling tier when `--gpus > 0` (`auto`, `dedicated`, `spot`, `spot-only`).
+        #[arg(long, value_parser = parse_allocation_tier)]
+        allocation: Option<String>,
+        /// CPU count for the evaluation job (default 8).
+        #[arg(long, default_value_t = 8)]
+        cpus: u32,
+        /// Memory in GB for the evaluation job (default 32).
+        #[arg(long, default_value_t = 32)]
+        memory: u32,
+        /// Maximum runtime, e.g. `30m`, `1h` (default `30m`).
+        #[arg(long, default_value = "30m", value_parser = ml_exp_client::submit::parse_time)]
+        time: u64,
+        /// Specific checkpoint path/filename hint inside `state/` (default auto-discovers latest `step_*.pt` / `*.safetensors` and sets `$CHECKPOINT_PATH`).
+        #[arg(long)]
+        checkpoint: Option<String>,
+        /// Pack & mount fresh local workspace code instead of `<RUN>`'s frozen code snapshot (`--with-code` or `--with-code <DIR>`).
+        #[arg(
+            long = "with-code",
+            visible_alias = "code",
+            num_args = 0..=1,
+            default_missing_value = "."
+        )]
+        with_code: Option<PathBuf>,
+        /// Do not mount `<RUN>`'s frozen code snapshot.
+        #[arg(long, conflicts_with = "with_code")]
+        no_code: bool,
+        /// Extra path/glob pattern(s) excluded when packing `--with-code`.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Environment variable (`KEY=VALUE`, repeatable).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+        env: Vec<(String, String)>,
+        /// Namespace prefix applied to bare evaluation metric keys (default `eval`).
+        #[arg(long, default_value = "eval")]
+        metric_prefix: String,
+        /// Explicit step coordinate for attached metrics (defaults to `<RUN>`'s latest training step).
+        #[arg(long)]
+        step: Option<i64>,
+        /// Attach an already-computed local `eval_results.json` or `metrics.jsonl` directly onto `<RUN>` without spawning a job.
+        #[arg(long)]
+        metrics_file: Option<PathBuf>,
+        /// Preview resolved executor, checkpoint/code bindings, or parsed local metrics without mutating.
+        #[arg(long)]
+        dry_run: bool,
+        /// Evaluation command to run after `--` (receives `$CHECKPOINT_PATH`, `$RESUME_DIR`, `$STATE_DIR`, `$OUTPUT_DIR`, `$EVAL_RESULTS_PATH`, `$METRICS_PATH`).
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -633,9 +740,12 @@ Repeating the same command finds the same job and sends nothing new."
         executors: Vec<String>,
         #[arg(long)]
         refresh: bool,
-        /// Per-backend query timeout (e.g. `3s`, `5s`; prevents unreachable SSH gateways from slowing down inspections).
+        /// Per-backend query timeout (e.g. `3s`, `5s`; defaults to `backend_timeout` in `ml-exp.toml` or `5s`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         timeout: Option<u64>,
+        /// Include executors hidden by `ignore_executors` / `active_executors` in `ml-exp.toml`.
+        #[arg(long)]
+        all: bool,
     },
     /// Plan and execute administrative payload removal or Run retirement.
     #[command(hide = true)]
@@ -1680,10 +1790,12 @@ pub(crate) enum Run {
     },
     /// Show the frozen W&B route and local publication cursors/errors; no cloud request.
     Tracking {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        run: String,
+        run: Option<String>,
     },
     /// Ingest the next metrics history page; repeat until COMPLETE. Does not change the job.
     History { submission: String },
@@ -1737,10 +1849,12 @@ pub(crate) enum Run {
     },
     /// Recover the original preparation after a lost response, without creating one.
     Preparation {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        run: String,
+        run: Option<String>,
     },
     /// Read the exact original Submission.
     Submission { submission: String },
@@ -1793,13 +1907,15 @@ pub(crate) enum Run {
     Checkpoint { submission: String },
     /// List registered checkpoints, or read one exact --checkpoint identity.
     Checkpoints {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        run: String,
+        run: Option<String>,
         /// The Run's current Attempt unless given; with --checkpoint, the Attempt that
         /// registered it.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_attempt_arg)]
         attempt: Option<String>,
         #[arg(long)]
         checkpoint: Option<String>,
@@ -1807,12 +1923,14 @@ pub(crate) enum Run {
     /// Remove an ended Attempt's state/ on backend storage once every checkpoint it
     /// registered has a verified object-store copy; outputs/ and records stay.
     PurgeState {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[arg(long)]
-        project: String,
+        project: Option<String>,
         #[arg(long)]
-        run: String,
+        run: Option<String>,
         /// The Run's current Attempt unless given.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_attempt_arg)]
         attempt: Option<String>,
         /// PURGE PROJECT/RUN/ATTEMPT; a wrong value prints the exact one.
         #[arg(long)]
@@ -1820,6 +1938,8 @@ pub(crate) enum Run {
     },
     /// Show independent scheduler, training and result-publication evidence.
     Status {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         #[arg(long)]
@@ -1839,6 +1959,8 @@ pub(crate) enum Run {
     },
     /// Read bounded logs from the bound Attempt.
     Logs {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
@@ -1860,6 +1982,8 @@ pub(crate) enum Run {
     },
     /// Ask the provider why this Attempt is in its state: reason, pods, events and log tail.
     Diagnose {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         #[arg(long, default_value_t = 200)]
@@ -1867,6 +1991,8 @@ pub(crate) enum Run {
     },
     /// Add post-hoc metrics to an ended Attempt as one separate batch; W&B shows them on its Run.
     AppendDerived {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         /// JSONL, one record per line with name, value and unit.
@@ -1878,6 +2004,8 @@ pub(crate) enum Run {
     },
     /// Publish a finished Attempt again to a new W&B Run without some metric names; deletes no W&B Run.
     RebuildWandb {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         /// One full metric name per line, matched exactly; blank lines are ignored.
@@ -1889,6 +2017,8 @@ pub(crate) enum Run {
     },
     /// Query arbitrary declared metrics with their original context and units.
     Metrics {
+        /// Run name (`RUN` or `PROJECT/RUN`).
+        run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
         #[arg(long, default_value_t = 2000)]
@@ -1949,7 +2079,18 @@ impl Run {
                     }
                 }
             }
-            Self::Tracking { project, run } => submissions::Command::Tracking { project, run },
+            Self::Tracking { project, run, .. } => submissions::Command::Tracking {
+                project: project.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "pass --project or set `project` in ml-exp.toml".into(),
+                    )
+                })?,
+                run: run.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "specify which Run to inspect: `ml-exp run tracking <RUN>`".into(),
+                    )
+                })?,
+            },
             Self::History { submission } => submissions::Command::History { submission },
             Self::Cancel {
                 submission,
@@ -1969,7 +2110,18 @@ impl Run {
                 max_gpu_hours: *max_gpu_hours,
                 reason,
             },
-            Self::Preparation { project, run } => submissions::Command::Discovery { project, run },
+            Self::Preparation { project, run, .. } => submissions::Command::Discovery {
+                project: project.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "pass --project or set `project` in ml-exp.toml".into(),
+                    )
+                })?,
+                run: run.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "specify which Run to inspect: `ml-exp run preparation <RUN>`".into(),
+                    )
+                })?,
+            },
             Self::Submission { submission } => submissions::Command::Show { submission },
             Self::Renew {
                 submission,
@@ -1997,9 +2149,18 @@ impl Run {
                 run,
                 attempt,
                 checkpoint,
+                ..
             } => submissions::Command::Checkpoints {
-                project,
-                run,
+                project: project.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "pass --project, set `project` in ml-exp.toml, or use `PROJECT/RUN`".into(),
+                    )
+                })?,
+                run: run.as_deref().ok_or_else(|| {
+                    ml_exp_client::Error::Submit(
+                        "specify which Run to inspect: `ml-exp checkpoints <RUN>`".into(),
+                    )
+                })?,
                 attempt: attempt.as_deref(),
                 checkpoint: checkpoint.as_deref(),
             },
@@ -2039,8 +2200,8 @@ pub(crate) struct SubmitArgs {
     /// In GB. Sized from --gpus unless given. A fixed shape always runs whole.
     #[arg(long)]
     pub(crate) memory: Option<u32>,
-    /// Dataset as `NAME=asset.HASH` or `NAME=@ALIAS` (also symlinked at `./data/NAME`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_data)]
+    /// Uploaded dataset asset as `NAME=asset.HASH` or `NAME=@ALIAS` (symlinked at `./data/NAME`; for pre-staged shared datasets use `--shared-data`).
+    #[arg(long, visible_alias = "data-asset", value_parser = ml_exp_client::submit::parse_data)]
     pub(crate) data: Vec<(String, String)>,
     /// Required pre-staged read-only shared dataset name to validate during `--preflight` (e.g. `--shared-data fineweb-10BT`).
     #[arg(long = "shared-data")]
@@ -2324,6 +2485,74 @@ mod v025_cli_alias_tests {
                             command: AgentModalCmd::Autoscale { .. }
                         }
                     }
+                ));
+
+                // v0.32.0: compare --at-steps, list --wide / --no-truncate, results --glob,
+                // attach-eval <run> -- ..., checkpoints <run> & run checkpoints <run>
+                let cmp = Args::try_parse_from([
+                    "ml-exp",
+                    "compare",
+                    "run-a,run-b",
+                    "--at-steps",
+                    "500,1000,2000",
+                    "--metrics",
+                    "val/loss",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    cmp.command,
+                    Command::Metrics { steps, keys, .. }
+                        if steps == vec![500, 1000, 2000] && keys == vec!["val/loss"]
+                ));
+
+                let ls_wide =
+                    Args::try_parse_from(["ml-exp", "list", "--no-truncate"]).unwrap();
+                assert!(matches!(ls_wide.command, Command::List { wide: true, .. }));
+
+                let res_glob = Args::try_parse_from([
+                    "ml-exp",
+                    "results",
+                    "my-run",
+                    "--glob",
+                    "*eval_results.json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    res_glob.command,
+                    Command::Results { globs, .. } if globs == vec!["*eval_results.json"]
+                ));
+
+                let ae = Args::try_parse_from([
+                    "ml-exp",
+                    "attach-eval",
+                    "m8dec-s0",
+                    "--gpus",
+                    "1",
+                    "--with-code",
+                    "--",
+                    "python",
+                    "eval.py",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    ae.command,
+                    Command::AttachEval { run_pos: Some(r), gpus: 1, with_code: Some(_), .. }
+                        if r == "m8dec-s0"
+                ));
+
+                let ck1 = Args::try_parse_from(["ml-exp", "checkpoints", "m8dec-s0"]).unwrap();
+                assert!(matches!(
+                    ck1.command,
+                    Command::Checkpoints { run_pos: Some(r), .. } if r == "m8dec-s0"
+                ));
+
+                let ck2 =
+                    Args::try_parse_from(["ml-exp", "run", "checkpoints", "m8dec-s0"]).unwrap();
+                assert!(matches!(
+                    ck2.command,
+                    Command::Run {
+                        command: Run::Checkpoints { run_pos: Some(r), .. }
+                    } if r == "m8dec-s0"
                 ));
             })
             .unwrap()
