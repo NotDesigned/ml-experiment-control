@@ -1508,8 +1508,9 @@ fn middle_elide_chars(chars: &[char], max_chars: usize) -> String {
 /// Preserves:
 /// 1. Campaign/family prefix (`recon-v2…`),
 /// 2. Diverging middle variant token where sibling Run IDs split (`…dec-sharew…` vs `…dec-sharp…`),
-/// 3. Trailing model-size/seed suffix (`…125m-2p5b-s0` vs `…s2`),
-/// while guaranteeing two distinct Run IDs in the same table never collapse to the same label.
+/// 3. Trailing model-size/seed suffix (`…125m-2p5b-s0` vs `…s2`).
+///
+/// Guarantees two distinct Run IDs in the same table never collapse to the same label.
 pub fn smart_truncate_ids(ids: &[String], max_chars: usize) -> Vec<String> {
     let cleaned: Vec<Vec<char>> = ids
         .iter()
@@ -1984,10 +1985,11 @@ fn resolve_compare_keys(runs: &[(String, Value)], requested_keys: &[String]) -> 
     discovered.into_iter().take(6).collect()
 }
 
-fn nearest_step_entry<'a>(
-    series: &'a std::collections::BTreeMap<i64, (Option<f64>, String)>,
-    target: i64,
-) -> Option<(i64, &'a (Option<f64>, String), bool)> {
+type StepPoint = (Option<f64>, String);
+type StepSeries = std::collections::BTreeMap<i64, StepPoint>;
+type SeriesGrid = std::collections::BTreeMap<(usize, usize), StepSeries>;
+
+fn nearest_step_entry(series: &StepSeries, target: i64) -> Option<(i64, &StepPoint, bool)> {
     if let Some(exact) = series.get(&target) {
         return Some((target, exact, true));
     }
@@ -2019,11 +2021,8 @@ pub fn metrics_compare_at_steps_json(
     requested_keys: &[String],
     exact_steps: &[i64],
 ) -> Value {
-    use std::collections::BTreeMap;
-
     let keys = resolve_compare_keys(runs, requested_keys);
-    let mut per_series: BTreeMap<(usize, usize), BTreeMap<i64, (Option<f64>, String)>> =
-        BTreeMap::new();
+    let mut per_series: SeriesGrid = SeriesGrid::new();
     for (r_idx, (_, payload)) in runs.iter().enumerate() {
         let Some(records) = get(payload, "records").as_array() else {
             continue;
@@ -2111,8 +2110,7 @@ pub fn metrics_compare_at_steps(
 
     // step -> (run_idx, key_idx) -> formatted value
     let mut by_step: BTreeMap<i64, BTreeMap<(usize, usize), String>> = BTreeMap::new();
-    let mut per_series: BTreeMap<(usize, usize), BTreeMap<i64, (Option<f64>, String)>> =
-        BTreeMap::new();
+    let mut per_series: SeriesGrid = SeriesGrid::new();
     for (r_idx, (_, payload)) in runs.iter().enumerate() {
         let Some(records) = get(payload, "records").as_array() else {
             continue;

@@ -676,7 +676,7 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                 .ok_or_else(|| parse_err(line, "ignore_executors must be array of strings"))?;
         }
         "backend_timeout" | "backend_timeout_seconds" => {
-            let secs = if let Some(n) = rhs.trim().parse::<u64>().ok() {
+            let secs = if let Ok(n) = rhs.trim().parse::<u64>() {
                 n
             } else if let Some(s) = parse_string(rhs) {
                 submit::parse_time(&s)
