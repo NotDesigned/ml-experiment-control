@@ -181,7 +181,8 @@ pub fn observe_with(
 }
 
 /// Production clock/sleep boundary, sharing the existing authenticated status
-/// reader. Completion/timeout only ends observation; it sends no mutation.
+/// reader with transient gateway (`502/503/504`/transport) backoff tolerance.
+/// Completion/timeout only ends observation; it sends no mutation.
 pub fn observe(
     client: &Client,
     health: &Value,
@@ -191,6 +192,7 @@ pub fn observe(
     duration: Duration,
     on_update: impl FnMut(&Value) -> Result<(), Error>,
 ) -> Result<Value, Error> {
+    const MAX_TRANSIENT_ERRORS: u32 = 8;
     let start = Instant::now();
     start
         .checked_add(duration)
@@ -198,7 +200,38 @@ pub fn observe(
     observe_with(
         duration,
         selection,
-        |selection| status::observe(client, health, saved, selection, details),
+        |selection| {
+            let mut consecutive_errors = 0u32;
+            loop {
+                match status::observe(client, health, saved, selection, details) {
+                    Ok(v) => return Ok(v),
+                    Err(err) => {
+                        let now_elapsed = start.elapsed();
+                        if crate::transport::is_transient_poll_error(&err)
+                            && consecutive_errors < MAX_TRANSIENT_ERRORS
+                            && now_elapsed < duration
+                        {
+                            consecutive_errors += 1;
+                            let backoff_secs = match consecutive_errors {
+                                1 => 1,
+                                2 => 2,
+                                3 => 4,
+                                4 => 8,
+                                _ => 15,
+                            };
+                            let delay = duration
+                                .saturating_sub(now_elapsed)
+                                .min(Duration::from_secs(backoff_secs));
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        },
         || start.elapsed(),
         std::thread::sleep,
         on_update,

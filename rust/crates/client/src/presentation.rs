@@ -771,10 +771,30 @@ pub fn results(project: &str, run: &str, value: &Value) -> String {
     let mut lines = vec![heading(&json!({"project":project,"run_id":run}), false)];
     if !get(value, "extracted_dir").is_null() {
         let count = get(value, "files_extracted").as_u64().unwrap_or(0);
-        lines.push(format!(
-            "Results: unpacked {count} verified file(s) into {}",
-            show(get(value, "extracted_dir"))
-        ));
+        if let Some(globs) = get(value, "glob_patterns")
+            .as_array()
+            .filter(|a| !a.is_empty())
+        {
+            let total = get(value, "total_archive_files").as_u64().unwrap_or(count);
+            let pats: Vec<&str> = globs.iter().filter_map(Value::as_str).collect();
+            lines.push(format!(
+                "Results: unpacked {count} of {total} verified file(s) matching [{}] into {}",
+                pats.join(", "),
+                show(get(value, "extracted_dir"))
+            ));
+            if let Some(matched) = get(value, "matched_files")
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= 8)
+            {
+                let names: Vec<&str> = matched.iter().filter_map(Value::as_str).collect();
+                lines.push(format!("Matched: {}", names.join(", ")));
+            }
+        } else {
+            lines.push(format!(
+                "Results: unpacked {count} verified file(s) into {}",
+                show(get(value, "extracted_dir"))
+            ));
+        }
     } else if get(value, "local_archive").is_null() {
         // `--collect` starts publication; the download comes after.
         lines.push(format!(
@@ -1404,11 +1424,17 @@ fn format_duration_short(seconds: Option<u64>) -> String {
     }
 }
 
-fn truncate_cell(s: &str, max_chars: usize) -> String {
-    let clean = s
-        .chars()
+fn sanitize_terminal_text(s: &str) -> String {
+    s.chars()
         .map(|c| if terminal_safe(c) { c } else { ' ' })
-        .collect::<String>();
+        .collect()
+}
+
+fn truncate_cell(s: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(s);
+    if max_chars == 0 {
+        return clean;
+    }
     let count = clean.chars().count();
     if count <= max_chars {
         clean
@@ -1417,6 +1443,210 @@ fn truncate_cell(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn snap_head_end(chars: &[char], target: usize, min_len: usize) -> usize {
+    if target >= chars.len() || target <= min_len {
+        return target.min(chars.len());
+    }
+    // Prefer ending cleanly right before a `-` or `_` delimiter within 5 chars.
+    let floor = target.saturating_sub(5).max(min_len);
+    for idx in (floor..=target).rev() {
+        if matches!(chars[idx], '-' | '_') {
+            return idx;
+        }
+    }
+    target
+}
+
+fn snap_tail_start(chars: &[char], target_start: usize, max_len: usize) -> usize {
+    let n = chars.len();
+    if target_start == 0 || target_start >= n {
+        return target_start.min(n);
+    }
+    let min_start = n.saturating_sub(max_len);
+    let max_start = (target_start + 4).min(n.saturating_sub(3));
+    for idx in (min_start..=target_start).rev() {
+        if idx > 0 && matches!(chars[idx - 1], '-' | '_') {
+            return idx;
+        }
+    }
+    for idx in target_start..=max_start {
+        if idx > 0 && matches!(chars[idx - 1], '-' | '_') {
+            return idx;
+        }
+    }
+    target_start
+}
+
+fn middle_elide_chars(chars: &[char], max_chars: usize) -> String {
+    if max_chars == 0 || chars.len() <= max_chars {
+        return chars.iter().collect();
+    }
+    if max_chars <= 6 {
+        let mut s: String = chars.iter().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        return s;
+    }
+    let avail = max_chars - 1;
+    let raw_tail = (avail * 45 / 100).max(4);
+    let raw_head = avail - raw_tail;
+    let head_end = snap_head_end(chars, raw_head, 4.min(raw_head));
+    let tail_budget = avail.saturating_sub(head_end);
+    let raw_tail_start = chars.len().saturating_sub(tail_budget);
+    let tail_start = snap_tail_start(chars, raw_tail_start, tail_budget).max(head_end);
+    let mut out = String::with_capacity(max_chars + 4);
+    out.extend(&chars[..head_end]);
+    out.push('…');
+    out.extend(&chars[tail_start..]);
+    out
+}
+
+/// Disambiguating smart truncation for batches of Run IDs in `ml-exp list`,
+/// `ml-exp ps`, and multi-run `ml-exp status`.
+///
+/// Preserves:
+/// 1. Campaign/family prefix (`recon-v2…`),
+/// 2. Diverging middle variant token where sibling Run IDs split (`…dec-sharew…` vs `…dec-sharp…`),
+/// 3. Trailing model-size/seed suffix (`…125m-2p5b-s0` vs `…s2`),
+/// while guaranteeing two distinct Run IDs in the same table never collapse to the same label.
+pub fn smart_truncate_ids(ids: &[String], max_chars: usize) -> Vec<String> {
+    let cleaned: Vec<Vec<char>> = ids
+        .iter()
+        .map(|s| sanitize_terminal_text(s).chars().collect())
+        .collect();
+    if max_chars == 0 {
+        return cleaned.iter().map(|c| c.iter().collect()).collect();
+    }
+    if max_chars < 12 {
+        return cleaned
+            .iter()
+            .map(|c| middle_elide_chars(c, max_chars))
+            .collect();
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    for (i, chars) in cleaned.iter().enumerate() {
+        if chars.len() <= max_chars {
+            out.push(chars.iter().collect());
+            continue;
+        }
+        // Find longest common prefix with any distinct sibling ID in the table.
+        let mut best_lcp = 0usize;
+        for (j, other) in cleaned.iter().enumerate() {
+            if i == j || other == chars {
+                continue;
+            }
+            let lcp = chars
+                .iter()
+                .zip(other.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp > best_lcp {
+                best_lcp = lcp;
+            }
+        }
+        if best_lcp < 10 {
+            out.push(middle_elide_chars(chars, max_chars));
+            continue;
+        }
+        // Snap back to the start of the diverging `-`/`_`-delimited token (and include
+        // one short preceding context token like `dec-` when room allows).
+        let mut tok_start = best_lcp;
+        while tok_start > 0 && !matches!(chars[tok_start - 1], '-' | '_') {
+            tok_start -= 1;
+        }
+        let mut ctx_start = tok_start;
+        if tok_start >= 2 {
+            let mut prev = tok_start - 1;
+            while prev > 0 && !matches!(chars[prev - 1], '-' | '_') {
+                prev -= 1;
+            }
+            if tok_start - prev <= 6 {
+                ctx_start = prev;
+            }
+        }
+        let rem_with_ctx = chars.len() - ctx_start;
+        let rem_tok = chars.len() - tok_start;
+        let min_head = 8usize;
+        if min_head + 1 + rem_with_ctx <= max_chars {
+            let head_budget = max_chars - 1 - rem_with_ctx;
+            let head_end = snap_head_end(chars, head_budget, 6.min(head_budget));
+            let mut s = String::with_capacity(max_chars + 4);
+            s.extend(&chars[..head_end]);
+            s.push('…');
+            s.extend(&chars[ctx_start..]);
+            out.push(s);
+        } else if min_head + 1 + rem_tok <= max_chars {
+            let head_budget = max_chars - 1 - rem_tok;
+            let head_end = snap_head_end(chars, head_budget, 6.min(head_budget));
+            let mut s = String::with_capacity(max_chars + 4);
+            s.extend(&chars[..head_end]);
+            s.push('…');
+            s.extend(&chars[tok_start..]);
+            out.push(s);
+        } else {
+            // Two-ellipsis form: `head…diverging-mid…tail`
+            let avail = max_chars.saturating_sub(2);
+            let head_target = (avail / 4).clamp(6, 10);
+            let head_end = snap_head_end(chars, head_target, 5);
+            let tail_target = (avail / 4).clamp(6, 10);
+            let raw_tail_start = chars.len().saturating_sub(tail_target);
+            let tail_start = snap_tail_start(chars, raw_tail_start, tail_target + 2);
+            let tail_len = chars.len().saturating_sub(tail_start);
+            let mid_budget = avail.saturating_sub(head_end + tail_len).max(4);
+            let mid_start = if ctx_start + mid_budget <= tail_start {
+                ctx_start
+            } else {
+                tok_start.min(tail_start.saturating_sub(mid_budget))
+            };
+            let mid_end = (mid_start + mid_budget).min(tail_start);
+            let mid_clean_end =
+                if mid_end > mid_start + 3 && matches!(chars[mid_end - 1], '-' | '_') {
+                    mid_end - 1
+                } else {
+                    mid_end
+                };
+            let mut s = String::with_capacity(max_chars + 6);
+            s.extend(&chars[..head_end]);
+            s.push('…');
+            s.extend(&chars[mid_start..mid_clean_end]);
+            s.push('…');
+            s.extend(&chars[tail_start..]);
+            out.push(s);
+        }
+    }
+
+    // Final collision-avoidance pass: ensure no two distinct input IDs share an identical rendering.
+    for i in 0..out.len() {
+        for j in (i + 1)..out.len() {
+            if out[i] == out[j] && cleaned[i] != cleaned[j] {
+                let diff_at = cleaned[i]
+                    .iter()
+                    .zip(cleaned[j].iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for &k in &[i, j] {
+                    let c = &cleaned[k];
+                    let avail = max_chars.saturating_sub(2);
+                    let h = 6.min(avail / 3);
+                    let t = 6.min(avail / 3);
+                    let m = avail.saturating_sub(h + t).max(3);
+                    let ms = diff_at.saturating_sub(1).min(c.len().saturating_sub(m + t));
+                    let me = (ms + m).min(c.len().saturating_sub(t));
+                    let ts = c.len().saturating_sub(t).max(me);
+                    let mut s = String::with_capacity(max_chars + 6);
+                    s.extend(&c[..h.min(ms)]);
+                    s.push('…');
+                    s.extend(&c[ms..me]);
+                    s.push('…');
+                    s.extend(&c[ts..]);
+                    out[k] = s;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn fmt_metric_number(v: &Value) -> String {
@@ -1462,10 +1692,14 @@ pub(crate) fn fmt_table(headers: &[String], rows: &[Vec<String>]) -> String {
 
 /// Compact tabular overview for `ml-exp list`.
 pub fn run_list(value: &Value) -> String {
-    run_list_filtered(value, false)
+    run_list_with_options(value, false, false)
 }
 
 pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
+    run_list_with_options(value, hide_unsubmitted, false)
+}
+
+pub fn run_list_with_options(value: &Value, hide_unsubmitted: bool, wide: bool) -> String {
     let project = text(get(value, "project"), "unknown");
     let group_filter = get(value, "group").as_str().filter(|s| !s.is_empty());
     let scope_label = match group_filter {
@@ -1530,15 +1764,20 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
     } else {
         headers.push("STEP".into());
         for col in &custom_cols {
-            headers.push(truncate_cell(col, 24));
+            headers.push(truncate_cell(col, if wide { 0 } else { 24 }));
         }
     }
     headers.push("ELAPSED".into());
     headers.push("QUEUE / NOTE".into());
 
+    let raw_run_ids: Vec<String> = rows
+        .iter()
+        .map(|row| text(get(row, "run_id"), "-"))
+        .collect();
+    let display_run_ids = smart_truncate_ids(&raw_run_ids, if wide { 0 } else { 38 });
+
     let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 38);
+    for (row, run_id) in rows.into_iter().zip(display_run_ids) {
         let state = text(get(row, "state"), "UNKNOWN");
         let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
             (Some(g), Some(alloc)) => format!("{g}({alloc})"),
@@ -1547,12 +1786,18 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
         };
         let mut cells = vec![run_id];
         if show_group_col {
-            cells.push(truncate_cell(&text(get(row, "group"), "-"), 20));
+            cells.push(truncate_cell(
+                &text(get(row, "group"), "-"),
+                if wide { 0 } else { 20 },
+            ));
         }
         cells.push(state);
         cells.push(gpus);
         if custom_cols.is_empty() {
-            cells.push(format_progress_metric_cell(row, 34));
+            cells.push(format_progress_metric_cell(
+                row,
+                if wide { 120 } else { 34 },
+            ));
         } else {
             let step = get(row, "step")
                 .as_i64()
@@ -1571,7 +1816,10 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
             }
         }
         cells.push(format_duration_short(get(row, "elapsed_seconds").as_u64()));
-        cells.push(truncate_cell(&text(get(row, "queue_reason"), "-"), 32));
+        cells.push(truncate_cell(
+            &text(get(row, "queue_reason"), "-"),
+            if wide { 0 } else { 32 },
+        ));
         table.push(cells);
     }
     header.push('\n');
@@ -1581,6 +1829,10 @@ pub fn run_list_filtered(value: &Value, hide_unsubmitted: bool) -> String {
 
 /// Cross-project active Runs table + resource/quota summary for `ml-exp ps` and `list/status -A`.
 pub fn active_runs(value: &Value) -> String {
+    active_runs_with_options(value, false)
+}
+
+pub fn active_runs_with_options(value: &Value, wide: bool) -> String {
     let total = get(value, "total_matched").as_u64().unwrap_or(0);
     let scanned = get(value, "projects_scanned").as_u64().unwrap_or(0);
     let group_filter = get(value, "group").as_str().filter(|s| !s.is_empty());
@@ -1619,23 +1871,34 @@ pub fn active_runs(value: &Value) -> String {
         "ELAPSED".to_owned(),
         "NOTE".to_owned(),
     ]);
+    let raw_run_ids: Vec<String> = rows
+        .iter()
+        .map(|row| text(get(row, "run_id"), "-"))
+        .collect();
+    let display_run_ids = smart_truncate_ids(&raw_run_ids, if wide { 0 } else { 36 });
+
     let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let proj = truncate_cell(&text(get(row, "project"), "-"), 24);
-        let run_id = truncate_cell(&text(get(row, "run_id"), "-"), 36);
+    for (row, run_id) in rows.iter().zip(display_run_ids) {
+        let proj = truncate_cell(&text(get(row, "project"), "-"), if wide { 0 } else { 24 });
         let state = text(get(row, "state"), "UNKNOWN");
-        let exec = truncate_cell(&text(get(row, "executor"), "-"), 16);
+        let exec = truncate_cell(&text(get(row, "executor"), "-"), if wide { 0 } else { 16 });
         let gpus = match (get(row, "gpus").as_u64(), get(row, "allocation").as_str()) {
             (Some(g), Some(alloc)) => format!("{g}({alloc})"),
             (Some(g), None) => g.to_string(),
             _ => "-".into(),
         };
-        let metric_col = format_progress_metric_cell(row, 32);
+        let metric_col = format_progress_metric_cell(row, if wide { 120 } else { 32 });
         let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
-        let note = truncate_cell(&text(get(row, "queue_reason"), "-"), 26);
+        let note = truncate_cell(
+            &text(get(row, "queue_reason"), "-"),
+            if wide { 0 } else { 26 },
+        );
         let mut cells = vec![proj, run_id];
         if show_group_col {
-            cells.push(truncate_cell(&text(get(row, "group"), "-"), 18));
+            cells.push(truncate_cell(
+                &text(get(row, "group"), "-"),
+                if wide { 0 } else { 18 },
+            ));
         }
         cells.extend([state, exec, gpus, metric_col, elapsed, note]);
         table.push(cells);
@@ -1689,40 +1952,78 @@ pub fn metrics_compare(
     metrics_compare_at_steps(runs, requested_keys, &[], max_rows)
 }
 
-/// Align structured metrics by step; when `exact_steps` is non-empty, outputs a
-/// compact Markdown pipe table pinned to those milestone steps.
-pub fn metrics_compare_at_steps(
-    runs: &[(String, Value)],
-    requested_keys: &[String],
-    exact_steps: &[i64],
-    max_rows: usize,
-) -> String {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    if runs.is_empty() {
-        return "No Runs selected.".into();
+fn resolve_compare_keys(runs: &[(String, Value)], requested_keys: &[String]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    if !requested_keys.is_empty() {
+        return requested_keys.to_vec();
     }
-    let mut keys: Vec<String> = requested_keys.to_vec();
-    if keys.is_empty() {
-        let mut discovered = BTreeSet::new();
-        for (_, payload) in runs {
-            if let Some(records) = get(payload, "records").as_array() {
-                for rec in records {
-                    if let Some(name) = rec.get("name").and_then(Value::as_str) {
-                        discovered.insert(name.to_owned());
-                    }
+    let mut discovered = BTreeSet::new();
+    for (_, payload) in runs {
+        if let Some(records) = get(payload, "records").as_array() {
+            for rec in records {
+                if let Some(name) = rec.get("name").and_then(Value::as_str) {
+                    discovered.insert(name.to_owned());
                 }
             }
         }
-        keys = discovered.into_iter().take(6).collect();
     }
-    if keys.is_empty() {
-        let names: Vec<&str> = runs.iter().map(|(r, _)| r.as_str()).collect();
-        return format!("Runs: {} (no metric points recorded yet)", names.join(", "));
+    if runs.len() >= 2 {
+        let val_or_eval: Vec<String> = discovered
+            .iter()
+            .filter(|k| {
+                let low = k.to_ascii_lowercase();
+                low.starts_with("val/") || low.starts_with("eval/")
+            })
+            .take(6)
+            .cloned()
+            .collect();
+        if !val_or_eval.is_empty() {
+            return val_or_eval;
+        }
     }
+    discovered.into_iter().take(6).collect()
+}
 
-    // step -> (run_idx, key_idx) -> formatted value
-    let mut by_step: BTreeMap<i64, BTreeMap<(usize, usize), String>> = BTreeMap::new();
+fn nearest_step_entry<'a>(
+    series: &'a std::collections::BTreeMap<i64, (Option<f64>, String)>,
+    target: i64,
+) -> Option<(i64, &'a (Option<f64>, String), bool)> {
+    if let Some(exact) = series.get(&target) {
+        return Some((target, exact, true));
+    }
+    let tolerance = (target.abs() / 20).clamp(5, 100);
+    let before = series.range(..=target).next_back();
+    let after = series.range(target..).next();
+    let best = match (before, after) {
+        (Some((sb, vb)), Some((sa, va))) => {
+            if (target - *sb).abs() <= (*sa - target).abs() {
+                (*sb, vb)
+            } else {
+                (*sa, va)
+            }
+        }
+        (Some((sb, vb)), None) => (*sb, vb),
+        (None, Some((sa, va))) => (*sa, va),
+        (None, None) => return None,
+    };
+    if (best.0 - target).abs() <= tolerance {
+        Some((best.0, best.1, false))
+    } else {
+        None
+    }
+}
+
+/// Structured JSON matrix for `ml-exp compare --at-steps 500,1000,2000 --json`.
+pub fn metrics_compare_at_steps_json(
+    runs: &[(String, Value)],
+    requested_keys: &[String],
+    exact_steps: &[i64],
+) -> Value {
+    use std::collections::BTreeMap;
+
+    let keys = resolve_compare_keys(runs, requested_keys);
+    let mut per_series: BTreeMap<(usize, usize), BTreeMap<i64, (Option<f64>, String)>> =
+        BTreeMap::new();
     for (r_idx, (_, payload)) in runs.iter().enumerate() {
         let Some(records) = get(payload, "records").as_array() else {
             continue;
@@ -1738,11 +2039,105 @@ pub fn metrics_compare_at_steps(
                 .get("step")
                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
                 .unwrap_or(seq as i64);
-            let val_str = fmt_metric_number(rec.get("value").unwrap_or(&Value::Null));
+            let raw_val = rec.get("value").unwrap_or(&Value::Null);
+            let num = raw_val.as_f64();
+            let val_str = fmt_metric_number(raw_val);
+            per_series
+                .entry((r_idx, k_idx))
+                .or_default()
+                .insert(step, (num, val_str));
+        }
+    }
+
+    let run_names: Vec<String> = runs.iter().map(|(r, _)| r.clone()).collect();
+    let mut rows_out = Vec::with_capacity(exact_steps.len());
+    for &target in exact_steps {
+        let mut values_by_run = serde_json::Map::new();
+        let mut observed_by_run = serde_json::Map::new();
+        for (r_idx, (run_name, _)) in runs.iter().enumerate() {
+            let mut m_vals = serde_json::Map::new();
+            let mut m_steps = serde_json::Map::new();
+            for (k_idx, key) in keys.iter().enumerate() {
+                if let Some((obs_step, (num, txt), _)) = per_series
+                    .get(&(r_idx, k_idx))
+                    .and_then(|series| nearest_step_entry(series, target))
+                {
+                    m_vals.insert(
+                        key.clone(),
+                        num.map(|f| json!(f)).unwrap_or_else(|| json!(txt)),
+                    );
+                    m_steps.insert(key.clone(), json!(obs_step));
+                    continue;
+                }
+                m_vals.insert(key.clone(), Value::Null);
+                m_steps.insert(key.clone(), Value::Null);
+            }
+            values_by_run.insert(run_name.clone(), Value::Object(m_vals));
+            observed_by_run.insert(run_name.clone(), Value::Object(m_steps));
+        }
+        rows_out.push(json!({
+            "step": target,
+            "values": values_by_run,
+            "observed_steps": observed_by_run,
+        }));
+    }
+
+    json!({
+        "runs": run_names,
+        "metrics": keys,
+        "steps": exact_steps,
+        "rows": rows_out,
+    })
+}
+
+/// Align structured metrics by step; when `exact_steps` is non-empty, outputs a
+/// compact Markdown pipe table pinned to those milestone steps.
+pub fn metrics_compare_at_steps(
+    runs: &[(String, Value)],
+    requested_keys: &[String],
+    exact_steps: &[i64],
+    max_rows: usize,
+) -> String {
+    use std::collections::BTreeMap;
+
+    if runs.is_empty() {
+        return "No Runs selected.".into();
+    }
+    let keys = resolve_compare_keys(runs, requested_keys);
+    if keys.is_empty() {
+        let names: Vec<&str> = runs.iter().map(|(r, _)| r.as_str()).collect();
+        return format!("Runs: {} (no metric points recorded yet)", names.join(", "));
+    }
+
+    // step -> (run_idx, key_idx) -> formatted value
+    let mut by_step: BTreeMap<i64, BTreeMap<(usize, usize), String>> = BTreeMap::new();
+    let mut per_series: BTreeMap<(usize, usize), BTreeMap<i64, (Option<f64>, String)>> =
+        BTreeMap::new();
+    for (r_idx, (_, payload)) in runs.iter().enumerate() {
+        let Some(records) = get(payload, "records").as_array() else {
+            continue;
+        };
+        for (seq, rec) in records.iter().enumerate() {
+            let Some(name) = rec.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(k_idx) = keys.iter().position(|k| k == name) else {
+                continue;
+            };
+            let step = rec
+                .get("step")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(seq as i64);
+            let raw_val = rec.get("value").unwrap_or(&Value::Null);
+            let val_str = fmt_metric_number(raw_val);
             by_step
                 .entry(step)
                 .or_default()
-                .insert((r_idx, k_idx), val_str);
+                .insert((r_idx, k_idx), val_str.clone());
+            per_series
+                .entry((r_idx, k_idx))
+                .or_default()
+                .insert(step, (raw_val.as_f64(), val_str));
         }
     }
 
@@ -1827,7 +2222,22 @@ pub fn metrics_compare_at_steps(
             .iter()
             .copied()
             .map(|target| {
-                let cells = by_step.get(&target).cloned().unwrap_or_default();
+                let mut cells = StepCells::new();
+                for r_idx in 0..runs.len() {
+                    for k_idx in 0..keys.len() {
+                        if let Some((obs_step, (_, val_str), is_exact)) = per_series
+                            .get(&(r_idx, k_idx))
+                            .and_then(|series| nearest_step_entry(series, target))
+                        {
+                            let cell = if is_exact {
+                                val_str.clone()
+                            } else {
+                                format!("{val_str} (@{obs_step})")
+                            };
+                            cells.insert((r_idx, k_idx), cell);
+                        }
+                    }
+                }
                 (target, cells)
             })
             .collect()
@@ -2103,6 +2513,25 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
         if !prog_parts.is_empty() {
             lines.push(format!("Progress: {}", prog_parts.join(" · ")));
+        }
+        if let Some(eval_obj) = value
+            .get("eval_metrics")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            let mut pairs: Vec<(&String, &Value)> = eval_obj.iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            let formatted: Vec<String> = pairs
+                .iter()
+                .take(8)
+                .map(|(k, v)| format!("{k}={}", fmt_metric_number(v)))
+                .collect();
+            let extra = if pairs.len() > 8 {
+                format!(" (+{} more)", pairs.len() - 8)
+            } else {
+                String::new()
+            };
+            lines.push(format!("Eval: {}{extra}", formatted.join(" · ")));
         }
     }
 
@@ -3665,6 +4094,10 @@ pub fn compact_status_json(value: &Value) -> Value {
 
 /// Compact 1-line-per-run aligned table for multi-run / glob `ml-exp status`.
 pub fn compact_status_table(statuses: &[Value]) -> String {
+    compact_status_table_with_options(statuses, false)
+}
+
+pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> String {
     if statuses.is_empty() {
         return "No matching Runs.".into();
     }
@@ -3676,9 +4109,13 @@ pub fn compact_status_table(statuses: &[Value]) -> String {
         "METRIC".to_owned(),
         "TIMING".to_owned(),
     ];
+    let raw_run_ids: Vec<String> = statuses
+        .iter()
+        .map(|val| text(get(val, "run_id"), "-"))
+        .collect();
+    let display_run_ids = smart_truncate_ids(&raw_run_ids, if wide { 0 } else { 36 });
     let mut rows = Vec::with_capacity(statuses.len());
-    for val in statuses {
-        let run_id = truncate_cell(&text(get(val, "run_id"), "-"), 36);
+    for (val, run_id) in statuses.iter().zip(display_run_ids) {
         let raw_state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
         let native_state = get(object(get(val, "scheduler")), "native_state")
             .as_str()
@@ -5292,6 +5729,112 @@ mod tests {
         assert!(
             hint.contains("SPAWN: NOT_FOUND (executable 'python' not found in PATH)"),
             "{hint}"
+        );
+    }
+
+    #[test]
+    fn smart_truncate_ids_disambiguates_long_shared_prefix_runs_and_supports_wide() {
+        let r_sharp = "recon-v2-vec-m16-ptd-resgate-dec-sharp-125m-2p5b-s2".to_owned();
+        let r_sharew = "recon-v2-vec-m16-ptd-resgate-dec-sharew-125m-2p5b-s0".to_owned();
+        let r_nogram = "recon-v2-vec-m16-ptd-resgate-dec-nogramcut-125m-2p5b-s0".to_owned();
+        let r_tokenw = "recon-v2-vec-m16-ptd-resgate-tokenwdec-sharp-125m-2p5b-s1".to_owned();
+
+        let ids = vec![
+            r_sharp.clone(),
+            r_sharew.clone(),
+            r_nogram.clone(),
+            r_tokenw.clone(),
+        ];
+        for max_w in [36usize, 38usize] {
+            let truncated = smart_truncate_ids(&ids, max_w);
+            assert_eq!(truncated.len(), 4);
+            for s in &truncated {
+                assert!(
+                    s.chars().count() <= max_w,
+                    "exceeded {max_w} chars ({}): {s}",
+                    s.chars().count()
+                );
+            }
+            // Every row must remain visually distinct and preserve variant + seed!
+            let unique: std::collections::BTreeSet<_> = truncated.iter().collect();
+            assert_eq!(unique.len(), 4, "colliding rows: {truncated:?}");
+            assert!(
+                truncated[0].contains("sharp") && truncated[0].ends_with("s2"),
+                "{}",
+                truncated[0]
+            );
+            assert!(
+                truncated[1].contains("sharew") && truncated[1].ends_with("s0"),
+                "{}",
+                truncated[1]
+            );
+            assert!(
+                truncated[2].contains("nogram") && truncated[2].ends_with("s0"),
+                "{}",
+                truncated[2]
+            );
+            assert!(
+                truncated[3].contains("tokenw") && truncated[3].ends_with("s1"),
+                "{}",
+                truncated[3]
+            );
+        }
+
+        // Verify `run_list_with_options(..., wide = true)` keeps full untruncated IDs.
+        let payload = json!({
+            "project": "pc-rgdn-clean",
+            "total_matched": 2,
+            "runs": [
+                {"run_id": r_sharp, "state": "RUNNING", "gpus": 2, "allocation": "dedicated"},
+                {"run_id": r_sharew, "state": "RUNNING", "gpus": 2, "allocation": "dedicated"}
+            ]
+        });
+        let compact_tbl = run_list_with_options(&payload, false, false);
+        assert!(
+            compact_tbl.contains("sharp") && compact_tbl.contains("sharew"),
+            "{compact_tbl}"
+        );
+        let wide_tbl = run_list_with_options(&payload, false, true);
+        assert!(
+            wide_tbl.contains("recon-v2-vec-m16-ptd-resgate-dec-sharp-125m-2p5b-s2")
+                && wide_tbl.contains("recon-v2-vec-m16-ptd-resgate-dec-sharew-125m-2p5b-s0"),
+            "{wide_tbl}"
+        );
+    }
+
+    #[test]
+    fn compare_at_steps_supports_nearest_step_fallback_and_structured_json() {
+        let runs = vec![
+            (
+                "run-exact".into(),
+                json!({
+                    "records": [
+                        {"step": 500, "name": "val/loss", "value": 4.2488},
+                        {"step": 1000, "name": "val/loss", "value": 3.7152}
+                    ]
+                }),
+            ),
+            (
+                "run-offset".into(),
+                json!({
+                    "records": [
+                        {"step": 512, "name": "val/loss", "value": 4.2100},
+                        {"step": 1000, "name": "val/loss", "value": 3.6900}
+                    ]
+                }),
+            ),
+        ];
+        let md = metrics_compare_at_steps(&runs, &["val/loss".into()], &[500, 1000, 2000], 20);
+        assert!(md.contains("4.2488"), "{md}");
+        assert!(md.contains("4.2100 (@512)"), "{md}");
+        assert!(md.contains("| 2000 | - | - |"), "{md}");
+
+        let mat = metrics_compare_at_steps_json(&runs, &["val/loss".into()], &[500, 1000]);
+        assert_eq!(mat["rows"][0]["step"], 500);
+        assert_eq!(mat["rows"][0]["values"]["run-exact"]["val/loss"], 4.2488);
+        assert_eq!(
+            mat["rows"][0]["observed_steps"]["run-offset"]["val/loss"],
+            512
         );
     }
 }

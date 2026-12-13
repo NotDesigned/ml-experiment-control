@@ -261,6 +261,132 @@ pub fn download(
     )
 }
 
+fn matches_any_result_glob(rel_str: &str, globs: &[String]) -> bool {
+    if globs.is_empty() {
+        return true;
+    }
+    let clean = rel_str.trim_start_matches("./");
+    let base = clean.rsplit('/').next().unwrap_or(clean);
+    globs.iter().any(|raw_pat| {
+        let pat = raw_pat.trim().trim_start_matches("./");
+        if pat.is_empty() {
+            return false;
+        }
+        if crate::presentation::glob_match(pat, clean) {
+            return true;
+        }
+        // When pattern has no `/` (e.g. `*eval_results.json` or `eval_results.json`),
+        // also match against the file's basename in any subdirectory.
+        if !pat.contains('/') && crate::presentation::glob_match(pat, base) {
+            return true;
+        }
+        false
+    })
+}
+
+/// Selective file download (`ml-exp results <RUN> --glob '*eval_results.json'`).
+/// Inspects the verified archive manifest first; when <= 4 files match, streams
+/// only those exact verified files via `download_file` without unpacking the rest
+/// of the archive. Never sends a server-release acknowledgement.
+pub fn download_and_extract_filtered(
+    client: &Client,
+    action: &str,
+    output_dir: &Path,
+    globs: &[String],
+    health: &Value,
+) -> Result<Value, Error> {
+    if globs.is_empty() {
+        return download_and_extract(client, action, output_dir, false, health);
+    }
+    let dir = if output_dir.is_absolute() {
+        output_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| invalid())?
+            .join(output_dir)
+    };
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+
+    let listed = files(client, action, health)?;
+    let empty_arr = Vec::new();
+    let all_files = listed["files"].as_array().unwrap_or(&empty_arr);
+    let total_files = all_files.len();
+
+    let mut matched_paths: Vec<(String, String, u64)> = Vec::new();
+    for entry in all_files {
+        let Some(raw_p) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let rel = raw_p.strip_prefix("outputs/").unwrap_or(raw_p);
+        if matches_any_result_glob(rel, globs) {
+            let bytes = entry.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            matched_paths.push((raw_p.to_owned(), rel.to_owned(), bytes));
+        }
+    }
+
+    std::fs::create_dir_all(&dir).map_err(|_| invalid())?;
+    if matched_paths.is_empty() {
+        return Ok(json!({
+            "submission_id": action,
+            "extracted_dir": dir,
+            "files_extracted": 0,
+            "total_archive_files": total_files,
+            "glob_patterns": globs,
+            "matched_files": [],
+            "scheduler_mutation_performed": false,
+        }));
+    }
+
+    let matched_rel_names: Vec<String> = matched_paths.iter().map(|(_, r, _)| r.clone()).collect();
+    if matched_paths.len() <= 4 {
+        for (archive_path, rel_path, _) in &matched_paths {
+            let dst = dir.join(rel_path);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| invalid())?;
+            }
+            // If an identical or older file already exists locally, remove before Noclobber persist
+            // so repeated `ml-exp results <RUN> --glob ...` works idempotently like full unpack.
+            if dst.is_file() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            download_file(client, action, archive_path, &dst, health)?;
+        }
+        return Ok(json!({
+            "submission_id": action,
+            "extracted_dir": dir,
+            "files_extracted": matched_paths.len(),
+            "total_archive_files": total_files,
+            "glob_patterns": globs,
+            "matched_files": matched_rel_names,
+            "scheduler_mutation_performed": false,
+        }));
+    }
+
+    let temp_tar = tempfile::NamedTempFile::new_in(&dir).map_err(|_| invalid())?;
+    let tar_path = temp_tar.path().to_path_buf();
+    drop(temp_tar);
+
+    let mut result = download(client, action, &tar_path, false, health)?;
+    let extract_res = unpack_tar_into_filtered(&tar_path, &dir, globs);
+    let _ = std::fs::remove_file(&tar_path);
+    let extracted_count = extract_res?;
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("local_archive");
+        obj.insert("extracted_dir".into(), json!(dir));
+        obj.insert("files_extracted".into(), json!(extracted_count));
+        obj.insert("total_archive_files".into(), json!(total_files));
+        obj.insert("glob_patterns".into(), json!(globs));
+        obj.insert("matched_files".into(), json!(matched_rel_names));
+    }
+    Ok(result)
+}
+
 /// Download, SHA256-verify, acknowledge (read-only unless `release`), and unpack
 /// regular files directly into `output_dir` (stripping the archive's `outputs/` prefix).
 pub fn download_and_extract(
@@ -289,7 +415,7 @@ pub fn download_and_extract(
     drop(temp_tar);
 
     let mut result = download(client, action, &tar_path, release, health)?;
-    let extract_res = unpack_tar_into(&tar_path, &dir);
+    let extract_res = unpack_tar_into_filtered(&tar_path, &dir, &[]);
     let _ = std::fs::remove_file(&tar_path);
     let extracted_count = extract_res?;
 
@@ -301,7 +427,11 @@ pub fn download_and_extract(
     Ok(result)
 }
 
-fn unpack_tar_into(tar_path: &Path, dest_dir: &Path) -> Result<usize, Error> {
+fn unpack_tar_into_filtered(
+    tar_path: &Path,
+    dest_dir: &Path,
+    globs: &[String],
+) -> Result<usize, Error> {
     let file = File::open(tar_path).map_err(|_| invalid())?;
     let mut archive = tar::Archive::new(file);
     let mut count = 0usize;
@@ -328,10 +458,18 @@ fn unpack_tar_into(tar_path: &Path, dest_dir: &Path) -> Result<usize, Error> {
         if rel.as_os_str().is_empty() || rel == Path::new(".") {
             continue;
         }
-        let dst = dest_dir.join(rel);
         if entry_type.is_dir() {
-            std::fs::create_dir_all(&dst).map_err(|_| invalid())?;
-        } else if entry_type.is_file() {
+            if globs.is_empty() {
+                std::fs::create_dir_all(dest_dir.join(rel)).map_err(|_| invalid())?;
+            }
+            continue;
+        }
+        if entry_type.is_file() {
+            let rel_str = rel.to_string_lossy();
+            if !matches_any_result_glob(&rel_str, globs) {
+                continue;
+            }
+            let dst = dest_dir.join(rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|_| invalid())?;
             }
@@ -341,4 +479,25 @@ fn unpack_tar_into(tar_path: &Path, dest_dir: &Path) -> Result<usize, Error> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod glob_filter_tests {
+    use super::matches_any_result_glob;
+
+    #[test]
+    fn matches_basename_and_relative_path_globs() {
+        let globs = vec!["*eval_results.json".to_owned()];
+        assert!(matches_any_result_glob("eval_results.json", &globs));
+        assert!(matches_any_result_glob(
+            "bench/ruler_eval_results.json",
+            &globs
+        ));
+        assert!(!matches_any_result_glob("metrics.jsonl", &globs));
+        assert!(!matches_any_result_glob("config.yaml", &globs));
+
+        let path_glob = vec!["bench/*.json".to_owned()];
+        assert!(matches_any_result_glob("bench/scores.json", &path_glob));
+        assert!(!matches_any_result_glob("scores.json", &path_glob));
+    }
 }

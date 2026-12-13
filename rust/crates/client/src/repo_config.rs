@@ -48,6 +48,9 @@ pub struct RepoConfig {
     pub data: Vec<(String, String)>,
     pub shared_datasets: Vec<String>,
     pub exclude: Vec<String>,
+    pub active_executors: Vec<String>,
+    pub ignore_executors: Vec<String>,
+    pub backend_timeout_seconds: Option<u64>,
     /// Per-executor override sections (`[executors.<name>]` in `ml-exp.toml` or
     /// `[tool.ml-exp.executors.<name>]` in `pyproject.toml`).
     pub executors: BTreeMap<String, RepoConfig>,
@@ -168,6 +171,38 @@ impl RepoConfig {
                 self.exclude.push(pat.clone());
             }
         }
+        if !ov.active_executors.is_empty() {
+            self.active_executors = ov.active_executors.clone();
+        }
+        for pat in &ov.ignore_executors {
+            if !self.ignore_executors.iter().any(|p| p == pat) {
+                self.ignore_executors.push(pat.clone());
+            }
+        }
+        if ov.backend_timeout_seconds.is_some() {
+            self.backend_timeout_seconds = ov.backend_timeout_seconds;
+        }
+    }
+
+    /// Whether `executor_id` should be shown/probed by default in `ml-exp backend`
+    /// given `active_executors` and `ignore_executors` in `ml-exp.toml`.
+    pub fn allows_executor_in_listing(&self, executor_id: &str) -> bool {
+        if !self.active_executors.is_empty()
+            && !self
+                .active_executors
+                .iter()
+                .any(|pat| crate::presentation::glob_match(pat, executor_id))
+        {
+            return false;
+        }
+        if self
+            .ignore_executors
+            .iter()
+            .any(|pat| crate::presentation::glob_match(pat, executor_id))
+        {
+            return false;
+        }
+        true
     }
 
     /// Merge `[executors.<chosen>]` overrides on top of top-level defaults.
@@ -632,6 +667,31 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.exclude = parse_string_array(rhs)
                 .ok_or_else(|| parse_err(line, "exclude must be array of strings"))?;
         }
+        "active_executors" => {
+            cfg.active_executors = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "active_executors must be array of strings"))?;
+        }
+        "ignore_executors" | "ignored_executors" => {
+            cfg.ignore_executors = parse_string_array(rhs)
+                .ok_or_else(|| parse_err(line, "ignore_executors must be array of strings"))?;
+        }
+        "backend_timeout" | "backend_timeout_seconds" => {
+            let secs = if let Some(n) = parse_u64(rhs) {
+                n
+            } else if let Some(s) = parse_string(rhs) {
+                submit::parse_time(&s)
+                    .map_err(|e| parse_err(line, &format!("invalid backend_timeout: {e}")))?
+            } else {
+                return Err(parse_err(
+                    line,
+                    "backend_timeout must be duration string (e.g. \"3s\") or integer seconds",
+                ));
+            };
+            if secs == 0 || secs > 120 {
+                return Err(parse_err(line, "backend_timeout must be 1s..=120s"));
+            }
+            cfg.backend_timeout_seconds = Some(secs);
+        }
         "no_checkpoints" => {
             cfg.no_checkpoints = Some(
                 parse_bool(rhs).ok_or_else(|| parse_err(line, "no_checkpoints must be boolean"))?,
@@ -949,5 +1009,20 @@ gpus = 4
         let s_wyd = s_cfg.for_executor(Some("wyd-h200"));
         assert_eq!(s_wyd.allocation, None);
         assert_eq!(s_wyd.gpus, Some(4));
+
+        let backend_filter_toml = r#"
+project = "demo"
+ignore_executors = ["wyd-*"]
+active_executors = ["pai-*", "local-5090", "wyd-l40s"]
+backend_timeout = "3s"
+"#;
+        let b_cfg = RepoConfig::parse_ml_exp_toml(backend_filter_toml).unwrap();
+        assert_eq!(b_cfg.backend_timeout_seconds, Some(3));
+        assert!(b_cfg.allows_executor_in_listing("pai-h200"));
+        assert!(b_cfg.allows_executor_in_listing("local-5090"));
+        // `wyd-l40s` matches `active_executors`, but `ignore_executors` still wins.
+        assert!(!b_cfg.allows_executor_in_listing("wyd-l40s"));
+        assert!(!b_cfg.allows_executor_in_listing("wyd-h100"));
+        assert!(!b_cfg.allows_executor_in_listing("colab-a100"));
     }
 }

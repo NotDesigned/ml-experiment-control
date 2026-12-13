@@ -792,10 +792,16 @@ pub fn parse_env(value: &str) -> Result<(String, String), String> {
 /// `NAME=asset.HASH` or `NAME=@ALIAS`.
 pub fn parse_data(value: &str) -> Result<(String, String), String> {
     let Some((name, target)) = value.split_once('=') else {
-        return Err("use NAME=asset.HASH or NAME=@ALIAS".into());
+        return Err(
+            "use NAME=asset.HASH or NAME=@ALIAS (for pre-staged shared datasets use `--shared-data NAME`; if passing `--dataset` to your training script, place it after `--`)"
+                .into(),
+        );
     };
     if name.is_empty() {
-        return Err("use NAME=asset.HASH or NAME=@ALIAS".into());
+        return Err(
+            "use NAME=asset.HASH or NAME=@ALIAS (for pre-staged shared datasets use `--shared-data NAME`)"
+                .into(),
+        );
     }
     if target.starts_with("asset.") {
         return Ok((name.to_owned(), target.to_owned()));

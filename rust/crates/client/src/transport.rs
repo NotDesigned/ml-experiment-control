@@ -23,8 +23,31 @@ fn is_retryable_read_error(err: &Error) -> bool {
     match err {
         Error::Transport => true,
         Error::Http(failure) => {
-            matches!(failure.status, 502 | 504)
-                || (failure.status == 503 && failure.error_code == "API_ERROR")
+            matches!(failure.status, 408 | 429 | 502 | 504)
+                || (failure.status == 503
+                    && matches!(
+                        failure.error_code.as_str(),
+                        "API_ERROR" | "CLOCK_UNAVAILABLE" | "SERVICE_UNAVAILABLE" | ""
+                    ))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an observation error during a long-running `ml-exp wait` or
+/// `ml-exp status --watch` polling loop is a transient gateway/network/server
+/// hiccup (e.g. `HTTP 502/503/504`, `429`, `408`, or connection reset) that
+/// should be retried with exponential backoff rather than aborting the wait.
+pub fn is_transient_poll_error(err: &Error) -> bool {
+    match err {
+        Error::Transport => true,
+        Error::Http(failure) => {
+            matches!(failure.status, 408 | 429 | 500 | 502 | 504)
+                || (failure.status == 503
+                    && !matches!(
+                        failure.error_code.as_str(),
+                        "AGENT_OFFLINE" | "SUBMISSION_STORAGE_NOT_CONFIGURED"
+                    ))
         }
         _ => false,
     }

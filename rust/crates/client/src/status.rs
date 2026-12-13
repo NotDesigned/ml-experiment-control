@@ -685,6 +685,14 @@ impl Flow {
         if self.run.get("timing").is_some_and(Value::is_object) {
             value["timing"] = self.run["timing"].clone();
         }
+        if self
+            .run
+            .get("eval_metrics")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            value["eval_metrics"] = self.run["eval_metrics"].clone();
+        }
         if self.details {
             value["evidence"] = Value::Object(self.evidence);
         }

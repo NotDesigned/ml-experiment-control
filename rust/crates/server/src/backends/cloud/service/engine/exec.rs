@@ -19,6 +19,10 @@ pub struct EphemeralExecRequest {
     pub command: Vec<String>,
     #[serde(default)]
     pub script: Option<String>,
+    #[serde(default)]
+    pub gpus: u32,
+    #[serde(default)]
+    pub allocation: Option<String>,
     #[serde(default = "default_cpus")]
     pub cpus: u32,
     #[serde(default = "default_memory_gb")]
@@ -52,6 +56,8 @@ struct SavedExec {
     mounted_runs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocation: Option<Allocation>,
 }
 
 fn sanitize_env_alias(alias: &str) -> String {
@@ -458,6 +464,19 @@ impl Service {
             None
         };
 
+        let inferred_runtime_name = mounted_targets
+            .iter()
+            .find_map(|(proj, run_id, attempt_id)| {
+                let stem = Self::attempt_slot(proj, run_id, attempt_id).ok()?;
+                let v = read(&self.slots, &format!("{stem}.json")).ok()?;
+                let img = v["execution"]["job"]["image"].as_str()?;
+                img.strip_prefix("agent-runtime/")
+                    .and_then(|rest| rest.split('@').next())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "host".to_owned());
+
         if backend.adapter.profile.is_agent() {
             let (any_online, any_exec) = self.agent_broker.exec_online_status(&req.executor);
             if !any_online {
@@ -479,12 +498,18 @@ impl Service {
                     uncertain: false,
                 });
             }
+            let max_agent_gpus = backend.adapter.profile.max_gpus();
+            if req.gpus > max_agent_gpus {
+                return Err(cloud::Error::configuration());
+            }
             self.agent_broker.enqueue_exec(
                 exec_id.clone(),
                 req.executor.clone(),
+                inferred_runtime_name,
+                req.gpus,
                 req.cpus.clamp(1, 32),
-                req.memory_gb.clamp(1, 128),
-                req.max_time_seconds.clamp(30, 3600),
+                req.memory_gb.clamp(1, 256),
+                req.max_time_seconds.clamp(30, 14_400),
                 req.command,
                 req.script,
                 mounted_runs.clone(),
@@ -496,6 +521,7 @@ impl Service {
                 "executor": req.executor,
                 "kind": "agent",
                 "state": "QUEUED",
+                "gpus": req.gpus,
                 "job_id": Value::Null,
                 "code_source_id": req.code_source_id,
                 "mounted_runs": mounted_runs,
@@ -526,6 +552,28 @@ impl Service {
         }
         let cfg_json = serde_json::to_string(&cfg_obj).map_err(why!(cloud::Error::evidence()))?;
 
+        let adapter = if req.gpus > 0 {
+            &backend.adapter
+        } else {
+            backend.collector.as_ref().unwrap_or(&backend.adapter)
+        };
+        if req.gpus > adapter.profile.max_gpus() {
+            return Err(cloud::Error::configuration());
+        }
+        let allocation = if req.gpus > 0 {
+            match req
+                .allocation
+                .as_deref()
+                .and_then(Allocation::parse_flexible)
+            {
+                Some(Allocation::AllowIdle) => Allocation::AllowIdle,
+                Some(Allocation::IdleOnly) => Allocation::IdleOnly,
+                _ => Allocation::Guaranteed,
+            }
+        } else {
+            Allocation::Guaranteed
+        };
+
         let job = Job {
             project,
             run_id: format!("exec-{exec_id}"),
@@ -540,10 +588,12 @@ impl Service {
                 build_exec_launcher_python().into(),
                 cfg_json,
             ],
-            gpus: 0,
-            cpus: req.cpus.clamp(1, 32),
-            memory_gb: req.memory_gb.clamp(1, 128),
-            max_time_seconds: req.max_time_seconds.clamp(30, 3600),
+            gpus: req.gpus,
+            cpus: req.cpus.clamp(1, adapter.profile.max_cpus().min(64)),
+            memory_gb: req
+                .memory_gb
+                .clamp(1, adapter.profile.max_memory_gb().min(512)),
+            max_time_seconds: req.max_time_seconds.clamp(30, 14_400),
             priority: 5,
             read_only_storage: true,
         };
@@ -557,20 +607,15 @@ impl Service {
             job: job.clone(),
             mounted_runs: mounted_runs.clone(),
             code_source_id: req.code_source_id.clone(),
+            allocation: (req.gpus > 0).then_some(allocation),
         };
         let slot_name = exec_slot_name(&exec_id)?;
         self.slots
             .replace_regular(OsStr::new(&slot_name), &encode(&saved)?)
             .map_err(io)?;
 
-        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
-        let status = self.submit_once_or_reconcile(
-            adapter,
-            &job,
-            Allocation::Guaranteed,
-            &|| Ok(()),
-            cancelled,
-        )?;
+        let status =
+            self.submit_once_or_reconcile(adapter, &job, allocation, &|| Ok(()), cancelled)?;
         let state = status["observation"]["state"]
             .as_str()
             .unwrap_or("QUEUED")
@@ -615,14 +660,15 @@ impl Service {
         let saved: SavedExec = serde_json::from_value(read(&self.slots, &slot_name)?)
             .map_err(why!(cloud::Error::evidence()))?;
         let backend = self.backend(&saved.executor)?;
-        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
-        let status = self.sync_outbox.reconcile(
-            adapter,
-            &saved.job,
-            Allocation::Guaranteed,
-            &|| Ok(()),
-            cancelled,
-        )?;
+        let adapter = if saved.job.gpus > 0 {
+            &backend.adapter
+        } else {
+            backend.collector.as_ref().unwrap_or(&backend.adapter)
+        };
+        let allocation = saved.allocation.unwrap_or(Allocation::Guaranteed);
+        let status =
+            self.sync_outbox
+                .reconcile(adapter, &saved.job, allocation, &|| Ok(()), cancelled)?;
         let state = status["observation"]["state"]
             .as_str()
             .unwrap_or("QUEUED")

@@ -36,6 +36,10 @@ struct ExecBody {
     command: Vec<String>,
     #[serde(default)]
     script: Option<String>,
+    #[serde(default)]
+    gpus: u32,
+    #[serde(default)]
+    allocation: Option<String>,
     #[serde(default = "default_cpus")]
     cpus: u32,
     #[serde(default = "default_memory_gb")]
@@ -131,6 +135,8 @@ async fn start_exec(
                 mount_runs,
                 command: req.command,
                 script: req.script,
+                gpus: req.gpus,
+                allocation: req.allocation,
                 cpus: req.cpus,
                 memory_gb: req.memory_gb,
                 max_time_seconds: req.max_time_seconds,

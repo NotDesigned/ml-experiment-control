@@ -282,6 +282,7 @@ pub struct AgentExecRecord {
     pub exec_id: String,
     pub executor: String,
     pub runtime_name: String,
+    pub gpus: u32,
     pub cpus: u32,
     pub memory_gb: u32,
     pub max_time_seconds: u64,
@@ -1613,6 +1614,8 @@ impl AgentBroker {
         &self,
         exec_id: String,
         executor: String,
+        runtime_name: String,
+        gpus: u32,
         cpus: u32,
         memory_gb: u32,
         max_time_seconds: u64,
@@ -1648,7 +1651,8 @@ impl AgentBroker {
             AgentExecRecord {
                 exec_id,
                 executor: executor.clone(),
-                runtime_name: "host".into(),
+                runtime_name,
+                gpus,
                 cpus,
                 memory_gb,
                 max_time_seconds,
@@ -1706,7 +1710,11 @@ impl AgentBroker {
         let next_id = guard
             .execs
             .values()
-            .filter(|e| e.executor == executor_id && e.state == "QUEUED")
+            .filter(|e| {
+                e.executor == executor_id
+                    && e.state == "QUEUED"
+                    && (e.gpus == 0 || req.free_gpu_indices.len() >= e.gpus as usize)
+            })
             .min_by_key(|e| (e.created_unix, e.exec_id.clone()))
             .map(|e| e.exec_id.clone());
         let Some(exec_id) = next_id else {
@@ -1720,17 +1728,37 @@ impl AgentBroker {
         ex.session_id = Some(req.session_id.clone());
         ex.lease_id = Some(lease_id.clone());
         ex.updated_unix = now_unix;
+        let assigned_gpu_indices: Vec<u32> = if ex.gpus > 0 {
+            req.free_gpu_indices
+                .iter()
+                .copied()
+                .take(ex.gpus as usize)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut env = ex.env.clone();
+        if !assigned_gpu_indices.is_empty() && !env.contains_key("CUDA_VISIBLE_DEVICES") {
+            let cuda_csv = assigned_gpu_indices
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            env.insert("CUDA_VISIBLE_DEVICES".into(), cuda_csv);
+        }
         Ok(Some(ClaimedExec {
             exec_id: ex.exec_id.clone(),
             lease_id,
             runtime_name: ex.runtime_name.clone(),
+            gpus: ex.gpus,
+            assigned_gpu_indices,
             cpus: ex.cpus,
             memory_gb: ex.memory_gb,
             max_time_seconds: ex.max_time_seconds,
             command: ex.command.clone(),
             script: ex.script.clone(),
             mounted_runs: ex.mounted_runs.clone(),
-            env: ex.env.clone(),
+            env,
             code_source_id: ex.code_source_id.clone(),
             code_url: ex.code_url.clone(),
             code_token: ex.code_token.clone(),
