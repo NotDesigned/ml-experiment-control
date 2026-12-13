@@ -3912,6 +3912,37 @@ pub fn rescale(
     Ok(result)
 }
 
+/// Continue an ended or paused Run with updated resource/scheduling overrides, or automatically
+/// perform a live graceful `rescale` if the Run is currently active on its scheduler.
+pub fn resume_with_overrides(
+    client: &Client,
+    state_directory: &Path,
+    chosen_directory: &Path,
+    overrides: RetryOverrides,
+    cancel_timeout: Duration,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let health = client.health()?;
+    let latest_rec = latest(chosen_directory)?;
+    let parent = sent(&latest_rec)?.to_owned();
+    let current = show(client, &parent, &health)?;
+    let current = observe(client, &parent, current, &health)?;
+    let current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
+    let is_active = reporting(&current) && job_state(&current).is_some_and(|s| !finished(s));
+    if is_active {
+        rescale(
+            client,
+            state_directory,
+            chosen_directory,
+            overrides,
+            cancel_timeout,
+            hooks,
+        )
+    } else {
+        continue_with_overrides(client, state_directory, chosen_directory, overrides, hooks)
+    }
+}
+
 fn retried(latest: &Latest, id: &str, current: &Value, existing: bool) -> Value {
     json!({
         "project": latest.project,

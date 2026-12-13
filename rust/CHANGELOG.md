@@ -1,7 +1,21 @@
 # Changelog
 
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
-Run `ml-exp changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json changelog`) to inspect release notes directly from the CLI.
+Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
+
+## 0.33.0 (2026-12-13)
+
+- **Streamlined 17-command grouped CLI (`ml-exp --help`) with 100% backwards compatibility**:
+  - Reorganized top-level `ml-exp --help` / `-h` / `help` from 29 flat ungrouped subcommands into **17 focused commands across 4 workflow groups** (`Execute & Evaluate`, `Observe & Compare`, `Lifecycle & Artifacts`, `Compute, Data & Setup`), while keeping every legacy verb (`ps`, `show`, `checkpoints`, `metrics`, `cat`, `state`, `pause`, `storage`, `retry`, `rescale`, `reconcile`, `env`, `changelog`) 100% functional and listed in `ml-exp --help-all`.
+- **State-aware `ml-exp resume <RUN>` (unifies `resume`, `retry`, `rescale`, and `reconcile`)**:
+  - Upgraded `ml-exp resume <RUN>` with the full continuation flag set (`--checkpoint`, `--executor`, `--runtime`, `--gpus`, `--cpus`, `--memory`, `--time`, `--allocation`, `--priority`, `--min-gpus`, `--queue-timeout`, `--retry-on-preempt`, `--max-continuations`, `--drain-grace`, `--stall-timeout`, `--reupload-code`, `--new-run`, `--rescale`, `--reconcile`).
+  - Passing shape/resource overrides (`--gpus`, `--time`, `--allocation`, `--executor`, etc.) on an **active** Run automatically performs a graceful live rescale (cancel + wait + continue inheriting `state/`), while an **ended or paused** Run continues or retries immediately.
+- **Unified artifact inspection on `ml-exp results <RUN>` (absorbs `cat` & `state`)**:
+  - Added `--cat <PATH>` (alias `--file`, plus `-o <FILE>`, `--max-bytes`, `--no-limit`) and `-l` on `--list` to `ml-exp results <RUN>`, and allowed `--collect` to combine with `--list`, `--cat`, `--glob`, or `--output` (automatically waiting for 0-GPU collection on uncollected or `CANCELLED` Runs).
+- **Consolidated lifecycle, storage, observation, and release-note flags**:
+  - `ml-exp cancel <RUN>... --pause` (alias `--keep-state`) pins `state/` and waits for a clean stop so `<RUN>` can be resumed later.
+  - `ml-exp purge --usage` (aliases `--ls`, `--list`, `--storage`, plus `-A` / `--all`) inspects backend `state/` inventory without deleting anything.
+  - `ml-exp status <RUN> --checkpoints` lists or inspects registered checkpoints alongside `--spec`; promoted `ml-exp compare` as primary command name (with `metrics` as visible alias) and added short `ml-exp eval` alias on `attach-eval`; added `ml-exp update --changelog` (`--whatsnew` / `--since`).
 
 ## 0.32.0 (2026-12-13)
 

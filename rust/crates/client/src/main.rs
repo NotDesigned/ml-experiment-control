@@ -134,6 +134,8 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             watch,
             seconds,
             spec,
+            checkpoints,
+            checkpoint,
             wide,
         } => {
             if all_projects {
@@ -151,6 +153,35 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 || runs_pos
                     .first()
                     .is_some_and(|s| s.contains('*') || s.contains('?'));
+            if checkpoints {
+                if is_multi_or_glob {
+                    return Err(ml_exp_client::Error::Submit(
+                        "--checkpoints inspects a single Run: `ml-exp status <RUN> --checkpoints`"
+                            .into(),
+                    ));
+                }
+                let run_pos = runs_pos.into_iter().next();
+                merge_positional_run(&mut target, run_pos, config, &directory)?;
+                let mut project = target.project;
+                let mut run = target.run;
+                resolve_optional_project_run(
+                    &mut project,
+                    &mut run,
+                    None,
+                    config,
+                    &directory,
+                    "ml-exp status --checkpoints",
+                )?;
+                return Ok(Command::Run {
+                    command: Run::Checkpoints {
+                        run_pos: None,
+                        project,
+                        run,
+                        attempt: target.attempt,
+                        checkpoint,
+                    },
+                });
+            }
             if is_multi_or_glob {
                 return Ok(Command::Status {
                     runs_pos,
@@ -164,6 +195,8 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     watch,
                     seconds,
                     spec,
+                    checkpoints: false,
+                    checkpoint: None,
                     wide,
                 });
             }
@@ -393,6 +426,15 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                 "specify which Run to retry: `ml-exp retry <RUN>`".into(),
             ));
         }
+        Command::Resume {
+            ref run_pos,
+            ref run,
+            ..
+        } if run_pos.is_none() && run.is_none() => {
+            return Err(ml_exp_client::Error::Submit(
+                "specify which Run to resume: `ml-exp resume <RUN>`".into(),
+            ));
+        }
         Command::Cancel {
             ref runs_pos,
             ref run,
@@ -408,7 +450,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             ..
         } if runs_pos.is_empty() && runs_flag.is_empty() => {
             return Err(ml_exp_client::Error::Submit(
-                "specify one or more Runs: `ml-exp metrics <RUNS>`".into(),
+                "specify one or more Runs: `ml-exp compare <RUNS>`".into(),
             ));
         }
         other => other,
@@ -671,7 +713,29 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if let Command::Update { version, check } = &args.command {
+    if let Command::Update {
+        version,
+        check,
+        changelog,
+        since,
+    } = &args.command
+    {
+        if *changelog || since.is_some() {
+            let (selected, total) =
+                ml_exp_client::changelog::select(version.as_deref(), since.as_deref(), false, 3)?;
+            if args.json {
+                write_stdout_line(&serde_json::to_string_pretty(
+                    &ml_exp_client::changelog::to_json(&selected, total),
+                )?)?;
+            } else {
+                write_stdout_line(&ml_exp_client::changelog::render_text(
+                    &selected,
+                    total,
+                    since.as_deref(),
+                ))?;
+            }
+            return Ok(());
+        }
         let config_file = config_path(args.config.clone());
         let settings = credentials::load_settings(&config_file).unwrap_or_default();
         let cli_or_env_proxy = args
@@ -1422,6 +1486,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     collect,
                     globs,
                     list,
+                    cat_file,
+                    max_bytes,
+                    no_limit,
+                    timeout,
                     quiet,
                 } => {
                     let mut targets = runs_pos;
@@ -1433,12 +1501,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 .into(),
                         );
                     }
+                    if cat_file.is_some() && targets.len() > 1 {
+                        return Err(
+                            "--cat inspects a single Run: `ml-exp results <RUN> --cat <PATH>`"
+                                .into(),
+                        );
+                    }
                     let is_tar_output = output
                         .as_ref()
                         .and_then(|p| p.extension())
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
-                    if targets.len() > 1 && is_tar_output {
+                    if targets.len() > 1 && is_tar_output && cat_file.is_none() {
                         return Err(
                             "--output *.tar can only be used with a single Run; pass a directory for multiple Runs"
                                 .into(),
@@ -1456,16 +1530,38 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let health = client.health()?;
-                    let multi = targets.len() > 1;
-                    let mut collected: Vec<(String, String, serde_json::Value)> =
-                        Vec::with_capacity(targets.len());
-                    for raw_target in &targets {
+                    let wait_for_collection =
+                        |submission: &str, timeout_secs: u64| -> Result<(), ml_exp_client::Error> {
+                            if artifacts::files(&client, submission, &health).is_ok() {
+                                return Ok(());
+                            }
+                            let _ = artifacts::observe(&client, submission, true, &health)?;
+                            if !args.json {
+                                eprintln!(
+                                    "waiting for 0-GPU result/state collector (up to {timeout_secs}s)..."
+                                );
+                            }
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_secs(timeout_secs);
+                            loop {
+                                if artifacts::files(&client, submission, &health).is_ok() {
+                                    return Ok(());
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    return Err(ml_exp_client::Error::Observation(
+                                        "timed out waiting for 0-GPU collection archive; re-run shortly",
+                                    ));
+                                }
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                            }
+                        };
+                    if let Some(rel_path) = cat_file {
                         let chosen_dir = ml_exp_client::submit::sync_run_directory(
                             &client,
                             &state_dir,
                             project.as_deref(),
                             default_proj,
-                            raw_target,
+                            &targets[0],
                         )?;
                         let latest = ml_exp_client::submit::latest(&chosen_dir)?;
                         let submission =
@@ -1474,122 +1570,201 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 .ok_or(ml_exp_client::Error::Observation(
                                     "this Run is still being prepared, so it has no results yet",
                                 ))?;
-                        let val = if list {
-                            let mut listed = artifacts::files(&client, &submission, &health)?;
-                            if !globs.is_empty() {
-                                if let Some(arr) =
-                                    listed.get_mut("files").and_then(|v| v.as_array_mut())
-                                {
-                                    arr.retain(|entry| {
-                                        let Some(raw_p) =
-                                            entry.get("path").and_then(|v| v.as_str())
-                                        else {
-                                            return false;
-                                        };
-                                        let rel = raw_p.strip_prefix("outputs/").unwrap_or(raw_p);
-                                        let base = rel.rsplit('/').next().unwrap_or(rel);
-                                        globs.iter().any(|pat| {
-                                            presentation::glob_match(pat, rel)
-                                                || (!pat.contains('/')
-                                                    && presentation::glob_match(pat, base))
-                                        })
-                                    });
-                                }
-                            }
-                            listed
-                        } else if collect {
-                            artifacts::observe(&client, &submission, true, &health)?
-                        } else {
-                            if keep_state {
-                                ml_exp_client::purge_state::set_keep_state_for_submission(
-                                    &client,
-                                    &submission,
-                                    true,
-                                )?;
-                            }
-                            let dest = match output.as_ref() {
-                                Some(base) if multi => base.join(&latest.run_id),
-                                Some(base) => base.clone(),
-                                None => PathBuf::from("results").join(&latest.run_id),
-                            };
-                            let is_tar = dest
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
-                            let mut downloaded = if is_tar {
-                                artifacts::download(
-                                    &client,
-                                    &submission,
-                                    &dest,
-                                    purge_server,
-                                    &health,
-                                )?
-                            } else if !globs.is_empty() {
-                                artifacts::download_and_extract_filtered(
-                                    &client,
-                                    &submission,
-                                    &dest,
-                                    &globs,
-                                    &health,
-                                )?
-                            } else {
-                                artifacts::download_and_extract(
-                                    &client,
-                                    &submission,
-                                    &dest,
-                                    purge_server,
-                                    &health,
-                                )?
-                            };
-                            if keep_state {
-                                if let Some(obj) = downloaded.as_object_mut() {
-                                    obj.insert("keep_state".into(), serde_json::json!(true));
-                                }
-                            }
-                            downloaded
-                        };
-                        collected.push((latest.project, latest.run_id, val));
-                    }
-                    if args.json {
-                        if collected.len() == 1 {
-                            Output::Json(collected.remove(0).2)
-                        } else {
-                            let arr: Vec<_> = collected.into_iter().map(|(_, _, v)| v).collect();
-                            Output::Json(serde_json::json!({ "results": arr }))
+                        if collect {
+                            wait_for_collection(&submission, timeout)?;
                         }
-                    } else if list {
-                        let blocks: Vec<String> = collected
-                            .iter()
-                            .map(|(p, r, v)| presentation::archive_file_list(p, r, v, true))
-                            .collect();
-                        Output::Text(blocks.join("\n\n"))
-                    } else if quiet || multi {
-                        let lines: Vec<String> = collected
-                            .iter()
-                            .map(|(_, r, v)| {
-                                if let Some(dir) = v.get("extracted_dir").and_then(|x| x.as_str()) {
-                                    let count = v
-                                        .get("files_extracted")
-                                        .and_then(|x| x.as_u64())
-                                        .unwrap_or(0);
-                                    format!("{r}: {count} files OK -> {dir}")
-                                } else if let Some(arch) =
-                                    v.get("local_archive").and_then(|x| x.as_str())
-                                {
-                                    format!("{r}: verified -> {arch}")
-                                } else {
-                                    let st = v
-                                        .get("status")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("collection requested");
-                                    format!("{r}: {st}")
+                        if keep_state {
+                            ml_exp_client::purge_state::set_keep_state_for_submission(
+                                &client,
+                                &submission,
+                                true,
+                            )?;
+                        }
+                        if let Some(dest) = output {
+                            let val = artifacts::download_file(
+                                &client,
+                                &submission,
+                                &rel_path,
+                                &dest,
+                                &health,
+                            )?;
+                            if args.json {
+                                Output::Json(val)
+                            } else {
+                                Output::Text(format!(
+                                    "Pulled {}/{} -> {}",
+                                    latest.run_id,
+                                    rel_path,
+                                    dest.display()
+                                ))
+                            }
+                        } else {
+                            let effective_limit = if no_limit { 0 } else { max_bytes };
+                            let val = artifacts::cat_file(
+                                &client,
+                                &submission,
+                                &rel_path,
+                                effective_limit,
+                                &health,
+                            )?;
+                            if args.json {
+                                Output::Json(val)
+                            } else {
+                                if val["truncated"] == true {
+                                    eprintln!(
+                                        "warning: truncated {} to {} of {} bytes (pass --no-limit, --max-bytes 0, or -o FILE for the full file)",
+                                        rel_path, val["returned_bytes"], val["bytes"]
+                                    );
                                 }
-                            })
-                            .collect();
-                        Output::Text(lines.join("\n"))
+                                Output::Text(val["content"].as_str().unwrap_or_default().to_owned())
+                            }
+                        }
                     } else {
-                        let (p, r, v) = &collected[0];
-                        Output::Text(presentation::results(p, r, v))
+                        let multi = targets.len() > 1;
+                        let bare_collect = collect && !list && globs.is_empty() && output.is_none();
+                        let mut collected: Vec<(String, String, serde_json::Value)> =
+                            Vec::with_capacity(targets.len());
+                        for raw_target in &targets {
+                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                                &client,
+                                &state_dir,
+                                project.as_deref(),
+                                default_proj,
+                                raw_target,
+                            )?;
+                            let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                            let submission = latest.submission_id.ok_or(
+                                ml_exp_client::Error::Observation(
+                                    "this Run is still being prepared, so it has no results yet",
+                                ),
+                            )?;
+                            let val = if list {
+                                if collect {
+                                    wait_for_collection(&submission, timeout)?;
+                                }
+                                let mut listed = artifacts::files(&client, &submission, &health)?;
+                                if !globs.is_empty() {
+                                    if let Some(arr) =
+                                        listed.get_mut("files").and_then(|v| v.as_array_mut())
+                                    {
+                                        arr.retain(|entry| {
+                                            let Some(raw_p) =
+                                                entry.get("path").and_then(|v| v.as_str())
+                                            else {
+                                                return false;
+                                            };
+                                            let rel =
+                                                raw_p.strip_prefix("outputs/").unwrap_or(raw_p);
+                                            let base = rel.rsplit('/').next().unwrap_or(rel);
+                                            globs.iter().any(|pat| {
+                                                presentation::glob_match(pat, rel)
+                                                    || (!pat.contains('/')
+                                                        && presentation::glob_match(pat, base))
+                                            })
+                                        });
+                                    }
+                                }
+                                listed
+                            } else if bare_collect {
+                                artifacts::observe(&client, &submission, true, &health)?
+                            } else {
+                                if collect {
+                                    wait_for_collection(&submission, timeout)?;
+                                }
+                                if keep_state {
+                                    ml_exp_client::purge_state::set_keep_state_for_submission(
+                                        &client,
+                                        &submission,
+                                        true,
+                                    )?;
+                                }
+                                let dest = match output.as_ref() {
+                                    Some(base) if multi => base.join(&latest.run_id),
+                                    Some(base) => base.clone(),
+                                    None => PathBuf::from("results").join(&latest.run_id),
+                                };
+                                let is_tar = dest
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("tar"));
+                                let mut downloaded = if is_tar {
+                                    artifacts::download(
+                                        &client,
+                                        &submission,
+                                        &dest,
+                                        purge_server,
+                                        &health,
+                                    )?
+                                } else if !globs.is_empty() {
+                                    artifacts::download_and_extract_filtered(
+                                        &client,
+                                        &submission,
+                                        &dest,
+                                        &globs,
+                                        &health,
+                                    )?
+                                } else {
+                                    artifacts::download_and_extract(
+                                        &client,
+                                        &submission,
+                                        &dest,
+                                        purge_server,
+                                        &health,
+                                    )?
+                                };
+                                if keep_state {
+                                    if let Some(obj) = downloaded.as_object_mut() {
+                                        obj.insert("keep_state".into(), serde_json::json!(true));
+                                    }
+                                }
+                                downloaded
+                            };
+                            collected.push((latest.project, latest.run_id, val));
+                        }
+                        if args.json {
+                            if collected.len() == 1 {
+                                Output::Json(collected.remove(0).2)
+                            } else {
+                                let arr: Vec<_> =
+                                    collected.into_iter().map(|(_, _, v)| v).collect();
+                                Output::Json(serde_json::json!({ "results": arr }))
+                            }
+                        } else if list {
+                            let blocks: Vec<String> = collected
+                                .iter()
+                                .map(|(p, r, v)| presentation::archive_file_list(p, r, v, true))
+                                .collect();
+                            Output::Text(blocks.join("\n\n"))
+                        } else if quiet || multi {
+                            let lines: Vec<String> = collected
+                                .iter()
+                                .map(|(_, r, v)| {
+                                    if let Some(dir) =
+                                        v.get("extracted_dir").and_then(|x| x.as_str())
+                                    {
+                                        let count = v
+                                            .get("files_extracted")
+                                            .and_then(|x| x.as_u64())
+                                            .unwrap_or(0);
+                                        format!("{r}: {count} files OK -> {dir}")
+                                    } else if let Some(arch) =
+                                        v.get("local_archive").and_then(|x| x.as_str())
+                                    {
+                                        format!("{r}: verified -> {arch}")
+                                    } else {
+                                        let st = v
+                                            .get("status")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("collection requested");
+                                        format!("{r}: {st}")
+                                    }
+                                })
+                                .collect();
+                            Output::Text(lines.join("\n"))
+                        } else {
+                            let (p, r, v) = &collected[0];
+                            Output::Text(presentation::results(p, r, v))
+                        }
                     }
                 }
                 Command::Wait {
@@ -1813,6 +1988,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     runs_pos,
                     run,
                     project,
+                    pause,
+                    timeout,
                     confirm: ask_confirm,
                     yes: _,
                 } => {
@@ -1831,78 +2008,127 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let auto_yes = !ask_confirm;
-                    let mut cancelled_vals = Vec::with_capacity(targets.len());
-                    let mut cancelled_names = Vec::with_capacity(targets.len());
-                    for raw in &targets {
-                        let chosen_dir = ml_exp_client::submit::sync_run_directory(
-                            &client,
-                            &state_dir,
-                            project.as_deref(),
-                            default_proj,
-                            raw,
-                        )?;
-                        let rec = ml_exp_client::submit::latest(&chosen_dir)?;
-                        let value = ml_exp_client::submit::cancel(
-                            &client,
-                            &chosen_dir,
-                            hooks(
-                                &mut |summary| confirm(summary, auto_yes),
-                                &mut printed,
-                                false,
-                            ),
-                        )?;
-                        cancelled_names.push(rec.run_id);
-                        cancelled_vals.push(value);
-                    }
-                    if args.json {
-                        if cancelled_vals.len() == 1 {
-                            Output::Json(cancelled_vals.remove(0))
+                    if pause {
+                        let mut paused_vals = Vec::with_capacity(targets.len());
+                        for raw in &targets {
+                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                                &client,
+                                &state_dir,
+                                project.as_deref(),
+                                default_proj,
+                                raw,
+                            )?;
+                            let value = ml_exp_client::submit::pause(
+                                &client,
+                                &chosen_dir,
+                                std::time::Duration::from_secs(timeout),
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    false,
+                                ),
+                            )?;
+                            paused_vals.push(value);
+                        }
+                        if args.json {
+                            if paused_vals.len() == 1 {
+                                Output::Json(paused_vals.remove(0))
+                            } else {
+                                Output::Json(serde_json::json!({ "paused": paused_vals }))
+                            }
                         } else {
-                            Output::Json(serde_json::json!({ "cancelled": cancelled_vals }))
+                            let lines: Vec<String> = paused_vals
+                                .iter()
+                                .map(|value| {
+                                    let proj = value["project"].as_str().unwrap_or("-");
+                                    let run_name = value["run_id"].as_str().unwrap_or("-");
+                                    let pinned = if value["keep_state_pinned"] == true {
+                                        "state/ pinned"
+                                    } else {
+                                        "state/ retained"
+                                    };
+                                    format!(
+                                        "Paused {proj}/{run_name} ({pinned}; resume anytime with `ml-exp resume {run_name}`)."
+                                    )
+                                })
+                                .collect();
+                            Output::Text(lines.join("\n"))
                         }
                     } else {
-                        let mut verified: Vec<String> = Vec::new();
-                        let mut pending: Vec<String> = Vec::new();
-                        let mut uncertain: Vec<String> = Vec::new();
-                        for (name, val) in cancelled_names.iter().zip(cancelled_vals.iter()) {
-                            let is_uncertain = val["delivery_uncertain"] == true;
-                            let is_verified = val["cancellation"]["termination_verified"] == true
-                                || val["cloud_observation"]["termination_verified"] == true;
-                            if is_uncertain {
-                                let reason = val["delivery_reason"]
-                                    .as_str()
-                                    .unwrap_or("backend unreachable or timeout");
-                                uncertain.push(format!("{name} ({reason})"));
-                            } else if is_verified {
-                                verified.push(name.clone());
+                        let mut cancelled_vals = Vec::with_capacity(targets.len());
+                        let mut cancelled_names = Vec::with_capacity(targets.len());
+                        for raw in &targets {
+                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                                &client,
+                                &state_dir,
+                                project.as_deref(),
+                                default_proj,
+                                raw,
+                            )?;
+                            let rec = ml_exp_client::submit::latest(&chosen_dir)?;
+                            let value = ml_exp_client::submit::cancel(
+                                &client,
+                                &chosen_dir,
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    false,
+                                ),
+                            )?;
+                            cancelled_names.push(rec.run_id);
+                            cancelled_vals.push(value);
+                        }
+                        if args.json {
+                            if cancelled_vals.len() == 1 {
+                                Output::Json(cancelled_vals.remove(0))
                             } else {
-                                pending.push(name.clone());
+                                Output::Json(serde_json::json!({ "cancelled": cancelled_vals }))
                             }
+                        } else {
+                            let mut verified: Vec<String> = Vec::new();
+                            let mut pending: Vec<String> = Vec::new();
+                            let mut uncertain: Vec<String> = Vec::new();
+                            for (name, val) in cancelled_names.iter().zip(cancelled_vals.iter()) {
+                                let is_uncertain = val["delivery_uncertain"] == true;
+                                let is_verified = val["cancellation"]["termination_verified"]
+                                    == true
+                                    || val["cloud_observation"]["termination_verified"] == true;
+                                if is_uncertain {
+                                    let reason = val["delivery_reason"]
+                                        .as_str()
+                                        .unwrap_or("backend unreachable or timeout");
+                                    uncertain.push(format!("{name} ({reason})"));
+                                } else if is_verified {
+                                    verified.push(name.clone());
+                                } else {
+                                    pending.push(name.clone());
+                                }
+                            }
+                            let mut lines = Vec::new();
+                            if !verified.is_empty() {
+                                lines.push(format!(
+                                    "Cancelled (termination verified): {}.",
+                                    verified.join(", ")
+                                ));
+                            }
+                            if !pending.is_empty() {
+                                lines.push(format!(
+                                    "Cancel requested for: {}. `ml-exp status` shows when stopped.",
+                                    pending.join(", ")
+                                ));
+                            }
+                            if !uncertain.is_empty() {
+                                lines.push(format!(
+                                    "WARNING: cancel delivery UNCERTAIN (remote job/container may STILL BE RUNNING): {}. Re-run `ml-exp cancel` once the backend is reachable.",
+                                    uncertain.join(", ")
+                                ));
+                                write_stdout_line(&lines.join("\n"))?;
+                                return Err(Box::new(Reported(
+                                    "cancel could not be confirmed on remote backend".into(),
+                                )));
+                            }
+                            Output::Text(lines.join("\n"))
                         }
-                        let mut lines = Vec::new();
-                        if !verified.is_empty() {
-                            lines.push(format!(
-                                "Cancelled (termination verified): {}.",
-                                verified.join(", ")
-                            ));
-                        }
-                        if !pending.is_empty() {
-                            lines.push(format!(
-                                "Cancel requested for: {}. `ml-exp status` shows when stopped.",
-                                pending.join(", ")
-                            ));
-                        }
-                        if !uncertain.is_empty() {
-                            lines.push(format!(
-                                "WARNING: cancel delivery UNCERTAIN (remote job/container may STILL BE RUNNING): {}. Re-run `ml-exp cancel` once the backend is reachable.",
-                                uncertain.join(", ")
-                            ));
-                            write_stdout_line(&lines.join("\n"))?;
-                            return Err(Box::new(Reported(
-                                "cancel could not be confirmed on remote backend".into(),
-                            )));
-                        }
-                        Output::Text(lines.join("\n"))
                     }
                 }
                 Command::Purge {
@@ -1910,6 +2136,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     project,
                     all_projects,
                     attempt,
+                    usage,
+                    all,
                     failed,
                     cancelled,
                     terminal,
@@ -1925,7 +2153,25 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let state_dir = submissions_directory(&config);
                     client.health()?;
                     let batch_filter = failed || cancelled || terminal;
-                    if batch_filter {
+                    if usage {
+                        let target_project = if all_projects {
+                            None
+                        } else {
+                            project
+                                .or_else(|| repo_cfg.project.clone())
+                                .or_else(|| settings.project.clone())
+                        };
+                        let doc = ml_exp_client::purge_state::storage(
+                            &client,
+                            target_project.as_deref(),
+                            !all,
+                        )?;
+                        if args.json {
+                            Output::Json(doc)
+                        } else {
+                            Output::Text(ml_exp_client::purge_state::render_storage(&doc, all))
+                        }
+                    } else if batch_filter {
                         let scope_project = if all_projects {
                             None
                         } else {
@@ -2718,18 +2964,31 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     run_pos,
                     run,
                     project,
-                    priority,
+                    checkpoint,
                     executor,
                     runtime,
                     gpus,
+                    cpus,
+                    memory,
                     time,
                     allocation,
+                    priority,
+                    min_gpus,
+                    queue_timeout,
+                    retry_on_preempt,
+                    max_continuations,
+                    drain_grace,
+                    stall_timeout,
                     reupload_code,
                     dir,
                     new_run,
+                    rescale,
+                    reconcile,
+                    timeout,
                     wait,
                     confirm: ask_confirm,
                     yes: _,
+                    detach: _,
                 } => {
                     if run_pos.is_some() && run.is_some() {
                         return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
@@ -2752,49 +3011,124 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let overrides = ml_exp_client::submit::RetryOverrides {
                         new_run_id: new_run,
                         gpus,
-                        cpus: None,
-                        memory_gb: None,
+                        cpus,
+                        memory_gb: memory,
                         walltime_seconds: time,
                         allocation,
                         priority,
-                        retry_on_preempt: None,
-                        max_continuations: None,
-                        drain_grace_seconds: None,
-                        stall_timeout_seconds: None,
-                        min_gpus: None,
-                        fallback_timeout_seconds: None,
-                        checkpoint: None,
+                        retry_on_preempt,
+                        max_continuations,
+                        drain_grace_seconds: drain_grace,
+                        stall_timeout_seconds: stall_timeout,
+                        min_gpus,
+                        fallback_timeout_seconds: queue_timeout,
+                        checkpoint: checkpoint.clone(),
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
                         executor,
                         runtime_id: runtime,
                     };
-                    let auto_yes = !ask_confirm;
-                    let value = if overrides.has_shape_changes() {
-                        ml_exp_client::submit::continue_with_overrides(
+                    if reconcile {
+                        if overrides.has_shape_changes() || checkpoint.is_some() {
+                            return Err(
+                                "cannot combine `--reconcile` with resource/checkpoint overrides; reconcile first, then run `ml-exp resume <RUN>`"
+                                    .into(),
+                            );
+                        }
+                        let health = client.health()?;
+                        let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+                        let submission =
+                            latest
+                                .submission_id
+                                .ok_or(ml_exp_client::Error::Observation(
+                                    "this Run has no submission to reconcile yet",
+                                ))?;
+                        let plan = submissions::plan(submissions::Command::Reconcile {
+                            submission: &submission,
+                        })?;
+                        let val = submissions::execute(&client, &plan, &health)?;
+                        if args.json {
+                            Output::Json(val)
+                        } else {
+                            let st = val["status"].as_str().unwrap_or("UNKNOWN");
+                            let err = val["execution"]["error"]
+                                .as_str()
+                                .map(|e| format!(" ({e})"))
+                                .unwrap_or_default();
+                            let sched_state = val
+                                .pointer("/cloud_observation/observation/state")
+                                .or_else(|| {
+                                    val.pointer("/execution/result/observation/status/state")
+                                })
+                                .or_else(|| val.pointer("/execution/result/observation/state"))
+                                .and_then(serde_json::Value::as_str);
+                            let native_state = val
+                                .pointer("/cloud_observation/observation/provider_state")
+                                .and_then(serde_json::Value::as_str);
+                            let sched_suffix = match (sched_state, native_state) {
+                                (Some(s), Some(n))
+                                    if !n.is_empty() && !s.eq_ignore_ascii_case(n) =>
+                                {
+                                    format!(" · {s} ({n})")
+                                }
+                                (Some(s), _) => format!(" · {s}"),
+                                _ => String::new(),
+                            };
+                            Output::Text(format!(
+                                "Reconciled {}/{} ({submission}): {st}{sched_suffix}{err}",
+                                latest.project, latest.run_id
+                            ))
+                        }
+                    } else if rescale {
+                        if !overrides.has_shape_changes() {
+                            return Err(
+                                "specify at least one override with `--rescale` (e.g. `--gpus 4`, `--time 6h`, `--allocation spot`, or `--reupload-code`)"
+                                    .into(),
+                            );
+                        }
+                        let auto_yes = !ask_confirm;
+                        let value = ml_exp_client::submit::rescale(
                             &client,
                             &state_dir,
                             &chosen_dir,
                             overrides,
+                            std::time::Duration::from_secs(timeout),
                             hooks(
                                 &mut |summary| confirm(summary, auto_yes),
                                 &mut printed,
                                 wait,
                             ),
-                        )?
+                        )?;
+                        report(value, args.json)?
                     } else {
-                        ml_exp_client::submit::retry(
-                            &client,
-                            &chosen_dir,
-                            None,
-                            hooks(
-                                &mut |summary| confirm(summary, auto_yes),
-                                &mut printed,
-                                wait,
-                            ),
-                        )?
-                    };
-                    report(value, args.json)?
+                        let auto_yes = !ask_confirm;
+                        let value = if overrides.has_shape_changes() {
+                            ml_exp_client::submit::resume_with_overrides(
+                                &client,
+                                &state_dir,
+                                &chosen_dir,
+                                overrides,
+                                std::time::Duration::from_secs(timeout),
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    wait,
+                                ),
+                            )?
+                        } else {
+                            ml_exp_client::submit::retry(
+                                &client,
+                                &chosen_dir,
+                                checkpoint,
+                                hooks(
+                                    &mut |summary| confirm(summary, auto_yes),
+                                    &mut printed,
+                                    wait,
+                                ),
+                            )?
+                        };
+                        report(value, args.json)?
+                    }
                 }
                 Command::State { command } => {
                     let repo_cfg =
@@ -4830,6 +5164,53 @@ pub(crate) fn confirm(summary: &str, yes: bool) -> Result<bool, ml_exp_client::E
         .map_err(|_| ml_exp_client::Error::Observation("nothing was done: no answer"))?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
+const GROUPED_HELP: &str = "\
+Submit experiments, inspect progress and retrieve verified results
+
+Usage: ml-exp [OPTIONS] <COMMAND>
+
+Execute & Evaluate:
+  submit       Submit an experiment asynchronously (reads defaults from ml-exp.toml)
+  attach-eval  Run post-hoc evaluation on an ended Run and attach eval/* metrics [aliases: eval, re-eval]
+  exec         Run a zero-GPU ephemeral diagnostic command without creating a Run
+
+Observe & Compare:
+  list         List Runs with state, GPUs, north-star metrics and queue notes (-A for all projects) [alias: ls]
+  status       Inspect concise status, frozen --spec, --checkpoints, or live --watch (-w) of Run(s)
+  logs         Stream plain-text logs of <RUN> (-n tail, --head, --summary, --no-stderr, --grep)
+  compare      Compare and align structured metric curves across Runs by step (--at-steps) [alias: metrics]
+  wait         Wait until one or more Runs reach a condition (running, terminal, succeeded, step>=N)
+
+Lifecycle & Artifacts:
+  resume       Continue or retry an ended/paused Run, or live-rescale an active Run (--gpus / --time)
+  cancel       Cancel one or more Runs (or --pause to pin state/ for later resume)
+  results      Verify and unpack results, --list (-l), --glob, or --cat a single file
+  purge        Reclaim backend state/ of ended Runs (--failed / --older-than) or inspect --usage
+
+Compute, Data & Setup:
+  backend      Inspect cluster/executor GPU capacity, quota and queue health (--refresh)
+  agent        Enroll and autoscale elastic & BYO compute (RunPod, Modal, Colab, local GPUs)
+  data         Upload, alias, list or cross-cluster sync immutable & shared datasets
+  config       Save URL-bound credentials, default project/executor, or proxy settings
+  update       Install a checksum-verified release or view embedded release notes (--changelog)
+
+Options:
+      --url <URL>        API server URL [env: ML_EXPD_API_URL=]
+      --config <CONFIG>  Client config path [env: ML_EXPD_CLIENT_CONFIG=]
+      --proxy <PROXY>    Explicit proxy URL (http://, https://, socks5://, system, direct)
+      --json             Return complete JSON rather than the human summary
+  -h, --help             Print help (see a subcommand's flags with `ml-exp <COMMAND> --help`)
+  -V, --version          Print version
+
+Every command, including recovery and administration: ml-exp --help-all";
+
+fn print_grouped_help() -> std::process::ExitCode {
+    match write_stdout_line(GROUPED_HELP) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
 /// The default help lists what most people need. This one hides nothing.
 fn help_all() -> std::process::ExitCode {
     let mut command = Args::command();
@@ -4846,8 +5227,15 @@ fn help_all() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 fn client() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--help-all") {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--help-all") {
         return help_all();
+    }
+    if matches!(
+        raw_args.as_slice(),
+        [_, flag] if flag == "--help" || flag == "-h" || flag == "help"
+    ) {
+        return print_grouped_help();
     }
     let args = Args::parse();
     let json = args.json;
