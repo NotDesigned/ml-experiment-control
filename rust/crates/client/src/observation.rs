@@ -5,7 +5,7 @@ use ml_exp_core::identity::validate_attempt;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Selection<'a> {
     pub project: Option<&'a str>,
     pub run: Option<&'a str>,
