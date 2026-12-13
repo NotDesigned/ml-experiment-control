@@ -1078,11 +1078,7 @@ fn grouped_help_and_consolidated_v033_commands_preserve_backwards_compatibility(
             .output()
             .unwrap(),
     );
-    assert!(
-        cl_json["releases"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-    );
+    assert!(cl_json["entries"].as_array().is_some_and(|a| !a.is_empty()));
 
     // 3. Bare `resume` and `compare` refuse implicit targets with `<RUN>` / `<RUNS>`.
     for bare in ["resume", "compare"] {
