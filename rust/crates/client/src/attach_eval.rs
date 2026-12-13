@@ -184,11 +184,7 @@ pub fn normalize_eval_objects_to_derived_jsonl(
                 continue;
             }
             let mut candidate = if !norm_prefix.is_empty() && !clean.starts_with(&norm_prefix) {
-                if !clean.contains('/') || training_names.contains(&clean) {
-                    format!("{norm_prefix}{clean}")
-                } else {
-                    clean
-                }
+                format!("{norm_prefix}{clean}")
             } else {
                 clean
             };
