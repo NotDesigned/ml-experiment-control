@@ -430,6 +430,19 @@ pub(crate) fn extend(document: &mut Value) {
         )),
     );
     insert(
+        "/api/worker-exchange/{project}/{run}/{attempt}/exec-output",
+        "post",
+        "Receive streamed stdout/stderr lines and exit code from an ephemeral zero-GPU exec launcher before pod teardown",
+        Some(object(
+            &["lines"],
+            json!({
+                "lines":{"type":"array","items":{"type":"string"}},
+                "exit_code":{"type":["integer","null"]},
+                "finished":{"type":"boolean"}
+            }),
+        )),
+    );
+    insert(
         "/api/worker-exchange/{project}/{run}/{attempt}/datasets/{asset}/{part}",
         "post",
         "Return a short-lived URL for one frozen input part; no API payload spooling",
@@ -509,8 +522,15 @@ pub(crate) fn extend(document: &mut Value) {
                 "stall_timeout_seconds":{"type":["integer","null"],"minimum":60,"maximum":86400},
                 "min_gpus":{"type":["integer","null"],"minimum":1},
                 "fallback_timeout_seconds":{"type":["integer","null"],"minimum":15,"maximum":86400},
+                "target_gpus":{"type":["integer","null"],"minimum":1,"maximum":1024},
                 "checkpoint_id":{"type":["string","null"]},
-                "code_source_id":{"type":["string","null"]}
+                "code_source_id":{"type":["string","null"]},
+                "executor":{"type":["string","null"]},
+                "runtime_id":{"type":["string","null"]},
+                "command":{"type":["array","null"],"items":{"type":"string"}},
+                "overrides":{"type":"array","items":{"type":"string"}},
+                "env":{"type":"object","additionalProperties":{"type":"string"}},
+                "new_wandb_run":{"type":"boolean"}
             }),
         )),
     );

@@ -657,6 +657,34 @@ impl Store {
         self.require_scope(guard, scope)?;
         row.map(|(seq,event_id,mut observation)|{if observation.get("timestamp").is_none(){observation["timestamp"]=Value::Null;}Ok(json!({"observation":observation,"event_id":event_id,"sequence":seq,"source":"record-journal"}))}).transpose()
     }
+
+    /// Return `true` once `scope` has recorded at least one `metrics` or post-hoc
+    /// `derived_events` row (used by `wandb_mirror = "on_metric"` to avoid creating
+    /// empty W&B shell runs for failed/diagnostic jobs that never logged a step).
+    pub fn has_metric_or_derived_events(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+    ) -> Result<bool> {
+        self.require_scope(guard, scope)?;
+        let found = self.database.read_only(|connection| -> Result<bool> {
+            let keyed = ScopeRow::find(connection, scope)?;
+            let exists: i64 = connection.query_row(
+                "SELECT EXISTS(\
+                    SELECT 1 FROM events \
+                    WHERE scope_key=?1 AND json_extract(payload,'$.kind')='metrics' \
+                    LIMIT 1\
+                 ) OR EXISTS(\
+                    SELECT 1 FROM derived_events WHERE scope_key=?1 LIMIT 1\
+                 )",
+                [keyed.key],
+                |row| row.get(0),
+            )?;
+            Ok(exists != 0)
+        })?;
+        self.require_scope(guard, scope)?;
+        Ok(found)
+    }
 }
 
 /// The latest lifecycle row of `scope`, as it was appended.
@@ -1016,7 +1044,7 @@ where
     F: FnOnce(&str) -> Option<Value>,
 {
     let mut resolved = ml_exp_core::tracking::resolve_routes(wandb, mlflow, settings, project);
-    let lineage_parent = (resolved["enabled"] == true)
+    let lineage_parent = (resolved["enabled"] == true && !wandb.is_some_and(|w| w.fork_new_run))
         .then(|| wandb.and_then(|w| w.resume_from.as_deref()))
         .flatten();
     if let Some(parent_run) = lineage_parent {

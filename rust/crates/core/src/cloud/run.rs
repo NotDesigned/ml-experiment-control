@@ -239,6 +239,9 @@ pub fn documents(
     if let Some(ft) = request.fallback_timeout_seconds {
         run["native_cloud"]["fallback_timeout_seconds"] = json!(ft);
     }
+    if let Some(tg) = request.target_gpus {
+        run["native_cloud"]["target_gpus"] = json!(tg);
+    }
     // An Attempt is a copy of this document, so a retry or a resume keeps this code.
     if let Some(code) = &request.code_source_id {
         run["code_source_id"] = json!(code);

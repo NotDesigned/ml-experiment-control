@@ -30,8 +30,10 @@ pub struct ContinueRequest {
     #[serde(default)]
     pub fallback_timeout_seconds: Option<u64>,
     #[serde(default)]
+    pub target_gpus: Option<u32>,
+    #[serde(default)]
     pub checkpoint_id: Option<String>,
-    /// Optional newly uploaded code source ID (`--reupload-code`); omitted freezes the parent's exact code snapshot.
+    /// Optional newly uploaded code source ID (`--update-code` / `--reupload-code`); omitted freezes the parent's exact code snapshot.
     #[serde(default)]
     pub code_source_id: Option<String>,
     /// Optional target executor for cross-executor OSS checkpoint continuation (e.g. `colab-a100` -> `pai-h200`).
@@ -40,6 +42,102 @@ pub struct ContinueRequest {
     /// Optional target runtime ID (or prebuilt runtime name) when switching executors.
     #[serde(default)]
     pub runtime_id: Option<String>,
+    /// Optional complete command replacement (`-- <CMD...>`).
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// Optional `KEY=VALUE` training hyperparameter overrides (`--override train.micro_batch_size=16`).
+    #[serde(default)]
+    pub overrides: Vec<String>,
+    /// Optional environment variable overrides (`--env KEY=VALUE`).
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Explicitly start a new W&B Run instead of continuing the parent Run's W&B curve.
+    #[serde(default)]
+    pub new_wandb_run: bool,
+}
+
+fn parse_override_scalar(raw: &str) -> Value {
+    if let Ok(b) = raw.parse::<bool>() {
+        return json!(b);
+    }
+    if let Ok(i) = raw.parse::<i64>() {
+        return json!(i);
+    }
+    if let Ok(f) = raw.parse::<f64>() {
+        if f.is_finite() {
+            return json!(f);
+        }
+    }
+    json!(raw)
+}
+
+/// Apply `KEY=VALUE` training overrides to `command` (updating matching existing
+/// `KEY=...`, `--KEY=...`, `--override KEY=...`, or `--KEY VAL` tokens in place,
+/// or appending cleanly when absent) and mirror them into `parameters`.
+pub(crate) fn apply_command_overrides(
+    command: &mut Vec<String>,
+    parameters: &mut serde_json::Map<String, Value>,
+    overrides: &[String],
+) -> cloud::Result<()> {
+    for item in overrides {
+        let trimmed = item.trim();
+        let Some((raw_key, val)) = trimmed.split_once('=') else {
+            return Err(cloud::Error::configuration());
+        };
+        let key = raw_key.trim().trim_start_matches('-');
+        if key.is_empty() || key.len() > 256 || trimmed.contains('\0') || trimmed.len() > 4096 {
+            return Err(cloud::Error::configuration());
+        }
+        let plain_prefix = format!("{key}=");
+        let flag_prefix = format!("--{key}=");
+        let exact_flag = format!("--{key}");
+        let mut replaced = false;
+
+        let mut i = 0usize;
+        while i < command.len() {
+            if matches!(command[i].as_str(), "--override" | "-o") && i + 1 < command.len() {
+                let next_tok = command[i + 1].trim_start_matches('-');
+                if next_tok.starts_with(&plain_prefix) {
+                    command[i + 1] = format!("{key}={val}");
+                    replaced = true;
+                }
+                i += 2;
+                continue;
+            }
+            if command[i].starts_with(&plain_prefix) {
+                command[i] = format!("{key}={val}");
+                replaced = true;
+            } else if command[i].starts_with(&flag_prefix) {
+                command[i] = format!("--{key}={val}");
+                replaced = true;
+            } else if command[i] == exact_flag
+                && i + 1 < command.len()
+                && !command[i + 1].starts_with("--")
+            {
+                command[i + 1] = val.to_owned();
+                replaced = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+
+        if !replaced {
+            let uses_override_flag = command
+                .windows(2)
+                .any(|w| matches!(w[0].as_str(), "--override" | "-o") && w[1].contains('='));
+            if uses_override_flag {
+                command.push("--override".into());
+                command.push(format!("{key}={val}"));
+            } else if raw_key.trim().starts_with("--") {
+                command.push(format!("--{key}={val}"));
+            } else {
+                command.push(format!("{key}={val}"));
+            }
+        }
+        parameters.insert(key.to_owned(), parse_override_scalar(val));
+    }
+    Ok(())
 }
 
 impl Service {
@@ -74,6 +172,7 @@ impl Service {
         let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
         let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
             .map_err(why!(cloud::Error::evidence()))?;
+        let parent_gpus = parent_prep.execution.job.gpus;
         let parent_executor = req.executor.clone();
         let parent_runtime_id = req.runtime_id.clone();
         if let Some(dest_exec) = overrides.executor.as_deref() {
@@ -232,6 +331,30 @@ impl Service {
             }
             req.fallback_timeout_seconds = Some(ft);
         }
+        if let Some(tg) = overrides.target_gpus {
+            if tg == 0 || tg > max_gpus || tg < req.resources.gpus {
+                return Err(cloud::Error::configuration());
+            }
+            req.target_gpus = if tg == req.resources.gpus {
+                None
+            } else {
+                Some(tg)
+            };
+        } else if req.target_gpus.is_some_and(|tg| tg <= req.resources.gpus) {
+            req.target_gpus = None;
+        }
+        if let Some(ref cmd) = overrides.command {
+            if cmd.is_empty() || cmd[0].trim().is_empty() {
+                return Err(cloud::Error::configuration());
+            }
+            req.command = cmd.clone();
+        }
+        if !overrides.overrides.is_empty() {
+            apply_command_overrides(&mut req.command, &mut req.parameters, &overrides.overrides)?;
+        }
+        for (k, v) in &overrides.env {
+            req.env.insert(k.clone(), v.clone());
+        }
 
         let ckpt_id = match overrides.checkpoint_id.clone() {
             Some(cid) => Some((String::new(), cid)),
@@ -279,10 +402,39 @@ impl Service {
         let parent_wandb_enabled = read(&parent_dir, "manifest.json")
             .ok()
             .is_some_and(|m| m["tracking_route"]["enabled"] == true);
-        if req.wandb.as_ref().is_none_or(|w| w.enabled) && parent_wandb_enabled {
+        if overrides.new_wandb_run {
+            let wb = req.wandb.get_or_insert_with(Default::default);
+            wb.resume_from = None;
+            wb.fork_new_run = true;
+        } else if req
+            .wandb
+            .as_ref()
+            .is_none_or(|w| w.enabled && !w.fork_new_run)
+            && parent_wandb_enabled
+        {
             req.wandb.get_or_insert_with(Default::default).resume_from =
                 Some(parent_run.to_owned());
         }
+
+        let mut note_parts = Vec::new();
+        if req.resources.gpus != parent_gpus {
+            note_parts.push(format!("{parent_gpus}->{} GPU", req.resources.gpus));
+        } else {
+            note_parts.push(format!("{} GPU", req.resources.gpus));
+        }
+        if cross_executor {
+            note_parts.push(format!("{parent_executor}->{}", req.executor));
+        }
+        if let Some(ref code) = overrides.code_source_id {
+            let short = code.strip_prefix("source.").unwrap_or(code);
+            note_parts.push(format!("code={}", &short[..short.len().min(8)]));
+        }
+        if !overrides.overrides.is_empty() {
+            note_parts.push(overrides.overrides.join(", "));
+        } else if overrides.command.is_some() {
+            note_parts.push("updated-cmd".into());
+        }
+        let transition_note = format!("continued from {parent_run} ({})", note_parts.join(", "));
 
         let new_run_id = match overrides.new_run_id {
             Some(id) => id,
@@ -315,6 +467,20 @@ impl Service {
                         .unwrap()
                         .push(json!([&req.executor, &req.runtime_id]));
                 }
+                if overrides.command.is_some()
+                    || !overrides.overrides.is_empty()
+                    || !overrides.env.is_empty()
+                    || overrides.target_gpus.is_some()
+                    || overrides.new_wandb_run
+                {
+                    key.as_array_mut().unwrap().push(json!([
+                        &overrides.command,
+                        &overrides.overrides,
+                        &overrides.env,
+                        overrides.target_gpus,
+                        overrides.new_wandb_run,
+                    ]));
+                }
                 let digest = canonical::digest(&key).map_err(why!(cloud::Error::evidence()))?;
                 let prefix_limit = 64usize.saturating_sub(8);
                 let base: String = parent_run.chars().take(prefix_limit).collect();
@@ -323,7 +489,7 @@ impl Service {
             }
         };
         req.run_id = new_run_id;
-        self.create_run(project, req, now)
+        self.create_run_with_note(project, req, now, Some(transition_note))
     }
 
     /// A new Run with delivered code needs a worker that knows how to fetch it, and only
@@ -334,11 +500,21 @@ impl Service {
         request: run::Create,
         now: &str,
     ) -> cloud::Result<Value> {
+        self.create_run_with_note(project, request, now, None)
+    }
+
+    fn create_run_with_note(
+        &self,
+        project: &str,
+        request: run::Create,
+        now: &str,
+        transition_note: Option<String>,
+    ) -> cloud::Result<Value> {
         if request.code_source_id.is_some() {
             let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
             self.check_new_code_run(project, &request.run_id, &runtime)?;
         }
-        self.author_run(project, request, now)
+        self.author_run_with_note(project, request, now, transition_note)
     }
     /// Only when this is about to create the Run: one that exists keeps its worker.
     pub(super) fn check_new_code_run(
@@ -359,8 +535,18 @@ impl Service {
     pub(super) fn author_run(
         &self,
         project: &str,
+        request: run::Create,
+        now: &str,
+    ) -> cloud::Result<Value> {
+        self.author_run_with_note(project, request, now, None)
+    }
+
+    fn author_run_with_note(
+        &self,
+        project: &str,
         mut request: run::Create,
         now: &str,
+        transition_note: Option<String>,
     ) -> cloud::Result<Value> {
         let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
             .map_err(why!(cloud::Error::evidence()))?;
@@ -388,6 +574,33 @@ impl Service {
         if !exists {
             self.enforce_checkpoint_policy(project, &request)?;
         }
+        // `submit --fork-state <PARENT>` defaults to continuing `<PARENT>`'s W&B curve
+        // (within the same project, when `<PARENT>` had W&B enabled) unless `--new-wandb-run`
+        // (`fork_new_run`) or an explicit `resume_from` W&B target was specified.
+        let can_auto_inherit_wandb = request
+            .wandb
+            .as_ref()
+            .is_none_or(|w| w.enabled && !w.fork_new_run && w.resume_from.is_none());
+        if can_auto_inherit_wandb {
+            if let Some(ref src) = request.resume_state_from {
+                let same_proj = src.project.as_deref().is_none_or(|p| p == project);
+                if same_proj {
+                    let parent_wb_on = root
+                        .entry_exists(OsStr::new(&src.run_id))
+                        .ok()
+                        .filter(|&ok| ok)
+                        .and_then(|_| root.child(OsStr::new(&src.run_id), false).ok())
+                        .and_then(|d| read(&d, "manifest.json").ok())
+                        .is_some_and(|m| m["tracking_route"]["enabled"] == true);
+                    if parent_wb_on {
+                        request
+                            .wandb
+                            .get_or_insert_with(Default::default)
+                            .resume_from = Some(src.run_id.clone());
+                    }
+                }
+            }
+        }
         let route = if exists {
             read(
                 &root.child(OsStr::new(&request.run_id), false).map_err(io)?,
@@ -395,7 +608,7 @@ impl Service {
             )?["tracking_route"]
                 .clone()
         } else {
-            crate::records::resolve_tracking_route(
+            let mut resolved_route = crate::records::resolve_tracking_route(
                 &self.settings.registry_root,
                 &self.tracking,
                 project,
@@ -414,7 +627,13 @@ impl Service {
                 code: "WANDB_LINEAGE_UNAVAILABLE".into(),
                 http_status: Some(404),
                 uncertain: false,
-            })?
+            })?;
+            if resolved_route["enabled"] == true {
+                if let Some(note) = transition_note {
+                    resolved_route["transition_note"] = json!(note);
+                }
+            }
+            resolved_route
         };
         let docs = self.documents(project, &request, &route, now)?;
         let checked = |directory: &Directory, reused: bool| -> cloud::Result<Value> {
@@ -468,5 +687,49 @@ impl Service {
                 uncertain: true,
             }))?;
         checked(&published, false)
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn apply_command_overrides_replaces_existing_and_appends_new_tokens() {
+        let mut cmd = vec![
+            "python".to_owned(),
+            "-m".to_owned(),
+            "src.train".to_owned(),
+            "--config".to_owned(),
+            "configs/350m.yaml".to_owned(),
+            "train.micro_batch_size=8".to_owned(),
+            "--lr=0.0003".to_owned(),
+        ];
+        let mut params = serde_json::Map::new();
+        apply_command_overrides(
+            &mut cmd,
+            &mut params,
+            &[
+                "train.micro_batch_size=16".to_owned(),
+                "lr=0.0001".to_owned(),
+                "model.use_l2_kernel=true".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            vec![
+                "python",
+                "-m",
+                "src.train",
+                "--config",
+                "configs/350m.yaml",
+                "train.micro_batch_size=16",
+                "--lr=0.0001",
+                "model.use_l2_kernel=true",
+            ]
+        );
+        assert_eq!(params["train.micro_batch_size"], json!(16));
+        assert_eq!(params["model.use_l2_kernel"], json!(true));
     }
 }

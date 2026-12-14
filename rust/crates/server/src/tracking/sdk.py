@@ -150,6 +150,19 @@ def dispatch(job):
         handle = session(sdk, api, job)
         for definition in job["definitions"]:
             handle.define_metric(definition["name"], **definition["options"])
+        has_axis_step = any(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for rec in job["history"]
+            for k, v in rec.items()
+            if k.startswith("ml_expd/axes/") and k.endswith("/step")
+        )
+        if has_axis_step:
+            hidden_step = {"hidden": True, "summary": "max", "overwrite": True}
+            handle.define_metric("step", **hidden_step)
+            handle.define_metric("global_step", **hidden_step)
+        transition_note = job.get("transition_note")
+        if isinstance(transition_note, str) and transition_note:
+            handle.summary["ml_expd/last_transition"] = transition_note
         if job.get("display") is not None:
             patch = job["display"]
             for key in patch["delete"]:
@@ -158,8 +171,22 @@ def dispatch(job):
             for key, value in patch["set"].items():
                 handle.summary[key] = value
         step = start = max(handle.step, floors.get(job["wandb_id"], 0))
-        for record in job["history"]:
-            request('WRITE', lambda: handle.log(record, step=step, commit=True))
+        note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
+        for raw_record in job["history"]:
+            record = dict(raw_record)
+            axis_steps = {
+                v for k, v in record.items()
+                if k.startswith("ml_expd/axes/") and k.endswith("/step")
+                and isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if len(axis_steps) == 1:
+                s_val = next(iter(axis_steps))
+                record.setdefault("step", s_val)
+                record.setdefault("global_step", s_val)
+            if note_pending is not None:
+                record.setdefault("ml_expd/transition", note_pending)
+                note_pending = None
+            request('WRITE', lambda rec=record, st=step: handle.log(rec, step=st, commit=True))
             step += 1
         # The SDK's own acknowledgement: wandb-core has taken every row above.
         # It is not a read of W&B, which may still miss or repeat a row.

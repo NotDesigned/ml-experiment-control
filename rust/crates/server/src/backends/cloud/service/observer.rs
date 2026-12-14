@@ -26,6 +26,9 @@ impl Polled for Polling {
         if let Ok(alloc_fallbacks) = self.0.pending_alloc_fallbacks() {
             found.extend(alloc_fallbacks);
         }
+        if let Ok(upscales) = self.0.pending_gpu_upscales() {
+            found.extend(upscales);
+        }
         if let Ok((now, _)) = crate::projects::transition_context() {
             let _ = self.0.debug_expire(&now);
         }
@@ -46,6 +49,7 @@ impl Polled for Polling {
                     self.0
                         .maybe_fallback_self_quota_allocation(action, &now, stop),
                     self.0.maybe_fallback_queued_gpus(action, &now, stop),
+                    self.0.maybe_auto_upscale_running_gpus(action, &now, stop),
                 ] {
                     if let Err(err) = outcome {
                         if err.code == "CLOUD_EVIDENCE_INVALID" {
@@ -182,6 +186,8 @@ mod tests {
             format!("{digest}.attempt-2.json"),
             format!("{digest}.attempt-002.json.exchange.json"),
             format!("{digest}.attempt-002.startup-failure.json"),
+            format!("{digest}.gpu-fallback.json"),
+            format!("{digest}.gpu-upscale.json"),
             format!("{digest}.json.artifacts.json"),
             format!("{digest}.json.metric-gap.json"),
             format!("{digest}.startup-failure.json"),

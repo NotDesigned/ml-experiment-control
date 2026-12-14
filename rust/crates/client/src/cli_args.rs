@@ -21,6 +21,14 @@ fn parse_checkpoint_archive_mode(s: &str) -> Result<String, String> {
         })
 }
 
+fn parse_wandb_mirror_arg(s: &str) -> Result<String, String> {
+    ml_exp_core::tracking::parse_wandb_mirror(s)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!("invalid --wandb-mirror '{s}' (expected `off`, `on_metric`, or `always`)")
+        })
+}
+
 #[derive(Parser)]
 #[command(
     name = "ml-exp",
@@ -196,6 +204,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Keep only lines containing this substring.
         #[arg(long)]
         grep: Option<String>,
+        /// Scan the complete log across startup head, provider/archive logs, and live tail (returns all matches with `--grep`).
+        #[arg(long, short = 'a', conflicts_with = "summary")]
+        all: bool,
     },
     /// Compare and align structured metric curves across one or more Runs by step.
     #[command(name = "compare", visible_alias = "metrics")]
@@ -223,7 +234,7 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, short = 'n', default_value_t = 40)]
         rows: usize,
         /// Maximum raw points fetched per Run.
-        #[arg(long, default_value_t = 2000)]
+        #[arg(long, default_value_t = 10000)]
         max_points: i64,
     },
     /// Verify and unpack results of one or more Runs, `--list` (`-l`), `--glob`, or `--cat` a single file.
@@ -616,11 +627,29 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         stall_timeout: Option<u64>,
         /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
-        #[arg(long)]
+        #[arg(long, visible_alias = "update-code")]
         reupload_code: bool,
-        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        /// Local directory to pack when `--update-code` / `--reupload-code` is set (default `.`).
         #[arg(long, requires = "reupload_code")]
         dir: Option<PathBuf>,
+        /// Extra path/glob exclusions when packing `--update-code` / `--reupload-code`.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Override or append `KEY=VALUE` training hyperparameters in the frozen command (repeatable, e.g. `-o train.micro_batch_size=16`).
+        #[arg(long = "override", short = 'o', visible_alias = "param")]
+        overrides: Vec<String>,
+        /// Override or add environment variables (`KEY=VALUE`, repeatable).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+        env: Vec<(String, String)>,
+        /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+        #[arg(long)]
+        target_gpus: Option<u32>,
+        /// Auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
+        #[arg(long)]
+        auto_upscale: bool,
+        /// Explicitly fork a new W&B Run instead of continuing the parent Run's W&B curve.
+        #[arg(long)]
+        new_wandb_run: bool,
         /// Explicit Run name for the continuation Run when overriding shape/time.
         #[arg(long)]
         new_run: Option<String>,
@@ -634,6 +663,9 @@ Repeating the same command finds the same job and sends nothing new."
         yes: bool,
         #[arg(long, hide = true)]
         detach: bool,
+        /// Optional complete command replacement after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Gracefully cancel an active Run, wait until stopped, and continue with a new GPU/time/allocation shape inheriting `state/`.
     #[command(hide = true)]
@@ -688,11 +720,29 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         stall_timeout: Option<u64>,
         /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
-        #[arg(long)]
+        #[arg(long, visible_alias = "update-code")]
         reupload_code: bool,
-        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        /// Local directory to pack when `--update-code` / `--reupload-code` is set (default `.`).
         #[arg(long, requires = "reupload_code")]
         dir: Option<PathBuf>,
+        /// Extra path/glob exclusions when packing `--update-code` / `--reupload-code`.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Override or append `KEY=VALUE` training hyperparameters in the frozen command (repeatable, e.g. `-o train.micro_batch_size=16`).
+        #[arg(long = "override", short = 'o', visible_alias = "param")]
+        overrides: Vec<String>,
+        /// Override or add environment variables (`KEY=VALUE`, repeatable).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+        env: Vec<(String, String)>,
+        /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+        #[arg(long)]
+        target_gpus: Option<u32>,
+        /// Auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
+        #[arg(long)]
+        auto_upscale: bool,
+        /// Explicitly fork a new W&B Run instead of continuing the parent Run's W&B curve.
+        #[arg(long)]
+        new_wandb_run: bool,
         /// Explicit checkpoint ID to resume from.
         #[arg(long)]
         checkpoint: Option<String>,
@@ -710,6 +760,9 @@ Repeating the same command finds the same job and sends nothing new."
         confirm: bool,
         #[arg(long, hide = true)]
         yes: bool,
+        /// Optional complete command replacement after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Pause an active Run: pin `state/` (`keep_state = true`) and cancel cleanly so it can be resumed anytime with `ml-exp resume <RUN>`.
     #[command(hide = true)]
@@ -785,11 +838,29 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         stall_timeout: Option<u64>,
         /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
-        #[arg(long)]
+        #[arg(long, visible_alias = "update-code")]
         reupload_code: bool,
-        /// Local directory to pack when `--reupload-code` is set (default `.`).
+        /// Local directory to pack when `--update-code` / `--reupload-code` is set (default `.`).
         #[arg(long, requires = "reupload_code")]
         dir: Option<PathBuf>,
+        /// Extra path/glob exclusions when packing `--update-code` / `--reupload-code`.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Override or append `KEY=VALUE` training hyperparameters in the frozen command (repeatable, e.g. `-o train.micro_batch_size=16`).
+        #[arg(long = "override", short = 'o', visible_alias = "param")]
+        overrides: Vec<String>,
+        /// Override or add environment variables (`KEY=VALUE`, repeatable).
+        #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
+        env: Vec<(String, String)>,
+        /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+        #[arg(long)]
+        target_gpus: Option<u32>,
+        /// Auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
+        #[arg(long)]
+        auto_upscale: bool,
+        /// Explicitly fork a new W&B Run instead of continuing the parent Run's W&B curve.
+        #[arg(long)]
+        new_wandb_run: bool,
         /// Explicit Run name when overriding shape/priority/code.
         #[arg(long)]
         new_run: Option<String>,
@@ -812,6 +883,9 @@ Repeating the same command finds the same job and sends nothing new."
         yes: bool,
         #[arg(long, hide = true)]
         detach: bool,
+        /// Optional complete command replacement after `--`.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// List or pull lightweight small files (JSON/logs/summaries) from a Run's collected outputs & `state/` (including `CANCELLED` Runs).
     #[command(hide = true)]
@@ -2075,6 +2149,9 @@ pub(crate) enum Run {
         /// Keep only lines containing this substring.
         #[arg(long)]
         grep: Option<String>,
+        /// Scan the complete log across startup head, provider/archive logs, and live tail.
+        #[arg(long, short = 'a', conflicts_with = "summary")]
+        all: bool,
     },
     /// Ask the provider why this Attempt is in its state: reason, pods, events and log tail.
     Diagnose {
@@ -2278,6 +2355,12 @@ pub(crate) struct SubmitArgs {
     /// Queue wait before stepping down toward `--min-gpus` (default `2m`, e.g. `90s`, `3m`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) queue_timeout: Option<u64>,
+    /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+    #[arg(long)]
+    pub(crate) target_gpus: Option<u32>,
+    /// Auto-upscale to the executor's full-node GPU count (e.g. 8 GPUs) once a whole node frees up and a fresh checkpoint lands.
+    #[arg(long)]
+    pub(crate) auto_upscale: bool,
     /// Longest the job may run, such as 90s, 10m, 2h or 1d.
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) time: Option<u64>,
@@ -2320,9 +2403,15 @@ pub(crate) struct SubmitArgs {
     /// W&B project name, overriding `ml-exp.toml` or Project name.
     #[arg(long)]
     pub(crate) wandb_project: Option<String>,
+    /// Tiered W&B mirroring policy: `on_metric` (default: skip empty shell unless >=1 metric logged), `always`, or `off`.
+    #[arg(long, value_parser = parse_wandb_mirror_arg)]
+    pub(crate) wandb_mirror: Option<String>,
     /// Append W&B metrics onto an existing Run's W&B curve (`RUN` in the same Project; supports multi-hop chains).
     #[arg(long = "wandb-resume-from", visible_alias = "lineage")]
     pub(crate) wandb_resume_from: Option<String>,
+    /// Explicitly start a fresh W&B Run instead of inheriting the parent Run's W&B curve on `--fork-state`.
+    #[arg(long, conflicts_with = "wandb_resume_from")]
+    pub(crate) new_wandb_run: bool,
     /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
     #[arg(long, conflicts_with = "auto_purge_state_on_success")]
     pub(crate) keep_state: bool,
@@ -2820,6 +2909,105 @@ mod v025_cli_alias_tests {
                 assert!(Args::try_parse_from(["ml-exp", "reconcile", "my-run"]).is_ok());
                 assert!(Args::try_parse_from(["ml-exp", "changelog", "-n", "2"]).is_ok());
                 assert!(Args::try_parse_from(["ml-exp", "whatsnew"]).is_ok());
+
+                // 5. v0.34.0: continuous W&B flags, tiered --wandb-mirror, hot --update-code & -o overrides,
+                // --target-gpus / --auto-upscale, and logs --grep --all
+                let res_hot = Args::try_parse_from([
+                    "ml-exp",
+                    "resume",
+                    "350m-15b-s0",
+                    "--gpus",
+                    "4",
+                    "--target-gpus",
+                    "8",
+                    "--auto-upscale",
+                    "--update-code",
+                    "-o",
+                    "train.micro_batch_size=16",
+                    "--env",
+                    "TORCH_COMPILE=1",
+                    "--new-wandb-run",
+                    "--",
+                    "python",
+                    "train.py",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    res_hot.command,
+                    Command::Resume {
+                        gpus: Some(4),
+                        target_gpus: Some(8),
+                        auto_upscale: true,
+                        reupload_code: true,
+                        new_wandb_run: true,
+                        overrides,
+                        env,
+                        command,
+                        ..
+                    } if overrides == vec!["train.micro_batch_size=16"]
+                        && env.len() == 1
+                        && command == vec!["python", "train.py"]
+                ));
+
+                let resc_hot = Args::try_parse_from([
+                    "ml-exp",
+                    "rescale",
+                    "350m-15b-s0",
+                    "--update-code",
+                    "--override",
+                    "train.micro_batch_size=16",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    resc_hot.command,
+                    Command::Rescale {
+                        reupload_code: true,
+                        overrides,
+                        ..
+                    } if overrides == vec!["train.micro_batch_size=16"]
+                ));
+
+                let sub_v34 = Args::try_parse_from([
+                    "ml-exp",
+                    "submit",
+                    "350m-15b-s0",
+                    "--gpus",
+                    "4",
+                    "--target-gpus",
+                    "8",
+                    "--auto-upscale",
+                    "--wandb-mirror",
+                    "on-metric",
+                    "--",
+                    "python",
+                    "train.py",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    sub_v34.command,
+                    Command::Submit(s)
+                        if s.target_gpus == Some(8)
+                            && s.auto_upscale
+                            && s.wandb_mirror.as_deref() == Some("on_metric")
+                ));
+
+                let logs_all = Args::try_parse_from([
+                    "ml-exp",
+                    "logs",
+                    "350m-15b-s0",
+                    "--grep",
+                    "val/loss",
+                    "--all",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    logs_all.command,
+                    Command::Logs {
+                        grep: Some(g),
+                        all: true,
+                        ..
+                    } if g == "val/loss"
+                ));
             })
             .unwrap()
             .join()

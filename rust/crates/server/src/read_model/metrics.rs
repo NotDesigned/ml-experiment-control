@@ -80,6 +80,43 @@ fn indices(total: usize, count: usize) -> Vec<usize> {
         .map(|i| ((i as u128 * (total - 1) as u128) / (count - 1) as u128) as usize)
         .collect()
 }
+
+/// Water-filling per-metric downsampling: avoids even/odd stride parity aliasing
+/// across interleaved sibling metrics (e.g. `[val/loss@S, val/bpb@S, ...]`) and
+/// preserves sparse validation/eval curves completely alongside dense training series.
+fn sample_per_metric_indices(selected: &[&Value], max_points: usize) -> Vec<usize> {
+    let total = selected.len();
+    if total <= max_points {
+        return (0..total).collect();
+    }
+    let mut by_name: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, rec) in selected.iter().enumerate() {
+        let name = rec["name"].as_str().unwrap_or("");
+        by_name.entry(name).or_default().push(idx);
+    }
+    if by_name.len() <= 1 || max_points < by_name.len() {
+        return indices(total, max_points);
+    }
+    let mut series_list: Vec<Vec<usize>> = by_name.into_values().collect();
+    series_list.sort_by_key(Vec::len);
+    let mut chosen = Vec::with_capacity(max_points);
+    let mut rem_budget = max_points;
+    let num_series = series_list.len();
+    for (idx, series) in series_list.iter().enumerate() {
+        let rem_series = num_series - idx;
+        let fair_share = rem_budget / rem_series;
+        let keep = series.len().min(fair_share);
+        if keep > 0 {
+            for rel_i in indices(series.len(), keep) {
+                chosen.push(series[rel_i]);
+            }
+            rem_budget = rem_budget.saturating_sub(keep);
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
 fn expansion(records: &[Value], normalized: bool) -> Result<usize> {
     let mut total = 0usize;
     for record in records {
@@ -410,7 +447,7 @@ pub fn metric_payload(
         })
         .collect::<Vec<_>>();
     let total = selected.len();
-    let sampled = indices(total, query.max_points)
+    let sampled = sample_per_metric_indices(&selected, query.max_points)
         .into_iter()
         .map(|i| {
             let mut record = selected[i].as_object().cloned().ok_or(Error::Evidence)?;
@@ -432,4 +469,48 @@ pub fn metric_payload(
         "downsampled":total > query.max_points,"missing_names":missing_names,
         "protocol_id":complete["protocol_id"],"source_attempt_id":source_attempt_id}),
     )
+}
+
+#[cfg(test)]
+mod downsample_tests {
+    use super::*;
+
+    #[test]
+    fn multi_metric_downsampling_never_aliases_interleaved_sibling_metrics() {
+        let mut records = Vec::new();
+        for step in (5..=10_000).step_by(5) {
+            records.push(json!({
+                "step": step,
+                "val/loss": 3.0 - (step as f64) * 1e-4,
+                "val/bpb": 1.1 - (step as f64) * 3e-5,
+            }));
+        }
+        let query = MetricQuery {
+            max_points: 2000,
+            names: Some(vec!["val/loss".into(), "val/bpb".into()]),
+        };
+        let payload = metric_payload(&records, &query, &json!({}), None, None, false).unwrap();
+        let out = payload["records"].as_array().unwrap();
+        assert_eq!(out.len(), 2000);
+        let loss_steps: Vec<i64> = out
+            .iter()
+            .filter(|r| r["name"] == "val/loss")
+            .map(|r| r["step"].as_i64().unwrap())
+            .collect();
+        let bpb_steps: Vec<i64> = out
+            .iter()
+            .filter(|r| r["name"] == "val/bpb")
+            .map(|r| r["step"].as_i64().unwrap())
+            .collect();
+        assert_eq!(loss_steps.len(), 1000);
+        assert_eq!(loss_steps, bpb_steps);
+        // Specifically verify the middle 2k..=7k window has full coverage for BOTH metrics!
+        assert!(
+            loss_steps
+                .iter()
+                .filter(|&&s| (2000..=7000).contains(&s))
+                .count()
+                >= 490
+        );
+    }
 }

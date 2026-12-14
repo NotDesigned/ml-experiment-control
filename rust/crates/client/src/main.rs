@@ -269,6 +269,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             summary,
             raw,
             grep,
+            all,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
             if unnamed(&target) {
@@ -296,6 +297,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     summary,
                     raw,
                     grep,
+                    all,
                 },
             }
         }
@@ -1414,10 +1416,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         keys
                     };
+                    let key_mult = (wanted_keys.len().clamp(1, 8)) as i64;
+                    let scaled_points = max_points.saturating_mul(key_mult).min(50_000);
                     let effective_max_points = if steps.is_empty() {
-                        max_points
+                        scaled_points
                     } else {
-                        max_points.max(20_000)
+                        scaled_points.max(20_000)
                     };
                     client.health()?;
                     let mut fetched: Vec<(String, serde_json::Value)> =
@@ -2270,27 +2274,47 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         } else {
                             let mut results_list = Vec::with_capacity(matched.len());
+                            let mut error_list: Vec<(String, String, String, String)> = Vec::new();
                             for (p, r, a, _, _) in &matched {
-                                let val = ml_exp_client::purge_state::purge_auto(
+                                match ml_exp_client::purge_state::purge_auto(
                                     &client,
                                     p,
                                     r,
                                     Some(a),
                                     unfinished || !force,
                                     force,
-                                )?;
-                                results_list.push((p.clone(), r.clone(), val));
+                                ) {
+                                    Ok(val) => results_list.push((p.clone(), r.clone(), val)),
+                                    Err(err) => error_list.push((
+                                        p.clone(),
+                                        r.clone(),
+                                        a.clone(),
+                                        err.to_string(),
+                                    )),
+                                }
                             }
                             if args.json {
                                 let arr: Vec<_> =
                                     results_list.into_iter().map(|(_, _, v)| v).collect();
+                                let errs: Vec<_> = error_list
+                                    .into_iter()
+                                    .map(|(p, r, a, e)| {
+                                        serde_json::json!({
+                                            "project": p,
+                                            "run_id": r,
+                                            "attempt_id": a,
+                                            "error": e,
+                                        })
+                                    })
+                                    .collect();
                                 Output::Json(serde_json::json!({
                                     "purges": arr,
+                                    "errors": errs,
                                     "total_bytes": total_bytes,
                                     "skipped_pinned": skipped_pinned,
                                     "skipped_recent": skipped_recent,
                                 }))
-                            } else if results_list.is_empty() {
+                            } else if results_list.is_empty() && error_list.is_empty() {
                                 Output::Text(format!(
                                     "No eligible runs to purge (skipped {skipped_pinned} keep_state, {skipped_recent} newer than --older-than)."
                                 ))
@@ -2314,10 +2338,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         requested += 1;
                                     }
                                 }
+                                for (p, r, a, err_msg) in &error_list {
+                                    out_lines.push(format!("{p}/{r} ({a}): SKIPPED ({err_msg})"));
+                                }
+                                let err_note = if error_list.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(", {} skipped on error", error_list.len())
+                                };
                                 out_lines.insert(
                                     0,
                                     format!(
-                                        "Batch purge: {requested} requested, {blocked} blocked (~{total_gib:.2} GiB matched; skipped {skipped_pinned} keep_state, {skipped_recent} recent)"
+                                        "Batch purge: {requested} requested, {blocked} blocked{err_note} (~{total_gib:.2} GiB matched; skipped {skipped_pinned} keep_state, {skipped_recent} recent)"
                                     ),
                                 );
                                 if blocked > 0 && !force {
@@ -2327,7 +2359,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else {
+                        let single_target = runs.len() == 1;
                         let mut results_list = Vec::with_capacity(runs.len());
+                        let mut multi_errors: Vec<(String, String)> = Vec::new();
                         for raw in &runs {
                             let (inline_p, r_name) =
                                 ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
@@ -2340,27 +2374,37 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .map(|l| l.project)
                                 })
                                 .ok_or("pass --project or set `project` in ml-exp.toml")?;
-                            let val = ml_exp_client::purge_state::purge_auto(
+                            match ml_exp_client::purge_state::purge_auto(
                                 &client,
                                 &proj,
                                 r_name,
                                 attempt.as_deref(),
                                 unfinished,
                                 force,
-                            )?;
-                            results_list.push((proj, r_name.to_owned(), val));
+                            ) {
+                                Ok(val) => results_list.push((proj, r_name.to_owned(), val)),
+                                Err(err) if single_target => return Err(err.into()),
+                                Err(err) => {
+                                    multi_errors
+                                        .push((format!("{proj}/{r_name}"), err.to_string()));
+                                }
+                            }
                         }
                         if args.json {
-                            if results_list.len() == 1 {
+                            if results_list.len() == 1 && multi_errors.is_empty() {
                                 Output::Json(results_list.remove(0).2)
                             } else {
                                 let arr: Vec<_> =
                                     results_list.into_iter().map(|(_, _, v)| v).collect();
-                                Output::Json(serde_json::json!({ "purges": arr }))
+                                let errs: Vec<_> = multi_errors
+                                    .into_iter()
+                                    .map(|(t, e)| serde_json::json!({"target": t, "error": e}))
+                                    .collect();
+                                Output::Json(serde_json::json!({ "purges": arr, "errors": errs }))
                             }
                         } else {
                             let mut any_force_hint = false;
-                            let lines: Vec<String> = results_list
+                            let mut lines: Vec<String> = results_list
                                 .iter()
                                 .map(|(p, r, v)| {
                                     let status = v["status"].as_str().unwrap_or("REQUESTED");
@@ -2394,6 +2438,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     format!("{p}/{r}: state/ purge {status}{blocked}")
                                 })
                                 .collect();
+                            for (target_name, err_msg) in &multi_errors {
+                                lines.push(format!("{target_name}: SKIPPED ({err_msg})"));
+                            }
                             let mut text = lines.join("\n");
                             if any_force_hint {
                                 text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
@@ -2751,11 +2798,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     stall_timeout,
                     reupload_code,
                     dir,
+                    exclude,
+                    overrides: param_overrides,
+                    env,
+                    target_gpus,
+                    auto_upscale,
+                    new_wandb_run,
                     new_run,
                     wait,
                     confirm: ask_confirm,
                     yes: _,
                     detach: _,
+                    command,
                 } => {
                     if run_pos.is_some() && run.is_some() {
                         return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
@@ -2778,11 +2832,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         stall_timeout_seconds: stall_timeout,
                         min_gpus,
                         fallback_timeout_seconds: queue_timeout,
+                        target_gpus,
+                        auto_upscale,
                         checkpoint: checkpoint.clone(),
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        exclude,
                         executor,
                         runtime_id: runtime,
+                        command: (!command.is_empty()).then_some(command),
+                        overrides: param_overrides,
+                        env: env.into_iter().collect(),
+                        new_wandb_run,
                     };
                     let state_dir = submissions_directory(&config);
                     let raw_target = run_pos
@@ -2842,12 +2903,19 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     stall_timeout,
                     reupload_code,
                     dir,
+                    exclude,
+                    overrides: param_overrides,
+                    env,
+                    target_gpus,
+                    auto_upscale,
+                    new_wandb_run,
                     checkpoint,
                     new_run,
                     timeout,
                     wait,
                     confirm: ask_confirm,
                     yes: _,
+                    command,
                 } => {
                     if run_pos.is_some() && run.is_some() {
                         return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
@@ -2869,15 +2937,22 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         stall_timeout_seconds: stall_timeout,
                         min_gpus,
                         fallback_timeout_seconds: queue_timeout,
+                        target_gpus,
+                        auto_upscale,
                         checkpoint,
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        exclude,
                         executor,
                         runtime_id: runtime,
+                        command: (!command.is_empty()).then_some(command),
+                        overrides: param_overrides,
+                        env: env.into_iter().collect(),
+                        new_wandb_run,
                     };
                     if !overrides.has_shape_changes() {
                         return Err(
-                            "specify at least one override (e.g. `--gpus 4`, `--time 6h`, `--allocation guaranteed`, `--max-continuations 3`, or `--reupload-code`)"
+                            "specify at least one override (e.g. `--gpus 4`, `--time 6h`, `--update-code`, `-o train.micro_batch_size=16`, or `--target-gpus 8`)"
                                 .into(),
                         );
                     }
@@ -2981,6 +3056,12 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     stall_timeout,
                     reupload_code,
                     dir,
+                    exclude,
+                    overrides: param_overrides,
+                    env,
+                    target_gpus,
+                    auto_upscale,
+                    new_wandb_run,
                     new_run,
                     rescale,
                     reconcile,
@@ -2989,6 +3070,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     confirm: ask_confirm,
                     yes: _,
                     detach: _,
+                    command,
                 } => {
                     if run_pos.is_some() && run.is_some() {
                         return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
@@ -3022,11 +3104,18 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         stall_timeout_seconds: stall_timeout,
                         min_gpus,
                         fallback_timeout_seconds: queue_timeout,
+                        target_gpus,
+                        auto_upscale,
                         checkpoint: checkpoint.clone(),
                         reupload_code_dir: reupload_code
                             .then(|| dir.unwrap_or_else(|| PathBuf::from("."))),
+                        exclude,
                         executor,
                         runtime_id: runtime,
+                        command: (!command.is_empty()).then_some(command),
+                        overrides: param_overrides,
+                        env: env.into_iter().collect(),
+                        new_wandb_run,
                     };
                     if reconcile {
                         if overrides.has_shape_changes() || checkpoint.is_some() {
@@ -3082,7 +3171,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     } else if rescale {
                         if !overrides.has_shape_changes() {
                             return Err(
-                                "specify at least one override with `--rescale` (e.g. `--gpus 4`, `--time 6h`, `--allocation spot`, or `--reupload-code`)"
+                                "specify at least one override with `--rescale` (e.g. `--gpus 4`, `--time 6h`, `--update-code`, `-o train.micro_batch_size=16`, or `--target-gpus 8`)"
                                     .into(),
                             );
                         }
@@ -4740,6 +4829,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             summary,
                             raw,
                             grep,
+                            all,
                             ..
                         } => {
                             if summary {
@@ -4814,8 +4904,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     )
                                     .into());
                                 }
-                                let fetch_lines = if grep.is_some() {
-                                    lines.clamp(2000, 10000)
+                                let fetch_lines = if all {
+                                    10_000
+                                } else if grep.is_some() {
+                                    lines.clamp(2000, 10_000)
                                 } else {
                                     lines
                                 };
@@ -4826,11 +4918,24 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     read::View::Logs {
                                         stream: stream.clone(),
                                         lines: fetch_lines,
-                                        head,
+                                        head: head && !all,
                                     },
                                 )?;
+                                if all || (grep.is_some() && !head) {
+                                    enrich_full_logs(
+                                        &client,
+                                        &health,
+                                        &config,
+                                        saved.as_ref(),
+                                        &target,
+                                        &stream,
+                                        all,
+                                        &mut value,
+                                    );
+                                }
                                 if let Some(pat) = grep.as_deref() {
-                                    presentation::filter_logs(&mut value, pat, lines as usize);
+                                    let max_keep = if all { 50_000 } else { lines as usize };
+                                    presentation::filter_logs(&mut value, pat, max_keep);
                                 }
                                 if args.json {
                                     Output::Json(value)
@@ -4913,6 +5018,208 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+fn stitch_log_segments(acc: &mut Vec<String>, next: Vec<String>) {
+    if next.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        *acc = next;
+        return;
+    }
+    if next.starts_with(acc.as_slice())
+        || (acc.len() >= 3
+            && acc.len() <= next.len()
+            && next.windows(acc.len()).any(|w| w == acc.as_slice()))
+    {
+        *acc = next;
+        return;
+    }
+    let max_k = acc.len().min(next.len()).min(500);
+    let mut overlap = 0usize;
+    for k in (1..=max_k).rev() {
+        if acc[acc.len() - k..] == next[..k] {
+            overlap = k;
+            break;
+        }
+    }
+    acc.extend_from_slice(&next[overlap..]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_full_logs(
+    client: &Client,
+    health: &serde_json::Value,
+    config: &std::path::Path,
+    saved: Option<&serde_json::Value>,
+    target: &Target,
+    stream: &str,
+    full_scan: bool,
+    value: &mut serde_json::Value,
+) {
+    let want_streams: &[(&str, &str)] = match stream {
+        "stdout" => &[("stdout", "stdout.log")],
+        "stderr" => &[("stderr", "stderr.log")],
+        _ => &[("stdout", "stdout.log"), ("stderr", "stderr.log")],
+    };
+    let mut archived_done = [false; 2];
+
+    // 1. When `--all` is requested on a finished Run whose verified result archive is ready,
+    // pull the complete byte-0-to-EOF `stdout.log` / `stderr.log` from the archive.
+    if full_scan && saved.is_none() && target.attempt.is_none() {
+        let proj = target
+            .project
+            .as_deref()
+            .or_else(|| value["project"].as_str());
+        let run_id = target.run.as_deref().or_else(|| value["run_id"].as_str());
+        if let (Some(p), Some(r)) = (proj, run_id) {
+            let state_dir = submissions_directory(config);
+            if let Ok(chosen_dir) =
+                ml_exp_client::submit::sync_run_directory(client, &state_dir, Some(p), None, r)
+            {
+                if let Some(sub_id) = ml_exp_client::submit::latest(&chosen_dir)
+                    .ok()
+                    .and_then(|l| l.submission_id)
+                {
+                    if artifacts::files(client, &sub_id, health).is_ok() {
+                        for (idx, (sname, fname)) in want_streams.iter().enumerate() {
+                            if let Ok(cat_doc) =
+                                artifacts::cat_file(client, &sub_id, fname, 0, health)
+                            {
+                                if let Some(text) = cat_doc["content"].as_str() {
+                                    let all_lines: Vec<serde_json::Value> = text
+                                        .lines()
+                                        .map(|l| {
+                                            serde_json::Value::String(
+                                                l.trim_end_matches('\r').to_owned(),
+                                            )
+                                        })
+                                        .collect();
+                                    let count = all_lines.len();
+                                    if let Some(st_obj) = value
+                                        .get_mut("streams")
+                                        .and_then(|s| s.get_mut(*sname))
+                                        .and_then(|s| s.as_object_mut())
+                                    {
+                                        st_obj.insert(
+                                            "lines".into(),
+                                            serde_json::Value::Array(all_lines),
+                                        );
+                                        st_obj.insert(
+                                            "available_lines".into(),
+                                            serde_json::json!(count),
+                                        );
+                                        st_obj.insert("truncated".into(), serde_json::json!(false));
+                                        st_obj.insert(
+                                            "mode".into(),
+                                            serde_json::json!("verified_result_archive"),
+                                        );
+                                        archived_done[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if archived_done.iter().take(want_streams.len()).all(|&d| d) {
+        return;
+    }
+
+    // 2. For active or unarchived Runs, stitch byte-0 startup head + optional provider pod logs + live tail.
+    let head_doc = read::observe(
+        client,
+        saved,
+        target.selection(),
+        read::View::Logs {
+            stream: stream.to_owned(),
+            lines: 500,
+            head: true,
+        },
+    )
+    .ok();
+
+    let need_provider = full_scan
+        && want_streams.iter().enumerate().any(|(idx, (sname, _))| {
+            !archived_done[idx]
+                && (value["streams"][*sname]["truncated"] == true
+                    || value["streams"][*sname]["lines"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty))
+        });
+    let pod_lines: Vec<String> = if need_provider {
+        read::provider_diagnostics(client, saved, target.selection(), 10_000)
+            .ok()
+            .and_then(|diag| {
+                diag["provider"]["pods"]
+                    .as_array()
+                    .and_then(|pods| pods.first())
+                    .and_then(|pod| pod["logs"].as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    for (idx, (sname, _)) in want_streams.iter().enumerate() {
+        if archived_done[idx] {
+            continue;
+        }
+        let tail_vec: Vec<String> = value["streams"][*sname]["lines"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let head_vec: Vec<String> = head_doc
+            .as_ref()
+            .and_then(|h| h["streams"][*sname]["lines"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut merged = Vec::new();
+        stitch_log_segments(&mut merged, head_vec);
+        if *sname == "stdout" && !pod_lines.is_empty() {
+            stitch_log_segments(&mut merged, pod_lines.clone());
+        }
+        stitch_log_segments(&mut merged, tail_vec);
+
+        if !merged.is_empty() {
+            if let Some(st_obj) = value
+                .get_mut("streams")
+                .and_then(|s| s.get_mut(*sname))
+                .and_then(|s| s.as_object_mut())
+            {
+                let count = merged.len();
+                let json_lines: Vec<serde_json::Value> =
+                    merged.into_iter().map(serde_json::Value::String).collect();
+                st_obj.insert("lines".into(), serde_json::Value::Array(json_lines));
+                let prev_avail = st_obj
+                    .get("available_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                st_obj.insert(
+                    "available_lines".into(),
+                    serde_json::json!(prev_avail.max(count)),
+                );
+            }
+        }
+    }
+}
+
 /// Read optional default experiment group from `ML_EXP_GROUP` environment variable.
 pub(crate) fn env_group() -> Option<String> {
     std::env::var("ML_EXP_GROUP")
@@ -5177,12 +5484,12 @@ Execute & Evaluate:
 Observe & Compare:
   list         List Runs with state, GPUs, north-star metrics and queue notes (-A for all projects) [alias: ls]
   status       Inspect concise status, frozen --spec, --checkpoints, or live --watch (-w) of Run(s)
-  logs         Stream plain-text logs of <RUN> (-n tail, --head, --summary, --no-stderr, --grep)
+  logs         Stream plain-text logs of <RUN> (-n tail, --head, --summary, --grep, --all)
   compare      Compare and align structured metric curves across Runs by step (--at-steps) [alias: metrics]
   wait         Wait until one or more Runs reach a condition (running, terminal, succeeded, step>=N)
 
 Lifecycle & Artifacts:
-  resume       Continue or retry an ended/paused Run, or live-rescale an active Run (--gpus / --time)
+  resume       Continue or retry an ended/paused Run, or live-rescale (--gpus / --update-code / -o)
   cancel       Cancel one or more Runs (or --pause to pin state/ for later resume)
   results      Verify and unpack results, --list (-l), --glob, or --cat a single file
   purge        Reclaim backend state/ of ended Runs (--failed / --older-than) or inspect --usage
