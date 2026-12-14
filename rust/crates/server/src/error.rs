@@ -470,6 +470,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "SHARED_DATASET_NOT_FOUND",
                     "one or more requested --shared-data names are not registered on the target executor; inspect `ml-exp data ls --shared`",
                 ),
+                ("RUN_ALREADY_EXISTS", _) => (
+                    409,
+                    "RUN_ALREADY_EXISTS",
+                    "a Run with this name already exists in the Project with a different frozen configuration (code, resources, walltime, or flags changed); choose a new Run name (e.g. `<run>-v2`) or use `ml-exp resume <run> --update-code`",
+                ),
                 (_, Some(422)) => (
                     422,
                     "INVALID_CLOUD_REQUEST",
@@ -570,6 +575,7 @@ mod tests {
             ("CLOUD_STORAGE_LOW", 409),
             ("CHECKPOINT_ARCHIVE_UNAVAILABLE", 409),
             ("CHECKPOINT_ARCHIVE_MISMATCH", 409),
+            ("RUN_ALREADY_EXISTS", 409),
         ] {
             let public = Error::from(cloud::Error {
                 code: code.into(),

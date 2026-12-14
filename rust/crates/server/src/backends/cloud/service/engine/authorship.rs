@@ -648,6 +648,13 @@ impl Service {
                 "attempt.json",
             )?;
             if !creation::same_creation(&docs, &run, &attempt, &original) {
+                if reused {
+                    return Err(cloud::Error {
+                        code: "RUN_ALREADY_EXISTS".into(),
+                        http_status: Some(409),
+                        uncertain: false,
+                    });
+                }
                 return Err(cloud::Error::evidence());
             }
             creation::receipt(project, &request, &run, &attempt, reused)

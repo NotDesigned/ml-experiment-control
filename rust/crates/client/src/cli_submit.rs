@@ -360,10 +360,11 @@ pub(crate) fn handle(
                             .or(retry_on_preempt)
                             .or(repo_cfg.retry_on_preempt),
                         max_continuations: eff_max_continuations,
-                        drain_grace_seconds: item_drain
-                            .or(def_drain)
-                            .or(drain_grace)
-                            .or(repo_cfg.drain_grace_seconds),
+                        drain_grace_seconds: resolve_drain_grace(
+                            item_drain.or(def_drain).or(drain_grace),
+                            repo_cfg.drain_grace_seconds,
+                            eff_walltime,
+                        ),
                         stall_timeout_seconds: item_stall
                             .or(def_stall)
                             .or(stall_timeout)
@@ -646,7 +647,11 @@ pub(crate) fn handle(
                     no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                     max_continuations: effective_max_continuations,
-                    drain_grace_seconds: drain_grace.or(repo_cfg.drain_grace_seconds),
+                    drain_grace_seconds: resolve_drain_grace(
+                        drain_grace,
+                        repo_cfg.drain_grace_seconds,
+                        effective_walltime,
+                    ),
                     stall_timeout_seconds: stall_timeout.or(repo_cfg.stall_timeout_seconds),
                     resume_from: effective_resume,
                     mount_runs,
@@ -701,6 +706,25 @@ pub(crate) fn handle(
         }
     };
     Ok(out)
+}
+
+fn resolve_drain_grace(
+    explicit_drain: Option<u64>,
+    repo_drain: Option<u64>,
+    walltime_seconds: Option<u64>,
+) -> Option<u64> {
+    if explicit_drain.is_some() {
+        return explicit_drain;
+    }
+    match (repo_drain, walltime_seconds) {
+        (Some(cfg_d), Some(w)) if cfg_d >= w => {
+            eprintln!(
+                "note: omitting ml-exp.toml drain_grace ({cfg_d}s) because --time ({w}s) <= drain_grace"
+            );
+            None
+        }
+        (cfg_opt, _) => cfg_opt,
+    }
 }
 
 fn resolve_max_continuations(
