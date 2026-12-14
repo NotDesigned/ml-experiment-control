@@ -1070,7 +1070,7 @@ fn grouped_help_and_consolidated_v033_commands_preserve_backwards_compatibility(
         .output()
         .unwrap();
     assert!(cl_text.status.success());
-    assert!(String::from_utf8_lossy(&cl_text.stdout).contains("0.33.0"));
+    assert!(String::from_utf8_lossy(&cl_text.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let cl_json = json_output(
         command(temp.path())
