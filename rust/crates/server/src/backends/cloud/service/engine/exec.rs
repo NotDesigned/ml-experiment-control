@@ -51,6 +51,8 @@ fn default_timeout_secs() -> u64 {
 struct SavedExec {
     exec_id: String,
     executor: String,
+    #[serde(default)]
+    project: String,
     created_at: String,
     job: Job,
     mounted_runs: BTreeMap<String, String>,
@@ -58,6 +60,23 @@ struct SavedExec {
     code_source_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allocation: Option<Allocation>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct SavedExecOutput {
+    #[serde(default)]
+    lines: Vec<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    finished: bool,
+}
+
+fn exec_output_slot_name(exec_id: &str) -> cloud::Result<String> {
+    if exec_id.len() != 32 || !exec_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(cloud::Error::configuration());
+    }
+    Ok(format!("ephemeral-exec-{exec_id}.output.json"))
 }
 
 fn sanitize_env_alias(alias: &str) -> String {
@@ -84,11 +103,41 @@ fn exec_slot_name(exec_id: &str) -> cloud::Result<String> {
 /// `--script`, executes the user command streaming stdout/stderr live, and
 /// emits `ML_EXPD_EXEC_EXIT=<code>` as its final line.
 pub(crate) fn build_exec_launcher_python() -> &'static str {
-    r#"import hashlib, json, os, pathlib, shutil, subprocess, sys, urllib.request
+    r#"import hashlib, json, os, pathlib, shutil, subprocess, sys, time, urllib.request
 cfg = json.loads(sys.argv[1])
 work = pathlib.Path(f"/tmp/ml-exp-exec-{cfg['exec_id']}")
 work.mkdir(parents=True, exist_ok=True)
 env = os.environ.copy()
+out_url = cfg.get("output_url")
+out_tok = cfg.get("output_token")
+
+def push_output(lines_buf, exit_code=None, finished=False):
+    if not out_url or not out_tok:
+        return
+    body = json.dumps({
+        "lines": lines_buf[-4000:],
+        "exit_code": exit_code,
+        "finished": finished,
+    }).encode("utf-8")
+    tries = 3 if finished else 1
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(
+                out_url,
+                data=body,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {out_tok}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            return
+        except Exception:
+            if attempt + 1 < tries:
+                time.sleep(0.5 * (attempt + 1))
+
 code_src = cfg.get("code_source_id")
 if code_src:
     cache_root = cfg.get("code_cache_dir")
@@ -163,13 +212,40 @@ if script is not None:
     if not cmd:
         cmd = [sys.executable or "python3", "-u", str(sp)]
 if not cmd:
-    print("ml-exp exec: no command or script provided", flush=True)
+    msg = "ml-exp exec: no command or script provided"
+    print(msg, flush=True)
+    push_output([msg], exit_code=2, finished=True)
     print("ML_EXPD_EXEC_EXIT=2", flush=True)
     sys.exit(2)
 env["PYTHONUNBUFFERED"] = "1"
-proc = subprocess.run(cmd, cwd=str(work), env=env)
-print(f"ML_EXPD_EXEC_EXIT={proc.returncode}", flush=True)
-sys.exit(proc.returncode)
+lines_buf = []
+last_push = time.monotonic()
+proc = subprocess.Popen(
+    cmd,
+    cwd=str(work),
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+    bufsize=1,
+)
+assert proc.stdout is not None
+for raw_line in proc.stdout:
+    sys.stdout.write(raw_line)
+    sys.stdout.flush()
+    lines_buf.append(raw_line.rstrip("\r\n"))
+    if len(lines_buf) > 4500:
+        lines_buf = lines_buf[-4000:]
+    now_m = time.monotonic()
+    if now_m - last_push >= 1.0:
+        push_output(lines_buf, exit_code=None, finished=False)
+        last_push = now_m
+rc = proc.wait()
+push_output(lines_buf, exit_code=rc, finished=True)
+print(f"ML_EXPD_EXEC_EXIT={rc}", flush=True)
+sys.exit(rc)
 "#
 }
 
@@ -541,6 +617,12 @@ impl Service {
             "command": req.command,
             "script": req.script,
         });
+        if let Some(ref ex) = self.exchange {
+            if let Ok(out_ch) = ex.exec_output_channel(&self.workspace, &project, &exec_id) {
+                cfg_obj["output_url"] = json!(out_ch.url);
+                cfg_obj["output_token"] = json!(out_ch.token);
+            }
+        }
         if let Some((ref src_id, ref code_url, ref code_tok)) = code_grant {
             cfg_obj["code_source_id"] = json!(src_id);
             cfg_obj["code_url"] = json!(code_url);
@@ -603,6 +685,7 @@ impl Service {
         let saved = SavedExec {
             exec_id: exec_id.clone(),
             executor: req.executor.clone(),
+            project: project.clone(),
             created_at: now.to_owned(),
             job: job.clone(),
             mounted_runs: mounted_runs.clone(),
@@ -675,22 +758,40 @@ impl Service {
             .to_owned();
         let job_id = status["handle"]["job_id"].as_str().map(str::to_owned);
 
-        let (logs, mut exit_code) = if let Ok(handle) = serde_json::from_value::<
-            crate::backends::cloud::adapter::Handle,
-        >(status["handle"].clone())
-        {
-            match adapter.pai_provider_diagnostics(
-                &saved.job,
-                &handle,
-                max_lines.clamp(100, 4000),
-                cancelled,
-            ) {
-                Ok(diag) => extract_exec_logs_and_exit(&diag),
-                Err(_) => (Vec::new(), None),
+        let out_slot = exec_output_slot_name(exec_id)?;
+        let pushed: Option<SavedExecOutput> = self
+            .slots
+            .entry_exists(OsStr::new(&out_slot))
+            .ok()
+            .filter(|&ok| ok)
+            .and_then(|_| read(&self.slots, &out_slot).ok())
+            .and_then(|v| serde_json::from_value(v).ok());
+
+        let (mut logs, mut exit_code) = match pushed {
+            Some(ref p) if !p.lines.is_empty() || p.finished => {
+                let cap = (max_lines.clamp(100, 4000)) as usize;
+                let start_idx = p.lines.len().saturating_sub(cap);
+                (p.lines[start_idx..].to_vec(), p.exit_code)
             }
-        } else {
-            (Vec::new(), None)
+            _ => (Vec::new(), None),
         };
+
+        if logs.is_empty() && exit_code.is_none() {
+            if let Ok(handle) = serde_json::from_value::<crate::backends::cloud::adapter::Handle>(
+                status["handle"].clone(),
+            ) {
+                if let Ok(diag) = adapter.pai_provider_diagnostics(
+                    &saved.job,
+                    &handle,
+                    max_lines.clamp(100, 4000),
+                    cancelled,
+                ) {
+                    let (d_logs, d_exit) = extract_exec_logs_and_exit(&diag);
+                    logs = d_logs;
+                    exit_code = d_exit;
+                }
+            }
+        }
 
         if exit_code.is_none() {
             exit_code = match state.as_str() {
@@ -710,5 +811,91 @@ impl Service {
             "logs": logs,
             "exit_code": exit_code,
         }))
+    }
+
+    /// Receive streamed stdout/stderr lines + optional exit code from an ephemeral
+    /// PAI `ml-exp exec` launcher before the short-lived Kubernetes pod is torn down.
+    pub fn receive_exec_output(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        token: &str,
+        body: &Value,
+    ) -> cloud::Result<Value> {
+        use subtle::ConstantTimeEq;
+        let denied = || cloud::Error {
+            code: "WORKER_AUTH_DENIED".into(),
+            http_status: Some(403),
+            uncertain: false,
+        };
+        let invalid = || cloud::Error {
+            code: "INVALID_EXEC_OUTPUT".into(),
+            http_status: Some(422),
+            uncertain: false,
+        };
+        if attempt != "attempt-001" {
+            return Err(denied());
+        }
+        let Some(exec_id) = run.strip_prefix("exec-") else {
+            return Err(denied());
+        };
+        let slot_name = exec_slot_name(exec_id).map_err(|_| denied())?;
+        let expected = self
+            .exchange
+            .as_ref()
+            .ok_or_else(denied)?
+            .exec_output_channel(&self.workspace, project, exec_id)?;
+        if !bool::from(expected.token.as_bytes().ct_eq(token.as_bytes())) {
+            return Err(denied());
+        }
+        if !self
+            .slots
+            .entry_exists(OsStr::new(&slot_name))
+            .map_err(io)?
+        {
+            return Err(denied());
+        }
+        let saved: SavedExec = serde_json::from_value(read(&self.slots, &slot_name)?)
+            .map_err(why!(cloud::Error::evidence()))?;
+        if !saved.project.is_empty() && saved.project != project {
+            return Err(denied());
+        }
+        let raw_lines = body
+            .get("lines")
+            .and_then(Value::as_array)
+            .ok_or_else(invalid)?;
+        if raw_lines.len() > 4500 {
+            return Err(invalid());
+        }
+        let start_idx = raw_lines.len().saturating_sub(4000);
+        let mut lines = Vec::with_capacity(raw_lines.len() - start_idx);
+        for item in &raw_lines[start_idx..] {
+            let s = item.as_str().ok_or_else(invalid)?;
+            let clipped: String = s.chars().take(4096).collect();
+            lines.push(experiment_redact::redact_line(&clipped));
+        }
+        let exit_code = match body.get("exit_code") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(invalid)?,
+            ),
+        };
+        let finished = body
+            .get("finished")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let out_doc = SavedExecOutput {
+            lines,
+            exit_code,
+            finished,
+        };
+        let out_slot = exec_output_slot_name(exec_id)?;
+        self.slots
+            .replace_regular(OsStr::new(&out_slot), &encode(&out_doc)?)
+            .map_err(io)?;
+        Ok(json!({"recorded": true}))
     }
 }

@@ -148,10 +148,50 @@ pub fn scoped(url: &str, token: &str, bytes: &[u8]) -> managed::Result<Package> 
     eprintln!("ML_EXPD_PACKAGE_DOWNLOAD=READY bytes={}", bytes.len());
     Ok(package)
 }
-fn startup(stage: &'static str, error: std::io::Error) -> managed::Error {
+fn format_fs_diag(directory: &Directory, leaf: &OsStr, errno: Option<i32>) -> String {
+    let target_path = directory.path().join(leaf);
+    let mut parts = vec![format!("path={}", target_path.display())];
+    if let Ok(cap) = directory.capacity() {
+        let gib = cap.available_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        parts.push(format!("fs_avail={gib:.2}GiB"));
+        match cap.available_inodes {
+            Some(inodes) => parts.push(format!("inodes_avail={inodes}")),
+            None => parts.push("inodes_avail=n/a".into()),
+        }
+        if matches!(errno, Some(28 | 122)) {
+            if cap.available_inodes == Some(0) {
+                parts.push(
+                    "cause=INODE_EXHAUSTED (reclaim runs with `ml-exp purge --usage` or `ml-exp purge --failed --force`)"
+                        .into(),
+                );
+            } else if cap.available_bytes > 1024 * 1024 * 1024 {
+                parts.push(format!(
+                    "cause=DIRECTORY_OR_USER_QUOTA_EXCEEDED (mount reports {gib:.1}GiB free, but sub-directory/user quota on {} is full; run `ml-exp purge --usage` or `ml-exp purge --failed --force`)",
+                    directory.path().display()
+                ));
+            } else {
+                parts.push(
+                    "cause=FILESYSTEM_FULL (reclaim state/ with `ml-exp purge --usage` or `ml-exp purge --failed --force`)"
+                        .into(),
+                );
+            }
+        }
+    }
+    format!(", {}", parts.join(", "))
+}
+
+fn startup(
+    stage: &'static str,
+    directory: &Directory,
+    name: &OsStr,
+    error: std::io::Error,
+) -> managed::Error {
+    let errno = error.raw_os_error();
+    let detail = format_fs_diag(directory, name, errno);
     managed::Error::Startup {
         stage,
-        errno: error.raw_os_error(),
+        errno,
+        detail,
     }
 }
 fn same_or_new(
@@ -173,22 +213,30 @@ fn same_or_new(
     } else {
         directory
             .publish_new(name, bytes)
-            .map_err(|error| startup(stage, error))?;
+            .map_err(|error| startup(stage, directory, name, error))?;
     }
     directory
         .require_private()
         .map_err(crate::managed::storage_failure!())
 }
 fn child(directory: &Directory, name: &str) -> managed::Result<Directory> {
+    let os_name = OsStr::new(name);
     let result = if directory
-        .entry_exists(OsStr::new(name))
+        .entry_exists(os_name)
         .map_err(crate::managed::storage_failure!())?
     {
-        directory.child(OsStr::new(name), false)
+        directory
+            .child(os_name, false)
+            .map_err(crate::managed::storage_failure!())?
     } else {
-        directory.create_new_child(OsStr::new(name))
-    }
-    .map_err(crate::managed::storage_failure!())?;
+        directory.create_new_child(os_name).map_err(|err| {
+            if matches!(err.raw_os_error(), Some(28 | 122)) {
+                startup("directory_creation", directory, os_name, err)
+            } else {
+                crate::managed::Error::storage(concat!(file!(), ":", line!()), &err)
+            }
+        })?
+    };
     result
         .require_private()
         .map_err(crate::managed::storage_failure!())?;

@@ -19,6 +19,7 @@ pub struct RepoConfig {
     pub dockerfile: Option<String>,
     pub runtime: Option<String>,
     pub wandb_project: Option<String>,
+    pub wandb_mirror: Option<String>,
     pub mlflow_experiment: Option<String>,
     pub tracking: Option<submit::Tracking>,
     pub allocation: Option<String>,
@@ -40,6 +41,8 @@ pub struct RepoConfig {
     pub walltime_seconds: Option<u64>,
     pub min_gpus: Option<u32>,
     pub fallback_timeout_seconds: Option<u64>,
+    pub target_gpus: Option<u32>,
+    pub auto_upscale: Option<bool>,
     pub path_prepend: Vec<String>,
     pub metrics: Vec<String>,
     pub command: Vec<String>,
@@ -78,6 +81,9 @@ impl RepoConfig {
         }
         if ov.wandb_project.is_some() {
             self.wandb_project = ov.wandb_project.clone();
+        }
+        if ov.wandb_mirror.is_some() {
+            self.wandb_mirror = ov.wandb_mirror.clone();
         }
         if ov.mlflow_experiment.is_some() {
             self.mlflow_experiment = ov.mlflow_experiment.clone();
@@ -141,6 +147,12 @@ impl RepoConfig {
         }
         if ov.fallback_timeout_seconds.is_some() {
             self.fallback_timeout_seconds = ov.fallback_timeout_seconds;
+        }
+        if ov.target_gpus.is_some() {
+            self.target_gpus = ov.target_gpus;
+        }
+        if ov.auto_upscale.is_some() {
+            self.auto_upscale = ov.auto_upscale;
         }
         if !ov.path_prepend.is_empty() {
             self.path_prepend = ov.path_prepend.clone();
@@ -752,6 +764,39 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                     .map_err(|_| parse_err(line, "queue_timeout must be e.g. \"2m\" or seconds"))?
             };
             cfg.fallback_timeout_seconds = Some(secs);
+        }
+        "target_gpus" => {
+            let tg = rhs
+                .parse::<u32>()
+                .map_err(|_| parse_err(line, "target_gpus must be positive integer"))?;
+            if tg == 0 || tg > 1024 {
+                return Err(parse_err(line, "target_gpus must be 1..=1024"));
+            }
+            cfg.target_gpus = Some(tg);
+        }
+        "auto_upscale" => {
+            cfg.auto_upscale = Some(
+                parse_bool(rhs).ok_or_else(|| parse_err(line, "auto_upscale must be boolean"))?,
+            );
+        }
+        "wandb_mirror" => {
+            let raw = if let Some(s) = parse_string(rhs) {
+                s
+            } else if let Some(b) = parse_bool(rhs) {
+                if b { "always".into() } else { "off".into() }
+            } else {
+                return Err(parse_err(
+                    line,
+                    "wandb_mirror must be \"off\", \"on_metric\", or \"always\"",
+                ));
+            };
+            let norm = ml_exp_core::tracking::parse_wandb_mirror(&raw).ok_or_else(|| {
+                parse_err(
+                    line,
+                    "wandb_mirror must be \"off\", \"on_metric\", or \"always\"",
+                )
+            })?;
+            cfg.wandb_mirror = Some(norm.to_owned());
         }
         "path_prepend" => {
             let dirs = parse_string_array(rhs).ok_or_else(|| {

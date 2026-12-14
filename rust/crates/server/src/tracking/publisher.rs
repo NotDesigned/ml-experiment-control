@@ -382,20 +382,77 @@ fn publish_ended(
             lifecycle["state"].as_str(),
             Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT")
         );
+    let is_terminal = drained || ended.is_some();
+    if binding["route"]["mirror"].as_str() == Some("on_metric")
+        && !saved.ever_opened
+        && confirmed == 0
+        && !store
+            .has_metric_or_derived_events(&guard, scope)
+            .map_err(why!(Error::Storage))?
+    {
+        if is_terminal {
+            saved.remote_finished = true;
+            saved.state.finished = true;
+            save(&visit, &saved, "SKIPPED_NO_METRICS", None)?;
+        }
+        session.mark_idle(scope, total);
+        return Ok(Next::Idle);
+    }
     let step = publication::next(&Progress {
         cursor: confirmed,
         total,
         display_current,
-        terminal: drained || ended.is_some(),
+        terminal: is_terminal,
         finished: saved.remote_finished,
     });
     let lineage_resume = binding["route"]
         .get("resume_wandb_id")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
+    let transition_note = if lineage_resume && !saved.ever_opened && confirmed == 0 {
+        binding["route"]
+            .get("transition_note")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                binding
+                    .pointer("/config/ml_expd/transition_note")
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let parent = binding["route"]
+                    .get("resume_from_run")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                let gpus = binding
+                    .pointer("/config/resources/gpus")
+                    .and_then(Value::as_u64);
+                let code = binding["config"]
+                    .get("code_source_id")
+                    .or_else(|| binding["config"].get("source_id"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.strip_prefix("source.").unwrap_or(s));
+                match (gpus, code) {
+                    (Some(g), Some(c)) => Some(format!(
+                        "continued from {parent} -> {} ({g} GPU, code={})",
+                        parsed.run,
+                        &c[..c.len().min(8)]
+                    )),
+                    (Some(g), None) => Some(format!(
+                        "continued from {parent} -> {} ({g} GPU)",
+                        parsed.run
+                    )),
+                    _ => Some(format!("continued from {parent} -> {}", parsed.run)),
+                }
+            })
+    } else {
+        None
+    };
     let job = json!({"api_key":runtime.key,"route":binding["route"],"wandb_id":wandb_id,
         "scope":status,"config":binding["config"],
         "lineage_resume":lineage_resume,
+        "transition_note":transition_note,
         "resume":if saved.ever_opened || confirmed > 0 {"must"} else {"allow"}});
     let sent = match step {
         Step::Idle => {

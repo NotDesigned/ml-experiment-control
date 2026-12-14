@@ -3,6 +3,25 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.34.0 (2026-12-14)
+
+- **Continuous W&B curves across `resume`, `rescale`, and `submit --fork-state` + standard `step` X-axis + transition markers**:
+  - `ml-exp resume`, `ml-exp rescale`, and same-project `ml-exp submit --fork-state <PARENT>` now automatically inherit `<PARENT>`'s `wandb_run_id` (`resume="allow"`) to write one unbroken multi-segment training curve, record transition metadata (`ml_expd/last_transition` & `ml_expd/transition`, e.g. `continued from <parent> (2->4 GPU, code=534919c, train.micro_batch_size=16)`), publish top-level `step` and `global_step` keys alongside `ml_expd/axes/<metric>/step` (`define_metric`), and support `--new-wandb-run` to explicitly fork a new W&B Run.
+- **Tiered W&B mirroring (`wandb_mirror = "off" | "on_metric" | "always"`)**:
+  - Added `wandb_mirror` (`"on_metric"` default on `ml-exp submit`, plus `[profiles.<name>]` `wandb_mirror` & `wandb_project` overrides and `--wandb-mirror`) so 1-second failed jobs, zero-metric diagnostics, and local ablation profiles never create empty W&B Run shells (`SKIPPED_NO_METRICS`).
+- **Hot code updates & hyperparameter overrides on `resume` / `rescale` (`--update-code`, `-o KEY=VAL`, `--env`, `-- <CMD>`)**:
+  - Added `--update-code` (alias for `--reupload-code`, honoring `.mlexpignore` and `exclude`), repeatable `-o / --override KEY=VALUE` (updating or appending `--key val`, `--key=val`, or Hydra/OmegaConf `dot.key=val` tokens in-place), `--env KEY=VALUE`, and `-- <CMD...>` to `ml-exp resume`, `ml-exp rescale`, and `ml-exp retry` while preserving `state/` and the continuous W&B curve.
+- **Fixed `--min-gpus` elastic step-down (`HTTP 409` under dynamic `--allocation auto`) & added whole-node `--target-gpus` / `--auto-upscale`**:
+  - Fixed `CLOUD_EVIDENCE_INVALID` (`HTTP 409`) during `--min-gpus` fallback and `retry` when live `--allocation auto` quota fluctuated between preparation and execution.
+  - Added `--target-gpus <N>` and `--auto-upscale` (`ml-exp.toml`, `submit`, `resume`, `rescale`): when a running Run (`gpus < target_gpus`) lands a fresh checkpoint and a contiguous single-node GPU slot (`max_single_node_free_gpus >= target_gpus`) opens within quota, the observer cleanly stops and dispatches an upgraded `target_gpus` continuation Run inheriting `state/` and W&B.
+- **Path-accurate `errno=28` (`ENOSPC` / `EDQUOT`) startup diagnostics, fault-tolerant batch `purge`, and reliable `ml-exp exec` output streaming**:
+  - Enriched worker `Startup` errors on `errno=28`/`122` with exact target path, `statvfs` free GiB, free inodes, and `DIRECTORY_OR_USER_QUOTA_EXCEEDED` vs `INODE_EXHAUSTED` vs `FILESYSTEM_FULL` classification.
+  - Made batch `ml-exp purge --failed --force` and multi-run `ml-exp purge` fault-tolerant so an `HTTP 409` on one Run logs `SKIPPED` and completes the rest of the batch.
+  - Added direct HMAC-authenticated `/exec-output` streaming from `ml-exp exec` pods so fast commands (`df -h`, quick probes) never return empty `"logs": []` when PAI DLC tears down short-lived pods immediately after exit.
+- **Per-metric `ml-exp compare` completeness & `ml-exp logs --grep --all` full-log search**:
+  - Replaced flat strided metric downsampling (which could parity-alias interleaved `[val/loss, val/bpb]` rows and drop one metric over mid-training windows) with water-filling per-metric downsampling and raised `compare` default `max_points` to `10,000` (scaled by key count).
+  - Added `--all` (`-a`) to `ml-exp logs` to scan complete verified result archives (`stdout.log`/`stderr.log`) or stitched byte-0 startup head + provider pod logs + 10,000-line live tail without truncating `--grep` matches.
+
 ## 0.33.0 (2026-12-13)
 
 - **Streamlined 17-command grouped CLI (`ml-exp --help`) with 100% backwards compatibility**:

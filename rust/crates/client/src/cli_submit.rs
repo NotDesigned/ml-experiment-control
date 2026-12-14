@@ -19,6 +19,8 @@ pub(crate) fn handle(
         gpus,
         min_gpus,
         queue_timeout,
+        target_gpus,
+        auto_upscale,
         time,
         project,
         executor,
@@ -33,7 +35,9 @@ pub(crate) fn handle(
         tracking,
         mlflow_experiment,
         wandb_project,
+        wandb_mirror,
         wandb_resume_from,
+        new_wandb_run,
         keep_state,
         auto_purge_state_on_success,
         checkpoint_glob,
@@ -101,6 +105,10 @@ pub(crate) fn handle(
                     .map_err(|_| format!("cannot read the experiment file {}", path.display()))
             })
             .transpose()?;
+        let file_disables_wandb = file_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .is_some_and(|v| v["run"]["wandb"]["enabled"] == false);
         if let Some(batch_path) = batch {
             let raw_text = std::fs::read_to_string(&batch_path)
                 .map_err(|_| format!("cannot read batch spec {}", batch_path.display()))?;
@@ -230,6 +238,20 @@ pub(crate) fn handle(
                     eff_walltime,
                     repo_cfg.max_continuations,
                 )?;
+                let eff_tracking = tracking.or(def_tracking).or(repo_cfg.tracking);
+                let eff_wandb_mirror = item
+                    .wandb_mirror
+                    .clone()
+                    .or_else(|| defs.wandb_mirror.clone())
+                    .or_else(|| wandb_mirror.clone())
+                    .or_else(|| repo_cfg.wandb_mirror.clone())
+                    .or_else(|| {
+                        if eff_tracking.is_none_or(|t| t.wandb) && !file_disables_wandb {
+                            Some("on_metric".into())
+                        } else {
+                            None
+                        }
+                    });
                 let spec = ml_exp_client::submit::spec(
                     ml_exp_client::submit::Options {
                         project: inline_proj
@@ -281,7 +303,7 @@ pub(crate) fn handle(
                             .or(defs.priority)
                             .or(priority)
                             .or(repo_cfg.priority),
-                        tracking: tracking.or(def_tracking).or(repo_cfg.tracking),
+                        tracking: eff_tracking,
                         mlflow_experiment: mlflow_experiment
                             .clone()
                             .or_else(|| defs.mlflow_experiment.clone())
@@ -290,10 +312,12 @@ pub(crate) fn handle(
                             .clone()
                             .or_else(|| defs.wandb_project.clone())
                             .or(repo_cfg.wandb_project),
+                        wandb_mirror: eff_wandb_mirror,
                         wandb_resume_from: item
                             .wandb_resume_from
                             .clone()
                             .or_else(|| wandb_resume_from.clone()),
+                        new_wandb_run: item.new_wandb_run.unwrap_or(new_wandb_run),
                         keep_state: item
                             .keep_state
                             .or(defs.keep_state)
@@ -356,6 +380,15 @@ pub(crate) fn handle(
                             .or(def_qtimeout)
                             .or(queue_timeout)
                             .or(repo_cfg.fallback_timeout_seconds),
+                        target_gpus: item
+                            .target_gpus
+                            .or(defs.target_gpus)
+                            .or(target_gpus)
+                            .or(repo_cfg.target_gpus),
+                        auto_upscale: item
+                            .auto_upscale
+                            .or(defs.auto_upscale)
+                            .unwrap_or(auto_upscale || repo_cfg.auto_upscale == Some(true)),
                         group: item
                             .group
                             .clone()
@@ -553,6 +586,14 @@ pub(crate) fn handle(
                 effective_walltime,
                 repo_cfg.max_continuations,
             )?;
+            let effective_tracking = tracking.or(repo_cfg.tracking);
+            let effective_wandb_mirror = wandb_mirror.or(repo_cfg.wandb_mirror).or_else(|| {
+                if effective_tracking.is_none_or(|t| t.wandb) && !file_disables_wandb {
+                    Some("on_metric".into())
+                } else {
+                    None
+                }
+            });
             let spec = ml_exp_client::submit::spec(
                 ml_exp_client::submit::Options {
                     project: inline_proj.or(project).or(repo_cfg.project),
@@ -582,10 +623,12 @@ pub(crate) fn handle(
                     allocation: allocation.or(repo_cfg.allocation),
                     allocation_from_config,
                     priority: priority.or(repo_cfg.priority),
-                    tracking: tracking.or(repo_cfg.tracking),
+                    tracking: effective_tracking,
                     mlflow_experiment: mlflow_experiment.or(repo_cfg.mlflow_experiment),
                     wandb_project: wandb_project.or(repo_cfg.wandb_project),
+                    wandb_mirror: effective_wandb_mirror,
                     wandb_resume_from,
+                    new_wandb_run,
                     keep_state: keep_state || repo_cfg.keep_state == Some(true),
                     auto_purge_state_on_success: auto_purge_state_on_success
                         || repo_cfg.auto_purge_state_on_success == Some(true),
@@ -610,6 +653,8 @@ pub(crate) fn handle(
                     torchrun: effective_torchrun,
                     min_gpus: min_gpus.or(repo_cfg.min_gpus),
                     fallback_timeout_seconds: queue_timeout.or(repo_cfg.fallback_timeout_seconds),
+                    target_gpus: target_gpus.or(repo_cfg.target_gpus),
+                    auto_upscale: auto_upscale || repo_cfg.auto_upscale == Some(true),
                     group: group.or_else(env_group).or(repo_cfg.group),
                 },
                 file_bytes.as_deref(),

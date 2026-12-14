@@ -549,6 +549,17 @@ impl Service {
         attempt_id: &str,
         token: &str,
     ) -> cloud::Result<Execution> {
+        self.current_execution_inner(project, run_id, attempt_id, token, true)
+    }
+
+    fn current_execution_inner(
+        &self,
+        project: &str,
+        run_id: &str,
+        attempt_id: &str,
+        token: &str,
+        enforce_storage_gate: bool,
+    ) -> cloud::Result<Execution> {
         let root = self.authority(project, run_id)?;
         let directory = root.child(OsStr::new(run_id), false).map_err(io)?;
         let run = read(&directory, "manifest.json")?;
@@ -579,7 +590,7 @@ impl Service {
         let backend = self.backend(&request.executor)?;
         // Pre-prepare storage health check: fail fast before consuming a launch
         // if a recent (< 30m) worker statvfs reports critically low free space.
-        if !backend.adapter.profile.is_agent() {
+        if enforce_storage_gate && !backend.adapter.profile.is_agent() {
             if let Some(storage) = self.latest_executor_fs_capacity(&request.executor) {
                 const MIN_PREPARE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
                 if let Some(avail) = storage["fs_avail_bytes"].as_u64() {
@@ -641,8 +652,13 @@ impl Service {
             channel,
         )
         .map_err(launch_error)?;
+        let raw_alloc = execution.allocation;
         // Explicit fallback allocation from a retry receipt (e.g. --allocation auto
         // stepping down from guaranteed to allow_idle after CheckSelfQuotaFailed).
+        let has_pinned_fallback_alloc = attempt
+            .get("native_cloud_retry")
+            .and_then(|r| r.get("fallback_allocation"))
+            .is_some();
         if let Some(fallback_alloc) = attempt
             .get("native_cloud_retry")
             .and_then(|r| r.get("fallback_allocation"))
@@ -652,7 +668,7 @@ impl Service {
         {
             execution.allocation = fallback_alloc;
         } else if !backend.adapter.profile.is_agent()
-            && execution.allocation == ml_exp_core::cloud::pai::Allocation::Auto
+            && raw_alloc == ml_exp_core::cloud::pai::Allocation::Auto
         {
             // Upfront resolution using cached self-quota + idle-pool evidence when available:
             // if self guaranteed cap is already exhausted (or < requested GPUs) AND either
@@ -727,6 +743,7 @@ impl Service {
                 });
             }
         }
+        let _ = has_pinned_fallback_alloc;
         execution.job.command = package
             .download_command(&runtime.worker_path)
             .map_err(launch_error)?;
@@ -739,17 +756,59 @@ impl Service {
     /// next. A running Attempt stays readable and cancellable after an edit; a drifted
     /// one that has not started stays unspendable, and the remedy is a new Run.
     pub(super) fn check(&self, prepared: &Prepared) -> cloud::Result<()> {
-        let mut current = self.current_execution(
+        let mut current = self.current_execution_inner(
             &prepared.execution.job.project,
             &prepared.execution.job.run_id,
             &prepared.execution.job.attempt_id,
             &prepared.execution.job.submission_token,
+            false,
         )?;
         // The submitted command belongs to the saved Action. A change to the
         // service's public URL only affects future submissions; it cannot change
         // whether the original job's evidence is readable.
         current.job.command = prepared.execution.job.command.clone();
         current.launch_package = prepared.execution.launch_package.clone();
+        // When the frozen Run/backend requested dynamic `Allocation::Auto` (with no pinned
+        // `fallback_allocation` on the Attempt), `current_execution_inner` resolves `Auto`
+        // against live `capacity-<executor>.json` into either `Guaranteed` or `AllowIdle`.
+        // Quota fluctuations after preparation must never invalidate `check` with 409.
+        if current.allocation != prepared.execution.allocation
+            && matches!(
+                prepared.execution.allocation,
+                ml_exp_core::cloud::pai::Allocation::Guaranteed
+                    | ml_exp_core::cloud::pai::Allocation::AllowIdle
+            )
+            && matches!(
+                current.allocation,
+                ml_exp_core::cloud::pai::Allocation::Guaranteed
+                    | ml_exp_core::cloud::pai::Allocation::AllowIdle
+            )
+        {
+            let b = &prepared.execution.binding;
+            let root = self.authority(&b.project, &b.run_id)?;
+            let dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
+            let run_doc = read(&dir, "manifest.json")?;
+            let att_doc = read(
+                &dir.child(OsStr::new("attempts"), false)
+                    .map_err(io)?
+                    .child(OsStr::new(&b.attempt_id), false)
+                    .map_err(io)?,
+                "attempt.json",
+            )?;
+            let pinned_fb = att_doc
+                .get("native_cloud_retry")
+                .and_then(|r| r.get("fallback_allocation"))
+                .is_some();
+            let run_alloc = run_doc["native_cloud"]["scheduling"]["allocation"].as_str();
+            let backend_auto = self
+                .try_backend(&prepared.execution.backend_id)
+                .is_some_and(|bk| {
+                    bk.definition.allocation == ml_exp_core::cloud::pai::Allocation::Auto
+                });
+            if !pinned_fb && (run_alloc == Some("auto") || (run_alloc.is_none() && backend_auto)) {
+                current.allocation = prepared.execution.allocation;
+            }
+        }
         if current != prepared.execution {
             return Err(cloud::Error::evidence());
         }

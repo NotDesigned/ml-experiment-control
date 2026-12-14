@@ -71,6 +71,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             "/api/worker-exchange/{project}/{run}/{attempt}/startup-failure",
             post(startup_failure).layer(DefaultBodyLimit::max(startup::MAX_BODY_BYTES)),
         )
+        .route(
+            "/api/worker-exchange/{project}/{run}/{attempt}/exec-output",
+            post(exec_output).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
 }
 async fn worker_read(
     State(state): State<Arc<AppState>>,
@@ -621,6 +625,50 @@ async fn dataset(
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.cloud_only()?
             .dataset_ticket(&project, &run, &attempt, &token, &asset, part)
+            .map_err(Into::into)
+    })
+    .await
+}
+
+async fn exec_output(
+    State(state): State<Arc<AppState>>,
+    Path((project, run, attempt)): Path<(String, String, String)>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let invalid = || Error {
+        status: 422,
+        code: "INVALID_EXEC_OUTPUT",
+        detail: "invalid ephemeral exec output payload",
+    };
+    if api::no_parameters(raw.as_deref()).is_err() {
+        return http_effect::failure(invalid());
+    }
+    let values: Vec<_> = headers.get_all("authorization").iter().collect();
+    let token = if values.len() == 1 {
+        values[0]
+            .to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let Some(token) = token else {
+        return http_effect::failure(Error {
+            status: 401,
+            code: "WORKER_AUTH_REQUIRED",
+            detail: "Attempt worker authentication required",
+        });
+    };
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return http_effect::failure(invalid()),
+    };
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        api.cloud_only()?
+            .receive_exec_output(&project, &run, &attempt, &token, &payload)
             .map_err(Into::into)
     })
     .await

@@ -85,7 +85,9 @@ pub struct Options {
     pub tracking: Option<Tracking>,
     pub mlflow_experiment: Option<String>,
     pub wandb_project: Option<String>,
+    pub wandb_mirror: Option<String>,
     pub wandb_resume_from: Option<String>,
+    pub new_wandb_run: bool,
     pub keep_state: bool,
     pub auto_purge_state_on_success: bool,
     pub checkpoint_glob: Option<String>,
@@ -101,6 +103,8 @@ pub struct Options {
     pub torchrun: bool,
     pub min_gpus: Option<u32>,
     pub fallback_timeout_seconds: Option<u64>,
+    pub target_gpus: Option<u32>,
+    pub auto_upscale: bool,
     pub group: Option<String>,
 }
 
@@ -249,6 +253,16 @@ pub fn spec(
             "--wandb-resume-from / --lineage cannot be used when --tracking excludes wandb".into(),
         ));
     }
+    if options.wandb_mirror.as_deref().is_some_and(|m| {
+        !m.eq_ignore_ascii_case("off")
+            && !m.eq_ignore_ascii_case("none")
+            && !m.eq_ignore_ascii_case("false")
+    }) && options.tracking.is_some_and(|t| !t.wandb)
+    {
+        return Err(Error::Submit(
+            "--wandb-mirror cannot enable W&B mirroring when --tracking excludes wandb".into(),
+        ));
+    }
     if let Some(tracking) = options.tracking {
         extra
             .entry("mlflow")
@@ -293,6 +307,11 @@ pub fn spec(
             .insert("project".into(), json!(project));
     }
     if let Some(resume_run) = options.wandb_resume_from {
+        if options.new_wandb_run {
+            return Err(Error::Submit(
+                "--new-wandb-run cannot be combined with --wandb-resume-from".into(),
+            ));
+        }
         ml_exp_core::tracking::WandbOptions::from_value(&json!({"resume_from": &resume_run}))
             .map_err(|_| {
                 Error::Submit(
@@ -306,6 +325,28 @@ pub fn spec(
             .as_object_mut()
             .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
             .insert("resume_from".into(), json!(resume_run));
+    }
+    if let Some(raw_mirror) = options.wandb_mirror {
+        let norm = ml_exp_core::tracking::parse_wandb_mirror(&raw_mirror).ok_or_else(|| {
+            Error::Submit("--wandb-mirror must be `off`, `on_metric`, or `always`".into())
+        })?;
+        let wb = extra
+            .entry("wandb")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?;
+        if norm == "off" {
+            wb.insert("enabled".into(), json!(false));
+        }
+        wb.insert("mirror".into(), json!(norm));
+    }
+    if options.new_wandb_run {
+        extra
+            .entry("wandb")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
+            .insert("new_run".into(), json!(true));
     }
     if options.no_checkpoints && (options.keep_state || options.checkpoint_glob.is_some()) {
         return Err(Error::Submit(
@@ -524,6 +565,16 @@ pub fn spec(
         }
     } else if options.fallback_timeout_seconds.is_some() {
         return Err(Error::Submit("--queue-timeout requires --min-gpus".into()));
+    }
+    if let Some(tg) = options.target_gpus {
+        if tg == 0 || tg > 1024 || tg < resolved_gpus {
+            return Err(Error::Submit(format!(
+                "--target-gpus ({tg}) must be >= --gpus ({resolved_gpus}) and <= 1024"
+            )));
+        }
+        extra.insert("target_gpus".into(), json!(tg));
+    } else if options.auto_upscale {
+        extra.insert("_unresolved_auto_upscale".into(), json!(true));
     }
     if command.len() > ml_exp_core::first_submission::native::creation::MAX_COMMAND_ARGS {
         return Err(Error::Submit(format!(
@@ -2181,6 +2232,7 @@ fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
         && !spec.extra.contains_key("_unresolved_resume_run")
         && !spec.extra.contains_key("_unresolved_fork_state")
         && !spec.extra.contains_key("_unresolved_mount_runs")
+        && !spec.extra.contains_key("_unresolved_auto_upscale")
     {
         return Ok(spec.clone());
     }
@@ -2243,6 +2295,32 @@ fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
             "resume_state_from".into(),
             json!({"run_id": src_run, "attempt_id": src_att}),
         );
+    }
+    if next.extra.remove("_unresolved_auto_upscale").is_some() {
+        let exec_max = client
+            .get("/api/executors")
+            .ok()
+            .and_then(|doc| {
+                let list = doc
+                    .get("executors")
+                    .and_then(Value::as_array)
+                    .or_else(|| doc.as_array())?;
+                list.iter()
+                    .find(|e| {
+                        e.get("executor").and_then(Value::as_str) == Some(spec.executor.as_str())
+                            || e.get("id").and_then(Value::as_str) == Some(spec.executor.as_str())
+                    })
+                    .and_then(|e| {
+                        e.pointer("/max_resources/gpus")
+                            .or_else(|| e.get("max_gpus"))
+                            .and_then(Value::as_u64)
+                    })
+            })
+            .map(|g| g as u32)
+            .unwrap_or_else(|| spec.gpus.max(8));
+        if exec_max >= spec.gpus && exec_max > 0 {
+            next.extra.insert("target_gpus".into(), json!(exec_max));
+        }
     }
     if let Some(fork_val) = next.extra.remove("_unresolved_fork_state") {
         let (src_proj_opt, src_run) = if let Some(s) = fork_val.as_str() {
@@ -3600,13 +3678,25 @@ pub struct RetryOverrides {
     pub stall_timeout_seconds: Option<u64>,
     pub min_gpus: Option<u32>,
     pub fallback_timeout_seconds: Option<u64>,
+    pub target_gpus: Option<u32>,
+    pub auto_upscale: bool,
     pub checkpoint: Option<String>,
-    /// Optional local directory to pack and upload as a fresh code snapshot (`--reupload-code`).
+    /// Optional local directory to pack and upload as a fresh code snapshot (`--update-code` / `--reupload-code`).
     pub reupload_code_dir: Option<PathBuf>,
+    /// Extra path/glob exclusions when packing `reupload_code_dir`.
+    pub exclude: Vec<String>,
     /// Optional target executor for cross-executor OSS checkpoint resume (e.g. `colab-a100` -> `pai-h200`).
     pub executor: Option<String>,
     /// Optional target runtime ID or prebuilt runtime alias when switching executors.
     pub runtime_id: Option<String>,
+    /// Optional complete command replacement (`-- <CMD...>`).
+    pub command: Option<Vec<String>>,
+    /// Optional `KEY=VALUE` training hyperparameter overrides (`--override train.micro_batch_size=16`).
+    pub overrides: Vec<String>,
+    /// Optional environment variable overrides (`--env KEY=VALUE`).
+    pub env: BTreeMap<String, String>,
+    /// Explicitly start a fresh W&B Run instead of continuing the parent Run's W&B curve.
+    pub new_wandb_run: bool,
 }
 
 impl RetryOverrides {
@@ -3624,9 +3714,15 @@ impl RetryOverrides {
             || self.stall_timeout_seconds.is_some()
             || self.min_gpus.is_some()
             || self.fallback_timeout_seconds.is_some()
+            || self.target_gpus.is_some()
+            || self.auto_upscale
             || self.reupload_code_dir.is_some()
             || self.executor.is_some()
             || self.runtime_id.is_some()
+            || self.command.is_some()
+            || !self.overrides.is_empty()
+            || !self.env.is_empty()
+            || self.new_wandb_run
     }
 }
 
@@ -3654,17 +3750,50 @@ pub fn continue_with_overrides(
     }
     let code_source_id = match &overrides.reupload_code_dir {
         Some(dir) => {
-            let uploaded = crate::sources::import_directory(client, &latest.project, dir, &health)?;
-            Some(
-                uploaded["source_id"]
-                    .as_str()
-                    .ok_or(Error::Response)?
-                    .to_owned(),
-            )
+            let mut merged_ex = crate::repo_config::RepoConfig::discover(dir)
+                .map(|c| c.exclude)
+                .unwrap_or_default();
+            for pat in &overrides.exclude {
+                if !merged_ex.contains(pat) {
+                    merged_ex.push(pat.clone());
+                }
+            }
+            let (sid, reused, archive) = crate::sources::ensure_published_directory(
+                client,
+                &latest.project,
+                dir,
+                &merged_ex,
+                &health,
+            )?;
+            if let Some(warn) =
+                archive.large_bundle_warning(crate::sources::LARGE_BUNDLE_WARN_BYTES)
+            {
+                (hooks.progress)(&format!("WARNING: {warn}"));
+            }
+            if reused {
+                (hooks.progress)(&format!(
+                    "Code: reused existing {} (0 B uploaded, {} files)",
+                    &sid[..sid.len().min(20)],
+                    archive.paths.len()
+                ));
+            } else {
+                (hooks.progress)(&format!(
+                    "Code: uploaded {} ({} files, {:.2} MiB)",
+                    &sid[..sid.len().min(20)],
+                    archive.paths.len(),
+                    archive.bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            Some(sid)
         }
         None => None,
     };
-    let body = json!({
+    let effective_target_gpus = match overrides.target_gpus {
+        Some(tg) => Some(tg),
+        None if overrides.auto_upscale => Some(overrides.gpus.unwrap_or(8).max(8)),
+        None => None,
+    };
+    let mut body = json!({
         "new_run_id": overrides.new_run_id,
         "gpus": overrides.gpus,
         "cpus": overrides.cpus,
@@ -3683,6 +3812,23 @@ pub fn continue_with_overrides(
         "executor": overrides.executor,
         "runtime_id": overrides.runtime_id,
     });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(tg) = effective_target_gpus {
+            obj.insert("target_gpus".into(), json!(tg));
+        }
+        if let Some(ref cmd) = overrides.command {
+            obj.insert("command".into(), json!(cmd));
+        }
+        if !overrides.overrides.is_empty() {
+            obj.insert("overrides".into(), json!(overrides.overrides));
+        }
+        if !overrides.env.is_empty() {
+            obj.insert("env".into(), json!(overrides.env));
+        }
+        if overrides.new_wandb_run {
+            obj.insert("new_wandb_run".into(), json!(true));
+        }
+    }
     let created = client.post(
         &format!(
             "/api/runs/{}/{}/continue-run",

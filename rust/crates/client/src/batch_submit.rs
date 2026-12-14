@@ -20,6 +20,8 @@ pub struct BatchDefaults {
     pub gpus: Option<u32>,
     pub min_gpus: Option<u32>,
     pub queue_timeout: Option<String>,
+    pub target_gpus: Option<u32>,
+    pub auto_upscale: Option<bool>,
     pub cpus: Option<u32>,
     pub memory: Option<u32>,
     pub time: Option<String>,
@@ -38,6 +40,7 @@ pub struct BatchDefaults {
     pub launcher: Option<String>,
     pub tracking: Option<String>,
     pub wandb_project: Option<String>,
+    pub wandb_mirror: Option<String>,
     pub mlflow_experiment: Option<String>,
     #[serde(default)]
     pub command: Vec<String>,
@@ -60,6 +63,8 @@ pub struct BatchRun {
     pub gpus: Option<u32>,
     pub min_gpus: Option<u32>,
     pub queue_timeout: Option<String>,
+    pub target_gpus: Option<u32>,
+    pub auto_upscale: Option<bool>,
     pub cpus: Option<u32>,
     pub memory: Option<u32>,
     pub time: Option<String>,
@@ -80,6 +85,8 @@ pub struct BatchRun {
     pub resume_from: Option<String>,
     #[serde(default, alias = "lineage")]
     pub wandb_resume_from: Option<String>,
+    pub wandb_mirror: Option<String>,
+    pub new_wandb_run: Option<bool>,
     pub seed: Option<i64>,
     #[serde(default)]
     pub command: Vec<String>,
@@ -206,6 +213,8 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
         "gpus" => d.gpus = Some(parse_u32(val, key)?),
         "min_gpus" => d.min_gpus = Some(parse_u32(val, key)?),
         "queue_timeout" => d.queue_timeout = Some(parse_string(val)?),
+        "target_gpus" => d.target_gpus = Some(parse_u32(val, key)?),
+        "auto_upscale" => d.auto_upscale = Some(parse_bool(val)?),
         "cpus" => d.cpus = Some(parse_u32(val, key)?),
         "memory" => d.memory = Some(parse_u32(val, key)?),
         "time" => d.time = Some(parse_string(val)?),
@@ -229,6 +238,15 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
         "launcher" => d.launcher = Some(parse_string(val)?),
         "tracking" => d.tracking = Some(parse_string(val)?),
         "wandb_project" => d.wandb_project = Some(parse_string(val)?),
+        "wandb_mirror" => {
+            let raw = parse_string(val)?;
+            let norm = ml_exp_core::tracking::parse_wandb_mirror(&raw).ok_or_else(|| {
+                Error::Submit(format!(
+                    "invalid `wandb_mirror` `{raw}` in batch defaults (expected `off`, `on_metric`, or `always`)"
+                ))
+            })?;
+            d.wandb_mirror = Some(norm.to_owned());
+        }
         "mlflow_experiment" => d.mlflow_experiment = Some(parse_string(val)?),
         "command" => d.command = parse_string_list(val)?,
         "env" => d.env.extend(parse_inline_table(val)?),
@@ -257,6 +275,8 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "gpus" => r.gpus = Some(parse_u32(val, key)?),
         "min_gpus" => r.min_gpus = Some(parse_u32(val, key)?),
         "queue_timeout" => r.queue_timeout = Some(parse_string(val)?),
+        "target_gpus" => r.target_gpus = Some(parse_u32(val, key)?),
+        "auto_upscale" => r.auto_upscale = Some(parse_bool(val)?),
         "cpus" => r.cpus = Some(parse_u32(val, key)?),
         "memory" => r.memory = Some(parse_u32(val, key)?),
         "time" => r.time = Some(parse_string(val)?),
@@ -281,6 +301,16 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "fork_state" => r.fork_state = Some(parse_string(val)?),
         "resume_from" => r.resume_from = Some(parse_string(val)?),
         "wandb_resume_from" | "lineage" => r.wandb_resume_from = Some(parse_string(val)?),
+        "wandb_mirror" => {
+            let raw = parse_string(val)?;
+            let norm = ml_exp_core::tracking::parse_wandb_mirror(&raw).ok_or_else(|| {
+                Error::Submit(format!(
+                    "invalid `wandb_mirror` `{raw}` in `[[runs]]` entry (expected `off`, `on_metric`, or `always`)"
+                ))
+            })?;
+            r.wandb_mirror = Some(norm.to_owned());
+        }
+        "new_wandb_run" => r.new_wandb_run = Some(parse_bool(val)?),
         "seed" => r.seed = Some(parse_i64(val, key)?),
         "command" => r.command = parse_string_list(val)?,
         "args" => r.args = parse_string_list(val)?,

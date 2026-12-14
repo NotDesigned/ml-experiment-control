@@ -71,11 +71,12 @@ pub enum Error {
     #[error("managed launch was cancelled before execution")]
     Cancelled,
     #[error(
-        "startup storage failed at {stage} (errno={errno:?}); inspect retained state before retry"
+        "startup storage failed at {stage} (errno={errno:?}{detail}); inspect retained state before retry"
     )]
     Startup {
         stage: &'static str,
         errno: Option<i32>,
+        detail: String,
     },
     #[error("checkpoint restore failed: {code}; training was not started")]
     CheckpointRestore { code: &'static str },

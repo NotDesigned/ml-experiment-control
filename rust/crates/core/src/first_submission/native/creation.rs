@@ -171,6 +171,10 @@ pub struct Request {
     /// Seconds to wait in `QUEUED` before falling back toward `min_gpus` (`15..=86400`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_timeout_seconds: Option<u64>,
+    /// Desired target GPU count (e.g. `8`) for checkpoint-aligned automatic upscale once a
+    /// contiguous single-node GPU slot frees up on the cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_gpus: Option<u32>,
     /// Code delivered to each Attempt instead of baked into the image. Absent, the
     /// Run works from the image and its identity is what it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +329,11 @@ impl Request {
                 return Err(Error(
                     "fallback_timeout_seconds requires min_gpus and 15..=86400",
                 ));
+            }
+        }
+        if let Some(tg) = self.target_gpus {
+            if tg == 0 || tg > 1024 || tg < self.resources.gpus {
+                return Err(Error("target_gpus must be >= gpus and <= 1024"));
             }
         }
         identity::validate_id(project).map_err(|_| Error("project"))?;
@@ -608,6 +617,9 @@ pub fn plan(
         if let Some(ft) = request.fallback_timeout_seconds {
             run["native_creation"]["fallback_timeout_seconds"] = json!(ft);
         }
+    }
+    if let Some(tg) = request.target_gpus {
+        run["native_creation"]["target_gpus"] = json!(tg);
     }
     let mut attempt = run.clone();
     attempt["attempt_id"] = json!("attempt-001");

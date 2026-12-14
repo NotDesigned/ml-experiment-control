@@ -125,6 +125,32 @@ impl Authority {
             token,
         })
     }
+
+    pub(super) fn exec_output_channel(
+        &self,
+        workspace: &str,
+        project: &str,
+        exec_id: &str,
+    ) -> cloud::Result<Channel> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(why!(
+            cloud::Error::configuration(),
+            "exchange signing key rejected"
+        ))?;
+        mac.update(&encode(&json!([
+            "native-exec-output-exchange.v1",
+            workspace,
+            project,
+            exec_id
+        ]))?);
+        let token = format!("{:x}", mac.finalize().into_bytes());
+        Ok(Channel {
+            url: format!(
+                "{}/api/worker-exchange/{project}/exec-{exec_id}/attempt-001/exec-output",
+                self.url
+            ),
+            token,
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

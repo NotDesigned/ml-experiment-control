@@ -13,6 +13,10 @@ pub struct WandbOptions {
     pub entity: Option<String>,
     pub project: Option<String>,
     pub resume_from: Option<String>,
+    /// Optional W&B mirroring tier (`"off"`, `"on_metric"`, or `"always"`).
+    pub mirror: Option<String>,
+    /// Explicitly start a fresh W&B Run instead of inheriting parent `wandb_id` on continuation/fork.
+    pub fork_new_run: bool,
 }
 impl Default for WandbOptions {
     fn default() -> Self {
@@ -22,7 +26,21 @@ impl Default for WandbOptions {
             entity: None,
             project: None,
             resume_from: None,
+            mirror: None,
+            fork_new_run: false,
         }
+    }
+}
+
+/// Normalize flexible `wandb_mirror` strings into `"off"`, `"on_metric"`, or `"always"`.
+pub fn parse_wandb_mirror(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "false" | "0" | "disabled" => Some("off"),
+        "on_metric" | "on-metric" | "metrics" | "metric" | "non_empty" | "non-empty" => {
+            Some("on_metric")
+        }
+        "always" | "on" | "all" | "true" | "1" => Some("always"),
+        _ => None,
     }
 }
 impl serde::Serialize for WandbOptions {
@@ -83,6 +101,8 @@ impl WandbOptions {
                 "entity",
                 "project",
                 "resume_from",
+                "mirror",
+                "new_run",
             ]
             .contains(&key.as_str())
         }) {
@@ -105,16 +125,36 @@ impl WandbOptions {
             }
             _ => return Err(Error::Contract("resume_from run identifier")),
         };
+        let mirror = match object.get("mirror") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(
+                parse_wandb_mirror(raw)
+                    .ok_or(Error::Contract("wandb mirror mode"))?
+                    .to_owned(),
+            ),
+            _ => return Err(Error::Contract("wandb mirror mode")),
+        };
+        let fork_new_run = object
+            .get("new_run")
+            .map(boolean)
+            .transpose()?
+            .unwrap_or(false);
+        let mut enabled = object
+            .get("enabled")
+            .map(boolean)
+            .transpose()?
+            .unwrap_or(true);
+        if mirror.as_deref() == Some("off") {
+            enabled = false;
+        }
         Ok(Self {
-            enabled: object
-                .get("enabled")
-                .map(boolean)
-                .transpose()?
-                .unwrap_or(true),
+            enabled,
             preparation_enabled,
             entity: target(object.get("entity"))?,
             project: target(object.get("project"))?,
             resume_from,
+            mirror,
+            fork_new_run,
         })
     }
     pub fn to_value(&self) -> Value {
@@ -124,6 +164,12 @@ impl WandbOptions {
         }
         if let Some(ref resume_from) = self.resume_from {
             value["resume_from"] = json!(resume_from);
+        }
+        if let Some(ref mirror) = self.mirror {
+            value["mirror"] = json!(mirror);
+        }
+        if self.fork_new_run {
+            value["new_run"] = json!(true);
         }
         value
     }
@@ -339,7 +385,8 @@ pub fn resolve_routes(
         .as_ref()
         .filter(|value| !value.is_empty())
         .or(settings.resolved_entity.as_ref());
-    let reason = if !options.enabled {
+    let effective_enabled = options.enabled && options.mirror.as_deref() != Some("off");
+    let reason = if !effective_enabled {
         Some("DISABLED_BY_REQUEST")
     } else if !settings.enabled {
         Some("DISABLED_BY_SERVER")
@@ -350,7 +397,12 @@ pub fn resolve_routes(
     } else {
         None
     };
-    let mut route = json!({"requested":options.enabled,"enabled":reason.is_none(),"reason":reason,"entity":entity,"project":options.project.as_deref().filter(|value|!value.is_empty()).or(settings.project.as_deref().filter(|value|!value.is_empty())).unwrap_or(project)});
+    let mut route = json!({"requested":effective_enabled,"enabled":reason.is_none(),"reason":reason,"entity":entity,"project":options.project.as_deref().filter(|value|!value.is_empty()).or(settings.project.as_deref().filter(|value|!value.is_empty())).unwrap_or(project)});
+    if let Some(ref mirror) = options.mirror {
+        if mirror != "off" {
+            route["mirror"] = json!(mirror);
+        }
+    }
     // W&B options never change the MLflow decision: each destination stands alone.
     if let Some(server_mlflow) = &settings.mlflow {
         route["mlflow"] = mlflow_route_with(mlflow, server_mlflow, project);
@@ -385,6 +437,8 @@ pub fn resolve_preparation(
         entity: options.and_then(|v| v.entity.clone()),
         project: options.and_then(|v| v.project.clone()),
         resume_from: None,
+        mirror: None,
+        fork_new_run: false,
     };
     // A preparation Run is build and data progress, never an MLflow run.
     let mut route = resolve(Some(&selected), settings, project);
