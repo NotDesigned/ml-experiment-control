@@ -71,6 +71,33 @@ pub fn purge_auto(
     purge(client, project, run, Some(&attempt), &confirmation)
 }
 
+pub fn set_keep_state(
+    client: &Client,
+    project: &str,
+    run: &str,
+    attempt: Option<&str>,
+    keep_state: bool,
+) -> Result<Value, Error> {
+    let project_segment = observation::segment(project)?;
+    let run_segment = observation::segment(run)?;
+    let attempt = match attempt {
+        Some(attempt) => attempt.to_owned(),
+        None => {
+            client.get(&format!("/api/runs/{project_segment}/{run_segment}"))?["current_attempt_id"]
+                .as_str()
+                .ok_or(Error::Observation("this Run has no current Attempt"))?
+                .to_owned()
+        }
+    };
+    client.post(
+        &format!(
+            "/api/runs/{project_segment}/{run_segment}/attempts/{}/keep-state",
+            observation::segment(&attempt)?
+        ),
+        &json!({"keep_state": keep_state}),
+    )
+}
+
 pub fn set_keep_state_for_submission(
     client: &Client,
     submission: &str,
@@ -182,9 +209,19 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
             let run = a["run_id"].as_str().unwrap_or("-");
             let att = a["attempt_id"].as_str().unwrap_or("-");
             let st = a["state_storage"].as_str().unwrap_or("-");
+            let deps: Vec<&str> = a["active_dependents"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
             let st_label = if st == "PURGE_PENDING" {
                 let tries = a["purge_attempts"].as_u64().unwrap_or(0);
                 format!("PENDING(#{tries})")
+            } else if st == "LIVE"
+                && !a["purge_waiting_since"].is_null()
+                && a["keep_state"].as_bool() != Some(true)
+                && deps.is_empty()
+            {
+                "LIVE(wait)".into()
             } else {
                 st.to_owned()
             };
@@ -192,10 +229,6 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
                 .as_u64()
                 .map(format_bytes)
                 .unwrap_or_else(|| "-".into());
-            let deps: Vec<&str> = a["active_dependents"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
             let pin = if !deps.is_empty() {
                 format!("dep:{}", deps.len())
             } else if a["keep_state"].as_bool() == Some(true) {

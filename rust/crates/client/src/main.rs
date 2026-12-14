@@ -2145,6 +2145,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     failed,
                     cancelled,
                     terminal,
+                    include_pinned,
+                    unpin,
                     older_than,
                     dry_run,
                     unfinished,
@@ -2156,7 +2158,8 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     client.health()?;
-                    let batch_filter = failed || cancelled || terminal;
+                    let batch_filter =
+                        failed || cancelled || terminal || (unpin && runs.is_empty());
                     if usage {
                         let target_project = if all_projects {
                             None
@@ -2188,26 +2191,51 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         )?;
                         let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
                         let min_age = older_than.unwrap_or(0) as i64;
-                        let mut matched: Vec<(String, String, String, String, u64)> = Vec::new();
+                        let unpin_only =
+                            unpin && !force && !unfinished && !(failed || cancelled || terminal);
+                        let mut matched: Vec<(String, String, String, String, u64, bool)> =
+                            Vec::new();
                         let mut skipped_pinned = 0usize;
+                        let mut skipped_active_deps = 0usize;
                         let mut skipped_recent = 0usize;
                         for entry in inv["attempts"].as_array().into_iter().flatten() {
-                            if entry["state_storage"].as_str() != Some("LIVE") {
+                            let storage_st = entry["state_storage"].as_str().unwrap_or("");
+                            if !matches!(storage_st, "LIVE" | "PURGE_PENDING") {
                                 continue;
                             }
                             let rstate = entry["run_state"].as_str().unwrap_or("");
-                            let state_ok = (terminal
+                            let state_ok = (unpin_only
                                 && matches!(
                                     rstate,
                                     "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED" | "SUCCEEDED"
                                 ))
+                                || (terminal
+                                    && matches!(
+                                        rstate,
+                                        "FAILED"
+                                            | "CANCELLED"
+                                            | "TIMEOUT"
+                                            | "PREEMPTED"
+                                            | "SUCCEEDED"
+                                    ))
                                 || (failed && rstate == "FAILED")
                                 || (cancelled
                                     && matches!(rstate, "CANCELLED" | "TIMEOUT" | "PREEMPTED"));
                             if !state_ok {
                                 continue;
                             }
-                            if entry["keep_state"] == true {
+                            let has_active_deps = entry["active_dependents"]
+                                .as_array()
+                                .is_some_and(|arr| !arr.is_empty());
+                            if has_active_deps {
+                                skipped_active_deps += 1;
+                                continue;
+                            }
+                            let is_pinned = entry["keep_state"] == true;
+                            if unpin_only && !is_pinned {
+                                continue;
+                            }
+                            if is_pinned && !include_pinned && !unpin {
                                 skipped_pinned += 1;
                                 continue;
                             }
@@ -2234,7 +2262,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let a = entry["attempt_id"].as_str().unwrap_or("").to_owned();
                             let bytes = entry["state_bytes"].as_u64().unwrap_or(0);
                             if !p.is_empty() && !r.is_empty() && !a.is_empty() {
-                                matched.push((p, r, a, rstate.to_owned(), bytes));
+                                matched.push((p, r, a, rstate.to_owned(), bytes, is_pinned));
                             }
                         }
                         let total_bytes: u64 = matched.iter().map(|m| m.4).sum();
@@ -2243,28 +2271,32 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             if args.json {
                                 let arr: Vec<_> = matched
                                     .iter()
-                                    .map(|(p, r, a, st, b)| {
+                                    .map(|(p, r, a, st, b, pinned)| {
                                         serde_json::json!({
                                             "project": p, "run_id": r, "attempt_id": a,
-                                            "run_state": st, "state_bytes": b,
+                                            "run_state": st, "state_bytes": b, "keep_state": pinned,
                                         })
                                     })
                                     .collect();
                                 Output::Json(serde_json::json!({
                                     "dry_run": true,
+                                    "unpin_only": unpin_only,
                                     "matched": arr,
                                     "total_bytes": total_bytes,
                                     "skipped_pinned": skipped_pinned,
+                                    "skipped_active_dependents": skipped_active_deps,
                                     "skipped_recent": skipped_recent,
                                 }))
                             } else {
+                                let action_word = if unpin_only { "unpin" } else { "purge" };
                                 let mut out = vec![format!(
-                                    "Dry-run: {} run(s) eligible for purge (~{total_gib:.2} GiB); skipped {} keep_state, {} newer than --older-than",
+                                    "Dry-run: {} run(s) eligible for {action_word} (~{total_gib:.2} GiB); skipped {} keep_state, {} active-mounted, {} newer than --older-than",
                                     matched.len(),
                                     skipped_pinned,
+                                    skipped_active_deps,
                                     skipped_recent
                                 )];
-                                for (p, r, a, st, b) in &matched {
+                                for (p, r, a, st, b, _) in &matched {
                                     out.push(format!(
                                         "  {p}/{r} ({a}) [{st}] {:.2} GiB",
                                         *b as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -2272,10 +2304,64 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 Output::Text(out.join("\n"))
                             }
+                        } else if unpin && !force && !unfinished {
+                            let mut unpinned = Vec::with_capacity(matched.len());
+                            let mut error_list: Vec<(String, String, String, String)> = Vec::new();
+                            for (p, r, a, _, _, _) in &matched {
+                                match ml_exp_client::purge_state::set_keep_state(
+                                    &client,
+                                    p,
+                                    r,
+                                    Some(a),
+                                    false,
+                                ) {
+                                    Ok(val) => unpinned.push((p.clone(), r.clone(), val)),
+                                    Err(err) => error_list.push((
+                                        p.clone(),
+                                        r.clone(),
+                                        a.clone(),
+                                        err.to_string(),
+                                    )),
+                                }
+                            }
+                            if args.json {
+                                let arr: Vec<_> = unpinned.into_iter().map(|(_, _, v)| v).collect();
+                                let errs: Vec<_> = error_list
+                                    .into_iter()
+                                    .map(|(p, r, a, e)| {
+                                        serde_json::json!({
+                                            "project": p, "run_id": r, "attempt_id": a, "error": e,
+                                        })
+                                    })
+                                    .collect();
+                                Output::Json(serde_json::json!({
+                                    "unpinned": arr,
+                                    "errors": errs,
+                                    "total_bytes": total_bytes,
+                                    "skipped_active_dependents": skipped_active_deps,
+                                    "skipped_recent": skipped_recent,
+                                }))
+                            } else {
+                                Output::Text(format!(
+                                    "Unpinned {} run(s) (~{total_gib:.2} GiB eligible for automatic archive-verified purge; skipped {} active-mounted, {} errors).",
+                                    unpinned.len(),
+                                    skipped_active_deps,
+                                    error_list.len()
+                                ))
+                            }
                         } else {
                             let mut results_list = Vec::with_capacity(matched.len());
                             let mut error_list: Vec<(String, String, String, String)> = Vec::new();
-                            for (p, r, a, _, _) in &matched {
+                            for (p, r, a, _, _, is_pinned) in &matched {
+                                if *is_pinned && (unpin || include_pinned) {
+                                    let _ = ml_exp_client::purge_state::set_keep_state(
+                                        &client,
+                                        p,
+                                        r,
+                                        Some(a),
+                                        false,
+                                    );
+                                }
                                 match ml_exp_client::purge_state::purge_auto(
                                     &client,
                                     p,
@@ -2358,6 +2444,58 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 Output::Text(out_lines.join("\n"))
                             }
                         }
+                    } else if unpin && !force && !unfinished {
+                        let single_target = runs.len() == 1;
+                        let mut unpinned = Vec::with_capacity(runs.len());
+                        let mut multi_errors: Vec<(String, String)> = Vec::new();
+                        for raw in &runs {
+                            let (inline_p, r_name) =
+                                ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
+                            let proj = inline_p
+                                .or(default_proj)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    ml_exp_client::submit::latest(&state_dir)
+                                        .ok()
+                                        .map(|l| l.project)
+                                })
+                                .ok_or("pass --project or set `project` in ml-exp.toml")?;
+                            match ml_exp_client::purge_state::set_keep_state(
+                                &client,
+                                &proj,
+                                r_name,
+                                attempt.as_deref(),
+                                false,
+                            ) {
+                                Ok(val) => unpinned.push((proj, r_name.to_owned(), val)),
+                                Err(err) if single_target => return Err(err.into()),
+                                Err(err) => {
+                                    multi_errors
+                                        .push((format!("{proj}/{r_name}"), err.to_string()));
+                                }
+                            }
+                        }
+                        if args.json {
+                            if unpinned.len() == 1 && multi_errors.is_empty() {
+                                Output::Json(unpinned.remove(0).2)
+                            } else {
+                                let arr: Vec<_> = unpinned.into_iter().map(|(_, _, v)| v).collect();
+                                let errs: Vec<_> = multi_errors
+                                    .into_iter()
+                                    .map(|(t, e)| serde_json::json!({"target": t, "error": e}))
+                                    .collect();
+                                Output::Json(serde_json::json!({ "unpinned": arr, "errors": errs }))
+                            }
+                        } else {
+                            let mut lines: Vec<String> = unpinned
+                                .iter()
+                                .map(|(p, r, _)| format!("{p}/{r}: unpinned (keep_state = false)"))
+                                .collect();
+                            for (t, e) in &multi_errors {
+                                lines.push(format!("{t}: SKIPPED ({e})"));
+                            }
+                            Output::Text(lines.join("\n"))
+                        }
                     } else {
                         let single_target = runs.len() == 1;
                         let mut results_list = Vec::with_capacity(runs.len());
@@ -2374,6 +2512,15 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         .map(|l| l.project)
                                 })
                                 .ok_or("pass --project or set `project` in ml-exp.toml")?;
+                            if unpin {
+                                let _ = ml_exp_client::purge_state::set_keep_state(
+                                    &client,
+                                    &proj,
+                                    r_name,
+                                    attempt.as_deref(),
+                                    false,
+                                );
+                            }
                             match ml_exp_client::purge_state::purge_auto(
                                 &client,
                                 &proj,

@@ -1563,6 +1563,13 @@ impl Transport for CopyProvider {
                 let logs = world.pod_logs.get(pod).cloned().unwrap_or(json!([]));
                 Ok(json!({"Logs":logs}))
             }
+            "StopJob" => {
+                let id = request.path.rsplit('/').nth(1).unwrap();
+                if let Some(row) = world.rows.iter_mut().find(|r| r["JobId"] == id) {
+                    row["Status"] = json!("Stopped");
+                }
+                Ok(json!({}))
+            }
             "GetJobEvents" => Ok(json!({"Events":["scheduled"]})),
             "ListWorkers" => Ok(json!({"workers":[]})),
             "ListTrainingJobEvents" => Ok(json!({"events":[]})),
@@ -3864,6 +3871,118 @@ fn discard_purge_reclaims_unsynced_dead_run_without_blocking_on_sync_required() 
             .unwrap()
             .starts_with("maintenance-")
     }));
+}
+
+#[test]
+fn mounted_by_only_blocks_while_consumer_is_active_and_discard_stops_active_sync() {
+    let c = CopyFixture::new(Kind::Pai, 1);
+    let service = c.open();
+    let (src_action, _) = c.f.ready(&service, "train");
+    c.f.execute(&service, &src_action).unwrap();
+    c.provider.world().rows[0]["Status"] = json!("Stopped");
+    service
+        .refresh(&src_action, T_RECONCILE, &AtomicBool::new(false))
+        .unwrap();
+
+    // Start a downstream consumer Run that mounts `train`'s `state/`.
+    let (consumer_action, _) = c.f.ready(&service, "consumer");
+    c.f.execute(&service, &consumer_action).unwrap();
+    let src_slot = native::attempt_slot("demo", "train", "attempt-001").unwrap();
+    private(
+        &c.f.settings
+            .registry_root
+            .join("cloud-submissions/slots")
+            .join(format!("{src_slot}.json.mounted-by.json")),
+        &json!({
+            "project": "demo",
+            "run_id": "train",
+            "attempt_id": "attempt-001",
+            "consumers": ["demo/consumer"]
+        }),
+    );
+
+    // `mounted-by` does NOT mark `keep_state = true` in storage inventory, and while
+    // `consumer` is still running EVEN `PurgeMode::Discard` protects `train` with
+    // `MOUNTED_BY_ACTIVE_RUN`.
+    let inv = service.storage_inventory(Some("demo"), true).unwrap();
+    let train_row = inv["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["run_id"] == "train")
+        .unwrap();
+    assert_eq!(train_row["keep_state"], false, "{train_row}");
+    assert_eq!(train_row["active_dependents"], json!(["demo/consumer"]));
+
+    let blocked_mount = service
+        .purge_state_mode(
+            "demo",
+            "train",
+            "attempt-001",
+            cloud::service::PurgeMode::Discard,
+            T_RECONCILE,
+        )
+        .unwrap();
+    assert_eq!(blocked_mount["status"], "BLOCKED", "{blocked_mount}");
+    assert!(
+        blocked_mount["blocked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "MOUNTED_BY_ACTIVE_RUN"),
+        "{blocked_mount}"
+    );
+
+    // Once `consumer` ends, `MOUNTED_BY_ACTIVE_RUN` clears automatically without unpinning.
+    c.provider.world().rows[1]["Status"] = json!("Succeeded");
+    service
+        .refresh(&consumer_action, T_RECONCILE, &AtomicBool::new(false))
+        .unwrap();
+    let inv_after = service.storage_inventory(Some("demo"), true).unwrap();
+    let train_after = inv_after["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["run_id"] == "train")
+        .unwrap();
+    assert_eq!(train_after["keep_state"], false);
+    assert_eq!(train_after["active_dependents"], json!([]));
+
+    // Start a CPU sync job on `train` (still running in sync_outbox), then verify
+    // `PurgeMode::Discard` (`ml-exp purge --force`) stops the active sync job and
+    // proceeds directly to `PURGING` instead of deadlocking on `SYNC_IN_PROGRESS`.
+    service
+        .synchronize(
+            &src_action,
+            &ml_exp_core::cloud::exchange::Sync {
+                request_id: REQUEST_A.into(),
+                confirmation: format!("SYNC {src_action}"),
+            },
+            T_RECONCILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let std_blocked = service
+        .purge_state("demo", "train", "attempt-001", true, T_RECONCILE)
+        .unwrap();
+    assert!(
+        std_blocked["blocked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "SYNC_IN_PROGRESS"),
+        "{std_blocked}"
+    );
+    let discarded = service
+        .purge_state_mode(
+            "demo",
+            "train",
+            "attempt-001",
+            cloud::service::PurgeMode::Discard,
+            T_RECONCILE,
+        )
+        .unwrap();
+    assert_eq!(discarded["status"], "PURGING", "{discarded}");
 }
 
 /// A purge record saved just before the service stopped, so its job was never asked

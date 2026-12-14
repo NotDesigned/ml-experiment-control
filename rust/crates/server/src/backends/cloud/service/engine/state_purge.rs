@@ -172,7 +172,7 @@ fn blocked_by_mode(e: &Evidence, explicit: bool, mode: PurgeMode) -> Vec<&'stati
     if e.sync_running {
         blocked.push("SYNC_IN_PROGRESS");
     }
-    if !discard && e.active_dependent {
+    if e.active_dependent {
         blocked.push("MOUNTED_BY_ACTIVE_RUN");
     }
     if !discard {
@@ -284,17 +284,6 @@ impl Service {
             return Ok(read(&self.slots, &slot)?["keep_state"] == true);
         }
         let job = &prepared.execution.job;
-        let mount_pin = format!(
-            "{}.mounted-by.json",
-            Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
-        );
-        if self
-            .slots
-            .entry_exists(OsStr::new(&mount_pin))
-            .map_err(io)?
-        {
-            return Ok(true);
-        }
         let root = self.authority(&job.project, &job.run_id)?;
         if !root.entry_exists(OsStr::new(&job.run_id)).map_err(io)? {
             return Ok(false);
@@ -504,11 +493,90 @@ impl Service {
         Ok(plan)
     }
     fn purge_job_state(&self, prepared: &Prepared, saved: &Purge) -> cloud::Result<Option<Value>> {
+        if let Some(backend) = self.try_backend(&prepared.execution.backend_id) {
+            if backend.collector.is_none() && backend.adapter.profile.is_agent() {
+                let exec_id = Self::agent_maintenance_exec_id(&saved.plan, saved.job_attempt)?;
+                return Ok(self.agent_broker.get_exec(&exec_id, 100).and_then(|v| {
+                    let st = v["state"].as_str()?;
+                    let mapped = match st {
+                        "SUCCEEDED" => "SUCCEEDED",
+                        "FAILED" => "FAILED",
+                        "CANCELLED" => "CANCELLED",
+                        "TIMEOUT" => "TIMEOUT",
+                        _ => return None,
+                    };
+                    Some(json!({
+                        "handle": {"job_id": exec_id},
+                        "observation": {
+                            "job_id": exec_id,
+                            "provider_state": st,
+                            "state": mapped,
+                            "queue": Value::Null,
+                        },
+                        "diagnostic": Value::Null,
+                    }))
+                }));
+            }
+        }
         self.sync_outbox.optional_status(&self.maintenance_job(
             &prepared.execution,
             &saved.plan,
             saved.job_attempt,
         )?)
+    }
+    fn is_offline_ephemeral_agent(&self, backend_id: &str) -> bool {
+        let Some(backend) = self.try_backend(backend_id) else {
+            return false;
+        };
+        match backend.adapter.profile {
+            crate::backends::cloud::adapter::Profile::Agent(ref p) if p.ephemeral => {
+                !self.agent_broker.exec_online_status(backend_id).0
+            }
+            _ => false,
+        }
+    }
+    fn is_offline_persistent_agent(&self, backend_id: &str) -> bool {
+        let Some(backend) = self.try_backend(backend_id) else {
+            return false;
+        };
+        if backend.collector.is_some() {
+            return false;
+        }
+        match backend.adapter.profile {
+            crate::backends::cloud::adapter::Profile::Agent(ref p) if !p.ephemeral => {
+                let (any_online, any_exec) = self.agent_broker.exec_online_status(backend_id);
+                !any_online || !any_exec
+            }
+            _ => false,
+        }
+    }
+    fn complete_ephemeral_purge(
+        &self,
+        prepared: &Prepared,
+        mut record: Purge,
+        now: &str,
+    ) -> cloud::Result<()> {
+        let receipt = record
+            .plan
+            .receipt()
+            .map_err(why!(cloud::Error::evidence()))?;
+        record.eligible_at.get_or_insert_with(|| now.into());
+        record.submitted_at.get_or_insert_with(|| now.into());
+        record.receipt = Some(receipt);
+        record.completed_at = Some(now.into());
+        self.purge_save(prepared, &record)
+    }
+    fn sync_effect_stale(directory: &std::path::Path, slot: &str, stale_limit: u64) -> bool {
+        let file_name = if slot.ends_with(".json") {
+            slot.to_owned()
+        } else {
+            format!("{slot}.json")
+        };
+        let effect_path = directory.join("sync-effects").join(file_name);
+        std::fs::metadata(&effect_path)
+            .and_then(|m| m.modified())
+            .and_then(|mtime| mtime.elapsed().map_err(|_| std::io::Error::other("clock")))
+            .is_ok_and(|age| age.as_secs() >= stale_limit)
     }
     fn sync_job_active(&self, job: &Job, discard: bool) -> cloud::Result<bool> {
         let Some(status) = self.sync_outbox.optional_status(job)? else {
@@ -517,26 +585,70 @@ impl Service {
         if ended(Some(status.clone()))?.is_some() {
             return Ok(false);
         }
+        if discard && (status["cancellation_started"] == true || !status["diagnostic"].is_null()) {
+            return Ok(false);
+        }
         let stale_limit = if discard && status["observation"].is_null() {
             60
         } else {
             SYNC_LEASE_STALE_SECONDS
         };
         if let Some(slot) = status["slot"].as_str() {
-            let effect_path = self
-                .directory
-                .path()
-                .join("sync-effects")
-                .join(format!("{slot}.json"));
-            if std::fs::metadata(&effect_path)
-                .and_then(|m| m.modified())
-                .and_then(|mtime| mtime.elapsed().map_err(|_| std::io::Error::other("clock")))
-                .is_ok_and(|age| age.as_secs() >= stale_limit)
-            {
+            if Self::sync_effect_stale(self.directory.path(), slot, stale_limit) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+    /// Best-effort reconciliation + cancellation of in-flight CPU sync jobs when an
+    /// operator explicitly requests `PurgeMode::Discard` (`ml-exp purge --force`) on a
+    /// proven-terminal Attempt with zero active mounting dependents.
+    fn stop_active_sync_jobs_for_discard(&self, prepared: &Prepared) -> cloud::Result<()> {
+        let Some(backend) = self.try_backend(&prepared.execution.backend_id) else {
+            return Ok(());
+        };
+        let Some(collector) = backend.collector.as_ref() else {
+            return Ok(());
+        };
+        let syncs = self.syncs_saved(prepared)?;
+        if syncs.jobs.is_empty() {
+            return Ok(());
+        }
+        let job_ref = &prepared.execution.job;
+        let Ok(guard) = self
+            .fence
+            .existing_observation_guard(&job_ref.project, &job_ref.run_id)
+        else {
+            return Ok(());
+        };
+        let check = || self.still_live(&guard, &job_ref.project, &job_ref.run_id);
+        let cancelled = AtomicBool::new(false);
+        let alloc = ml_exp_core::cloud::pai::Allocation::Guaranteed;
+        for job in &syncs.jobs {
+            let Ok(Some(st)) = self.sync_outbox.optional_status(job) else {
+                continue;
+            };
+            if ended(Some(st.clone())).ok().flatten().is_some() {
+                continue;
+            }
+            let reconciled = self
+                .sync_outbox
+                .reconcile(collector, job, alloc, &check, &cancelled)
+                .ok();
+            let now_status = reconciled.or(Some(st));
+            if ended(now_status.clone()).ok().flatten().is_some() {
+                continue;
+            }
+            if now_status
+                .as_ref()
+                .is_some_and(|v| !v["handle"].is_null() && v["cancellation_started"] != true)
+            {
+                let _ = self
+                    .sync_outbox
+                    .stop(collector, job, alloc, &check, &cancelled);
+            }
+        }
+        Ok(())
     }
     fn auto_purge_on_success_enabled(&self, prepared: &Prepared) -> bool {
         let b = &prepared.execution.binding;
@@ -781,8 +893,26 @@ impl Service {
                 return self.purge_view(&prepared, &[]);
             }
             if saved.submitted_at.is_some() {
+                if self.is_offline_ephemeral_agent(&prepared.execution.backend_id) {
+                    let _lock = self.lock("state_purge.ephemeral_complete")?;
+                    if let Some(cur) = self.purge_saved(&prepared)? {
+                        if cur.receipt.is_none() {
+                            self.complete_ephemeral_purge(&prepared, cur, now)?;
+                        }
+                    }
+                    return self.purge_view(&prepared, &[]);
+                }
+                if self.is_offline_persistent_agent(&prepared.execution.backend_id) {
+                    return self.purge_view(&prepared, &["AGENT_OFFLINE"]);
+                }
                 self.purge_follow_up(&prepared, EXPLICIT_JOBS)?;
                 return self.purge_view(&prepared, &[]);
+            }
+        }
+        if mode == PurgeMode::Discard {
+            let pre_check = self.purge_blocked(&prepared, true, mode)?;
+            if pre_check.0.as_slice() == ["SYNC_IN_PROGRESS"] {
+                let _ = self.stop_active_sync_jobs_for_discard(&prepared);
             }
         }
         let lock = self.lock("state_purge.purge_state")?;
@@ -790,6 +920,10 @@ impl Service {
         if !blocked.is_empty() {
             drop(lock);
             return self.purge_view(&prepared, &blocked);
+        }
+        if self.is_offline_persistent_agent(&prepared.execution.backend_id) {
+            drop(lock);
+            return self.purge_view(&prepared, &["AGENT_OFFLINE"]);
         }
         let mut record = match self.purge_saved(&prepared)? {
             Some(record) if record.submitted_at.is_some() => {
@@ -815,6 +949,11 @@ impl Service {
         };
         record.eligible_at.get_or_insert_with(|| now.into());
         record.checkpoints = checkpoints;
+        if self.is_offline_ephemeral_agent(&prepared.execution.backend_id) {
+            self.complete_ephemeral_purge(&prepared, record, now)?;
+            drop(lock);
+            return self.purge_view(&prepared, &[]);
+        }
         record.submitted_at = Some(now.into());
         self.purge_save(&prepared, &record)?;
         drop(lock);
@@ -827,6 +966,21 @@ impl Service {
     fn purge_automatically(&self, prepared: &Prepared, now: &str) -> cloud::Result<bool> {
         let saved = self.purge_saved(prepared)?;
         if let Some(saved) = saved.as_ref().filter(|s| s.submitted_at.is_some()) {
+            if saved.receipt.is_some() {
+                return Ok(true);
+            }
+            if self.is_offline_ephemeral_agent(&prepared.execution.backend_id) {
+                let _lock = self.lock("state_purge.auto_ephemeral_complete")?;
+                if let Some(cur) = self.purge_saved(prepared)? {
+                    if cur.receipt.is_none() {
+                        self.complete_ephemeral_purge(prepared, cur, now)?;
+                    }
+                }
+                return Ok(true);
+            }
+            if self.is_offline_persistent_agent(&prepared.execution.backend_id) {
+                return Ok(false);
+            }
             // If prior attempts failed using the legacy baked-in image worker (before
             // worker bootstrap existed), grant one automatic bootstrapped follow-up job
             // so quota-deadlocked PENDING purges self-heal without manual intervention.
@@ -999,7 +1153,7 @@ impl Service {
         if self.actions.observe(action).map_err(op)?["execution"]["status"] != "VERIFIED" {
             return Ok(true);
         }
-        let req_id = canonical::digest(&json!(["native-auto-unfinished-sync.v1", action]))
+        let req_id = canonical::digest(&json!(["native-auto-unfinished-sync.v2", action]))
             .map_err(why!(cloud::Error::evidence()))?[..32]
             .to_owned();
         if let Some(existing_req) = syncs.automatic_sync_request {
@@ -1012,7 +1166,9 @@ impl Service {
                 self.synchronize(action, &request, now, &AtomicBool::new(false))?;
                 return Ok(false);
             }
-            return Ok(true);
+            if existing_req == req_id {
+                return Ok(true);
+            }
         }
         if blocked.contains(&"SYNC_IN_PROGRESS") {
             return Ok(false);
@@ -1020,7 +1176,7 @@ impl Service {
         {
             let _lock = self.lock("state_purge.record_auto_sync")?;
             let mut cur = self.syncs_saved(prepared)?;
-            if cur.automatic_sync_request.is_none() {
+            if cur.automatic_sync_request.as_deref() != Some(req_id.as_str()) {
                 cur.automatic_sync_request = Some(req_id.clone());
                 self.syncs_save(prepared, &cur)?;
             }
@@ -1065,13 +1221,17 @@ impl Service {
             {
                 continue;
             }
-            if !prepared
-                .execution
-                .package()
-                .is_ok_and(|p| p.checkpoint_archive)
-                || self
-                    .try_backend(&prepared.execution.backend_id)
-                    .is_none_or(|b| b.collector.is_none() || b.adapter.profile.is_agent())
+            let has_submitted_unconfirmed_purge = self
+                .read_purge_raw(name)
+                .is_some_and(|p| p.submitted_at.is_some() && p.receipt.is_none());
+            if !has_submitted_unconfirmed_purge
+                && (!prepared
+                    .execution
+                    .package()
+                    .is_ok_and(|p| p.checkpoint_archive)
+                    || self
+                        .try_backend(&prepared.execution.backend_id)
+                        .is_none_or(|b| b.collector.is_none() || b.adapter.profile.is_agent()))
             {
                 done.insert(name.to_owned());
                 continue;
@@ -1274,14 +1434,6 @@ impl Service {
                 .ok()
                 .is_some_and(|v| v["keep_state"] == true);
         }
-        let mount_pin = format!("{slot_name}.mounted-by.json");
-        if self
-            .slots
-            .entry_exists(OsStr::new(&mount_pin))
-            .unwrap_or(false)
-        {
-            return true;
-        }
         manifest_keep_state
     }
 
@@ -1390,9 +1542,9 @@ impl Service {
             if project_filter.is_some_and(|filter| meta.project != filter) {
                 continue;
             }
-            let (state_storage, purge_attempts, purged_at, purge_submitted_at) =
+            let (state_storage, purge_attempts, purged_at, purge_submitted_at, purge_waiting_since) =
                 if let Some((att, comp, sub)) = meta.purged {
-                    ("PURGED", att, comp, sub)
+                    ("PURGED", att, comp, sub, None)
                 } else {
                     match self.read_purge_raw(slot_name) {
                         Some(p) if p.completed_at.is_some() || p.receipt.is_some() => {
@@ -1402,10 +1554,23 @@ impl Service {
                                 p.completed_at.clone(),
                                 p.submitted_at.clone(),
                             );
-                            ("PURGED", p.job_attempt, p.completed_at, p.submitted_at)
+                            (
+                                "PURGED",
+                                p.job_attempt,
+                                p.completed_at,
+                                p.submitted_at,
+                                None,
+                            )
                         }
-                        Some(p) => ("PURGE_PENDING", p.job_attempt, None, p.submitted_at),
-                        None => {
+                        Some(p) if p.submitted_at.is_some() => (
+                            "PURGE_PENDING",
+                            p.job_attempt,
+                            None,
+                            p.submitted_at,
+                            p.eligible_at,
+                        ),
+                        other => {
+                            let waiting_since = other.and_then(|p| p.eligible_at);
                             let is_terminal = self
                                 .outbox
                                 .optional_status(&meta.job)
@@ -1413,7 +1578,7 @@ impl Service {
                                 .and_then(|s| ended(s).ok().flatten())
                                 .is_some();
                             let label = if is_terminal { "LIVE" } else { "ACTIVE" };
-                            (label, 0, None, None)
+                            (label, 0, None, None, waiting_since)
                         }
                     }
                 };
@@ -1510,6 +1675,7 @@ impl Service {
                 "checkpoint_glob": meta.checkpoint_glob,
                 "active_dependents": active_dependents,
                 "purge_attempts": purge_attempts,
+                "purge_waiting_since": purge_waiting_since,
                 "purge_submitted_at": purge_submitted_at,
                 "purged_at": purged_at,
             }));
@@ -1695,7 +1861,7 @@ mod tests {
             results_pending: true,
             checkpoint_unarchived: true,
             keep_state: true,
-            active_dependent: true,
+            active_dependent: false,
         };
         // Standard and Unfinished both block on unsynced dead attempts.
         assert!(!blocked_by_mode(&unsynced_dead, true, PurgeMode::Standard).is_empty());
@@ -1721,7 +1887,8 @@ mod tests {
             blocked_by_mode(&sync_active, true, PurgeMode::Discard),
             vec!["SYNC_IN_PROGRESS"]
         );
-        // Active dependent Run blocks automatic, standard, and unfinished purge.
+        // Active dependent Run blocks ALL modes including Discard so an active downstream
+        // job mounting `state/` can never have its mounted files deleted mid-run.
         let mounted_active = Evidence {
             active_dependent: true,
             ..clear()
@@ -1738,6 +1905,25 @@ mod tests {
             blocked_by_mode(&mounted_active, true, PurgeMode::Unfinished),
             vec!["MOUNTED_BY_ACTIVE_RUN"]
         );
+        assert_eq!(
+            blocked_by_mode(&mounted_active, true, PurgeMode::Discard),
+            vec!["MOUNTED_BY_ACTIVE_RUN"]
+        );
+    }
+
+    #[test]
+    fn sync_effect_stale_handles_slot_names_with_or_without_json_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = dir.path().join("sync-effects");
+        std::fs::create_dir_all(&effects).unwrap();
+        let file = effects.join("abc123.json");
+        std::fs::write(&file, b"{}").unwrap();
+        // Fresh file (< 60s old) is not stale.
+        assert!(!Service::sync_effect_stale(dir.path(), "abc123.json", 60));
+        assert!(!Service::sync_effect_stale(dir.path(), "abc123", 60));
+        // 0-second threshold proves both `abc123.json` and `abc123` resolve to the real file.
+        assert!(Service::sync_effect_stale(dir.path(), "abc123.json", 0));
+        assert!(Service::sync_effect_stale(dir.path(), "abc123", 0));
     }
 
     #[test]
