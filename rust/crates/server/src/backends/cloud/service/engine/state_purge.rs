@@ -594,7 +594,7 @@ impl Service {
             SYNC_LEASE_STALE_SECONDS
         };
         if let Some(slot) = status["slot"].as_str() {
-            if Self::sync_effect_stale(self.directory.path(), slot, stale_limit) {
+            if Self::sync_effect_stale(&self.directory.path(), slot, stale_limit) {
                 return Ok(false);
             }
         }
