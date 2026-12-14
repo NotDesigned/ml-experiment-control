@@ -107,6 +107,29 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ml_exp_worker::managed::inspect(&package.config);
         }
         if args.sync {
+            if !package.config.attempt_root.exists() {
+                if package.checkpoint_archive {
+                    let _ = ml_exp_worker::cloud_checkpoints::report_synced(&package);
+                }
+                eprintln!("ML_EXPD_SYNC=NO_ATTEMPT_DIRECTORY");
+                return Ok(ml_exp_core::managed::evidence::Observation {
+                    contract: ml_exp_core::managed::evidence::CONTRACT.into(),
+                    identity: package.manifest.identity.clone(),
+                    manifest_sha256: package
+                        .config
+                        .binding()
+                        .map_err(|_| ml_exp_worker::managed::Error::Binding)?
+                        .sha256,
+                    phase: ml_exp_worker::managed::Phase::Prepared,
+                    safe_to_retry: false,
+                    receipt: None,
+                    runtime_environment_sha256: None,
+                    state_bytes: Some(0),
+                    state_files: Some(0),
+                    fs_avail_bytes: None,
+                    fs_total_bytes: None,
+                });
+            }
             if package.checkpoint_archive {
                 ml_exp_worker::checkpoint_scanner::scan_final(&package);
             }
@@ -136,6 +159,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     if let Err(err) = ml_exp_worker::cloud_artifacts::publish_for_sync(&package) {
                         eprintln!("ML_EXPD_RESULTS=DEFERRED; retained on backend storage: {err}");
                     }
+                    ml_exp_worker::cloud::prune_transient_state_dirs(&package);
                     eprintln!("ML_EXPD_SYNC=UNFINISHED_WORKER_DELIVERED");
                     return Ok(observed);
                 }
@@ -143,6 +167,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
             ml_exp_worker::cloud::collect_lightweight_results(&package);
             ml_exp_worker::cloud_artifacts::publish(&package)?;
+            ml_exp_worker::cloud::prune_transient_state_dirs(&package);
             return ml_exp_worker::managed::sample(&package.config);
         }
         let mut runtime: std::collections::BTreeMap<String, String> = package
@@ -178,7 +203,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 "ML_EXPD_CLOUD_WORKER={}",
                 serde_json::to_string(&receipt).expect("worker receipt")
             );
-            if receipt.succeeded() {
+            if args.sync || args.archive_checkpoints_only || receipt.succeeded() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

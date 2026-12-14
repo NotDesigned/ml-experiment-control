@@ -315,6 +315,10 @@ pub fn run_with_options(
         if package.checkpoint_archive {
             crate::checkpoint_scanner::scan_final(package);
         }
+        if package.result_upload {
+            collect_lightweight_results(package);
+        }
+        prune_transient_state_dirs(package);
         let _ = crate::cloud_exchange::drain(package, cancelled);
         if package.result_upload {
             report_deferred(crate::cloud_artifacts::publish(package));
@@ -392,6 +396,12 @@ pub fn run_with_options(
     {
         crate::checkpoint_scanner::scan_final(package);
     }
+    if result.is_ok() && package.result_upload {
+        collect_lightweight_results(package);
+    }
+    if managed::inspect(&package.config).is_ok_and(|obs| obs.phase == managed::Phase::Finished) {
+        prune_transient_state_dirs(package);
+    }
     let should_flush_checkpoints =
         package.checkpoint_archive && !matches!(result, Err(managed::Error::Cancelled));
     // Always use an uncancelled flush flag for the bounded final exchange drain so a
@@ -411,7 +421,6 @@ pub fn run_with_options(
         eprintln!("ML_EXPD_EXCHANGE=DEFERRED; retained on backend storage");
     }
     if result.is_ok() && package.result_upload {
-        collect_lightweight_results(package);
         report_deferred(crate::cloud_artifacts::publish(package));
     }
     // At the latest when the Attempt ends: on ephemeral containers/VMs, block until the
@@ -467,7 +476,11 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
         for entry in entries {
             let entry = entry.map_err(crate::managed::storage_failure!())?;
             let name = entry.file_name();
-            if name == ".storage-maintenance" || name == ".restore" {
+            if name == ".storage-maintenance"
+                || name == ".restore"
+                || name == "cache"
+                || name == ".cache"
+            {
                 continue;
             }
             let ty = entry
@@ -489,6 +502,71 @@ fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> managed::Resu
         Ok(())
     }
     copy_tree(src_path, &dst_path, cancelled, 0)
+}
+
+fn remove_transient_tree(
+    root: &ml_exp_io::directory::Directory,
+    depth: usize,
+    budget: &mut usize,
+) -> std::io::Result<()> {
+    use ml_exp_io::directory::EntryType;
+    if depth > 64 || *budget > 500_000 {
+        return Ok(());
+    }
+    root.source_mode(false)?;
+    for name in root.entry_names_limited(500_000)? {
+        *budget += 1;
+        if root.entry_type(&name)? == Some(EntryType::Directory) {
+            let child_dir = root.child(&name, false)?;
+            remove_transient_tree(&child_dir, depth + 1, budget)?;
+            root.remove_staged_empty_child(&child_dir)?;
+        } else {
+            root.remove_non_directory(&name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove transient per-Attempt staging/cache subdirectories (`state/.restore`,
+/// `state/cache`, `state/.cache`) once training has permanently finished (`Phase::Finished`),
+/// freeing multi-GB restored parent checkpoints and JIT/HF caches while preserving real
+/// checkpoints and results in `state/`.
+pub fn prune_transient_state_dirs(package: &Package) {
+    prune_transient_state_path(
+        &package.config.attempt_root.join("state"),
+        package.checkpoint_glob.as_deref(),
+    );
+}
+
+pub fn prune_transient_state_path(state_path: &std::path::Path, checkpoint_glob: Option<&str>) {
+    use ml_exp_io::directory::{Directory, EntryType};
+    let Ok(state_dir) = Directory::open(state_path, false) else {
+        return;
+    };
+    let glob_uses_cache = checkpoint_glob.is_some_and(|g| {
+        let trimmed = g.trim_start_matches("./");
+        trimmed.starts_with("cache/")
+            || trimmed.starts_with(".cache/")
+            || trimmed == "cache"
+            || trimmed == ".cache"
+    });
+    for candidate in [".restore", "cache", ".cache"] {
+        if candidate != ".restore" && glob_uses_cache {
+            continue;
+        }
+        let name = OsStr::new(candidate);
+        if state_dir.entry_exists(name).ok() != Some(true) {
+            continue;
+        }
+        if state_dir.entry_type(name).ok().flatten() == Some(EntryType::Directory) {
+            if let Ok(sub) = state_dir.child(name, false) {
+                let mut budget = 0usize;
+                if remove_transient_tree(&sub, 0, &mut budget).is_ok() {
+                    let _ = state_dir.remove_staged_empty_child(&sub);
+                }
+            }
+        }
+    }
 }
 
 /// Best-effort collection of small structured/text summaries written to `STATE_DIR`
@@ -868,5 +946,52 @@ mod download_tests {
                 .all(|r| r.starts_with("GET /package HTTP/1.1\r\n"))
         );
         assert_eq!(requests[0], requests[1]);
+    }
+
+    #[test]
+    fn prune_transient_state_path_unseals_restore_and_removes_cache_while_keeping_checkpoints() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = temp.path().join("state");
+        let restore_sub = state.join(".restore/abc123/work/train");
+        let cache_sub = state.join("cache/inductor");
+        let dot_cache = state.join(".cache/triton");
+        let ckpt_sub = state.join("work/train/checkpoints");
+        std::fs::create_dir_all(&restore_sub).unwrap();
+        std::fs::create_dir_all(&cache_sub).unwrap();
+        std::fs::create_dir_all(&dot_cache).unwrap();
+        std::fs::create_dir_all(&ckpt_sub).unwrap();
+        let sealed_file = restore_sub.join("step_0001000.pt");
+        std::fs::write(&sealed_file, b"restored-weights").unwrap();
+        std::fs::set_permissions(&sealed_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&restore_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            state.join(".restore/abc123/work"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            state.join(".restore/abc123"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::write(cache_sub.join("kernel.so"), b"jit").unwrap();
+        std::fs::write(dot_cache.join("kernel.cubin"), b"cubin").unwrap();
+        std::fs::write(ckpt_sub.join("step_0002000.pt"), b"live-weights").unwrap();
+
+        // If checkpoint_glob explicitly points under `cache/`, `cache/` is preserved while `.restore` is removed.
+        prune_transient_state_path(&state, Some("cache/*.so"));
+        assert!(!state.join(".restore").exists());
+        assert!(cache_sub.join("kernel.so").exists());
+
+        // Under standard checkpoint_glob, `cache/` and `.cache/` are also removed, leaving live checkpoints intact.
+        prune_transient_state_path(&state, Some("work/train/checkpoints/step_*.pt"));
+        assert!(!state.join("cache").exists());
+        assert!(!state.join(".cache").exists());
+        assert_eq!(
+            std::fs::read(ckpt_sub.join("step_0002000.pt")).unwrap(),
+            b"live-weights"
+        );
     }
 }

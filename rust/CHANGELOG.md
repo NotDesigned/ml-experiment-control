@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.35.0 (2026-12-14)
+
+- **Fixed `PURGE_PENDING(#0)` & `SYNC_IN_PROGRESS` storage reclamation deadlocks + transient `.restore`/`cache` pruning**:
+  - **Fixed `SYNC_IN_PROGRESS` deadlock**: Fixed a double-`.json` filename lookup in `sync_job_active` (`sync-effects/<slot>.json.json`) that prevented `SYNC_LEASE_STALE_SECONDS` from expiring stale CPU sync leases, fixed `cloud-launch --sync` exiting non-zero when syncing a `FAILED`/`CANCELLED`/`PREEMPTED` Attempt (or a never-booted Attempt without `attempt_root`), bumped unfinished auto-sync recovery to `v2`, and updated `ml-exp purge --force` (`PurgeMode::Discard`) to actively reconcile & stop in-flight CPU sync jobs on ended Attempts rather than returning `BLOCKED (SYNC_IN_PROGRESS)`.
+  - **Fixed zombie `.mounted-by.json` permanent `keep_state` pins & `PENDING(#0)` classification**: Downstream mounts (`--mount-run`, `attach-eval`, `exec --mount-run`, `--fork-state`) now block purging (`MOUNTED_BY_ACTIVE_RUN`, enforced across all modes including `--force`) **only while at least one consumer Run is non-terminal**, instead of permanently flipping `keep_state = true` forever after consumers finish. Unsubmitted retention-delay records (`submitted_at: null`) are now classified as `LIVE` (`LIVE(wait)` in `ml-exp purge --usage`) rather than `PURGE_PENDING(#0)`, and Agent executors execute `storage-maintain` via 0-GPU `exec` (or auto-complete offline ephemeral sessions) without getting stuck in `PENDING(#0)`.
+  - **Batch unpin & pinned reclamation (`--unpin`, `--include-pinned`)**: Added `ml-exp purge --unpin` and `--include-pinned` to batch-clear or override explicit `keep_state` pins while strictly protecting active downstream mounts (`active_dependents`).
+  - **Automatic `state/.restore` & `state/cache` cleanup**: Worker teardown now unseals and removes `state/.restore`, `state/cache`, and `state/.cache` once an Attempt reaches `Phase::Finished` (and skips `cache`/`.cache` during `seed_resume_state` copies), eliminating multi-GB staging and Triton/Inductor cache duplication across ended Runs.
+
 ## 0.34.2 (2026-12-14)
 
 - **Actionable `HTTP 409 RUN_ALREADY_EXISTS` diagnostics & `--preflight` Run-ID collision check + `ml-exp.toml` `drain_grace` auto-clamping**:

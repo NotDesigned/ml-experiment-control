@@ -59,6 +59,19 @@ impl Service {
     pub fn maintenance_execute(&self, action: &str, plan: &Plan) -> cloud::Result<Value> {
         self.maintenance_execute_attempt(action, plan, 0)
     }
+    pub(super) fn agent_maintenance_exec_id(plan: &Plan, attempt: u32) -> cloud::Result<String> {
+        let id = plan.id().map_err(why!(cloud::Error::evidence()))?;
+        if attempt == 0 {
+            Ok(id[..32].to_owned())
+        } else {
+            Ok(
+                canonical::digest(&json!(["agent-maintenance-attempt", id, attempt]))
+                    .map_err(why!(cloud::Error::evidence()))?[..32]
+                    .to_owned(),
+            )
+        }
+    }
+
     /// The plan's job, or with `attempt` above 0 a further job running the same plan:
     /// the worker resumes its retained targets, or returns the receipt it already has.
     pub(super) fn maintenance_execute_attempt(
@@ -73,19 +86,85 @@ impl Service {
         let original = self.maintenance_original(action, plan)?;
         let execution = &original.execution;
         let backend = self.backend(&execution.backend_id)?;
-        let collector = backend
-            .collector
-            .as_ref()
-            .ok_or_else(cloud::Error::configuration)?;
-        let (job, _) = self.maintenance_job_resolved(execution, plan, attempt)?;
-        let check = || self.maintenance_original(action, plan).map(|_| ());
-        self.submit_once_or_reconcile(
-            collector,
-            &job,
-            ml_exp_core::cloud::pai::Allocation::Guaranteed,
-            &check,
-            &AtomicBool::new(false),
-        )
+        if let Some(collector) = backend.collector.as_ref() {
+            let (job, _) = self.maintenance_job_resolved(execution, plan, attempt)?;
+            let check = || self.maintenance_original(action, plan).map(|_| ());
+            return self.submit_once_or_reconcile(
+                collector,
+                &job,
+                ml_exp_core::cloud::pai::Allocation::Guaranteed,
+                &check,
+                &AtomicBool::new(false),
+            );
+        }
+        if backend.adapter.profile.is_agent() {
+            let exec_id = Self::agent_maintenance_exec_id(plan, attempt)?;
+            if let Some(existing) = self.agent_broker.get_exec(&exec_id, 100) {
+                return Ok(existing);
+            }
+            let (any_online, any_exec) =
+                self.agent_broker.exec_online_status(&execution.backend_id);
+            if !any_online || !any_exec {
+                return Err(cloud::Error {
+                    code: "AGENT_OFFLINE".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                });
+            }
+            let (_, channel, plan_json, channel_json) =
+                self.maintenance_job_base(execution, plan, attempt)?;
+            let fallback_worker = execution
+                .job
+                .command
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "ml-exp-worker-rs".into());
+            const AGENT_MAINT_SCRIPT: &str = "set -eu; w=\"/tmp/ml-exp-worker-maint-$$\"; \
+                trap 'rm -f \"$w\"' EXIT; \
+                if command -v curl >/dev/null 2>&1; then \
+                  curl -fsSL --noproxy '*' --retry 2 --connect-timeout 15 --max-time 180 \
+                    -H \"Authorization: Bearer $2\" \
+                    -H \"X-ML-Exp-Worker-Role: maintenance\" \
+                    \"$1/worker\" -o \"$w\" && chmod 700 \"$w\" && \
+                    \"$w\" storage-maintain --plan-json \"$3\" --channel-json \"$4\"; \
+                elif command -v ml-exp-worker-rs >/dev/null 2>&1; then \
+                  ml-exp-worker-rs storage-maintain --plan-json \"$3\" --channel-json \"$4\"; \
+                else \
+                  \"$5\" storage-maintain --plan-json \"$3\" --channel-json \"$4\"; \
+                fi";
+            let cmd = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                AGENT_MAINT_SCRIPT.into(),
+                "ml-exp-agent-maint".into(),
+                channel.url,
+                channel.token,
+                plan_json,
+                channel_json,
+                fallback_worker,
+            ];
+            self.agent_broker.enqueue_exec(
+                exec_id.clone(),
+                execution.backend_id.clone(),
+                "host".into(),
+                0,
+                1,
+                1,
+                600,
+                cmd,
+                None,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                None,
+            )?;
+            return Ok(json!({
+                "exec_id": exec_id,
+                "executor": execution.backend_id,
+                "kind": "agent",
+                "state": "QUEUED",
+            }));
+        }
+        Err(cloud::Error::configuration())
     }
     /// Resolves the maintenance job for `attempt`, preferring the current-worker bootstrap
     /// when a worker store is configured while preserving compatibility with pre-existing

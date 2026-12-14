@@ -378,9 +378,9 @@ Repeating the same command finds the same job and sends nothing new."
     },
     /// Explicitly reclaim backend workspace `state/` of ended Run(s), batch-purge (`--failed` + `--older-than 1d`), or inspect `--usage`.
     Purge {
-        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--usage` / `--failed` / `--cancelled` / `--terminal`).
+        /// Run(s) whose backend `state/` should be purged (`RUN` or `PROJECT/RUN`; optional when using `--usage` / `--failed` / `--cancelled` / `--terminal` / `--unpin`).
         #[arg(
-            required_unless_present_any = ["failed", "cancelled", "terminal", "usage"],
+            required_unless_present_any = ["failed", "cancelled", "terminal", "usage", "unpin"],
             value_delimiter = ','
         )]
         runs: Vec<String>,
@@ -395,21 +395,27 @@ Repeating the same command finds the same job and sends nothing new."
         #[arg(
             long,
             visible_aliases = ["list", "ls", "storage"],
-            conflicts_with_all = ["failed", "cancelled", "terminal", "dry_run", "force", "runs"]
+            conflicts_with_all = ["failed", "cancelled", "terminal", "dry_run", "force", "runs", "unpin", "include_pinned"]
         )]
         usage: bool,
         /// Include already-`PURGED` Attempts when inspecting storage with `--usage`.
         #[arg(long, requires = "usage")]
         all: bool,
-        /// Batch-select unpurged `FAILED` Runs (skips `keep_state` pinned checkpoints).
+        /// Batch-select unpurged `FAILED` Runs (skips `keep_state` pinned checkpoints unless `--include-pinned`).
         #[arg(long)]
         failed: bool,
-        /// Batch-select unpurged `CANCELLED` / `TIMEOUT` / `PREEMPTED` Runs (skips `keep_state`).
+        /// Batch-select unpurged `CANCELLED` / `TIMEOUT` / `PREEMPTED` Runs (skips `keep_state` unless `--include-pinned`).
         #[arg(long)]
         cancelled: bool,
-        /// Batch-select all unpurged terminal Runs (`FAILED`, `CANCELLED`, `TIMEOUT`, `PREEMPTED`, `SUCCEEDED`; skips `keep_state`).
+        /// Batch-select all unpurged terminal Runs (`FAILED`, `CANCELLED`, `TIMEOUT`, `PREEMPTED`, `SUCCEEDED`; skips `keep_state` unless `--include-pinned`).
         #[arg(long)]
         terminal: bool,
+        /// Include `keep_state` pinned Runs in batch `--failed` / `--cancelled` / `--terminal` selection (still protects Runs mounted by an active Run).
+        #[arg(long)]
+        include_pinned: bool,
+        /// Unpin `keep_state` (`keep_state = false`) on target `<RUN>...` or all pinned terminal Runs in scope so automatic archive-verified purge can reclaim them safely.
+        #[arg(long)]
+        unpin: bool,
         /// Only batch-select Runs ended at least this long ago (e.g. `1d`, `12h`, `30m`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         older_than: Option<u64>,
@@ -419,7 +425,7 @@ Repeating the same command finds the same job and sends nothing new."
         /// Allow purging an unfinished/preempted Attempt after its state has been synced.
         #[arg(long)]
         unfinished: bool,
-        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim workspace storage (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs).
+        /// Force-discard unsynced/unarchived backend `state/` of an ended Run to urgently reclaim workspace storage (bypasses SYNC_REQUIRED / CHECKPOINT_NOT_ARCHIVED; still refuses running Runs and active mounts).
         #[arg(long, alias = "discard")]
         force: bool,
     },
@@ -2845,6 +2851,31 @@ mod v025_cli_alias_tests {
                     }
                 ));
                 assert!(Args::try_parse_from(["ml-exp", "purge"]).is_err());
+                let purge_unpin = Args::try_parse_from(["ml-exp", "purge", "--unpin"]).unwrap();
+                assert!(matches!(
+                    purge_unpin.command,
+                    Command::Purge {
+                        unpin: true,
+                        ..
+                    }
+                ));
+                let purge_inc_pin = Args::try_parse_from([
+                    "ml-exp",
+                    "purge",
+                    "--terminal",
+                    "--include-pinned",
+                    "--force",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    purge_inc_pin.command,
+                    Command::Purge {
+                        terminal: true,
+                        include_pinned: true,
+                        force: true,
+                        ..
+                    }
+                ));
 
                 let res_scale = Args::try_parse_from([
                     "ml-exp",
