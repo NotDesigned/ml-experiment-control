@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.34.1 (2026-12-14)
+
+- **Fixed `ml-exp resume / rescale / retry --update-code` (and `exec` / `attach-eval --with-code`) source receipt parsing**:
+  - Fixed `sources::ensure_published_directory` reading top-level `source_id` (instead of nested `source.source_id`) from `/api/source-imports/archive` and `/api/projects/{project}/source-imports/{sha256}` receipts, resolving the `API response failed size, format or identity validation` error on `--update-code` and `--with-code` and enabling instant `0 B` archive-hash deduplication.
+
 ## 0.34.0 (2026-12-14)
 
 - **Continuous W&B curves across `resume`, `rescale`, and `submit --fork-state` + standard `step` X-axis + transition markers**:

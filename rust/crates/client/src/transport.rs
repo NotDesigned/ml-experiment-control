@@ -735,9 +735,13 @@ mod tests {
             let (mut socket4, _) = listener.accept().unwrap();
             let req4 = read_request(&mut socket4);
             assert!(req4.starts_with("post /api/test-mut http/1.1"));
+            let mut body_buf = [0u8; 16];
+            let _ = socket4.read(&mut body_buf);
             socket4
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .unwrap();
+            let _ = socket4.flush();
+            let _ = socket4.shutdown(std::net::Shutdown::Write);
         });
         let client = Client::new(&base, "native-test".into()).unwrap();
         let val = client.get("/api/metrics?limit=5").unwrap();
