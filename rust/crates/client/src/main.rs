@@ -2191,8 +2191,9 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         )?;
                         let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
                         let min_age = older_than.unwrap_or(0) as i64;
-                        let unpin_only =
-                            unpin && !force && !unfinished && !(failed || cancelled || terminal);
+                        let has_state_filter = failed || cancelled || terminal;
+                        let has_purge_mode = force || unfinished;
+                        let unpin_only = unpin && !has_purge_mode && !has_state_filter;
                         let mut matched: Vec<(String, String, String, String, u64, bool)> =
                             Vec::new();
                         let mut skipped_pinned = 0usize;
@@ -2204,20 +2205,11 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                             let rstate = entry["run_state"].as_str().unwrap_or("");
-                            let state_ok = (unpin_only
-                                && matches!(
-                                    rstate,
-                                    "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED" | "SUCCEEDED"
-                                ))
-                                || (terminal
-                                    && matches!(
-                                        rstate,
-                                        "FAILED"
-                                            | "CANCELLED"
-                                            | "TIMEOUT"
-                                            | "PREEMPTED"
-                                            | "SUCCEEDED"
-                                    ))
+                            let is_any_terminal = matches!(
+                                rstate,
+                                "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED" | "SUCCEEDED"
+                            );
+                            let state_ok = ((unpin_only || terminal) && is_any_terminal)
                                 || (failed && rstate == "FAILED")
                                 || (cancelled
                                     && matches!(rstate, "CANCELLED" | "TIMEOUT" | "PREEMPTED"));
