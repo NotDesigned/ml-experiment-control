@@ -76,7 +76,7 @@ fn parse_override_scalar(raw: &str) -> Value {
 /// or appending cleanly when absent) and mirror them into `parameters`.
 pub(crate) fn apply_command_overrides(
     command: &mut Vec<String>,
-    parameters: &mut std::collections::BTreeMap<String, Value>,
+    parameters: &mut serde_json::Map<String, Value>,
     overrides: &[String],
 ) -> cloud::Result<()> {
     for item in overrides {
@@ -705,7 +705,7 @@ mod override_tests {
             "train.micro_batch_size=8".to_owned(),
             "--lr=0.0003".to_owned(),
         ];
-        let mut params = std::collections::BTreeMap::new();
+        let mut params = serde_json::Map::new();
         apply_command_overrides(
             &mut cmd,
             &mut params,

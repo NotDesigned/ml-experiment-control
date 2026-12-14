@@ -5050,7 +5050,7 @@ fn enrich_full_logs(
     client: &Client,
     health: &serde_json::Value,
     config: &std::path::Path,
-    saved: Option<&session::Saved>,
+    saved: Option<&serde_json::Value>,
     target: &Target,
     stream: &str,
     full_scan: bool,

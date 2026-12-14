@@ -657,7 +657,7 @@ impl Service {
         };
 
         let job = Job {
-            project,
+            project: project.clone(),
             run_id: format!("exec-{exec_id}"),
             attempt_id: "attempt-001".into(),
             submission_token: exec_id.clone(),
