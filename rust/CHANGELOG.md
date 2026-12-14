@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.34.2 (2026-12-14)
+
+- **Actionable `HTTP 409 RUN_ALREADY_EXISTS` diagnostics & `--preflight` Run-ID collision check + `ml-exp.toml` `drain_grace` auto-clamping**:
+  - Submitting a new or modified configuration under an already-existing Run name now returns `HTTP 409 RUN_ALREADY_EXISTS` with clear remediation (`choose a new Run name e.g. <run>-v2 or use ml-exp resume <run> --update-code`) instead of the generic `CLOUD_EVIDENCE_UNAVAILABLE`, and `ml-exp submit --preflight` proactively warns when `<RUN>` already exists in the Project.
+  - Top-level `drain_grace` in `ml-exp.toml` is now automatically omitted (with a notice) when a short smoke/diagnostic submission passes `--time <= drain_grace` without explicit `--drain-grace`.
+  - Quieted periodic `automatic state purge ... deferred: CLOUD_CONFIGURATION_INVALID` daemon logs on Agent executors (which manage local workspace GC directly).
+
 ## 0.34.1 (2026-12-14)
 
 - **Fixed `ml-exp resume / rescale / retry --update-code` (and `exec` / `attach-eval --with-code`) source receipt parsing**:

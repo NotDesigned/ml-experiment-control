@@ -1069,6 +1069,9 @@ impl Service {
                 .execution
                 .package()
                 .is_ok_and(|p| p.checkpoint_archive)
+                || self
+                    .try_backend(&prepared.execution.backend_id)
+                    .is_none_or(|b| b.collector.is_none() || b.adapter.profile.is_agent())
             {
                 done.insert(name.to_owned());
                 continue;

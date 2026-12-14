@@ -2992,6 +2992,30 @@ pub fn preflight_with_seeds(
             .map(|s| format!("{base_run_name}-s{s}"))
             .collect()
     };
+    let candidate_names: Vec<&str> = if !expanded_runs.is_empty() {
+        expanded_runs
+            .iter()
+            .map(String::as_str)
+            .filter(|s| *s != "<auto>")
+            .collect()
+    } else if let Some(ref r) = spec.run_id {
+        vec![r.as_str()]
+    } else {
+        Vec::new()
+    };
+    if let Ok(proj_seg) = observation::segment(&spec.project) {
+        for rname in candidate_names {
+            if let Ok(run_seg) = observation::segment(rname) {
+                if let Ok(existing_run) = client.get(&format!("/api/runs/{proj_seg}/{run_seg}")) {
+                    let st = existing_run["state"].as_str().unwrap_or("existing");
+                    warnings.push(format!(
+                        "Run '{rname}' already exists in project '{}' (state: {st}); submitting modified code or flags under the same name will fail with HTTP 409 RUN_ALREADY_EXISTS — use a new name (e.g. '{rname}-v2') or `ml-exp resume {rname} --update-code`",
+                        spec.project
+                    ));
+                }
+            }
+        }
+    }
     let data_rows: Vec<Value> = spec
         .data
         .iter()
@@ -3001,6 +3025,7 @@ pub fn preflight_with_seeds(
         w.contains("exceeds your personal guaranteed cap")
             || w.contains("shared dataset")
             || w.contains("cross-executor")
+            || w.contains("RUN_ALREADY_EXISTS")
     }) {
         "WARNING"
     } else {
