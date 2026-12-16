@@ -362,7 +362,7 @@ mod cas {
         let ns = temp.path().join("source-revisions");
         let path = Path::new("demo").join(&a);
         let live = ns.join("sources").join(&path);
-        let old = ns.join("retired-v1").join(&path);
+        let old = ns.join("sources/demo").join(format!(".retired-v1-{a}"));
         let index = live.join("objects.json");
         let expected = fs::read(&index).unwrap();
         // Reproduce a pre-CAS registry using exactly its on-disk layout.

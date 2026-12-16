@@ -435,7 +435,7 @@ ml-expd-rs migrate-sources --registry "$REGISTRY" --dry-run
 Apply verifies each revision before and after linking, then exchanges the
 sealed directories under the publication lock. It never rewrites an archive
 receipt or changes a source ID. Existing readers can finish against the old
-directory under `retired-v1`. An interrupted apply can be rerun and verified
+directory at the hidden sibling `.retired-v1-<source_id>`. An interrupted apply can be rerun and verified
 revisions are skipped. Check that `legacy` is zero. The byte totals are logical
 file sizes and exclude directory entries, metadata and block rounding.
 

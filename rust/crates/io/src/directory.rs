@@ -426,22 +426,21 @@ impl Directory {
     /// On a sync failure either name may already have changed. Never emulate this
     /// with two renames, which would briefly remove a published revision.
     #[cfg(target_os = "linux")]
-    pub fn exchange_children(&self, other: &Directory, name: &OsStr) -> io::Result<()> {
+    pub fn exchange_children(&self, name: &OsStr, other: &OsStr) -> io::Result<()> {
         self.child(name, false)?;
-        other.child(name, false)?;
+        self.child(other, false)?;
         rfs::renameat_with(
             &self.inner.file,
             name,
-            &other.inner.file,
-            name,
+            &self.inner.file,
+            other,
             rfs::RenameFlags::EXCHANGE,
         )?;
-        self.sync()?;
-        other.sync()
+        self.sync()
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn exchange_children(&self, _other: &Directory, _name: &OsStr) -> io::Result<()> {
+    pub fn exchange_children(&self, _name: &OsStr, _other: &OsStr) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "atomic directory exchange requires Linux",

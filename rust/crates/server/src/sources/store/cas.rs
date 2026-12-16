@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 const OBJECTS: &str = "objects-v1";
 const INDEX: &str = "objects.json";
-const RETIRED: &str = "retired-v1";
+const RETIRED: &str = ".retired-v1-";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Migration {
@@ -189,25 +189,22 @@ impl Store {
         } else {
             None
         };
-        let retired = if mode == Migration::Apply || ns.entry_exists(OsStr::new(RETIRED))? {
-            Some(ns.child(OsStr::new(RETIRED), mode == Migration::Apply)?)
-        } else {
-            None
-        };
         let mut report = MigrationReport::default();
         let mut distinct = BTreeSet::new();
         for project in store.sources.entry_names()? {
             let p = project.to_str().ok_or(Error::Identity)?;
             ml_exp_core::identity::validate_id(p).map_err(why!(Error::Identity))?;
             let live = store.sources.child(&project, false)?;
-            let backup = match &retired {
-                Some(dir) if mode == Migration::Apply || dir.entry_exists(&project)? => {
-                    Some(dir.child(&project, mode == Migration::Apply)?)
-                }
-                _ => None,
-            };
             for name in live.entry_names()? {
                 let id = name.to_str().ok_or(Error::Identity)?;
+                if let Some(original) = id.strip_prefix(RETIRED) {
+                    sources::validate_source_id(original).map_err(why!(Error::Identity))?;
+                    live.child(OsStr::new(original), false)?;
+                    continue;
+                }
+                // A cross-parent rename must edit ".." on both read-only
+                // directories. A sibling exchange never needs to unseal them.
+                let backup = OsString::from(format!("{RETIRED}{id}"));
                 sources::validate_source_id(id).map_err(why!(Error::Identity))?;
                 let source = live.child(&name, false)?;
                 store.verify_tree(p, id, &source)?;
@@ -223,13 +220,12 @@ impl Store {
                 if source.entry_exists(OsStr::new(INDEX))? {
                     store.check_index(&source, &manifest)?;
                 } else if mode == Migration::Apply {
-                    let old = backup.as_ref().ok_or(Error::Identity)?;
                     // Only an interrupted preparation can exist beside a verified
                     // legacy tree. A completed exchange leaves INDEX on the live side.
-                    if old.entry_exists(&name)? {
-                        cleanup_stage(old, &old.child(&name, false)?)?;
+                    if live.entry_exists(&backup)? {
+                        cleanup_stage(&live, &live.child(&backup, false)?)?;
                     }
-                    let stage = old.create_new_child(&name)?;
+                    let stage = live.create_new_child(&backup)?;
                     stage.link_regular_from(&source, OsStr::new(METADATA), OsStr::new(METADATA))?;
                     store.materialize(&stage, &manifest, &files)?;
                     stage.source_mode(true)?;
@@ -239,35 +235,30 @@ impl Store {
                     if !source.still_at_staged_name()? || !stage.still_at_staged_name()? {
                         return Err(Error::Identity);
                     }
-                    live.exchange_children(old, &name)
+                    live.exchange_children(&name, &backup)
                         .map_err(|e| Error::EffectUncertain(format!("source exchange: {e}")))?;
                     report.migrated += 1;
                 } else {
                     report.legacy += 1;
                 }
-                if let Some(old) = &backup {
-                    if old.entry_exists(&name)? {
-                        if mode == Migration::PruneRetired
-                            && source.entry_exists(OsStr::new(INDEX))?
-                        {
-                            // Only this dedicated, never-served namespace is
-                            // removable. A partially completed prune can resume.
-                            if !source.still_at_staged_name()? {
-                                return Err(Error::Identity);
-                            }
-                            let retired = old.child(&name, false)?;
-                            let meta = OsStr::new(METADATA);
-                            if retired.entry_exists(meta)?
-                                && retired.regular_identity(meta)?
-                                    != source.regular_identity(meta)?
-                            {
-                                return Err(Error::Identity);
-                            }
-                            cleanup_stage(old, &retired)?;
-                            report.pruned += 1;
-                        } else {
-                            report.retained += 1;
+                if live.entry_exists(&backup)? {
+                    if mode == Migration::PruneRetired && source.entry_exists(OsStr::new(INDEX))? {
+                        // Only this dedicated, never-served namespace is
+                        // removable. A partially completed prune can resume.
+                        if !source.still_at_staged_name()? {
+                            return Err(Error::Identity);
                         }
+                        let retired = live.child(&backup, false)?;
+                        let meta = OsStr::new(METADATA);
+                        if retired.entry_exists(meta)?
+                            && retired.regular_identity(meta)? != source.regular_identity(meta)?
+                        {
+                            return Err(Error::Identity);
+                        }
+                        cleanup_stage(&live, &retired)?;
+                        report.pruned += 1;
+                    } else {
+                        report.retained += 1;
                     }
                 }
             }
