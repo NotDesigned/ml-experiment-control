@@ -328,8 +328,23 @@ pub fn allocation_plan(ssh: &SshConnection, partition: &str) -> Result<CommandPl
     if !component(partition) {
         return Err(Error::Configuration("partition"));
     }
+    // Project only node names and TRES on the login host. Missing permission,
+    // incomplete output or unsupported formats leave RESERVED nodes excluded.
+    let reservations = r#"if [[ "$nodes" == *RESERVED* ]] && rows=$(scontrol show reservation -o); then
+        printf '\nML_EXPD_RESERVATIONS\n'
+        printf '%s\n' "$rows" | awk 'NF {
+            n=t=s=""
+            for(i=1;i<=NF;i++) {
+                if ($i ~ /^Nodes=/) n=substr($i,7)
+                if ($i ~ /^TRES=/) t=substr($i,6)
+                if ($i ~ /^State=/) s=substr($i,7)
+            }
+            if (s=="ACTIVE") print n,t
+            else if (s!="INACTIVE") print "?"
+        }'
+    fi"#;
     let script = format!(
-        "scontrol show nodes --oneliner && printf '\\nML_EXPD_QUEUE\\n' && squeue -h -p {} -t PENDING -o '%i'",
+        "nodes=$(scontrol show nodes --oneliner) && printf '%s\\n' \"$nodes\" && {reservations} && printf '\\nML_EXPD_QUEUE\\n' && squeue -h -p {} -t PENDING -o '%i'",
         shell_quote(partition)?
     );
     let command = format!(
@@ -337,7 +352,7 @@ pub fn allocation_plan(ssh: &SshConnection, partition: &str) -> Result<CommandPl
         shell_quote(&format!("({script}) 2>/dev/null | head -c 1048577"))?
     );
     let mut plan = ssh.remote_shell(command)?;
-    plan.timeout_seconds = 12;
+    plan.timeout_seconds = 20;
     plan.max_stdout_bytes = 1024 * 1024;
     Ok(plan)
 }

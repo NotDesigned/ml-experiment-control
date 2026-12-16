@@ -2972,7 +2972,7 @@ pub fn backend_summary(value: &Value) -> String {
                 );
                 if unavail_nodes > 0 {
                     gpu_line.push_str(&format!(
-                        ", {unavail_free} on {unavail_nodes} drained/down node(s)"
+                        ", {unavail_free} on {unavail_nodes} unavailable node(s)"
                     ));
                 }
                 gpu_line.push(')');
@@ -3129,11 +3129,20 @@ pub fn backend_summary(value: &Value) -> String {
         if truth(cpus) {
             lines.push(format!(
                 "Quota CPUs: {} free / {} total",
-                text(get(cpus, "unallocated"), "?"),
+                text(
+                    queue_summary_val
+                        .get("usable_cpus_free")
+                        .unwrap_or_else(|| get(cpus, "unallocated")),
+                    "?"
+                ),
                 text(get(cpus, "total"), "?")
             ));
         }
-        if let Some(mem_free) = get(object(get(res, "memory_bytes")), "unallocated").as_u64() {
+        if let Some(mem_free) = queue_summary_val
+            .get("usable_memory_bytes_free")
+            .unwrap_or_else(|| get(object(get(res, "memory_bytes")), "unallocated"))
+            .as_u64()
+        {
             lines.push(format!(
                 "Quota Memory Free: {} GiB",
                 mem_free / (1024 * 1024 * 1024)
@@ -4785,7 +4794,7 @@ mod tests {
         );
         assert!(
             rendered.contains(
-                "Usable GPUs: 8 free / 24 total (8 allocated, 8 on 1 drained/down node(s))"
+                "Usable GPUs: 8 free / 24 total (8 allocated, 8 on 1 unavailable node(s))"
             ),
             "{rendered}"
         );

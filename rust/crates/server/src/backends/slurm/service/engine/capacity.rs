@@ -212,7 +212,7 @@ impl Service {
                 return Ok(out);
             }
         }
-        let ssh_probe_budget_secs = if gw_before.is_offline() { 4 } else { 12 };
+        let baremetal_budget = if gw_before.is_offline() { 4 } else { 12 };
         let data = if backend.profile.kind.is_baremetal() {
             (|| {
                 let mut argv = backend.ssh.argv();
@@ -237,7 +237,7 @@ impl Service {
                     stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
                     stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
                     deadline: std::time::Instant::now()
-                        + std::time::Duration::from_secs(ssh_probe_budget_secs),
+                        + std::time::Duration::from_secs(baremetal_budget),
                     termination_grace: std::time::Duration::from_secs(2),
                     drain_grace: std::time::Duration::from_secs(2),
                     cancelled: &std::sync::atomic::AtomicBool::new(false),
@@ -286,7 +286,7 @@ impl Service {
                     stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
                     stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
                     deadline: std::time::Instant::now()
-                        + std::time::Duration::from_secs(ssh_probe_budget_secs),
+                        + std::time::Duration::from_secs(u64::from(plan.timeout_seconds)),
                     termination_grace: std::time::Duration::from_secs(2),
                     drain_grace: std::time::Duration::from_secs(2),
                     cancelled: &std::sync::atomic::AtomicBool::new(false),

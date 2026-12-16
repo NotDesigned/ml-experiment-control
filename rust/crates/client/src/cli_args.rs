@@ -419,8 +419,8 @@ Repeating the same command finds the same job and sends nothing new."
         /// Only batch-select Runs ended at least this long ago (e.g. `1d`, `12h`, `30m`).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         older_than: Option<u64>,
-        /// Preview matched Runs and reclaimable space without purging.
-        #[arg(long)]
+        /// Preview a batch without purging or unpinning. Explicit Run names are unsupported.
+        #[arg(long, conflicts_with = "runs")]
         dry_run: bool,
         /// Allow purging an unfinished/preempted Attempt after its state has been synced.
         #[arg(long)]
@@ -910,7 +910,7 @@ Repeating the same command finds the same job and sends nothing new."
         executors: Vec<String>,
         #[arg(long)]
         refresh: bool,
-        /// Per-backend query timeout (e.g. `3s`, `5s`; defaults to `backend_timeout` in `ml-exp.toml` or `5s`).
+        /// Per-backend query timeout (e.g. `3s`, `5s`; defaults to `backend_timeout` in `ml-exp.toml` or 30s for refresh and 5s for cached reads).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         timeout: Option<u64>,
         /// Include executors hidden by `ignore_executors` / `active_executors` in `ml-exp.toml`.
@@ -2574,6 +2574,11 @@ mod v025_cli_alias_tests {
                     matches!(d.command, Command::Exec { mount_runs, .. } if mount_runs.len() == 2)
                 );
 
+                for option in ["--unpin", "--force", "--unfinished"] {
+                    assert!(Args::try_parse_from(["ml-exp", "purge", "demo", option, "--dry-run"]).is_err());
+                }
+                assert!(Args::try_parse_from(["ml-exp", "purge", "demo", "--dry-run"]).is_err());
+                assert!(Args::try_parse_from(["ml-exp", "purge", "--unpin", "--dry-run"]).is_ok());
                 // purge --failed --older-than 1d --dry-run
                 let e = Args::try_parse_from([
                     "ml-exp",
