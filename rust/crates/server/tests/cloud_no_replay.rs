@@ -2539,8 +2539,29 @@ async fn a_configured_cloud_service_can_read_a_slurm_run_in_an_explicit_run_proj
             let (status, body) = routed(&app, "GET", path, "").await;
             assert_eq!(status, 200, "{path}: {body}");
         }
-        let (_, listed) = routed(&app, "GET", "/api/experiments/demo/train/submissions", "").await;
-        assert_eq!(listed["submissions"], json!([]));
+        let path = "/api/experiments/demo/train/submissions";
+        for query in ["", "?attempt=attempt-001"] {
+            let (status, listed) = routed(&app, "GET", &format!("{path}{query}"), "").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                listed["submissions"],
+                json!([{"project":"demo","run_id":"train","attempt_id":"attempt-001","submission_id":action}])
+            );
+        }
+        let (status, missing) =
+            routed(&app, "GET", &format!("{path}?attempt=attempt-002"), "").await;
+        assert_eq!(status, 200);
+        assert_eq!(missing["submissions"], json!([]));
+        for query in [
+            "?attempt=bad",
+            "?attempt=attempt-001&attempt=attempt-001",
+            "?extra=1",
+        ] {
+            assert_eq!(
+                routed(&app, "GET", &format!("{path}{query}"), "").await.0,
+                400
+            );
+        }
         let (_, run) = routed(&app, "GET", "/api/runs/demo/train", "").await;
         assert_eq!(run["native_submission"]["submission_id"], action.as_str());
         let (_, submission) = routed(&app, "GET", "/api/runs/demo/train/submission", "").await;
