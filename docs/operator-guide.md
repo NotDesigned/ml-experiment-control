@@ -401,3 +401,51 @@ capabilities are in [recovery](recovery.md).
 Treat API disk, DSW build storage and Slurm shared storage as distinct
 capacity domains, and check each one's actual write, quota and inode state. Freeing
 an API-side transfer does not free backend training-state generations.
+
+## Source storage
+
+The native registry stores one sealed file per SHA-256 and executable mode in
+`source-revisions/objects-v1/<prefix>/<sha256>.<r|x>.<replica>`. Extra replicas
+are only needed at the filesystem hard-link limit. The project revision keeps
+a derived `objects.json` listing and a read-only `tree/` of hard links. Directories
+(including empty ones) are private to each revision. The original tree digest
+still proves the whole source, including paths, bytes and executable bits.
+Neither the builder nor workers need to interpret the object store. The index
+is outside the build context. Receipts and Run bindings are unchanged.
+
+Keep the entire source namespace on one filesystem supporting hard links,
+and use a backup tool that preserves them. Count allocated space for the
+namespace once with `du -sh`, without counting links multiple times. Never
+modify an object or tree in place, including chmod. A shared inode affects
+every referencing revision. Recover damaged data from verified backups.
+Do not delete objects based on a scan of Run references or link counts while
+imports are in flight.
+
+Run the commands as the service account. Use the configured registry root,
+not the source subdirectory. The first command is read-only. Check for adequate
+free space for new directories and indexes alongside the original snapshots.
+The migration uses Linux atomic directory exchange on the same filesystem.
+
+```sh
+ml-expd-rs migrate-sources --registry "$REGISTRY" --dry-run
+ml-expd-rs migrate-sources --registry "$REGISTRY" --apply
+ml-expd-rs migrate-sources --registry "$REGISTRY" --dry-run
+```
+
+Apply verifies each revision before and after linking, then exchanges the
+sealed directories under the publication lock. It never rewrites an archive
+receipt or changes a source ID. Existing readers can finish against the old
+directory under `retired-v1`. An interrupted apply can be rerun and verified
+revisions are skipped. Check that `legacy` is zero. The byte totals are logical
+file sizes and exclude directory entries, metadata and block rounding.
+
+After readers from before the exchange have drained, release the superseded
+directories. Restarting the API and builder after migration also drains
+those readers. Pruning verifies each active tree, its manifest and object links
+before removing the corresponding retired copy. It does not remove any active
+revision. A stopped prune can be rerun.
+
+```sh
+ml-expd-rs migrate-sources --registry "$REGISTRY" --prune-retired
+ml-expd-rs migrate-sources --registry "$REGISTRY" --dry-run
+```

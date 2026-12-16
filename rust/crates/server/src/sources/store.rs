@@ -17,6 +17,9 @@ use std::{
     path::Path,
 };
 
+mod cas;
+pub use cas::{Migration, MigrationReport};
+
 const NAMESPACE: &str = "source-revisions";
 const SOURCES: &str = "sources";
 const IMPORTS: &str = "imports";
@@ -230,7 +233,7 @@ impl Store {
         ml_exp_core::identity::validate_id(project).map_err(why!(Error::Identity))?;
         sources::validate_source_id(source_id).map_err(why!(Error::Identity))?;
         // No lock: a source appears by one atomic rename of a tree already sealed
-        // and is never changed or removed afterwards. Receipts do need the lock,
+        // and only exchanges with a verified identical sealed tree. Receipts do need the lock,
         // because publish_new and seal_regular are two steps.
         let project_sources = self.sources.child(OsStr::new(project), false)?;
         let source = project_sources.child(OsStr::new(source_id), false)?;
@@ -365,7 +368,7 @@ impl Store {
                 return Err(Error::Archive);
             }
             archive_file.seek(SeekFrom::Start(0))?;
-            let tree = stage.create_new_child(OsStr::new("tree"))?;
+            let tree = stage.create_new_child(OsStr::new("unpacked"))?;
             archive::extract(&mut archive_file, &tree, &self.policy)?;
             drop(archive_file);
             stage.remove_staged_regular(OsStr::new("archive.bin"))?;
@@ -393,8 +396,12 @@ impl Store {
             stage.publish_new(OsStr::new(METADATA), &encode(&metadata.to_value())?)?;
             let metadata_file = stage.open_regular_read(OsStr::new(METADATA))?;
             ml_exp_io::directory::seal_regular(&metadata_file, false)?;
-            seal_tree(&tree)?;
             let source_id = metadata.source_id().to_owned();
+            // The original digest was computed before any object sharing.
+            // Recheck the linked version against it before publishing.
+            self.intern(&stage, &source_id, &tree)?;
+            cleanup_stage(&stage, &tree)?;
+            self.verify_tree(project, &source_id, &stage)?;
             let _guard = self.lock()?;
             // An import that lost the race discards its stage below.
             if let Some((_, existing)) = self.receipt(project, expected_sha)? {
@@ -571,9 +578,10 @@ fn cleanup_stage(parent: &Directory, stage: &Directory) -> Result<()> {
         if let Ok(child) = stage.child(&name, false) {
             cleanup_stage(stage, &child)?;
         } else {
-            stage.remove_staged_regular(&name)?;
+            stage.unlink_staged_regular(&name)?;
         }
     }
+    stage.sync()?;
     parent.remove_staged_empty_child(stage)?;
     Ok(())
 }

@@ -24,6 +24,10 @@ Directories under `scratch`, `artifacts`, `outputs` or `results` containing
 including their nested files. The server rejects new raw archives containing
 such bundles. Existing immutable revisions remain unchanged.
 
+Since 0.40.0, identical source files share read-only storage across revisions.
+[Operator instructions](docs/operator-guide.md#source-storage) cover migration of
+existing revisions. No training code or client changes are needed for this.
+
 ## Install the native client
 
 Download `install-native.sh` from the

@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.40.0 (2026-12-16)
+
+- Source revisions now share immutable files by SHA-256 and executable mode. The original directory structure, source IDs, receipts and worker downloads are unchanged. No client upgrade is required for deduplication.
+- Operators can audit, migrate and verify historical snapshots with `ml-expd-rs migrate-sources`. Old layouts are retained until explicitly pruned. See the source storage section of the operator guide.
+
 ## 0.39.0 (2026-12-16)
 
 - Breaking change for new training runs and local attachments. Upgrade clients and workers, then use the bundled Python module with `import ml_exp`, `ml_exp.init()`, `ml_exp.log({"train/loss": loss}, step=global_step)` and `ml_exp.finish()`. The worker injects it automatically. Export it locally with `ml-exp sdk > ml_exp.py`. Retire manual METRICS_PATH writers and wide JSON. Existing runs retain their frozen ingestion protocol.

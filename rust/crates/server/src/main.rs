@@ -77,6 +77,21 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Audit immutable source revisions and optionally share identical file contents.
+    MigrateSources {
+        /// The registry_root of the read configuration.
+        #[arg(long)]
+        registry: PathBuf,
+        /// Verify and atomically replace legacy layouts, retaining the old trees.
+        #[arg(long, conflicts_with_all = ["prune_retired", "dry_run"])]
+        apply: bool,
+        /// After old readers have drained, recheck live trees and release retired copies.
+        #[arg(long, conflicts_with = "dry_run")]
+        prune_retired: bool,
+        /// Verify only, without making any changes (the default).
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Offline, with the service stopped: rewrite tracking/outbox.sqlite in the
     /// keyed, compact layout. The old file stays as outbox.sqlite.pre-compact-<UTC>.
     MigrateJournal {
@@ -92,8 +107,36 @@ enum Command {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let mut args = Args::parse();
-    if let Some(Command::MigrateJournal { registry, dry_run }) = args.command.take() {
-        return migrate_journal(registry, dry_run);
+    match args.command.take() {
+        Some(Command::MigrateJournal { registry, dry_run }) => {
+            return migrate_journal(registry, dry_run);
+        }
+        Some(Command::MigrateSources {
+            registry,
+            apply,
+            prune_retired,
+            ..
+        }) => {
+            use ml_exp_server::sources::{Migration, Store};
+            let mode = if apply {
+                Migration::Apply
+            } else if prune_retired {
+                Migration::PruneRetired
+            } else {
+                Migration::Audit
+            };
+            return match Store::migrate_sources(&registry, mode) {
+                Ok(report) => {
+                    println!("{}", serde_json::json!(report));
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Source migration failed: {e:?}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        None => {}
     }
     if !args.repair_tracking.is_empty() {
         println!(

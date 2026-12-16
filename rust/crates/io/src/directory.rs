@@ -421,6 +421,33 @@ impl Directory {
         Ok(self.inner.file.metadata()?.permissions().mode())
     }
 
+    /// Atomically swap two existing directory entries under a domain lock.
+    /// The caller keeps the old directory available for readers of retained FDs.
+    /// On a sync failure either name may already have changed. Never emulate this
+    /// with two renames, which would briefly remove a published revision.
+    #[cfg(target_os = "linux")]
+    pub fn exchange_children(&self, other: &Directory, name: &OsStr) -> io::Result<()> {
+        self.child(name, false)?;
+        other.child(name, false)?;
+        rfs::renameat_with(
+            &self.inner.file,
+            name,
+            &other.inner.file,
+            name,
+            rfs::RenameFlags::EXCHANGE,
+        )?;
+        self.sync()?;
+        other.sync()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn exchange_children(&self, _other: &Directory, _name: &OsStr) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic directory exchange requires Linux",
+        ))
+    }
+
     /// Atomically publish this retained child under another retained parent.
     /// Existing destinations are never replaced. Any error after rename can
     /// mean publication happened; callers must not delete either destination.
@@ -447,9 +474,15 @@ impl Directory {
     /// an unexpected type stops the cleanup. This is not an arbitrary-tree
     /// deletion primitive.
     pub fn remove_staged_regular(&self, name: &OsStr) -> io::Result<()> {
+        self.unlink_staged_regular(name)?;
+        self.sync()
+    }
+
+    /// As remove_staged_regular, but for a whole unpublished directory
+    /// that the caller removes and syncs via remove_staged_empty_child.
+    pub fn unlink_staged_regular(&self, name: &OsStr) -> io::Result<()> {
         self.regular_identity(name)?;
         rfs::unlinkat(&self.inner.file, name, AtFlags::empty())?;
-        rfs::fsync(&self.inner.file)?;
         Ok(())
     }
 
@@ -471,6 +504,18 @@ impl Directory {
         name: &OsStr,
         target: &OsStr,
     ) -> io::Result<()> {
+        self.link_staged_regular(source, name, target)?;
+        self.sync()
+    }
+
+    /// Batch links only into an unpublished staging directory. The caller
+    /// must sync the whole directory before publishing (source_mode does).
+    pub fn link_staged_regular(
+        &self,
+        source: &Directory,
+        name: &OsStr,
+        target: &OsStr,
+    ) -> io::Result<()> {
         leaf(target)?;
         source
             .regular_identity(name)?
@@ -482,7 +527,6 @@ impl Directory {
             target,
             AtFlags::empty(),
         )?;
-        rfs::fsync(&self.inner.file)?;
         Ok(())
     }
 

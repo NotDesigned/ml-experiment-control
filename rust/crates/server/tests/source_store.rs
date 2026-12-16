@@ -243,3 +243,177 @@ fn raw_archives_cannot_reimport_downloaded_training_trees() {
     ));
     assert!(store.find_archive("demo", &sha).unwrap().is_none());
 }
+
+#[cfg(target_os = "linux")]
+mod cas {
+    use super::*;
+    use ml_exp_server::sources::Migration;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    fn fixture() -> (tempfile::TempDir, Store) {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        Store::initialize(temp.path(), Policy::default()).unwrap();
+        let store = Store::open(temp.path(), Policy::default()).unwrap();
+        (temp, store)
+    }
+    fn submit(store: &Store, tag: u8) -> Result<(String, String), Error> {
+        let mut tar = Builder::new(Vec::new());
+        for (name, data, mode) in [
+            ("src/model.py", &b"hello"[..], 0o644),
+            ("bin/start", &b"hello"[..], 0o755),
+            ("version", &[tag][..], 0o644),
+            ("empty", &b""[..], 0o644),
+        ] {
+            let mut h = Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            tar.append_data(&mut h, name, data).unwrap();
+        }
+        let bytes = tar.into_inner().unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let meta = store.import_archive(
+            "demo",
+            &mut Cursor::new(bytes),
+            &digest,
+            "2026-12-16T00:00:00Z",
+        )?;
+        Ok((meta.source_id().to_owned(), digest))
+    }
+    fn inode(p: impl AsRef<Path>) -> u64 {
+        fs::metadata(p).unwrap().ino()
+    }
+
+    #[test]
+    fn identical_files_share_inodes_across_revisions_but_never_share_execute_bits() {
+        let (temp, store) = fixture();
+        let (a, _) = submit(&store, 1).unwrap();
+        let (b, _) = submit(&store, 2).unwrap();
+        assert_ne!(a, b);
+        let root = temp.path().join("source-revisions/sources/demo");
+        let one = root.join(&a).join("tree");
+        let two = root.join(&b).join("tree");
+        for name in ["src/model.py", "bin/start", "empty"] {
+            assert_eq!(inode(one.join(name)), inode(two.join(name)));
+        }
+        assert_ne!(
+            inode(one.join("bin/start")),
+            inode(one.join("src/model.py"))
+        );
+        assert_ne!(inode(one.join("version")), inode(two.join("version")));
+        let report = Store::migrate_sources(temp.path(), Migration::Audit).unwrap();
+        assert_eq!(
+            (
+                report.revisions,
+                report.files,
+                report.distinct_objects,
+                report.legacy
+            ),
+            (2, 8, 5, 0)
+        );
+        let audit = store.code_manifest("demo", &a).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&audit).unwrap(),
+            fs::read(root.join(&a).join("objects.json")).unwrap()
+        );
+        let mut data = vec![];
+        store
+            .code_content("demo", &a)
+            .unwrap()
+            .each_chunk(|chunk| {
+                data.extend(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(data, b"hellohello\x01");
+    }
+
+    #[test]
+    fn corrupt_blob_or_symlink_cannot_publish_a_revision() {
+        let (temp, store) = fixture();
+        let (a, _) = submit(&store, 1).unwrap();
+        let ns = temp.path().join("source-revisions");
+        let hash = format!("{:x}", Sha256::digest(b"hello"));
+        let blob = ns
+            .join("objects-v1")
+            .join(&hash[..2])
+            .join(format!("{hash}.r.0"));
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&blob, b"other").unwrap();
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(store.read("demo", &a).is_err());
+        assert!(submit(&store, 2).is_err());
+        fs::remove_file(&blob).unwrap();
+        symlink(
+            ns.join("sources/demo").join(a).join("tree/src/model.py"),
+            &blob,
+        )
+        .unwrap();
+        assert!(submit(&store, 3).is_err());
+        assert_eq!(fs::read_dir(ns.join("sources/demo")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(ns.join("staging")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn migration_preserves_identity_receipts_and_open_readers_and_can_resume() {
+        let (temp, store) = fixture();
+        let (a, digest) = submit(&store, 1).unwrap();
+        let ns = temp.path().join("source-revisions");
+        let path = Path::new("demo").join(&a);
+        let live = ns.join("sources").join(&path);
+        let old = ns.join("retired-v1").join(&path);
+        let index = live.join("objects.json");
+        let expected = fs::read(&index).unwrap();
+        // Reproduce a pre-CAS registry using exactly its on-disk layout.
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&index).unwrap();
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::remove_dir_all(ns.join("objects-v1")).unwrap();
+        let prior = inode(&live);
+        let audit = Store::migrate_sources(temp.path(), Migration::Audit).unwrap();
+        assert_eq!(audit.legacy, 1);
+        assert!(
+            !index.exists()
+                && !ns.join("objects-v1").exists()
+                && !ns.join(".migration.lock").exists()
+        );
+        let reader = store.code_content("demo", &a).unwrap();
+        fs::create_dir_all(old.join("tree")).unwrap();
+        fs::write(old.join("tree/interrupted"), b"unfinished").unwrap();
+        let first = Store::migrate_sources(temp.path(), Migration::Apply).unwrap();
+        assert_eq!((first.migrated, first.retained), (1, 1));
+        assert_eq!(prior, inode(&old));
+        assert_ne!(prior, inode(&live));
+        assert_eq!(fs::read(&index).unwrap(), expected);
+        assert_eq!(
+            store
+                .find_archive("demo", &digest)
+                .unwrap()
+                .unwrap()
+                .source_id(),
+            a
+        );
+        reader.each_chunk(|_| Ok(())).unwrap();
+        let again = Store::migrate_sources(temp.path(), Migration::Apply).unwrap();
+        assert_eq!((again.migrated, again.retained), (0, 1));
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Store::migrate_sources(temp.path(), Migration::PruneRetired).is_err());
+        assert!(old.is_dir());
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            Store::migrate_sources(temp.path(), Migration::PruneRetired)
+                .unwrap()
+                .pruned,
+            1
+        );
+        assert!(!old.exists());
+        assert!(store.code_manifest("demo", &a).is_ok());
+        assert_eq!(
+            Store::migrate_sources(temp.path(), Migration::PruneRetired)
+                .unwrap()
+                .pruned,
+            0
+        );
+    }
+}
