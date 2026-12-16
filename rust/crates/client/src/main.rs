@@ -1,7 +1,7 @@
 mod cli_args;
 mod cli_submit;
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use cli_args::*;
 use ml_exp_client::{
     Client, artifacts, config, credentials, datasets, observation, presentation, projects, read,
@@ -458,7 +458,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
         other => other,
     })
 }
-fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
+fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std::error::Error>> {
     let is_human_layer1 = !args.json
         && matches!(
             args.command,
@@ -715,6 +715,35 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if matches!(args.command, Command::SessionStart) {
+        let file = config_path(args.config.clone());
+        let settings = credentials::load_settings(&file).unwrap_or_default();
+        let policy = settings.resolve_proxy(
+            args.proxy.as_deref(),
+            std::env::var("ML_EXPD_USE_SYSTEM_PROXY")
+                .ok()
+                .map(|s| config::parse_bool_env(&s))
+                .transpose()?,
+        )?;
+        let cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))?;
+        let enabled = std::env::var("ML_EXPD_AUTO_UPDATE")
+            .ok()
+            .map(|s| config::parse_bool_env(&s))
+            .transpose()?
+            .or(cfg.auto_update)
+            .unwrap_or(true);
+        let dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let value = ml_exp_client::update::session_start(dir, enabled, &policy)?;
+        if args.json {
+            write_stdout_line(&value.to_string())?;
+        } else if let Some(notes) = value["context"].as_str().filter(|s| !s.is_empty()) {
+            write_stdout_line(notes)?;
+        }
+        return Ok(());
+    }
     if let Command::Update {
         version,
         check,
@@ -781,7 +810,10 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let (ambient_repo_cfg, ambient_settings) = if matches!(
         args.command,
-        Command::Environment { .. } | Command::Data { .. } | Command::Backend { .. }
+        Command::Feedback { .. }
+            | Command::Environment { .. }
+            | Command::Data { .. }
+            | Command::Backend { .. }
     ) || is_human_layer1
     {
         let config_file = config_path(args.config.clone());
@@ -1188,14 +1220,71 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             if is_human_layer1 {
                 let cache_dir = config.parent().unwrap_or(std::path::Path::new("."));
                 ml_exp_client::update::set_cache_dir(cache_dir.to_path_buf());
-                ml_exp_client::update::check_cached_or_auto_update(
-                    cache_dir,
-                    Some(&plan.base_url),
-                    ambient_repo_cfg.auto_update == Some(true),
-                    &proxy_policy,
-                );
+            }
+            if !matches!(command, Command::Feedback { .. }) {
+                *reporting = Some(client.clone());
             }
             match command {
+                Command::Feedback {
+                    message,
+                    kind,
+                    run,
+                    executor,
+                    list,
+                } => {
+                    let value = if list {
+                        client.get("/api/feedback")?
+                    } else {
+                        let run = run.map(|name| {
+                            if name.contains('/') {
+                                name
+                            } else {
+                                default_proj_pre
+                                    .map_or_else(|| name.clone(), |p| format!("{p}/{name}"))
+                            }
+                        });
+                        let executor = executor
+                            .or_else(|| run.as_deref().and_then(|r| client.feedback_executor(r)))
+                            .or_else(|| default_exec_pre.map(String::from));
+                        client.feedback(
+                            ml_exp_core::feedback::Report {
+                                kind: kind.unwrap_or_else(|| "friction".into()),
+                                message: message.unwrap_or_default(),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                                command: None,
+                                executor,
+                                run,
+                            },
+                            false,
+                        )?
+                    };
+                    if args.json {
+                        Output::Json(value)
+                    } else {
+                        let rows = if list {
+                            value["feedback"]
+                                .as_array()
+                                .ok_or(ml_exp_client::Error::Response)?
+                                .as_slice()
+                        } else {
+                            std::slice::from_ref(&value)
+                        };
+                        Output::Text(
+                            rows.iter()
+                                .map(|v| {
+                                    format!(
+                                        "{} ×{} [{}] {}",
+                                        v["id"].as_str().unwrap_or("?"),
+                                        v["count"],
+                                        v["report"]["kind"].as_str().unwrap_or("?"),
+                                        v["report"]["message"].as_str().unwrap_or("")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    }
+                }
                 Command::Submit(submit_args) => {
                     cli_submit::handle(*submit_args, &client, &settings, &config, args.json)?
                 }
@@ -5638,6 +5727,8 @@ Compute, Data & Setup:
   agent        Enroll and autoscale elastic & BYO compute (RunPod, Modal, Colab, local GPUs)
   data         Upload, alias, list or cross-cluster sync immutable & shared datasets
   config       Save URL-bound credentials, default project/executor, or proxy settings
+  session-start  Check for updates and print agent context at session start
+  feedback     Report a bug, friction or suggestion, or --list reports
   update       Install a checksum-verified release or view embedded release notes (--changelog)
 
 Options:
@@ -5683,9 +5774,28 @@ fn client() -> std::process::ExitCode {
     ) {
         return print_grouped_help();
     }
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json = args.json;
-    match run(args) {
+    let mut reporting = None;
+    let result = run(args, &mut reporting);
+    if let (Some(client), Some((name, sub))) = (reporting, matches.subcommand()) {
+        let arg = |k: &str| sub.try_get_one::<String>(k).ok().flatten().cloned();
+        let run = arg("run").or_else(|| arg("run_pos")).or_else(|| {
+            sub.try_get_many::<String>("runs_pos")
+                .ok()
+                .flatten()
+                .filter(|v| v.len() == 1)
+                .and_then(|mut v| v.next().cloned())
+        });
+        client.report_exit(
+            name,
+            result.as_ref().err().map(|e| e.as_ref()),
+            run,
+            arg("executor"),
+        );
+    }
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             // A caller parsing stdout still reads one document; the exit stays non-zero.

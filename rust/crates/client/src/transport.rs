@@ -68,9 +68,11 @@ pub(crate) fn apply_proxy(
 }
 
 // No Debug implementation: the bearer token must never be formatted.
+#[derive(Clone)]
 pub struct Client {
+    pub(crate) signals: std::sync::Arc<crate::feedback::Signals>,
     base: String,
-    token: String,
+    pub(crate) token: String,
     http: reqwest::blocking::Client,
     object_http: reqwest::blocking::Client,
 }
@@ -222,6 +224,7 @@ impl Client {
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self {
+            signals: Default::default(),
             base,
             token,
             http,
@@ -462,6 +465,7 @@ impl Client {
     }
 
     fn decode(&self, response: reqwest::blocking::Response) -> Result<serde_json::Value, Error> {
+        self.signals.headers(&response);
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let code = response
@@ -506,7 +510,9 @@ impl Client {
         if bytes.len() as u64 > RESPONSE_LIMIT {
             return Err(Error::Response);
         }
-        serde_json::from_slice(&bytes).map_err(|_| Error::Response)
+        let value = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
+        self.signals.observe(&value);
+        Ok(value)
     }
 }
 

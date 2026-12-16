@@ -156,7 +156,20 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
         )
             .into_response();
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        "x-ml-exp-feedback",
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response.headers_mut().insert(
+        "x-ml-exp-client-min",
+        axum::http::HeaderValue::from_static("0.36.0"),
+    );
+    response.headers_mut().insert(
+        "x-ml-exp-client-max",
+        axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    response
 }
 
 /// Checkpoint reads by Run alone, and checkpoint references and retries whose
@@ -170,7 +183,7 @@ fn health_document(
     sources: Option<&sources::Service>,
     submissions: Option<&backends::slurm::service::Service>,
 ) -> serde_json::Value {
-    let mut capabilities = vec!["bearer-auth.v1", "deployment-readiness.v1"];
+    let mut capabilities = vec!["bearer-auth.v1", "deployment-readiness.v1", "feedback.v1"];
     if lifecycle {
         capabilities.push("project-lifecycle.v1");
     }
@@ -200,6 +213,7 @@ fn health_document(
     }
     json!({
         "status":"ok", "server_version":env!("CARGO_PKG_VERSION"),
+        "client_versions":{"min":"0.36.0","max":env!("CARGO_PKG_VERSION")},
         "openapi_path":"/api/v2/openapi.json", "capabilities":capabilities,
         "projects":projects, "workspace_id":workspace_id, "local_reads_configured":reads,
         "source_archive_limits":sources.map(sources::Service::limits),
@@ -376,6 +390,7 @@ fn schema_document() -> serde_json::Value {
         "submission":{"in":"path","name":"identity","required":true,"schema":{"type":"string","pattern":"^action-[a-f0-9]{16}$"}},
         "identity":{"in":"path","name":"identity","required":true,"schema":{"type":"string"},"description":"Exact Run::Attempt identity, e.g. train::attempt-001"}
     }},"security":[{"bearer":[]}],"paths":{
+        "/api/feedback":{"get":{"responses":{"200":{"description":"Feedback grouped by signature"}}},"post":{"responses":{"200":{"description":"Record sanitized feedback and return its ID and count"}}}},
         "/api/health":{"get":{"description":"Authenticated health with active project count","responses":{"200":{"description":"Enabled capabilities and incomplete training readiness"},"401":{"description":"Authentication required"},"409":{"description":"Project lifecycle evidence is unavailable"},"429":{"description":"Local observation concurrency is full"},"504":{"description":"Observation deadline elapsed; underlying I/O can continue"}}}},
         "/api/readiness":operation("Readiness; training stays INCOMPLETE until acceptance evidence exists",vec![]),
         "/api/observer":operation("Local background observer progress and sanitized failure; never performs a provider query",vec![]),
@@ -694,6 +709,7 @@ pub fn app(auth: Auth, api: Option<Arc<api::Api>>) -> Router {
     });
     Router::new()
         .route("/api/health", get(health))
+        .merge(api::feedback::routes())
         .route("/api/readiness", get(readiness))
         .route("/api/v2/openapi.json", get(schema))
         .merge(read_http::routes())

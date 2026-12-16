@@ -16,7 +16,6 @@ use std::{
 static UPDATE_BANNER_SHOWN: AtomicBool = AtomicBool::new(false);
 static UPDATE_BANNER_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static DEFAULT_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
-const CHECK_TTL_SECS: u64 = 12 * 3600;
 
 pub fn set_banner_suppressed(suppressed: bool) {
     UPDATE_BANNER_SUPPRESSED.store(suppressed, Ordering::Relaxed);
@@ -96,96 +95,94 @@ fn write_update_cache(dir: &Path, latest_version: &str) {
     }
 }
 
-fn read_update_cache(dir: &Path) -> Option<(u64, String)> {
-    let bytes = std::fs::read(dir.join("update-check.json")).ok()?;
-    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let checked_at = doc.get("checked_at")?.as_u64()?;
-    let latest = doc.get("latest_version")?.as_str()?.to_owned();
-    Some((checked_at, latest))
+/// Only SessionStart may install automatically. Ordinary commands can only
+/// observe the authenticated server version.
+pub fn pinned() -> bool {
+    std::env::var_os("ML_EXPD_PIN_VERSION")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
-
-/// Throttled (12h) public release check + optional hands-free self-update when
-/// `auto_update = true` in `ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1`.
-/// Skipped for non-HTTPS loopback test servers or when `ML_EXPD_NO_UPDATE_CHECK=1`.
-pub fn check_cached_or_auto_update(
-    cache_dir: &Path,
-    base_url: Option<&str>,
-    auto_update: bool,
+pub fn session_start(
+    dir: &Path,
+    enabled: bool,
     proxy: &crate::ProxyPolicy,
-) {
-    if checks_disabled() {
-        return;
+) -> Result<serde_json::Value, Error> {
+    use ml_exp_io::directory::{Directory, LockOptions};
+    use serde_json::json;
+    let current = env!("CARGO_PKG_VERSION");
+    let mut result = json!({"version":current,"installed":false,"context":""});
+    if pinned() || checks_disabled() || !enabled {
+        result["status"] = json!("disabled");
+        return Ok(result);
     }
-    if base_url.is_some_and(|u| !u.starts_with("https://")) {
-        return;
-    }
+    ml_exp_io::create_private_dir(dir).map_err(|_| Error::Config)?;
+    let directory = Directory::open(dir, false).map_err(|_| Error::Config)?;
+    let _guard = match directory.lock(
+        "session-update.lock".as_ref(),
+        LockOptions {
+            create: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(g) => g,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            result["status"] = json!("busy");
+            return Ok(result);
+        }
+        Err(_) => return Err(Error::Config),
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cached = read_update_cache(cache_dir);
-    let fresh_latest = match cached {
-        Some((checked_at, ref ver)) if now.saturating_sub(checked_at) < CHECK_TTL_SECS => {
-            Some(ver.clone())
-        }
-        _ => {
-            let discovered = quick_discover(proxy);
-            if let Some(ref ver) = discovered {
-                write_update_cache(cache_dir, ver);
-            } else {
-                write_update_cache(cache_dir, env!("CARGO_PKG_VERSION"));
-            }
-            discovered.or_else(|| cached.map(|(_, v)| v))
-        }
-    };
-    let Some(latest) = fresh_latest else {
-        return;
-    };
-    if !is_newer(&latest, env!("CARGO_PKG_VERSION")) {
-        return;
+        .map_err(|_| Error::Config)?
+        .as_secs();
+    let path = dir.join("session-update.json");
+    let previous = ml_exp_io::read_private(&path, 65536, true)
+        .ok()
+        .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+        .unwrap_or_default();
+    if previous["version"] == current
+        && previous["checked_at"]
+            .as_u64()
+            .is_some_and(|t| t <= now && now - t < 86400)
+    {
+        result["status"] = json!("cached");
+        return Ok(result);
     }
-    let env_auto = std::env::var_os("ML_EXPD_AUTO_UPDATE").is_some_and(|v| v == "1" || v == "true");
-    if (auto_update || env_auto) && std::env::var_os("ML_EXPD_REEXECED").is_none() {
-        eprintln!("[ml-exp] Auto-updating client to v{latest}...");
-        if run_with_proxy(Some(&latest), false, proxy).is_ok() {
-            if let Ok(exe) = std::env::current_exe() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    let err = std::process::Command::new(exe)
-                        .args(std::env::args_os().skip(1))
-                        .env("ML_EXPD_REEXECED", "1")
-                        .exec();
-                    eprintln!("[ml-exp] Re-exec after auto-update failed: {err}");
-                }
-            }
-        }
+    let exe = std::env::current_exe().map_err(|_| fail())?;
+    let mut last = previous["version"]
+        .as_str()
+        .filter(|s| is_newer(current, s))
+        .unwrap_or(current);
+    let check = run_with_proxy(None, true, proxy)?;
+    let latest = check["version"].as_str().ok_or_else(fail)?;
+    let mut installed = current;
+    if is_newer(latest, current) {
+        run_with_proxy(Some(latest), false, proxy)?;
+        installed = latest;
+        result["installed"] = json!(true);
     }
-    emit_banner_once(&latest, "latest release");
+    if installed != last {
+        // Capture the path before replacing the executable. /proc/self/exe can
+        // refer to an unlinked inode after an atomic rename.
+        let output = std::process::Command::new(exe)
+            .args(["changelog", "--since", last])
+            .output();
+        let notes = output
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Run ml-exp changelog --since {last} to review changes."));
+        result["context"] = json!(format!("ml-exp {last} → {installed}\n{}", notes.trim()));
+        last = installed;
+    }
+    result["status"] = json!("checked");
+    result["version"] = json!(installed);
+    let stamp = json!({"version":last,"checked_at":now});
+    ml_exp_io::write_atomic(&path, stamp.to_string().as_bytes(), false)
+        .map_err(|_| Error::Config)?;
+    Ok(result)
 }
 
-fn quick_discover(proxy: &crate::ProxyPolicy) -> Option<String> {
-    let builder = crate::transport::apply_proxy(
-        reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let url = attempt.url();
-                if attempt.previous().len() < 3
-                    && url.scheme() == "https"
-                    && url.host_str().is_some_and(|h| h == "github.com")
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .connect_timeout(Duration::from_millis(1500))
-            .timeout(Duration::from_millis(2500)),
-        proxy,
-    )
-    .ok()?;
-    let http = builder.build().ok()?;
-    discover_web(&http).ok()
-}
 fn fail() -> Error {
     Error::Observation(
         "native release verification or replacement failed; installed executable was not intentionally changed",
@@ -200,6 +197,11 @@ pub fn run_with_proxy(
     check: bool,
     proxy: &crate::ProxyPolicy,
 ) -> Result<serde_json::Value, Error> {
+    if !check && pinned() {
+        return Err(Error::Observation(
+            "client version pinned by ML_EXPD_PIN_VERSION",
+        ));
+    }
     if requested.is_some_and(|value| !distribution::version(value)) {
         return Err(fail());
     }

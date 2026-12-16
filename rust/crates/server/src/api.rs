@@ -23,6 +23,7 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) mod feedback;
 mod listing;
 mod local_runs;
 mod query;
