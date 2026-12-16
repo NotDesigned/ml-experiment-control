@@ -463,6 +463,8 @@ pub fn plan(
         attempt_id: "attempt-001".into(),
         image_id: runtime.image_id.clone(),
         backend: slurm::SlurmConfig {
+            launcher: profile.launcher,
+            gpu_request: profile.gpu_request,
             kind: profile.kind.as_str().into(),
             ssh_alias: profile.ssh_alias.clone(),
             partition: profile.partition.clone(),
@@ -482,7 +484,10 @@ pub fn plan(
             source_dir: format!("{}/sources/{}", profile.mount_root, effective_source_id),
             sif_path: runtime.sif_path.clone(),
             mount_root: profile.mount_root.clone(),
-            oci_image: Some(runtime.oci_image.clone()),
+            oci_image: profile
+                .launcher
+                .is_apptainer()
+                .then(|| runtime.oci_image.clone()),
             apptainer_cache_dir: None,
             apptainer_tmp_dir: None,
             apptainer_unsquash: false,
@@ -817,6 +822,8 @@ mod tests {
             partition: "gpu".into(),
             account: "team".into(),
             qos: "normal".into(),
+            launcher: Default::default(),
+            gpu_request: Default::default(),
             gpu_type: "h200".into(),
             mount_root: "/shared".into(),
             run_root: "/shared/runs".into(),
@@ -929,6 +936,8 @@ mod tests {
             partition: "gpu".into(),
             account: "team".into(),
             qos: "normal".into(),
+            launcher: Default::default(),
+            gpu_request: Default::default(),
             gpu_type: "h200".into(),
             mount_root: "/shared".into(),
             run_root: "/shared/runs".into(),
@@ -979,6 +988,15 @@ mod tests {
     }
     #[test]
     fn a_slurm_run_with_delivery_freezes_its_worker_and_works_in_its_delivered_code() {
+        check_delivery(slurm::Launcher::Apptainer);
+    }
+
+    #[test]
+    fn host_steps_use_delivered_code_and_preserve_device_and_scratch_policy() {
+        check_delivery(slurm::Launcher::HtRun);
+    }
+
+    fn check_delivery(launcher: slurm::Launcher) {
         let digest = format!("sha256:{}", "a".repeat(64));
         let target = slurm::helper::Target {
             backend_id: "slurm-test".into(),
@@ -992,6 +1010,8 @@ mod tests {
             partition: "gpu".into(),
             account: "team".into(),
             qos: "normal".into(),
+            launcher,
+            gpu_request: slurm::GpuRequest::GpusPerNode,
             gpu_type: "h200".into(),
             mount_root: "/shared".into(),
             run_root: "/shared/runs".into(),
@@ -1001,7 +1021,7 @@ mod tests {
             max_memory_gb: 512,
             max_walltime_seconds: 86400,
         };
-        let runtime = Runtime {
+        let mut runtime = Runtime {
             runtime_id: format!("runtime.{}", "1".repeat(64)),
             source_id: format!("source.{}", "2".repeat(64)),
             image_id: digest.clone(),
@@ -1017,6 +1037,16 @@ mod tests {
             prebuilt: false,
             name: None,
         };
+        if launcher == slurm::Launcher::HtRun {
+            runtime.prebuilt = true;
+            runtime.sif_path.clear();
+            runtime.sif_sha256.clear();
+            runtime.oci_image.clear();
+            runtime
+                .worker
+                .runtime_environment
+                .push("CUDA_VISIBLE_DEVICES".into());
+        }
         let settings = slurm::delivery::Settings {
             root: "/shared/ml-exp".into(),
         };
@@ -1105,6 +1135,17 @@ mod tests {
         assert_eq!(package.manifest.environment["SOURCE_DIR"], workdir);
         assert_eq!(package.manifest.environment["PYTHONDONTWRITEBYTECODE"], "1");
 
+        if launcher == slurm::Launcher::HtRun {
+            assert!(script.contains("srun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run "));
+            assert!(script.contains("#SBATCH --gpus-per-node="));
+            assert!(!script.contains("apptainer") && !script.contains("SIF_VERIFICATION"));
+            let tmp = &package.manifest.environment["TMPDIR"];
+            assert!(tmp.starts_with("/shared/") && script.contains(&format!("TMPDIR={tmp} ")));
+            assert_eq!(documents.attempt["backend"]["launcher"], "ht-run");
+            return;
+        }
+        assert!(documents.attempt["backend"].get("launcher").is_none());
+        assert!(script.contains("SIF_VERIFICATION_FAILED"));
         // Without code the worker is still frozen, and the image holds the code.
         let plain: Request = serde_json::from_value(request()).unwrap();
         let documents = plan(

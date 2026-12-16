@@ -337,6 +337,8 @@ exec "$@"
         partition: "ascend950dt".into(),
         account: "baremetal".into(),
         qos: "normal".into(),
+        launcher: Default::default(),
+        gpu_request: Default::default(),
         gpu_type: "Ascend950DT".into(),
         mount_root: mount_root.to_str().unwrap().into(),
         run_root: run_root.to_str().unwrap().into(),

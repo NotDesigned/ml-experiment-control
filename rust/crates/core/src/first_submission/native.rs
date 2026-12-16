@@ -187,6 +187,10 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "slurm::Launcher::is_apptainer")]
+    pub launcher: slurm::Launcher,
+    #[serde(default, skip_serializing_if = "slurm::GpuRequest::is_typed")]
+    pub gpu_request: slurm::GpuRequest,
     #[serde(default, skip_serializing_if = "BackendKind::is_slurm")]
     pub kind: BackendKind,
     pub target: Target,
@@ -218,6 +222,7 @@ pub struct Runtime {
     pub sif_path: String,
     #[serde(default)]
     pub sif_sha256: String,
+    #[serde(default)]
     pub oci_image: String,
     pub worker: slurm::managed::Runtime,
     /// Source directory inside the immutable image.
@@ -229,6 +234,20 @@ pub struct Runtime {
     /// Optional human-friendly alias (e.g. `"mindspeed-mm"`) exposed in `GET /api/executors`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+impl Runtime {
+    pub fn is_host_runtime(&self) -> bool {
+        self.prebuilt
+            && self.sif_sha256.is_empty()
+            && self.sif_path.is_empty()
+            && self.oci_image.is_empty()
+            && self
+                .worker
+                .runtime_environment
+                .iter()
+                .any(|k| k == "CUDA_VISIBLE_DEVICES")
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -297,6 +316,11 @@ pub fn attempt_slot(project: &str, run: &str, attempt: &str) -> Result<String> {
 impl Profile {
     pub fn validate(&self) -> Result<()> {
         self.target.validate().map_err(|_| Error("target"))?;
+        if self.kind.is_baremetal()
+            && (!self.launcher.is_apptainer() || !self.gpu_request.is_typed())
+        {
+            return Err(Error("Slurm policy on baremetal"));
+        }
         if [
             &self.ssh_alias,
             &self.partition,
@@ -508,7 +532,10 @@ pub fn definition(
         return Err(Error("backend policy or GPU budget"));
     }
     let baremetal = profile.kind.is_baremetal();
-    if spec.backend.is_baremetal() != baremetal {
+    if spec.backend.is_baremetal() != baremetal
+        || profile.gpu_request != spec.backend.gpu_request
+        || profile.launcher != spec.backend.launcher
+    {
         return Err(Error("backend kind"));
     }
     let expected_source = if runtime.prebuilt {
@@ -520,10 +547,19 @@ pub fn definition(
     };
     if expected_source != field(run, "source_id")?
         || runtime.image_id != spec.image_id
+        || (!profile.launcher.is_apptainer()
+            && (!runtime.is_host_runtime()
+                || delivery
+                    .as_ref()
+                    .and_then(slurm::delivery::Frozen::workdir)
+                    .is_none()
+                || attempt.get("data_preparation").is_some()))
         || (!baremetal
+            && profile.launcher.is_apptainer()
             && (runtime.sif_path != spec.backend.sif_path
                 || !helper::valid_digest(&runtime.sif_sha256)))
-        || spec.backend.oci_image.as_deref() != Some(&runtime.oci_image)
+        || (profile.launcher.is_apptainer()
+            && spec.backend.oci_image.as_deref() != Some(&runtime.oci_image))
         || !slurm::absolute_path(&runtime.source_dir)
         || spec.execution.workdir
             != delivery
@@ -622,25 +658,25 @@ pub fn prepare(
         };
         plan.encode().map_err(|_| Error("baremetal launch plan"))?
     } else {
-        let script = slurm::render_job_with_dataset_roots(
-            &launch_spec,
-            Some(token),
-            &datasets,
-            &package.config.shared_datasets,
-        )
-        .map_err(|_| Error("script"))?;
         let attempt_path = format!(
             "{}/attempts/{}/attempt.json",
             spec.storage.run_dir, binding.attempt_id
         );
         let verify = format!(
-            "set -euo pipefail\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_STAGING=FAILED code=ATTEMPT_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_STAGING=READY\nif ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_RUNTIME=FAILED code=SIF_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_RUNTIME=VERIFIED\n",
+            "if ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_STAGING=FAILED code=ATTEMPT_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_STAGING=READY\n",
             slurm::shell_quote(&helper::sha256_bytes(manifest.as_bytes())[7..])
                 .map_err(|_| Error("Attempt hash"))?,
             slurm::shell_quote(&attempt_path).map_err(|_| Error("Attempt path"))?,
-            slurm::shell_quote(&runtime.sif_sha256[7..]).map_err(|_| Error("SIF hash"))?,
-            slurm::shell_quote(&runtime.sif_path).map_err(|_| Error("SIF path"))?
         );
+        let verify = if profile.launcher.is_apptainer() {
+            format!(
+                "{verify}if ! printf '%s  %s\\n' {} {} | sha256sum --check --status; then\n  printf '%s\\n' 'ML_EXPD_RUNTIME=FAILED code=SIF_VERIFICATION_FAILED' >&2\n  exit 78\nfi\nprintf '%s\\n' ML_EXPD_RUNTIME=VERIFIED\n",
+                slurm::shell_quote(&runtime.sif_sha256[7..]).map_err(|_| Error("SIF hash"))?,
+                slurm::shell_quote(&runtime.sif_path).map_err(|_| Error("SIF path"))?
+            )
+        } else {
+            verify
+        };
         // The worker a Run froze is the file of that hash, or the job stops before it starts.
         let verify = match &delivery {
             Some(frozen) => format!(
@@ -650,7 +686,14 @@ pub fn prepare(
             ),
             None => verify,
         };
-        script.replacen("set -euo pipefail\n", &verify, 1)
+        slurm::render_checked_job(
+            &launch_spec,
+            Some(token),
+            &datasets,
+            &package.config.shared_datasets,
+            &verify,
+        )
+        .map_err(|_| Error("script"))?
     };
     let request = Request::prepare(
         FrozenIntent {

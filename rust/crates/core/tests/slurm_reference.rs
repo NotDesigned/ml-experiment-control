@@ -439,3 +439,24 @@ fn terminal_accounting_cannot_be_regressed_by_a_later_stale_queued_reply() {
         assert!(observed.retained_previous);
     }
 }
+
+#[test]
+fn allocation_syntax_does_not_select_the_runtime() {
+    let mut spec = sample();
+    let legacy = serde_json::to_value(&spec.backend).unwrap();
+    assert!(legacy.get("launcher").is_none() && legacy.get("gpu_request").is_none());
+    spec.backend.gpu_request = GpuRequest::GpusPerNode;
+    let script = render_job_with_datasets(&spec, None, &[]).unwrap();
+    assert!(script.contains("#SBATCH --gpus-per-node=") && script.contains("srun apptainer"));
+    spec.backend.launcher = Launcher::HtRun;
+    assert!(render_job_with_datasets(&spec, None, &[]).is_err());
+    spec.backend.sif_path.clear();
+    spec.backend.oci_image = None;
+    spec.backend.apptainer_cache_dir = None;
+    spec.backend.apptainer_tmp_dir = None;
+    spec.backend.apptainer_unsquash = false;
+    spec.backend.gpu_request = GpuRequest::TypedGres;
+    let script = render_job_with_datasets(&spec, None, &[]).unwrap();
+    assert!(script.contains("#SBATCH --gres=gpu:") && script.contains(" ht-run "));
+    assert!(!script.contains("APPTAINER") && !script.contains("--gpus-per-node"));
+}

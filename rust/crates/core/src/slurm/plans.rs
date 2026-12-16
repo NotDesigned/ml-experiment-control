@@ -111,6 +111,17 @@ pub fn render_job_with_dataset_roots(
     datasets: &[crate::datasets::Mount],
     shared_datasets: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, Error> {
+    render_checked_job(spec, token, datasets, shared_datasets, "")
+}
+
+pub(crate) fn render_checked_job(
+    spec: &JobSpec,
+    token: Option<&str>,
+    datasets: &[crate::datasets::Mount],
+    shared_datasets: &BTreeMap<String, String>,
+    verification: &str,
+) -> Result<String, Error> {
+    use super::Launcher;
     spec.validate()?;
     crate::datasets::mounts(datasets).map_err(|_| Error::Configuration("dataset bindings"))?;
     for (name, path) in shared_datasets {
@@ -119,6 +130,67 @@ pub fn render_job_with_dataset_roots(
             return Err(Error::Configuration("dataset bindings"));
         }
     }
+    let backend = &spec.backend;
+    let run_dir = &spec.storage.run_dir;
+    let (gpu_request, placement) = match backend.gpu_request {
+        super::GpuRequest::TypedGres => (format!("#SBATCH --gres={}", backend.gres), ""),
+        super::GpuRequest::GpusPerNode => (
+            format!("#SBATCH --gpus-per-node={}", spec.resources.gpus),
+            "#SBATCH --ntasks-per-node=1\n",
+        ),
+    };
+    let marker = token
+        .map(submission_marker)
+        .transpose()
+        .map_err(|_| Error::Identity("submission token"))?
+        .unwrap_or_else(|| "ml-exp-dry-run".to_owned());
+    let name = scheduler_job_name(&spec.run_id, &spec.attempt_id)?;
+    let memory = spec
+        .resources
+        .memory_gb
+        .map(|value| format!("#SBATCH --mem={value}G\n"))
+        .unwrap_or_default();
+    let out = shell_quote(&format!(
+        "{run_dir}/attempts/{}/slurm-%j.out",
+        spec.attempt_id
+    ))?;
+    let err = shell_quote(&format!(
+        "{run_dir}/attempts/{}/slurm-%j.err",
+        spec.attempt_id
+    ))?;
+    let header = format!(
+        "#!/usr/bin/env bash\n#SBATCH --partition={}\n#SBATCH --account={}\n#SBATCH --qos={}\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n{placement}#SBATCH --cpus-per-task={}\n{memory}{gpu_request}\n#SBATCH --time={}\n#SBATCH --job-name={name}\n#SBATCH --comment={}\n#SBATCH --output={out}\n#SBATCH --error={err}\n\nset -euo pipefail\n{verification}",
+        backend.partition,
+        backend.account,
+        backend.qos,
+        spec.resources.cpus,
+        backend.time,
+        shell_quote(&marker)?,
+    );
+    let step = match backend.launcher {
+        Launcher::Apptainer => apptainer_step(spec, datasets, shared_datasets)?,
+        Launcher::HtRun => {
+            if !datasets.is_empty() || !shared_datasets.is_empty() {
+                return Err(Error::Configuration(
+                    "host launcher cannot enforce read-only binds",
+                ));
+            }
+            let scratch = shell_quote(&super::host_scratch(spec))?;
+            let cwd = shell_quote(&spec.execution.workdir)?;
+            let command = shell_join(&spec.command)?;
+            format!(
+                "umask 077\nmkdir -p -- {scratch}\nexport TMPDIR={scratch} TMP={scratch} TEMP={scratch}\ncd -- {cwd}\nsrun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run {command}\n"
+            )
+        }
+    };
+    Ok(header + &step)
+}
+
+fn apptainer_step(
+    spec: &JobSpec,
+    datasets: &[crate::datasets::Mount],
+    shared_datasets: &BTreeMap<String, String>,
+) -> Result<String, Error> {
     // Two names may select one asset, so each receipt root is bound once.
     let mut dataset_binds = String::new();
     let roots: std::collections::BTreeSet<&str> = datasets
@@ -162,34 +234,8 @@ pub fn render_job_with_dataset_roots(
     } else {
         ""
     };
-    let marker = token
-        .map(submission_marker)
-        .transpose()
-        .map_err(|_| Error::Identity("submission token"))?
-        .unwrap_or_else(|| "ml-exp-dry-run".to_owned());
-    let name = scheduler_job_name(&spec.run_id, &spec.attempt_id)?;
-    let memory = spec
-        .resources
-        .memory_gb
-        .map(|value| format!("#SBATCH --mem={value}G\n"))
-        .unwrap_or_default();
-    let out = shell_quote(&format!(
-        "{run_dir}/attempts/{}/slurm-%j.out",
-        spec.attempt_id
-    ))?;
-    let err = shell_quote(&format!(
-        "{run_dir}/attempts/{}/slurm-%j.err",
-        spec.attempt_id
-    ))?;
     Ok(format!(
-        "#!/usr/bin/env bash\n#SBATCH --partition={}\n#SBATCH --account={}\n#SBATCH --qos={}\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task={}\n{memory}#SBATCH --gres={}\n#SBATCH --time={}\n#SBATCH --job-name={name}\n#SBATCH --comment={}\n#SBATCH --output={out}\n#SBATCH --error={err}\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR={}\nexport APPTAINER_TMPDIR={}\nmkdir -p {} {} {}\nattempt_log_dir={}\nmkdir -p \"$attempt_log_dir\"\n{source_check}test -s {}\nsrun apptainer exec --nv{unsquash} \\\n  --bind {}:{} \\\n{source_bind}{dataset_binds}  --pwd {} \\\n  {} \\\n  {command}\n",
-        backend.partition,
-        backend.account,
-        backend.qos,
-        spec.resources.cpus,
-        backend.gres,
-        backend.time,
-        shell_quote(&marker)?,
+        "export APPTAINER_CACHEDIR={}\nexport APPTAINER_TMPDIR={}\nmkdir -p {} {} {}\nattempt_log_dir={}\nmkdir -p \"$attempt_log_dir\"\n{source_check}test -s {}\nsrun apptainer exec --nv{unsquash} \\\n  --bind {}:{} \\\n{source_bind}{dataset_binds}  --pwd {} \\\n  {} \\\n  {command}\n",
         shell_quote(&cache)?,
         shell_quote(&temp)?,
         shell_quote(run_dir)?,

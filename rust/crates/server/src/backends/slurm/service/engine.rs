@@ -157,6 +157,17 @@ struct Facts {
 impl Backend {
     pub(super) fn validate(&self) -> Result<()> {
         self.profile.validate()?;
+        if !self.profile.launcher.is_apptainer()
+            && (!self.profile.kind.is_slurm()
+                || self.delivery.is_none()
+                || self.script_preparation
+                || self.runtimes.is_empty()
+                || !self.shared_datasets.is_empty()
+                || self.data_helper_config.is_some()
+                || self.runtimes.values().any(|rt| !rt.is_host_runtime()))
+        {
+            return Err(Error::Configuration);
+        }
         self.ssh.validate().map_err(why!(Error::Configuration))?;
         if let Some(path) = &self.data_helper_config {
             let mut data = self.ssh.clone();

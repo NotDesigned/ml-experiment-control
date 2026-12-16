@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.36.0 (2026-12-16)
+
+- Slurm profiles can choose the step launcher (`apptainer` or `ht-run`) separately from the GPU request syntax (`typed-gres` or `gpus-per-node`). Existing profiles retain their previous defaults.
+- Host steps use delivered workers and code, per-attempt shared scratch and the scheduler's CUDA allocation. The client selects an operator-provided default runtime on prebuilt-only executors.
+
 ## 0.35.0 (2026-12-14)
 
 - **Fixed `PURGE_PENDING(#0)` & `SYNC_IN_PROGRESS` storage reclamation deadlocks + transient `.restore`/`cache` pruning**:
