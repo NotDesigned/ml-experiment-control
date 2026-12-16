@@ -51,3 +51,7 @@ pub(crate) fn component(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
+
+fn host_scratch(spec: &JobSpec) -> String {
+    format!("{}/attempts/{}/tmp", spec.storage.run_dir, spec.attempt_id)
+}

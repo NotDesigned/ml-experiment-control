@@ -2,9 +2,41 @@ use serde::{Deserialize, Serialize};
 
 use super::{Error, component, printable};
 
+/// Allocation syntax is a scheduler property, independent of the step launcher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuRequest {
+    #[default]
+    TypedGres,
+    GpusPerNode,
+}
+impl GpuRequest {
+    pub fn is_typed(&self) -> bool {
+        matches!(self, Self::TypedGres)
+    }
+}
+
+/// Operator-selected step launcher. Omit the original default from frozen documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Launcher {
+    #[default]
+    Apptainer,
+    HtRun,
+}
+impl Launcher {
+    pub fn is_apptainer(&self) -> bool {
+        matches!(self, Self::Apptainer)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlurmConfig {
+    #[serde(default, skip_serializing_if = "Launcher::is_apptainer")]
+    pub launcher: Launcher,
+    #[serde(default, skip_serializing_if = "GpuRequest::is_typed")]
+    pub gpu_request: GpuRequest,
     pub kind: String,
     pub ssh_alias: String,
     pub partition: String,
@@ -231,7 +263,18 @@ impl SlurmConfig {
                 return Err(Error::Configuration(name));
             }
         }
-        if (!baremetal || !self.sif_path.is_empty())
+        if self.launcher == Launcher::HtRun
+            && (baremetal
+                || !self.sif_path.is_empty()
+                || self.apptainer_cache_dir.is_some()
+                || self.apptainer_tmp_dir.is_some()
+                || self.apptainer_unsquash
+                || self.oci_image.is_some())
+        {
+            return Err(Error::Configuration("host launcher"));
+        }
+        if self.launcher.is_apptainer()
+            && (!baremetal || !self.sif_path.is_empty())
             && !path_within(&self.sif_path, &self.mount_root)
         {
             return Err(Error::Configuration("sif_path"));

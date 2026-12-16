@@ -1138,7 +1138,10 @@ pub fn select_prebuilt_runtime(
         let image = rt["image"].as_str().ok_or(Error::Response)?.to_owned();
         return Ok(Some((id, image)));
     }
-    if matches!(executor["kind"].as_str(), Some("baremetal" | "agent")) && !prebuilt.is_empty() {
+    let prebuilt_only = executor["capabilities"]["prebuilt_only"] == true;
+    if (prebuilt_only || matches!(executor["kind"].as_str(), Some("baremetal" | "agent")))
+        && !prebuilt.is_empty()
+    {
         let picked = prebuilt
             .iter()
             .find(|rt| rt["default"] == true)
@@ -1148,6 +1151,11 @@ pub fn select_prebuilt_runtime(
             let image = rt["image"].as_str().ok_or(Error::Response)?.to_owned();
             return Ok(Some((id, image)));
         }
+    }
+    if prebuilt_only {
+        return Err(Error::Submit(
+            "select a registered runtime with --runtime".into(),
+        ));
     }
     Ok(None)
 }
@@ -5305,6 +5313,25 @@ mod tests {
         };
         assert_ne!(named("exp").request_id, named("exp2").request_id);
         assert!(named("exp").run_id.starts_with("exp-"));
+    }
+
+    #[test]
+    fn prebuilt_only_is_independent_of_scheduler_kind() {
+        let mut executor = json!({"kind":"slurm","capabilities":{"prebuilt_only":true,
+            "prebuilt_runtimes":[{"name":"host","runtime_id":"rt1","image":"host"}]}});
+        assert_eq!(
+            select_prebuilt_runtime(&spec(), &executor)
+                .unwrap()
+                .unwrap()
+                .0,
+            "rt1"
+        );
+        executor["capabilities"]["prebuilt_only"] = json!(false);
+        assert!(
+            select_prebuilt_runtime(&spec(), &executor)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

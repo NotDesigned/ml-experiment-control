@@ -94,6 +94,8 @@ impl Fixture {
             partition: "h100".into(),
             account: "science".into(),
             qos: "normal".into(),
+            launcher: Default::default(),
+            gpu_request: Default::default(),
             gpu_type: "h100".into(),
             mount_root: mount.into(),
             run_root: format!("{mount}/runs"),
@@ -108,6 +110,8 @@ impl Fixture {
             attempt_id: "attempt-001".into(),
             image_id: image.clone(),
             backend: SlurmConfig {
+                launcher: Default::default(),
+                gpu_request: Default::default(),
                 kind: "slurm".into(),
                 ssh_alias: profile.ssh_alias.clone(),
                 partition: profile.partition.clone(),

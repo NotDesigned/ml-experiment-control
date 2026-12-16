@@ -1,8 +1,41 @@
-# SSH Slurm and Apptainer
+# SSH Slurm
 
 This backend connects to an existing Slurm cluster through an operator-configured
 SSH alias. The adapter has no site name or fixed shared filesystem path. The
-current implementation supports one node, with a typed `gpu:MODEL:COUNT` GRES.
+current implementation supports one node. The scheduler owns queueing, accounting,
+cancellation and observations. Operators choose two independent profile settings:
+
+| Profile field | Default | Alternative |
+|---|---|---|
+| `launcher` | `apptainer` runs a verified SIF | `ht-run` runs a delivered worker in the cluster environment |
+| `gpu_request` | `typed-gres` requests `--gres=gpu:MODEL:COUNT` | `gpus-per-node` requests a count on a homogeneous partition |
+
+Both choices are frozen in the Attempt. Omitted defaults preserve existing documents.
+Use distinct executor identities for different site policies. For a HyperTrain
+partition set `"launcher": "ht-run", "gpu_request": "gpus-per-node"` inside
+`profile`. Keep the account, partition, QoS, GPU model, storage roots and SSH
+jump host in deployment configuration. Use a partition dedicated to that model
+when requesting GPUs by count.
+
+## Host environment with ht-run
+
+Configure `delivery.root` and an operator-registered `prebuilt: true` runtime.
+Omit `sif_path`, `sif_sha256` and `oci_image`. Use a versioned runtime ID and
+a SHA256 image_id identifying the operator's host environment manifest. Rotate
+these identities when the environment changes. Unlike a SIF, the external
+environment is maintained by the operator and is not verified as a container.
+Set the worker's `runtime_environment` to include `CUDA_VISIBLE_DEVICES` and
+set the worker base environment's PATH, HOME and cache paths for the shared
+filesystem. Set `source_dir` to an absolute path. Delivered code supplies the
+actual working directory. The client selects the default or sole runtime
+without a Dockerfile; otherwise pass `--runtime NAME`.
+
+Use shared storage for run, code and dataset roots. Each Attempt gets its own
+`tmp` directory under the Attempt root for both the step and managed training.
+The launcher reserves TMPDIR, TMP and TEMP. The initial host implementation
+does not support container-only read-only dataset mounts or login-node
+preparation scripts. Use files already available on shared storage.
+The Apptainer-specific setup below applies to the default launcher.
 
 ## Executor and credentials
 

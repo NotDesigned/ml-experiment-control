@@ -110,6 +110,25 @@ pub fn plan_with_inputs(
         timeout_seconds: timeout,
     };
     manifest.environment.extend(spec.execution.env.clone());
+    if spec.backend.launcher == super::Launcher::HtRun {
+        if !runtime
+            .runtime_environment
+            .iter()
+            .any(|key| key == "CUDA_VISIBLE_DEVICES")
+            || !datasets.is_empty()
+        {
+            return Err(helper::Error::Metadata);
+        }
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            if manifest
+                .environment
+                .insert(key.into(), super::host_scratch(spec))
+                .is_some()
+            {
+                return Err(helper::Error::Metadata);
+            }
+        }
+    }
     if let Some(value) = restore {
         let plan =
             crate::checkpoints::restore_plan(value, None).map_err(|_| helper::Error::Metadata)?;
