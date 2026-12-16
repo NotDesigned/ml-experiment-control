@@ -2559,7 +2559,7 @@ async fn a_configured_cloud_service_can_read_a_slurm_run_in_an_explicit_run_proj
         ] {
             assert_eq!(
                 routed(&app, "GET", &format!("{path}{query}"), "").await.0,
-                400
+                422
             );
         }
         let (_, run) = routed(&app, "GET", "/api/runs/demo/train", "").await;
