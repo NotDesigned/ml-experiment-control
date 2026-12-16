@@ -30,7 +30,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
 async fn post(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let Some(report) = serde_json::from_slice::<Report>(&body)
         .ok()
-        .and_then(|r| r.sanitize(""))
+        .and_then(|r| r.sanitize(&state.auth.token))
     else {
         return http_effect::failure(error(400, "INVALID_FEEDBACK", "Invalid feedback fields"));
     };

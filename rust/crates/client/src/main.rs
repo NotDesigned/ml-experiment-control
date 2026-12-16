@@ -718,8 +718,12 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
     if matches!(args.command, Command::SessionStart) {
         let file = config_path(args.config.clone());
         let settings = credentials::load_settings(&file).unwrap_or_default();
+        let proxy = args
+            .proxy
+            .clone()
+            .or_else(|| std::env::var("ML_EXPD_PROXY").ok());
         let policy = settings.resolve_proxy(
-            args.proxy.as_deref(),
+            proxy.as_deref(),
             std::env::var("ML_EXPD_USE_SYSTEM_PROXY")
                 .ok()
                 .map(|s| config::parse_bool_env(&s))
@@ -1273,11 +1277,24 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             rows.iter()
                                 .map(|v| {
                                     format!(
-                                        "{} ×{} [{}] {}",
+                                        "{} ×{} [{}] {}  (v{}{}{}{})",
                                         v["id"].as_str().unwrap_or("?"),
                                         v["count"],
                                         v["report"]["kind"].as_str().unwrap_or("?"),
-                                        v["report"]["message"].as_str().unwrap_or("")
+                                        v["report"]["message"].as_str().unwrap_or(""),
+                                        v["report"]["version"].as_str().unwrap_or("?"),
+                                        v["report"]["command"]
+                                            .as_str()
+                                            .map(|s| format!(" · ml-exp {s}"))
+                                            .unwrap_or_default(),
+                                        v["report"]["executor"]
+                                            .as_str()
+                                            .map(|s| format!(" · {s}"))
+                                            .unwrap_or_default(),
+                                        v["report"]["run"]
+                                            .as_str()
+                                            .map(|s| format!(" · {s}"))
+                                            .unwrap_or_default()
                                     )
                                 })
                                 .collect::<Vec<_>>()

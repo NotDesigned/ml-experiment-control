@@ -117,6 +117,8 @@ fn worker_fetch(method: &Method, path: &str) -> Option<String> {
         .then(|| format!("{}/{}/{} {}", parts[3], parts[4], parts[5], parts[6]))
 }
 
+const MIN_CLIENT_VERSION: &str = "0.36.0";
+
 async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     // Scoped agent data-plane routes enforce their own revocable `ml_exp_agt_...`
     // bearer token inside their handlers and never accept or grant admin access.
@@ -157,13 +159,15 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
             .into_response();
     }
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        "x-ml-exp-feedback",
-        axum::http::HeaderValue::from_static("1"),
-    );
+    if state.api.is_some() {
+        response.headers_mut().insert(
+            "x-ml-exp-feedback",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
     response.headers_mut().insert(
         "x-ml-exp-client-min",
-        axum::http::HeaderValue::from_static("0.36.0"),
+        axum::http::HeaderValue::from_static(MIN_CLIENT_VERSION),
     );
     response.headers_mut().insert(
         "x-ml-exp-client-max",
@@ -183,7 +187,10 @@ fn health_document(
     sources: Option<&sources::Service>,
     submissions: Option<&backends::slurm::service::Service>,
 ) -> serde_json::Value {
-    let mut capabilities = vec!["bearer-auth.v1", "deployment-readiness.v1", "feedback.v1"];
+    let mut capabilities = vec!["bearer-auth.v1", "deployment-readiness.v1"];
+    if reads {
+        capabilities.push("feedback.v1");
+    }
     if lifecycle {
         capabilities.push("project-lifecycle.v1");
     }
@@ -213,7 +220,7 @@ fn health_document(
     }
     json!({
         "status":"ok", "server_version":env!("CARGO_PKG_VERSION"),
-        "client_versions":{"min":"0.36.0","max":env!("CARGO_PKG_VERSION")},
+        "client_versions":{"min":MIN_CLIENT_VERSION,"max":env!("CARGO_PKG_VERSION")},
         "openapi_path":"/api/v2/openapi.json", "capabilities":capabilities,
         "projects":projects, "workspace_id":workspace_id, "local_reads_configured":reads,
         "source_archive_limits":sources.map(sources::Service::limits),

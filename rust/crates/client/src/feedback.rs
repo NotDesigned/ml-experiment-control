@@ -108,6 +108,9 @@ impl Client {
         )
     }
     pub fn feedback_executor(&self, run: &str) -> Option<String> {
+        if run.contains(&self.token) {
+            return None;
+        }
         let (p, r) = run.split_once('/')?;
         ml_exp_core::identity::validate_id(p).ok()?;
         ml_exp_core::identity::validate_id(r).ok()?;
