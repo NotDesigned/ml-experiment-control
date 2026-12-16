@@ -96,8 +96,8 @@ impl Service {
                 json!({"phase":saved.evidence.worker.phase,"observed_at":saved.observed_at});
             value["input_delivery"] = selected.cloned().unwrap_or(Value::Null);
             value["inputs"] = Value::Array(inputs);
-        } else if let Some(failure) = self.startup_failure(&prepared)? {
-            // Said by a worker that never reported; availability stays NOT_REPORTED.
+        }
+        if let Some(failure) = self.startup_failure(&prepared)? {
             value["startup_failure"] = failure;
         }
         Ok(Some(value))
@@ -272,12 +272,9 @@ impl Service {
         let worker_phase = exchange
             .as_ref()
             .and_then(|s| serde_json::to_value(s.evidence.worker.phase).ok());
-        let startup_failure = if exchange.is_none() {
-            self.startup_failure(&prepared)?
-                .and_then(|v| v["message"].as_str().map(str::to_owned))
-        } else {
-            None
-        };
+        let startup_failure = self
+            .startup_failure(&prepared)?
+            .and_then(|v| v["message"].as_str().map(str::to_owned));
         let is_agent = self
             .try_backend(&prepared.execution.backend_id)
             .is_some_and(|b| b.adapter.profile.is_agent());

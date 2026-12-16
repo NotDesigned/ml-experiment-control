@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.1 (2026-12-16)
+
+- The server now keeps redacted startup errors after PREPARED, including checkpoint restore failures. STARTED and FINISHED suppress these reports. Earlier discarded reports cannot be recovered. FB-a8a6221a87bf7691.
+- Agents running 0.41.1 wait for active jobs to finish before downloading an upgrade, keep heartbeats active during download, and retry failed transfers. For the first upgrade from older agents, use `ml-exp-worker-rs update --graceful` on the agent host.
+
 ## 0.41.0 (2026-12-16)
 
 - Resolve Slurm results by Run across clients. Use `ml-exp results PROJECT/RUN --attempt attempt-001 --list` to select a specific submission. Full logs reuse complete snapshots or verify both streams in one archive pass. Collection retries are independent of metric history. SSH transport uses compression and reports incomplete control frames separately. FB-1964576656943691, FB-7cfb86c0f38d275f, FB-58e7ea0cc37753cf.

@@ -298,7 +298,7 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
             .contains(&format!("Startup failure: {latest}"))
     );
 
-    // Once the Attempt has reported, a report is ignored and none is shown.
+    // A checkpoint restore can fail after PREPARED and before STARTED.
     let mut current = actions.observe(&action).unwrap()["execution"].clone();
     current["status"] = json!("VERIFIED");
     actions
@@ -316,7 +316,7 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
     let binding = package.config.binding().unwrap();
     let sha = ml_exp_core::slurm::helper::sha256_bytes;
     let config_sha256 = sha(&serde_json::to_vec(&package.config).unwrap());
-    let packet: ml_exp_core::cloud::exchange::Packet = serde_json::from_value(json!({
+    let mut packet: ml_exp_core::cloud::exchange::Packet = serde_json::from_value(json!({
         "contract":ml_exp_core::cloud::exchange::CONTRACT,"sequence":1,"previous_sha256":null,
         "package_sha256":sha(&serde_json::to_vec(&package).unwrap()),
         "evidence":{"contract":ml_exp_core::managed::remote::OBSERVATION_CONTRACT,"config_sha256":config_sha256,"job_id":binding.sha256,
@@ -327,6 +327,29 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
             "metrics":{"text":"","offset_bytes":0,"total_bytes":0,"problem":null}},
         "history":null,"checkpoint":null}))
     .unwrap();
+    packet.evidence.worker.phase = ml_exp_core::managed::evidence::Phase::Prepared;
+    let response = post(
+        Some(&channel.token),
+        "/api/worker-exchange/demo/train/attempt-001",
+        serde_json::to_vec(&packet).unwrap(),
+    );
+    assert_eq!(response.status().as_u16(), 200, "{:?}", response.text());
+    let restore = "checkpoint restore failed: ARCHIVE_UNAVAILABLE";
+    let response = post(Some(&channel.token), path, report(restore));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.bytes().unwrap()).unwrap(),
+        json!({"recorded":true})
+    );
+    let progress = client
+        .get(&format!("/api/submissions/{action}/progress"))
+        .unwrap();
+    assert_eq!(progress["availability"], "AVAILABLE");
+    assert_eq!(progress["startup_failure"]["message"], restore);
+
+    // A real start suppresses any prior report and rejects later ones.
+    packet.previous_sha256 = Some(packet.sha256().unwrap());
+    packet.sequence = 2;
+    packet.evidence.worker.phase = ml_exp_core::managed::evidence::Phase::Started;
     let response = post(
         Some(&channel.token),
         "/api/worker-exchange/demo/train/attempt-001",

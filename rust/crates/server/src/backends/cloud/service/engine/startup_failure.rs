@@ -1,7 +1,7 @@
 //! What a cloud worker says when it could not start, for providers whose logs are empty.
 //! It is evidence only: it changes no Run state, starts no retry and needs no Attempt
-//! storage. Only the latest report is kept, and only while the Attempt has sent no
-//! worker packet; once one exists, a report is ignored and none is shown.
+//! storage. Only the latest report is kept, and only until the worker starts training. A PREPARED
+//! packet may precede a failure to restore a checkpoint.
 use super::*;
 
 /// The largest request body a startup failure report may have.
@@ -44,7 +44,7 @@ impl Service {
             )?
         ))
     }
-    /// Keep the latest report of an Attempt that has not reported through the exchange.
+    /// Keep the latest report of an Attempt whose worker has not started.
     /// Returns whether it was kept.
     pub fn receive_startup_failure(
         &self,
@@ -72,7 +72,7 @@ impl Service {
         if message.is_empty() {
             return Err(invalid());
         }
-        if self.exchange_saved(&prepared)?.is_some() {
+        if self.worker_has_started(&prepared)? {
             return Ok(json!({"recorded":false}));
         }
         let saved = Saved {
@@ -87,11 +87,16 @@ impl Service {
             .map_err(io)?;
         Ok(json!({"recorded":true}))
     }
-    /// The kept report, while the Attempt still has no worker packet.
+    fn worker_has_started(&self, prepared: &Prepared) -> cloud::Result<bool> {
+        Ok(self.exchange_saved(prepared)?.is_some_and(|saved| {
+            saved.evidence.worker.phase != ml_exp_core::managed::evidence::Phase::Prepared
+        }))
+    }
+    /// The kept report, until the worker reports STARTED or later.
     pub(super) fn startup_failure(&self, prepared: &Prepared) -> cloud::Result<Option<Value>> {
         let name = Self::startup_failure_name(prepared)?;
         if !self.slots.entry_exists(OsStr::new(&name)).map_err(io)?
-            || self.exchange_saved(prepared)?.is_some()
+            || self.worker_has_started(prepared)?
         {
             return Ok(None);
         }

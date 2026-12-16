@@ -90,6 +90,28 @@ struct RunningJob {
     drain_sent_at: Option<Instant>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum DrainAction {
+    Wait,
+    Exit,
+    Reexec,
+    Upgrade,
+}
+
+fn drain_action(running: usize, local: bool, reexec: bool, upgrade: bool) -> DrainAction {
+    if running > 0 {
+        DrainAction::Wait
+    } else if reexec {
+        DrainAction::Reexec
+    } else if local {
+        DrainAction::Exit
+    } else if upgrade {
+        DrainAction::Upgrade
+    } else {
+        DrainAction::Wait
+    }
+}
+
 struct SharedState {
     session_id: String,
     executor_id: String,
@@ -98,7 +120,7 @@ struct SharedState {
     local_draining: bool,
     server_draining: bool,
     reexec_on_drain: bool,
-    upgrade_downloaded: bool,
+    upgrade_pending: bool,
     need_reregister: bool,
     fatal_disconnect: bool,
     last_activity: Instant,
@@ -1235,7 +1257,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         local_draining: false,
         server_draining: reg.draining,
         reexec_on_drain: false,
-        upgrade_downloaded: false,
+        upgrade_pending: false,
         need_reregister: false,
         fatal_disconnect: false,
         last_activity: Instant::now(),
@@ -1250,9 +1272,6 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
     let hb_server = server.clone();
     let hb_token = config.token.clone();
     let hb_work_root = work_root.clone();
-    let hb_self_exe = self_exe.clone();
-    let hb_use_proxy = config.use_proxy;
-    let hb_allow_insecure = config.allow_insecure_http;
     let hb_allow_gpus = config.allow_gpus.clone();
     let hb_tpu_model = config.tpu_model.clone();
     let hb_vram_thresh = config
@@ -1427,10 +1446,9 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                             continue;
                         }
                         st.server_draining = resp.executor_draining;
-                        let need_upgrade_dl = resp.upgrade_requested && !st.upgrade_downloaded;
-                        if resp.upgrade_requested {
-                            st.local_draining = true;
-                        }
+                        // Keep heartbeats and cancellation running during a slow download.
+                        // A remote upgrade must never trigger a plain local drain exit.
+                        st.upgrade_pending = resp.upgrade_requested;
                         if resp.disconnect {
                             eprintln!(
                                 "ml-exp-agent: server requested disconnect; will re-register if token active"
@@ -1460,47 +1478,6 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                                         jid, job.pid
                                     );
                                     signal_process_group(job.pid, libc::SIGUSR1);
-                                }
-                            }
-                        }
-                        drop(st);
-                        if need_upgrade_dl {
-                            eprintln!(
-                                "ml-exp-agent: remote upgrade requested (target={:?}); downloading & verifying new worker binary...",
-                                resp.target_worker_sha256
-                            );
-                            match update_worker_binary(
-                                &hb_server,
-                                &hb_token,
-                                &hb_self_exe,
-                                hb_use_proxy,
-                                hb_allow_insecure,
-                                false,
-                            ) {
-                                Ok(WorkerUpdateOutcome::Updated {
-                                    new_sha256, bytes, ..
-                                }) => {
-                                    eprintln!(
-                                        "ml-exp-agent: staged upgraded worker binary ({bytes} bytes, {new_sha256}); will exec() once active jobs finish"
-                                    );
-                                    if let Ok(mut st2) = hb_shared.lock() {
-                                        st2.upgrade_downloaded = true;
-                                        st2.local_draining = true;
-                                        st2.reexec_on_drain = true;
-                                    }
-                                }
-                                Ok(WorkerUpdateOutcome::AlreadyUpToDate { sha256 }) => {
-                                    eprintln!(
-                                        "ml-exp-agent: binary on disk already matches {sha256}; will exec() once active jobs finish"
-                                    );
-                                    if let Ok(mut st2) = hb_shared.lock() {
-                                        st2.upgrade_downloaded = true;
-                                        st2.local_draining = true;
-                                        st2.reexec_on_drain = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    eprintln!("ml-exp-agent: remote binary upgrade failed: {err}");
                                 }
                             }
                         }
@@ -1550,7 +1527,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             (
                 st.need_reregister,
                 st.fatal_disconnect,
-                st.local_draining || st.server_draining,
+                st.local_draining || st.server_draining || st.upgrade_pending,
                 st.running.len(),
                 st.completed_jobs,
                 st.last_activity,
@@ -1612,17 +1589,51 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         }
 
         if draining {
-            if running_count == 0 {
-                if let Ok(st) = shared.lock() {
-                    if st.reexec_on_drain {
-                        do_reexec = true;
-                        break;
-                    }
-                    if st.local_draining {
-                        eprintln!("ml-exp-agent: local drain complete; exiting cleanly");
-                        break;
+            // Only the claim loop can start work. Wait for it to be idle and release
+            // the shared lock before doing any network or filesystem I/O.
+            let action = match shared.lock() {
+                Ok(st) => drain_action(
+                    st.running.len(),
+                    st.local_draining,
+                    st.reexec_on_drain,
+                    st.upgrade_pending,
+                ),
+                Err(_) => break,
+            };
+            match action {
+                DrainAction::Reexec => {
+                    do_reexec = true;
+                    break;
+                }
+                DrainAction::Exit => {
+                    eprintln!("ml-exp-agent: local drain complete; exiting cleanly");
+                    break;
+                }
+                DrainAction::Upgrade => {
+                    eprintln!("ml-exp-agent: idle, downloading and verifying requested upgrade");
+                    match update_worker_binary(
+                        &server,
+                        &config.token,
+                        &self_exe,
+                        config.use_proxy,
+                        config.allow_insecure_http,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            do_reexec = !stop_flag.load(Ordering::Relaxed);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "ml-exp-agent: remote binary upgrade failed: {err}; retrying in {backoff_secs}s"
+                            );
+                            thread::sleep(Duration::from_secs(backoff_secs));
+                            backoff_secs = (backoff_secs * 2).min(30);
+                            continue;
+                        }
                     }
                 }
+                DrainAction::Wait => {}
             }
             thread::sleep(Duration::from_secs(2));
             continue;
@@ -2519,6 +2530,15 @@ fn spawn_claimed_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_upgrade_waits_for_idle_and_never_exits_as_a_local_drain() {
+        assert_eq!(drain_action(1, false, false, true), DrainAction::Wait);
+        assert_eq!(drain_action(0, false, false, true), DrainAction::Upgrade);
+        assert_eq!(drain_action(0, false, false, false), DrainAction::Wait);
+        assert_eq!(drain_action(0, true, true, true), DrainAction::Reexec);
+        assert_eq!(drain_action(0, true, false, false), DrainAction::Exit);
+    }
 
     #[test]
     fn parses_nvidia_smi_csv_rows() {
