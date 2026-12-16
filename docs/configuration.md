@@ -66,12 +66,44 @@ installs the highest one after checking hash, platform and version, and refuses 
 automatic downgrade. `ml-exp update --version X.Y.Z` selects an exact version. An
 update never changes connection defaults or a server installation.
 
-During normal human Layer-1 commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`,
-`backend`, `data`, `env`), `ml-exp` also detects updates automatically through two paths:
-1. **Zero-latency server version check**: whenever `/api/health` advertises a newer `server_version` than the local binary, `ml-exp` caches it in `update-check.json` and prints a one-line notice on `stderr`.
-2. **Throttled 12-hour release check**: for HTTPS servers, if `update-check.json` is older than 12 hours, the client checks the latest `native-vX.Y.Z` release with a bounded timeout.
-- Set `ML_EXPD_NO_UPDATE_CHECK=1` to disable automatic update checks and notices; `--json` and Layer-2 protocol commands automatically suppress update notices on `stderr`.
-- Set `auto_update = true` in `ml-exp.toml` or `ML_EXPD_AUTO_UPDATE=1` to automatically verify, atomically self-replace `ml-exp`, and re-exec your original command whenever a newer release is found.
+## Agent sessions and feedback
+
+Invoke `ml-exp session-start` only at SessionStart. Forward nonempty stdout to
+the agent as additional context. With `--json`, forward the `context` field.
+Successful checks are cached for 24 hours in the client configuration directory.
+Concurrent checks share a lock. Updates use the existing release verification
+and atomic replacement. The newly installed binary supplies `changelog --since`
+for the previous version. Other commands can warn about server compatibility
+without installing anything or replaying a command. Use separate installations
+for concurrent experiments requiring independent version pins.
+
+- Set `ML_EXPD_PIN_VERSION=1` to block both automatic installation and explicit
+  `update` writes. Read-only `update --check` remains available.
+- Set `auto_update = false` in ml-exp.toml or `ML_EXPD_AUTO_UPDATE=0` to skip
+  session installs. `ML_EXPD_NO_UPDATE_CHECK=1` also suppresses release notices.
+- The authenticated health response declares inclusive `client_versions.min`
+  and `client_versions.max`. Incompatible clients warn on the first response.
+
+```sh
+ml-exp feedback "Resume needed a second manual lookup" --kind friction --run demo/train
+ml-exp feedback "Add an executor filter" --kind suggestion
+ml-exp feedback --list --json
+```
+
+Reports are visible to users of the same authenticated ml-expd API. A report
+contains its kind, sanitized message, client version and optional command name,
+executor and run. The server groups reports by kind, command and normalized
+message, retaining the latest context, count and first/last Unix timestamps.
+Use the returned `FB-` ID in the release notes when a fix ships. The private
+registry file is capped at 4 MiB. Writes fail explicitly when full.
+
+After the API advertises feedback support, the CLI makes at most one best-effort
+report per invocation for nonzero exits, HTTP 5xx or structured BLOCKED results.
+It sends only a command name and structured diagnostic codes with available
+run context. Raw arguments, logs and error bodies are excluded. Failures before
+an authenticated response and offline failures may go unreported. Set
+`ML_EXPD_FEEDBACK=0` to disable automatic reports. Manual feedback still works.
+Never include credentials or private data in free text.
 
 ## Repository configuration (`ml-exp.toml` / `pyproject.toml`)
 

@@ -53,6 +53,21 @@ pub(crate) struct Args {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Check for a verified update at an agent session boundary and emit new release notes.
+    SessionStart,
+    /// Send sanitized feedback to the configured server or list grouped reports.
+    Feedback {
+        #[arg(required_unless_present = "list", conflicts_with = "list")]
+        message: Option<String>,
+        #[arg(long,value_parser=["bug","friction","suggestion"],requires="message")]
+        kind: Option<String>,
+        #[arg(long, requires = "message")]
+        run: Option<String>,
+        #[arg(long, requires = "message")]
+        executor: Option<String>,
+        #[arg(long)]
+        list: bool,
+    },
     /// Submit an experiment asynchronously (reads defaults from `ml-exp.toml` / `pyproject.toml`).
     #[command(
         after_help = "Examples:\n  ml-exp submit my-run --gpus 4 -- python src/train.py --lr 3e-4\n  ml-exp submit my-run --gpus 4 --seeds 0,1,2 --torchrun -- src/train.py\n\n\

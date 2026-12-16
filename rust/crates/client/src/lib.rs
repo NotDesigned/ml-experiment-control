@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod datasets;
 pub mod derived;
 pub mod dockerfile;
+pub mod feedback;
 pub mod local;
 pub mod modal;
 pub mod observation;

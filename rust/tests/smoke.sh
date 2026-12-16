@@ -86,6 +86,26 @@ if "$smoke_bins/ml-exp" --config "$smoke_root/client.json" get /api/actions/exec
   echo 'unported mutation unexpectedly succeeded' >&2; exit 1
 fi
 grep -q 'HTTP 501' "$smoke_root/not-implemented.json"
+# The original error remains a failure, but is reported once without parsing stderr.
+feedback_cli=("$smoke_bins/ml-exp" --config "$smoke_root/client.json")
+"${feedback_cli[@]}" feedback --list --json > "$smoke_root/feedback.json"
+grep -q 'HTTP 501' "$smoke_root/feedback.json"
+for i in 1 2; do
+  "${feedback_cli[@]}" feedback 'unexpected result password=never-send-this' --kind bug --run demo/train --executor cpu --json > "$smoke_root/issue.json"
+done
+grep -q '"count": 2' "$smoke_root/issue.json"
+grep -q 'FB-' "$smoke_root/issue.json"
+grep -q 'demo/train' "$smoke_root/issue.json"
+if grep -q 'never-send-this' "$smoke_root/registry/client-feedback.json"; then
+  echo 'feedback leaked a secret' >&2; exit 1
+fi
+ML_EXPD_PIN_VERSION=1 "${feedback_cli[@]}" session-start --json | grep -q '"disabled"'
+client_version=$("${feedback_cli[@]}" --version | cut -d' ' -f2)
+printf '{"version":"%s","checked_at":%s}' "$client_version" "$(date +%s)" > "$smoke_root/session-update.json"
+"${feedback_cli[@]}" session-start --json | grep -q '"cached"'
+if ML_EXPD_PIN_VERSION=1 "${feedback_cli[@]}" update > "$smoke_root/disabled.log" 2>&1; then
+  echo 'version pin was bypassed' >&2; exit 1
+fi
 grep -q '"scheduler_mutations": false' "$smoke_root/health.json"
 grep -q '"training": "INCOMPLETE"' "$smoke_root/readiness.json"
 if grep -q 'native-smoke-test-token' "$smoke_root/config.json" "$smoke_root/health.json" "$smoke_root/server.log" "$smoke_root/server.stderr"; then

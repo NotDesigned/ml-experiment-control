@@ -14,6 +14,7 @@ pub mod distribution;
 pub mod durable;
 pub mod environment;
 pub mod failures;
+pub mod feedback;
 pub mod first_submission;
 pub mod identity;
 pub mod input_progress;

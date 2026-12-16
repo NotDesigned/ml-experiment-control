@@ -68,9 +68,11 @@ pub(crate) fn apply_proxy(
 }
 
 // No Debug implementation: the bearer token must never be formatted.
+#[derive(Clone)]
 pub struct Client {
+    pub(crate) signals: std::sync::Arc<crate::feedback::Signals>,
     base: String,
-    token: String,
+    pub(crate) token: String,
     http: reqwest::blocking::Client,
     object_http: reqwest::blocking::Client,
 }
@@ -222,6 +224,7 @@ impl Client {
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self {
+            signals: Default::default(),
             base,
             token,
             http,
@@ -462,6 +465,7 @@ impl Client {
     }
 
     fn decode(&self, response: reqwest::blocking::Response) -> Result<serde_json::Value, Error> {
+        self.signals.headers(&response);
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let code = response
@@ -506,7 +510,9 @@ impl Client {
         if bytes.len() as u64 > RESPONSE_LIMIT {
             return Err(Error::Response);
         }
-        serde_json::from_slice(&bytes).map_err(|_| Error::Response)
+        let value = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
+        self.signals.observe(&value);
+        Ok(value)
     }
 }
 
@@ -538,6 +544,47 @@ mod tests {
             assert!(request.len() < 8192);
         }
         String::from_utf8(request).unwrap().to_lowercase()
+    }
+
+    #[test]
+    fn blocked_report_is_bounded_and_a_failed_feedback_post_is_not_replayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            let body = r#"{"status":"BLOCKED","blocked_by":["SYNC_REQUIRED"],"detail":"do-not-copy","run_id":"r","project":"p","executor":"cpu"}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nX-ML-Exp-Feedback: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            drop(socket);
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..500 {
+                if let Ok((mut socket, _)) = listener.accept() {
+                    socket.set_nonblocking(false).unwrap();
+                    let headers = read_request(&mut socket);
+                    assert!(headers.starts_with("post /api/feedback "));
+                    let length = headers
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    let mut data = vec![0; length];
+                    socket.read_exact(&mut data).unwrap();
+                    let text = String::from_utf8(data).unwrap();
+                    assert!(text.contains("BLOCKED SYNC_REQUIRED") && text.contains("p/r"));
+                    assert!(!text.contains("do-not-copy") && !text.contains("native-test"));
+                    socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no feedback received");
+        });
+        let client = Client::new(&base, "native-test".into()).unwrap();
+        let result = client.get("/api/test").unwrap();
+        client.report_exit("purge", None, None, None);
+        assert_eq!(result["status"], "BLOCKED");
+        thread.join().unwrap();
     }
 
     #[test]
