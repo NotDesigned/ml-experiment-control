@@ -63,13 +63,15 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --no-install-project
 ```
 
-Training code writes structured JSONL metrics to `METRICS_PATH` and checkpoints to `STATE_DIR`. Small summary files (`*.json`, `*.yaml`, `*.jsonl`, `*.csv`, `*.txt`, `*.md` up to 16 MiB) written to either `OUTPUT_DIR` or top-level `STATE_DIR` are collected automatically:
+Training code writes metrics with the worker-provided `ml_exp` Python module and checkpoints to `STATE_DIR`. Small summary files (`*.json`, `*.yaml`, `*.jsonl`, `*.csv`, `*.txt`, `*.md` up to 16 MiB) written to either `OUTPUT_DIR` or top-level `STATE_DIR` are collected automatically:
 
 ```python
 import json, os
 
-with open(os.environ["METRICS_PATH"], "a") as metrics:
-    metrics.write(json.dumps({"name": "val/loss", "value": 2.41, "unit": "nats/token", "step": 100}) + "\n")
+import ml_exp
+
+with ml_exp.init(units={"val/loss": "nats/token"}) as run:
+    run.log({"val/loss": 2.41}, step=100)
 with open(os.path.join(os.environ["OUTPUT_DIR"], "summary.json"), "w") as summary:
     json.dump({"final_loss": 2.41}, summary)
 ```
@@ -252,7 +254,7 @@ another training run.
 | Download on the backend | `data_preparation` script writes `DATA_DIR` | [Native usage guide](../rust/README.md#one-experiment-configuration) |
 | Keep complete recovery state | Atomically publish a ready generation in `STATE_DIR`; register with `ml-exp run checkpoint SUBMISSION_ID` | [Checkpoints](persistent-checkpoints.md) |
 | Restore an exact checkpoint | New Run with `resume_from`, or `ml-exp run retry` with `--checkpoint` | [Restore](persistent-checkpoints.md#register-and-restore) |
-| Emit curves and chosen results | JSONL records in `METRICS_PATH` | [Metrics](metrics.md) |
+| Emit curves and chosen results | `ml_exp.log()` | [Metrics](metrics.md) |
 | Require exported files | `artifacts.required_files` | [Result recovery](recovery.md) |
 | Run a parameter matrix | `ml-exp run batch` | [Batches](../rust/README.md#batches) |
 

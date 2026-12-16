@@ -69,14 +69,17 @@ impl Health {
     }
 }
 
-fn load(db: &rusqlite::Connection, key: &ScopeRow, through: i64) -> Result<Health> {
-    let saved: Option<(i64, String)> = db
-        .query_row(
+fn load(db: &rusqlite::Connection, key: &ScopeRow, through: i64, cached: bool) -> Result<Health> {
+    let saved: Option<(i64, String)> = if cached {
+        db.query_row(
             "SELECT through_seq,body FROM metric_health WHERE scope_key=? AND through_seq<=?",
             params![key.key, through],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
+        .optional()?
+    } else {
+        None
+    };
     let (after, mut health) = match saved {
         Some((n, body)) => (n, serde_json::from_str(&body)?),
         None => (0, Health::default()),
@@ -105,7 +108,7 @@ pub(super) fn advance(
     if before == through {
         return Ok(());
     }
-    let mut health = load(tx, key, before)?;
+    let mut health = load(tx, key, before, true)?;
     let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
         row.get(0)
     })?;
@@ -123,6 +126,7 @@ impl Store {
     /// Kept out of run_scopes: background publishers poll all scopes frequently.
     pub fn tracking_scopes(&self, guard: &RecordGuard<'_>) -> Result<Vec<Value>> {
         let mut scopes = self.run_scopes(guard)?;
+        let cached = self.has_table("metric_health")?;
         self.database.read_only(|db| -> Result<()> {
             for scope in &mut scopes {
                 let id = scope["id"].as_str().ok_or(Error::Scope)?;
@@ -131,7 +135,7 @@ impl Store {
                     Health::default()
                 } else {
                     let key = ScopeRow::find(db, id)?;
-                    load(db, &key, through)?
+                    load(db, &key, through, cached)?
                 };
                 scope["metrics"] = json!(health);
             }

@@ -78,7 +78,7 @@ does not change command arguments or define scientific success.
 ## Curves and chosen results
 
 Enabling W&B does not extract loss automatically. Training/evaluation code must
-write [metric records](metrics.md#record-and-query) to `METRICS_PATH`:
+use the [ml_exp SDK](metrics.md#record-and-query):
 
 - Records without `summary` are history points. Multiple measured steps/epochs form a curve.
 - `summary:true` declares the result selected by experiment code. It does not add a curve point or select the best checkpoint.
@@ -100,11 +100,11 @@ compatible units/protocols for comparisons. Two observations with the same key
 inside a single history row cannot be represented without overwriting, and
 publication reports `DISPLAY_NAME_CONFLICT` instead.
 
-Charts use explicit training `step`, otherwise `epoch`, when supplied. These
-coordinates are stored as hidden `ml_expd/axes/...` helper fields; a metric with
-no scientific coordinate uses W&B's default history position. There is no
-automatic second epoch curve or two-point visibility gate. W&B's internal
-`_step` is a publication position, independent of training progress.
+W&B metric definitions use a shared `global_step` axis, or `global_epoch`
+for epoch-only curves. W&B's internal `_step` counts publication rows, including
+metadata and lifecycle rows. A resumed run can have many rows per training step.
+Always log the restored global training step. Set existing custom panels to
+`global_step` explicitly. Previously published rows are never rewritten.
 
 The same exact name appears in the live and final summary. An explicit summary
 wins; otherwise the latest accepted observation is used, never minimum loss or

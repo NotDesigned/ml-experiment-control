@@ -895,15 +895,40 @@ impl Service {
     }
     pub fn tracking_status(&self, project: &str, run: &str) -> cloud::Result<Value> {
         let prepared = self.saved(project, run)?.ok_or_else(missing)?;
-        let records = self.exchange_records(&prepared)?;
+        // Status is a read. Only authenticated ingress may create a journal
+        // binding, even when status races the very first worker packet.
+        let root = self
+            .authority(project, run)?
+            .child(OsStr::new(run), false)
+            .map_err(io)?;
+        let manifest = read(&root, "manifest.json")?;
+        let expected =
+            ml_exp_core::records::native_binding(&manifest, &prepared.execution.binding.run_sha256)
+                .map_err(why!(cloud::Error::evidence()))?;
+        let route = &expected["route"];
+        let empty = || json!({"project":project,"run_id":run,"wandb":route,"scopes":[],"status":"NOT_STARTED","cloud_query_performed":false});
+        if !self
+            .settings
+            .registry_root
+            .join("tracking/outbox.sqlite")
+            .try_exists()
+            .map_err(io)?
+        {
+            return Ok(empty());
+        }
+        let records = crate::records::Store::read_only(&self.settings.registry_root);
         let guard = records
             .guard(project, run)
             .map_err(why!(cloud::Error::evidence()))?;
-        let binding = records
+        let Some(binding) = records
             .binding(&guard)
             .map_err(why!(cloud::Error::evidence()))?
-            .ok_or_else(cloud::Error::evidence)?;
-        let route = &binding["route"];
+        else {
+            return Ok(empty());
+        };
+        if binding != expected {
+            return Err(cloud::Error::evidence());
+        }
         let mut scopes = records
             .tracking_scopes(&guard)
             .map_err(why!(cloud::Error::evidence()))?;

@@ -97,7 +97,7 @@ variables as every other backend, documented in
 |---|---|---|
 | `state` | `STATE_DIR` | Gateway staging, before the job is queued |
 | `outputs` | `OUTPUT_DIR` | The worker, which refuses one that already exists |
-| `outputs/metrics.jsonl` | `METRICS_PATH` | Training code |
+| `outputs/metrics.jsonl` | `ml_exp.log()` | Training code |
 | `worker` | None | The worker, for its own ledger and receipt |
 
 `DATASETS_JSON` holds each receipt root, and the job binds that root read-only at its

@@ -138,7 +138,7 @@ impl Store {
         scope: &str,
     ) -> Result<Vec<DerivedBatch>> {
         self.require_scope(guard, scope)?;
-        if self.read_only {
+        if self.read_only && !self.has_table("derived_batches")? {
             return Ok(Vec::new());
         }
         let batches = self.database.read_only(|connection| -> Result<_> {

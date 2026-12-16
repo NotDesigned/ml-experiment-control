@@ -18,7 +18,7 @@ These variables are the same on Slurm and PAI DLC:
 | `STATE_DIR` | This Attempt's persistent complete recovery generations |
 | `RESUME_STATE_DIR` | Previous Attempt's `state/` directory when continuing after preemption or `ml-exp retry` |
 | `OUTPUT_DIR` | Results. Everything below it (plus small text/JSON summaries in top-level `STATE_DIR`) is archived on collection |
-| `METRICS_PATH` | [Metric records](metrics.md), at `OUTPUT_DIR/metrics.jsonl` |
+| `ml_exp.log()` | [Metric records](metrics.md), at `OUTPUT_DIR/metrics.jsonl` |
 | `RESUME_DIR` | Exact verified prior generation. Set only on a restoring Attempt |
 | `RESUME_CHECKPOINT_ID`, `RESUME_STEP` | That generation's checkpoint ID and step. Set only on a restoring Attempt |
 

@@ -825,12 +825,25 @@ impl Store {
         self.require_scope(guard, scope)?;
         Ok(value)
     }
+    fn has_table(&self, name: &str) -> Result<bool> {
+        self.database.read_only(|db| -> Result<_> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                [name],
+                |row| row.get(0),
+            )?)
+        })
+    }
     pub fn run_scopes(&self, guard: &RecordGuard<'_>) -> Result<Vec<Value>> {
         self.require_guard(guard)?;
+        let total = if self.read_only && self.has_table("derived_events")? {
+            PUBLISHED_TOTAL.replace("KEY", KEY).replace("SCOPE", "s.id")
+        } else {
+            self.total_sql("s.id")
+        };
         let mut value: Vec<Value> = self.database.read_only(|connection| -> Result<_> {
             let mut statement = connection.prepare(&format!(
-                "SELECT s.*,{} AS total FROM scopes s WHERE project=? AND run=?",
-                self.total_sql("s.id")
+                "SELECT s.*,{total} AS total FROM scopes s WHERE project=? AND run=?"
             ))?;
             let value = statement
                 .query_map(params![guard.project, guard.run], row_document)?

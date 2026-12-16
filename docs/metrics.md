@@ -1,55 +1,53 @@
-# Metrics: curves, results and provenance
-
-`METRICS_PATH` is `OUTPUT_DIR/metrics.jsonl`, so it is already part of the results. Do not copy
-it into `OUTPUT_DIR` yourself: copying a file onto itself fails.
-
-Experiment code defines and computes metrics. ML-Expd stores arbitrary named
-measurements with units and context, validates their declared schema and exposes
-them through the API. Optional [W&B](wandb.md) and [MLflow](mlflow.md) publication
-use the same accepted records.
-There is no required accuracy, perplexity or project-specific metric vocabulary.
-
-For existing local training, see [local attachment](#attach-metrics-from-local-training).
-To add evaluations computed after a cloud Run ended, see
-[derived metrics](#add-derived-metrics-to-an-ended-run).
-To remove metric names from what W&B shows for a finished Attempt, see
-[W&B rebuilds](wandb.md#rebuild-a-finished-wb-run-without-some-metrics);
-records here never change.
+# Metrics, curves and provenance
 
 ## Record and query
 
-Write one JSON record per line to the file named by `METRICS_PATH`. On every backend
-this is `OUTPUT_DIR/metrics.jsonl`, separate from `STATE_DIR`, so it is also part of
-the result archive. Any language works; this example uses only the Python standard
-library:
+Starting in 0.39.0, upgrade the client and workers and migrate training code to
+`import ml_exp`. The worker makes this standard-library-only Python module available
+on `PYTHONPATH`. Preserve that search path when spawning your trainer. A new Run
+uses the versioned SDK stream. Old hand-written JSONL and wide tables are rejected
+with `ML_EXP_SDK_REQUIRED`. Runs created before the change keep their frozen ingestion
+contract. Do not rewrite old results or change the writer of an active Run.
 
 ```python
-import json, os
+import ml_exp
 
-metrics = open(os.environ["METRICS_PATH"], "a")
-
-def write(**record):
-    metrics.write(json.dumps(record) + "\n")
-    metrics.flush()
-
-write(name="train_loss", value=loss.item(), unit="nats/token", step=step,
-      dataset_id="training-v1")
-write(name="validation_loss", value=total_nll / target_tokens, unit="nats/token",
-      step=step, dataset_id="validation-v1",
-      numerator=total_nll, denominator=target_tokens)
-
-# Your code selects and evaluates the checkpoint to report:
-write(name="validation_loss", value=selected_loss, unit="nats/token",
-      step=selected_step, dataset_id="validation-v1",
-      checkpoint_id=selected_checkpoint,
-      numerator=selected_nll, denominator=selected_target_tokens, summary=True)
+with ml_exp.init(config={"lr": 0.0003}, units={"train/loss": "nats/token"}) as run:
+    ml_exp.log({"train/loss": 2.31, "train/lr": 0.0003}, step=28001)
+    run.log({"eval/accuracy": 0.86}, step=28001, units={"eval/accuracy": "fraction"},
+            checkpoint_id="step-28001", dataset_id="validation")
+    run.log({"eval/accuracy": 0.86}, step=28001, units={"eval/accuracy": "fraction"},
+            checkpoint_id="step-28001", dataset_id="validation", summary=True)
 ```
 
-A record without `summary` is a history point. `summary:true` declares an explicit
-comparison result; it neither chooses a checkpoint nor adds a curve point. Both use
-one append-only JSONL file. Do not replace it during final export. Write and flush
-complete lines. The image needs no client package, API token, W&B SDK/key or direct
-W&B connection.
+- Replace direct W&B or MLflow logging with `ml_exp.init`, `ml_exp.log` and
+  `ml_exp.finish()`. The context manager calls finish on exit. Running both
+  writers can create duplicate external runs. No tracker credentials belong in the image.
+- Pass the absolute training step restored from your checkpoint, even on a resumed
+  curve. Omitting it counts calls from zero in this process. `run.summary["score"] = value`
+  writes a chosen result at the latest logged step. Use `summary=True` for a specific
+  checkpoint or step. Summary records do not create extra history points.
+- Declare units at init or per call. The default is `"1"`. A frozen schema still
+  validates names and units. Use separate names for different curves. The SDK reserves
+  `global_step`, `global_epoch`, `_step` and the `ml_expd/` namespace.
+- Torch and NumPy scalar values are converted with `.item()`. Reduce distributed
+  measurements before logging. Only rank zero writes. Nonfinite measurements become
+  failed records. Invalid batches raise before writing any of their points.
+- Supply only public hyperparameters to `config` (up to 16 KiB of JSON including the
+  header). They are delivered under W&B config `sdk` and MLflow params `sdk.*`.
+  This leaves frozen submission parameters intact. Never log tokens or passwords.
+- For local use, run `ml-exp sdk > ml_exp.py` alongside your training script.
+  Use a fresh path per execution via `ml_exp.init(path="trial-01/metrics.jsonl")`.
+  See [local attachment](#attach-metrics-from-local-training). Managed runs write
+  `OUTPUT_DIR/metrics.jsonl` and include it in results automatically. Never truncate it.
+
+Use `ml-exp status PROJECT/RUN` to see metrics, latest step, server receipt time,
+invalid counts and up to 12 problem groups for the selected Attempt. Historical
+records can lack receipt times. Invalid counts include malformed lines. W&B and
+MLflow event counters include lifecycle and metadata events. Their independent
+cursors do not measure training steps. Inspect `ml-exp run tracking PROJECT/RUN --json`
+for the frozen route, skip reasons and publication errors. Neither status read
+contacts an external tracker.
 
 Compare structured metrics across one or multiple Runs aligned by `step` (or pin a north-star metric column in `ml-exp list`):
 
@@ -67,14 +65,15 @@ ml-exp run metrics --project my-study --run trial-001 \
 
 ## Record format
 
-One line is one JSON object, for example:
+The SDK writes one JSON object per line after an optional config header. Example of the on-disk wire format:
 
 ```json
-{"name":"validation_loss","value":2.5,"unit":"nats/token","step":100,"dataset_id":"validation-v1","variant_id":"baseline","checkpoint_id":"step-0100","numerator":25000,"denominator":10000,"summary":true}
+{"ml_exp":1,"name":"validation_loss","value":2.5,"unit":"nats/token","step":100,"dataset_id":"validation-v1","variant_id":"baseline","checkpoint_id":"step-0100","numerator":25000,"denominator":10000,"summary":true}
 ```
 
 | Fields | Contract |
 |---|---|
+| `ml_exp` | SDK wire version 1 |
 | `name`, `value`, `unit` | Metric name, JSON number or null, explicit unit; booleans are not values |
 | `step`, `epoch`, `timestamp` | Optional measurement position/time |
 | `dataset_id`, `variant_id`, `checkpoint_id` | Optional context; separate variants never overwrite one another |
@@ -340,19 +339,13 @@ source, datasets or weights. For example, the following fields can be added to
 }
 ```
 
-Write one explicit observation per JSONL line:
+Create the local stream using the exported SDK module.
 
-```json
-{"name":"train/loss","value":4.2,"unit":"nats/token","step":100,"epoch":0.5}
+```python
+import ml_exp
+with ml_exp.init(path="metrics.jsonl", units={"train/loss": "nats/token"}) as run:
+    run.log({"train/loss": 4.2}, step=100, epoch=0.5)
 ```
-
-Names, values, units, step, epoch and supplied scientific context are preserved.
-W&B uses exactly the supplied name, without added prefixes or suffixes. A scalar
-can omit step and epoch. The existing metric schema and non-finite-value rules
-apply; invalid JSON produces a diagnostic and increases `invalid_lines`.
-Wide logs such as `{"global_step":100,"train/loss":4.2}` require an explicit
-caller-written converter. The platform does not guess which fields are metrics
-or invent units.
 
 ```bash
 # Import all current bytes, then return.

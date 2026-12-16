@@ -168,6 +168,9 @@ pub fn normalize_eval_objects_to_derived_jsonl(
         let Some(map) = item.as_object() else {
             continue;
         };
+        if map.get("ml_exp") == Some(&json!(1)) && !map.get("value").is_some_and(Value::is_number) {
+            continue; // SDK config headers and failed observations are not scores.
+        }
         let step = infer_step_from_object(map).or(default_step);
         let mut extracted = Vec::new();
         flatten_numeric_object("", map, 0, &mut extracted);
@@ -207,7 +210,7 @@ pub fn normalize_eval_objects_to_derived_jsonl(
     if ordered.is_empty() {
         return Err(Error::Submit(
             "evaluation finished with exit code 0, but no numeric metrics were found in \
-             $METRICS_PATH, $EVAL_RESULTS_PATH (*eval*.json / *results*.json), or `ML_EXP_METRIC {...}` stdout lines"
+             ml_exp.log(), $EVAL_RESULTS_PATH (*eval*.json / *results*.json), or `ML_EXP_METRIC {...}` stdout lines"
                 .into(),
         ));
     }
@@ -335,7 +338,7 @@ eval_results_path = out_dir / "eval_results.json"
 
 env = os.environ.copy()
 env["OUTPUT_DIR"] = str(out_dir)
-env["METRICS_PATH"] = str(metrics_path)
+env["ML_EXP_METRICS_FILE"] = str(metrics_path)
 env["EVAL_RESULTS_PATH"] = str(eval_results_path)
 if state_path:
     env["STATE_DIR"] = state_path
@@ -352,7 +355,7 @@ elif state_path:
 
 raw_argv = json.loads(os.environ["ML_EXP_ATTACH_EVAL_ARGV_JSON"])
 def expand_token(tok):
-    for k in ("CHECKPOINT_PATH", "CHECKPOINT_DIR", "RESUME_DIR", "STATE_DIR", "MOUNT_STATE_DIR", "OUTPUT_DIR", "METRICS_PATH", "EVAL_RESULTS_PATH", "SOURCE_DIR"):
+    for k in ("CHECKPOINT_PATH", "CHECKPOINT_DIR", "RESUME_DIR", "STATE_DIR", "MOUNT_STATE_DIR", "OUTPUT_DIR", "EVAL_RESULTS_PATH", "SOURCE_DIR"):
         if k in env:
             tok = tok.replace("${" + k + "}", env[k]).replace("$" + k, env[k])
     return tok

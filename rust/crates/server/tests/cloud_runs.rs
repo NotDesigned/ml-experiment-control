@@ -818,6 +818,7 @@ fn create_reuse_restart_and_frozen_guard_without_provider_effects() {
         true,
     )
     .unwrap();
+    assert_eq!(initial_status["tracking"]["status"], "NOT_STARTED");
     assert!(initial_status["worker"]["state"].is_null());
     assert!(initial_status["training"]["process_state"].is_null());
     assert_eq!(initial_status["training"]["status"], "UNKNOWN");
@@ -833,7 +834,7 @@ fn create_reuse_restart_and_frozen_guard_without_provider_effects() {
     let package = execution.package().unwrap();
     let binding = package.config.binding().unwrap();
     let sha = ml_exp_core::slurm::helper::sha256_bytes;
-    let bytes=b"{\"name\":\"loss\",\"unit\":\"nats/token\",\"step\":10,\"value\":1.2,\"variant_id\":\"one\"}\n{\"name\":\"loss\",\"unit\":\"nats/token\",\"step\":10,\"value\":1.7,\"variant_id\":\"two\"}\n".to_vec();
+    let bytes=b"{\"ml_exp\":1,\"name\":\"loss\",\"unit\":\"nats/token\",\"step\":10,\"value\":1.2,\"variant_id\":\"one\"}\n{\"ml_exp\":1,\"name\":\"loss\",\"unit\":\"nats/token\",\"step\":10,\"value\":1.7,\"variant_id\":\"two\"}\n".to_vec();
     let config_sha256 = sha(&serde_json::to_vec(&package.config).unwrap());
     let packet:ml_exp_core::cloud::exchange::Packet=serde_json::from_value(json!({"contract":ml_exp_core::cloud::exchange::CONTRACT,"sequence":1,"previous_sha256":null,"package_sha256":sha(&serde_json::to_vec(&package).unwrap()),
         "evidence":{"contract":ml_exp_core::managed::remote::OBSERVATION_CONTRACT,"config_sha256":config_sha256,"job_id":binding.sha256,

@@ -10,6 +10,20 @@ Submit code, a Dockerfile and data to an existing HTTP API; run experiments on
 SSH Slurm/Apptainer or Alibaba PAI DLC; retrieve verified results.
 Backend credentials and image builds stay on the server side.
 
+## Training metrics and source snapshots
+
+Upgrade clients and workers to 0.39.0. Use the [bundled Python SDK](docs/metrics.md)
+for all new training and local attachment streams. Use `ml-exp status PROJECT/RUN`
+to inspect metric errors and both publication cursors.
+
+Source packing excludes `metrics.jsonl`, `train_metrics.jsonl`, `stdout.log`,
+`stderr.log`, `wandb/` and `mlruns/` by default. For a deliberate fixture use
+a negated rule such as `!tests/fixtures/metrics.jsonl` in `.mlexpignore`.
+Directories under `scratch`, `artifacts`, `outputs` or `results` containing
+`metrics.jsonl`, `stdout.log` and `stderr.log` together are always omitted,
+including their nested files. The server rejects new raw archives containing
+such bundles. Existing immutable revisions remain unchanged.
+
 ## Install the native client
 
 Download `install-native.sh` from the

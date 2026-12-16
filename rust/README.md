@@ -344,7 +344,7 @@ personal CPFS cache. This native path does not activate provider OSS filesystem
 mounts. Download capabilities
 stay outside Docker contexts. Training waits for a verified READY receipt.
 
-`DATA_DIR` / `DATASETS_JSON`, `STATE_DIR`, `OUTPUT_DIR`, and `METRICS_PATH` are
+`DATA_DIR` / `DATASETS_JSON`, `STATE_DIR`, `OUTPUT_DIR`, and `ml_exp.log()` are
 separate contracts. Keep complete optimizer/RNG/cursor state under STATE_DIR.
 Write a complete ready marker before registering a checkpoint. Restoring a new
 Attempt explicitly references the exact checkpoint and storage scope; it does
@@ -409,7 +409,7 @@ for upload, watch, restart and explicit completion. Same-ID adoption of an
 external live SDK writer is a separate, unfinished capability.
 
 
-Training code writes arbitrary metric records to METRICS_PATH. Records include
+Training code uses the [ml_exp SDK](../docs/metrics.md). Records include
 name, numeric value, unit and optionally step/checkpoint/variant identity.
 The Run freezes the evaluation context and optional required schema. No ELF
 metric names, accuracy or perplexity are mandatory. Numerator and denominator

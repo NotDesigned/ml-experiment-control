@@ -228,7 +228,7 @@ impl Store {
         scope: &str,
     ) -> Result<Vec<WandbRebuild>> {
         self.require_scope(guard, scope)?;
-        if self.read_only {
+        if self.read_only && !self.has_table("wandb_rebuilds")? {
             return Ok(Vec::new());
         }
         let rows = self.database.read_only(|connection| -> Result<_> {

@@ -562,7 +562,7 @@ Repeating the same command finds the same job and sends nothing new."
         /// Preview resolved executor, checkpoint/code bindings, or parsed local metrics without mutating.
         #[arg(long)]
         dry_run: bool,
-        /// Evaluation command to run after `--` (receives `$CHECKPOINT_PATH`, `$RESUME_DIR`, `$STATE_DIR`, `$OUTPUT_DIR`, `$EVAL_RESULTS_PATH`, `$METRICS_PATH`).
+        /// Evaluation command to run after `--` (receives `$CHECKPOINT_PATH`, `$RESUME_DIR`, `$STATE_DIR`, `$OUTPUT_DIR`, `$EVAL_RESULTS_PATH` and the ml_exp SDK).
         #[arg(last = true)]
         command: Vec<String>,
     },
