@@ -41,6 +41,8 @@ runs:
             cargo clippy "${args[@]}" --workspace --all-targets -- -D warnings
             ;;
           server)
+            # The bare-metal integration test launches the real sibling worker.
+            cargo build "${args[@]}" -p ml-exp-worker --bin ml-exp-worker-rs
             cargo test "${args[@]}" -p ml-exp-server
             ;;
           workspace)
