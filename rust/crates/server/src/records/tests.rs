@@ -1398,3 +1398,35 @@ fn derived_batches_stay_apart_from_training_records_and_repeat_as_the_same_batch
     ));
     assert_eq!(store.total(&guard, &scope).unwrap(), 8);
 }
+
+#[test]
+fn sdk_rollup_counts_only_new_observations_and_explains_rejections() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let config = json!({"ml_expd":{"metrics_protocol":"ml-exp-sdk-v1"}});
+    let scope = bound(&store, "sdk", enabled(), config.clone());
+    let guard = store.guard("demo", "sdk").unwrap();
+    let input = concat!(
+        "{\"ml_exp\":1,\"config\":{\"lr\":0.1}}\n",
+        "{\"ml_exp\":1,\"name\":\"loss\",\"value\":1.0,\"unit\":\"1\",\"step\":123}\n",
+        "{\"ml_exp\":1,\"name\":\"loss\",\"value\":null,\"unit\":\"1\",\"step\":124}\n",
+        "{\"name\":\"old\",\"value\":1,\"unit\":\"1\"}\n",
+        "{\"step\":1,\"loss\":0.1}\n",
+        "oops\n"
+    );
+    let (_, emission) = JsonlImporter::new("metrics.jsonl", config)
+        .unwrap()
+        .feed(input.as_bytes())
+        .unwrap();
+    assert_eq!(emission.events[0].payload["kind"], "sdk_config");
+    for _ in 0..2 {
+        store.append_import(&guard, &scope, &emission).unwrap();
+    }
+    let view = &store.tracking_scopes(&guard).unwrap()[0]["metrics"];
+    assert_eq!(view["records"], 2);
+    assert_eq!(view["invalid"], 4);
+    assert_eq!(view["latest_step"], 124);
+    assert!(view["last_received_at"].is_string());
+    assert_eq!(view["issues"][1]["reason"], "ML_EXP_SDK_REQUIRED");
+    assert_eq!(view["issues"][1]["count"], 2);
+}

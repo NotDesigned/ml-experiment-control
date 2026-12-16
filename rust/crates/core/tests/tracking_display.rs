@@ -129,7 +129,7 @@ fn definitions_have_one_visible_curve_and_use_scientific_axes() {
     let curves: Vec<_> = specs.iter().filter(|s| s.name == "loss").collect();
     assert_eq!(curves.len(), 1);
     assert_eq!(curves[0].options["hidden"], false);
-    assert_eq!(curves[0].options["step_metric"], "ml_expd/axes/loss/step");
+    assert_eq!(curves[0].options["step_metric"], "global_step");
     let patch = tracking::summary_patch(&display, &[], "fixture").unwrap();
     assert_eq!(patch.set["ml_expd/display_version"], 4);
     assert_eq!(patch.set["loss"], 4.0);
@@ -174,10 +174,10 @@ fn display_history_definitions_and_final_results_are_pinned() {
     ];
     let display = document(&items);
     let expected = [
-        json!({"train_loss":3.5,"ml_expd/axes/train_loss/step":1}),
-        json!({"train_loss":3.0,"ml_expd/axes/train_loss/step":2}),
-        json!({"val_loss":3.75,"ml_expd/axes/val_loss/epoch":1}),
-        json!({"val_loss":3.5,"ml_expd/axes/val_loss/epoch":2}),
+        json!({"train_loss":3.5,"global_step":1}),
+        json!({"train_loss":3.0,"global_step":2}),
+        json!({"val_loss":3.75,"global_epoch":1}),
+        json!({"val_loss":3.5,"global_epoch":2}),
         json!({}),
     ];
     for (index, (item, curves)) in items.iter().zip(expected).enumerate() {
@@ -210,10 +210,10 @@ fn display_history_definitions_and_final_results_are_pinned() {
         json!(tracking::definition_specs(&display).unwrap()),
         json!([
             {"name":"ml_expd/*","options":hidden},
-            {"name":"ml_expd/axes/train_loss/step","options":hidden},
-            {"name":"train_loss","options":curve("ml_expd/axes/train_loss/step")},
-            {"name":"ml_expd/axes/val_loss/epoch","options":hidden},
-            {"name":"val_loss","options":curve("ml_expd/axes/val_loss/epoch")},
+            {"name":"global_step","options":hidden},
+            {"name":"train_loss","options":curve("global_step")},
+            {"name":"global_epoch","options":hidden},
+            {"name":"val_loss","options":curve("global_epoch")},
         ])
     );
     let patch = tracking::summary_patch(&display, &[], "fixture").unwrap();

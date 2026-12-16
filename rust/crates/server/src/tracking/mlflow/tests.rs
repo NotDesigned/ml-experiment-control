@@ -723,3 +723,23 @@ fn mapping_keeps_mlflow_limits_and_skips_what_does_not_fit() {
     );
     assert_eq!(skipped, ["long"]);
 }
+
+#[test]
+fn sdk_config_arriving_after_run_creation_is_published_once() {
+    let mut fixture = Fixture::new();
+    let scope = fixture.scope("sdk");
+    fixture.append(&scope, 1..=1);
+    fixture.until_idle(&scope);
+    fixture.events(
+        &scope,
+        vec![Event {
+            event_id: "sdk".into(),
+            payload: json!({"kind":"sdk_config","config":{"lr":0.2,"opt":{"name":"sgd"}}}),
+        }],
+    );
+    fixture.until_idle(&scope);
+    let runs = fixture.server.runs();
+    assert_eq!(runs[0].params["sdk.lr"], "0.2");
+    assert_eq!(runs[0].params["sdk.opt.name"], "sgd");
+    assert_eq!(runs[0].params["lr"], "0.001");
+}

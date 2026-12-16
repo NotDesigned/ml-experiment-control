@@ -905,7 +905,7 @@ impl Service {
             .ok_or_else(cloud::Error::evidence)?;
         let route = &binding["route"];
         let mut scopes = records
-            .run_scopes(&guard)
+            .tracking_scopes(&guard)
             .map_err(why!(cloud::Error::evidence()))?;
         for scope in &mut scopes {
             scope["pending"] = json!(

@@ -156,7 +156,7 @@ fn execute_environment(
         .filter(|&s| s > 0)
     {
         hooks.stall_timeout = Some(Duration::from_secs(stall));
-        for key in ["METRICS_PATH", "ML_EXP_HEARTBEAT_PATH"] {
+        for key in ["ML_EXP_METRICS_FILE", "ML_EXP_HEARTBEAT_PATH"] {
             if let Some(p) = environment.get(key).filter(|s| !s.is_empty()) {
                 hooks.stall_watch_paths.push(PathBuf::from(p));
             }

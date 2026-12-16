@@ -7,6 +7,9 @@ use crate::{canonical, metrics};
 
 mod metric_line;
 
+pub const PYTHON_SDK: &str = include_str!("../../../sdk/ml_exp.py");
+pub const SDK_PROTOCOL: &str = "ml-exp-sdk-v1";
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid canonical record: {0}")]
@@ -156,6 +159,9 @@ fn frozen_binding(run: &Value, raw_sha256: &str, route: Value) -> Result<Value> 
     .iter()
     .filter_map(|k| original.get(*k).map(|v| ((*k).into(), v.clone())))
     .collect();
+    if route["metrics_protocol"] == SDK_PROTOCOL {
+        config.insert("metrics_protocol".into(), json!(SDK_PROTOCOL));
+    }
     config.insert("native_run_sha256".into(), json!(raw_sha256));
     config.insert("runtime_id".into(), run["container"]["runtime_id"].clone());
     config.insert("backend".into(), run["backend"]["kind"].clone());
@@ -484,8 +490,38 @@ impl JsonlImporter {
     }
     fn line(&mut self, bytes: &[u8], oversized: bool) -> Result<Event> {
         self.number += 1;
-        if self.canonical_only && !oversized {
-            if let Some(parsed) = metric_line::parse(bytes) {
+        let parsed = (!oversized).then(|| metric_line::parse(bytes)).flatten();
+        if self
+            .config
+            .pointer("/ml_expd/metrics_protocol")
+            .and_then(Value::as_str)
+            == Some(SDK_PROTOCOL)
+        {
+            if let Some(line) = &parsed {
+                let v = &line.value;
+                let sdk = v.get("ml_exp").and_then(Value::as_u64) == Some(1);
+                if sdk
+                    && self.number == 1
+                    && bytes.len() <= 16384
+                    && v["config"].is_object()
+                    && v.get("name").is_none()
+                {
+                    let payload = json!({"kind":"sdk_config","config":v["config"]});
+                    return Ok(Event {
+                        event_id: format!("sdk.{}", digest(&payload)?),
+                        payload,
+                    });
+                }
+                if !sdk || !["name", "value", "unit"].iter().all(|k| line.has_field(k)) {
+                    self.counts.invalid_lines += 1;
+                    return Ok(Event {
+                        event_id: format!("sdk-required.{}", self.number),
+                        payload: json!({"kind":"diagnostic","data":{"diagnostic":"ML_EXP_SDK_REQUIRED","line":self.number}}),
+                    });
+                }
+            }
+        } else if self.canonical_only {
+            if let Some(parsed) = &parsed {
                 if ["name", "value", "unit"]
                     .iter()
                     .any(|key| !parsed.has_field(key))
@@ -496,11 +532,7 @@ impl JsonlImporter {
                 }
             }
         }
-        let record = if oversized {
-            None
-        } else {
-            metric_line::parse(bytes).and_then(|record| record.observation())
-        };
+        let record = parsed.and_then(|record| record.observation());
         if let Some(record) = record {
             self.counts.records += 1;
             let payload = normalized_metric_source(

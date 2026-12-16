@@ -641,6 +641,26 @@ pub(crate) fn publish_ended(
             return Err(Error::Identity);
         }
         let batch = mapping::next_batch(&events, state.confirmed, base);
+        if let Some(header) = events
+            .iter()
+            .find(|e| e.seq <= batch.through && e.payload["kind"] == "sdk_config")
+        {
+            // The SDK emits a single immutable header per attempt. Replaying
+            // these exact parameters after an uncertain response is safe.
+            let (params, skipped) =
+                mapping::sdk_params(&binding["config"], &header.payload["config"]);
+            for chunk in params.chunks(mapping::MAX_PARAMS) {
+                runtime
+                    .client
+                    .log_batch(&run_id, &[], chunk)
+                    .map_err(|error| delivery_error(runtime, &run_id, error))
+                    .or_else(|error| stop_if_missing(store, &guard, scope, &mut state, error))?;
+                if state.status == STOPPED {
+                    return Ok(Next::Idle);
+                }
+            }
+            state.skipped_params.extend(skipped);
+        }
         for chunk in &batch.chunks {
             if let Err(error) = runtime
                 .client

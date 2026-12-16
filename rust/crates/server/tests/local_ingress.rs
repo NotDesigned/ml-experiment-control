@@ -189,7 +189,7 @@ fn multiple_packets_lost_ack_restart_exact_replay_finish_and_public_reads() {
     let f = Fixture::new();
     let mut bytes = Vec::new();
     for step in 1..=3000 {
-        bytes.extend(serde_json::to_vec(&json!({"name":"train/loss","value":5.0-step as f64/1000.0,"unit":"nats/token","step":step,"epoch":step as f64/100.0,"variant_id":"a"})).unwrap());
+        bytes.extend(serde_json::to_vec(&json!({"ml_exp":1,"name":"train/loss","value":5.0-step as f64/1000.0,"unit":"nats/token","step":step,"epoch":step as f64/100.0,"variant_id":"a"})).unwrap());
         bytes.push(b'\n');
     }
     assert!(bytes.len() > MAX_BATCH * 3);
@@ -270,7 +270,9 @@ fn journal_receipt_cursor_crash_windows_and_pending_packet_conflict() {
         execution_id: "a".repeat(32),
         offset: 0,
         previous_chain_sha256: INITIAL_CHAIN.into(),
-        bytes: b"{\"name\":\"loss\",\"value\":2.5,\"unit\":\"nats/token\",\"step\":7}\n".into(),
+        bytes:
+            b"{\"ml_exp\":1,\"name\":\"loss\",\"value\":2.5,\"unit\":\"nats/token\",\"step\":7}\n"
+                .into(),
         finish: None,
     };
     let ack = api
@@ -330,7 +332,8 @@ fn native_client_detects_prefix_mutation_truncation_replacement_and_state_lock()
     let f = Fixture::new();
     let server = Server::start(&f, None, false);
     let client = server.client();
-    let point = b"{\"name\":\"loss\",\"unit\":\"nats/token\",\"value\":4.2,\"step\":1}\n";
+    let point =
+        b"{\"ml_exp\":1,\"name\":\"loss\",\"unit\":\"nats/token\",\"value\":4.2,\"step\":1}\n";
     fs::write(&f.metrics, point).unwrap();
     f.attach(&client, None).unwrap();
     let before = fs::read(&f.state).unwrap();
@@ -384,7 +387,7 @@ fn exponent_number_text_in_parameters_keeps_the_local_journal_usable() {
     fs::set_permissions(&f.definition, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(
         &f.metrics,
-        b"{\"name\":\"train/loss\",\"value\":0.5,\"unit\":\"nats/token\",\"step\":1}\n",
+        b"{\"ml_exp\":1,\"name\":\"train/loss\",\"value\":0.5,\"unit\":\"nats/token\",\"step\":1}\n",
     )
     .unwrap();
     let server = Server::start(&f, None, false);

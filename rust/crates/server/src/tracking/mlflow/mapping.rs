@@ -182,6 +182,26 @@ pub fn params(config: &Value) -> (Vec<(String, String)>, Vec<String>) {
     }
     (kept, skipped)
 }
+pub fn sdk_params(frozen: &Value, sdk: &Value) -> (Vec<(String, String)>, Vec<String>) {
+    let (existing, _) = params(frozen);
+    let mut keys: BTreeSet<_> = existing.into_iter().map(|(k, _)| k).collect();
+    let mut candidates = Vec::new();
+    flatten("sdk", sdk, &mut candidates);
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for (key, value) in candidates {
+        if valid_key(&key)
+            && value.chars().count() <= MAX_PARAM_VALUE
+            && keys.len() < PARAMS_LIMIT
+            && keys.insert(key.clone())
+        {
+            kept.push((key, value));
+        } else if skipped.len() < SHOWN_SKIPPED {
+            skipped.push(key);
+        }
+    }
+    (kept, skipped)
+}
 fn flatten(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
     match value {
         Value::Null if prefix.is_empty() => {}

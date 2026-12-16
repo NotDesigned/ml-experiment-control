@@ -550,6 +550,9 @@ fn send(
     job["definitions"] = json!(tracking::definition_specs(&display).map_err(why!(
         Error::Publication("JOURNAL_METRIC_DEFINITIONS_INVALID")
     ))?);
+    if let Some(event) = events.iter().find(|e| e.payload["kind"] == "sdk_config") {
+        job["sdk_config"] = event.payload["config"].clone();
+    }
     let frames = Sdk::frames(&job, history, json!(patch))?;
     let mut cursor = confirmed;
     for mut frame in frames {

@@ -36,15 +36,12 @@ fn names_are_exact_in_history_and_live_and_final_summary_without_auto_suffixes()
         let display = document(std::slice::from_ref(&point));
         let record = history(point, &display);
         assert_eq!(record[&name], 4.2);
-        assert_eq!(record[format!("ml_expd/axes/{name}/step")], 100);
-        assert_eq!(record[format!("ml_expd/axes/{name}/epoch")], 2.5);
-        assert!(
-            record
-                .as_object()
-                .unwrap()
-                .keys()
-                .all(|key| key == &name || key.starts_with("ml_expd/"))
-        );
+        assert_eq!(record["global_step"], 100);
+        assert_eq!(record["global_epoch"], 2.5);
+        assert!(record.as_object().unwrap().keys().all(|key| key == &name
+            || key == "global_step"
+            || key == "global_epoch"
+            || key.starts_with("ml_expd/")));
         let summary = tracking::summary_patch(
             &display,
             &["curves/unrelated".into(), "results/unrelated".into()],
@@ -61,10 +58,7 @@ fn names_are_exact_in_history_and_live_and_final_summary_without_auto_suffixes()
             .collect();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, name);
-        assert_eq!(
-            visible[0].options["step_metric"],
-            format!("ml_expd/axes/{name}/step")
-        );
+        assert_eq!(visible[0].options["step_metric"], "global_step");
     }
 }
 
@@ -120,7 +114,7 @@ fn epoch_only_and_scalar_values_keep_the_same_name_and_failures_remove_only_owne
             .last()
             .unwrap()
             .options["step_metric"],
-        "ml_expd/axes/validation/epoch"
+        "global_epoch"
     );
     let mut scalar = point("score", 1);
     scalar.as_object_mut().unwrap().remove("step");
@@ -140,4 +134,34 @@ fn epoch_only_and_scalar_values_keep_the_same_name_and_failures_remove_only_owne
     .unwrap();
     assert!(!patch.set.contains_key("loss"));
     assert_eq!(patch.delete, vec!["loss"]);
+}
+
+#[test]
+fn resumed_series_share_a_training_axis_independent_of_the_journal_cursor() {
+    let mut p = point("train/loss", 28001);
+    let mut q = point("train/lr", 28001);
+    p["value"] = json!(2.0);
+    q["value"] = json!(0.01);
+    let display = document(&[p.clone(), q.clone()]);
+    let definitions = tracking::definition_specs(&display).unwrap();
+    assert_eq!(
+        definitions
+            .iter()
+            .filter(|d| d.name == "global_step")
+            .count(),
+        1
+    );
+    for item in [p, q] {
+        let row = history(item.clone(), &display);
+        assert_eq!(row["global_step"], 28001);
+        assert_eq!(row["ml_expd/sequence"], 1);
+        assert_eq!(
+            definitions
+                .iter()
+                .find(|d| d.name == item["name"])
+                .unwrap()
+                .options["step_metric"],
+            "global_step"
+        );
+    }
 }

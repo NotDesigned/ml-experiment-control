@@ -683,6 +683,10 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
         }
         return Ok(());
     }
+    if let Command::Sdk = &args.command {
+        write_stdout_line(ml_exp_core::records::PYTHON_SDK.trim_end())?;
+        return Ok(());
+    }
     if let Command::Version = &args.command {
         if args.json {
             write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({

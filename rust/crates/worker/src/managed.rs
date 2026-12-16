@@ -695,6 +695,30 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
     if config.code_source_id.is_none() {
         link_workspace_inputs(&config.workdir, &environment);
     }
+    // Keep the SDK private to this Attempt, outside frozen source and results.
+    // The signed launch manifest keeps the transport path for the worker.
+    if let Some(path) = environment.remove("METRICS_PATH") {
+        let sdk = held
+            .root
+            .create_new_child(OsStr::new("python-sdk"))
+            .map_err(crate::managed::storage_failure!())?;
+        sdk.publish_new(
+            OsStr::new("ml_exp.py"),
+            ml_exp_core::records::PYTHON_SDK.as_bytes(),
+        )
+        .map_err(crate::managed::storage_failure!())?;
+        let mut search = config
+            .attempt_root
+            .join("python-sdk")
+            .to_string_lossy()
+            .into_owned();
+        if let Some(previous) = environment.get("PYTHONPATH").filter(|s| !s.is_empty()) {
+            search.push(':');
+            search.push_str(previous);
+        }
+        environment.insert("PYTHONPATH".into(), search);
+        environment.insert("ML_EXP_METRICS_FILE".into(), path);
+    }
     let execution = crate::process::execute_explicit(
         &config.workdir,
         &output_path,

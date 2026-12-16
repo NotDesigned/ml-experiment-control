@@ -289,10 +289,17 @@ pub fn curve_record(event: &Value, display: &Value) -> Result<Value> {
         }
         for axis in ["step", "epoch"] {
             if number(get(item, axis))? {
-                record.insert(
-                    format!("ml_expd/axes/{name}/{axis}"),
-                    get(item, axis).clone(),
-                );
+                let key = if axis == "step" {
+                    "global_step"
+                } else {
+                    "global_epoch"
+                };
+                let position = get(item, axis);
+                if let Some(old) = record.insert(key.into(), position.clone()) {
+                    if old != *position {
+                        return Err(Error::Display("DISPLAY_NAME_CONFLICT"));
+                    }
+                }
             }
         }
     }
@@ -314,6 +321,7 @@ pub fn definition_specs(display: &Value) -> Result<Vec<DefinitionSpec>> {
     require_contract(display)?;
     let series = object(get(display, "series"))?;
     let mut names = BTreeSet::new();
+    let mut axes = BTreeSet::new();
     let mut specs = vec![definition(
         "ml_expd/*",
         json!({"hidden":true,"summary":"none","overwrite":true}),
@@ -332,11 +340,17 @@ pub fn definition_specs(display: &Value) -> Result<Vec<DefinitionSpec>> {
                         .is_some_and(|a| !a.is_empty())
             })
         }) {
-            let axis_key = format!("ml_expd/axes/{name}/{axis}");
-            specs.push(definition(
-                &axis_key,
-                json!({"hidden":true,"summary":"none","overwrite":true}),
-            ));
+            let axis_key = if axis == "step" {
+                "global_step"
+            } else {
+                "global_epoch"
+            };
+            if axes.insert(axis_key) {
+                specs.push(definition(
+                    axis_key,
+                    json!({"hidden":true,"summary":"none","overwrite":true}),
+                ));
+            }
             options["step_metric"] = json!(axis_key);
             options["step_sync"] = json!(false);
         }

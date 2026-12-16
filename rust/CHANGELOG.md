@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.39.0 (2026-12-16)
+
+- Breaking change for new training runs and local attachments. Upgrade clients and workers, then use the bundled Python module with `import ml_exp`, `ml_exp.init()`, `ml_exp.log({"train/loss": loss}, step=global_step)` and `ml_exp.finish()`. The worker injects it automatically. Export it locally with `ml-exp sdk > ml_exp.py`. Retire manual METRICS_PATH writers and wide JSON. Existing runs retain their frozen ingestion protocol.
+- `ml-exp status` reports accepted journal observations, invalid inputs, receipt time, and independent W&B and MLflow cursors and errors. W&B curves share global_step across restarts. Pass the actual restored step to log().
+- Source packing excludes training logs, metric streams and downloaded result trees by default. Old clients uploading complete result bundles must upgrade and repack.
+
 ## 0.38.0 (2026-12-16)
 
 - Slurm capacity views now separate standard and preemptible GPU allocations and show the SSH user's GPU usage against the configured QoS limit when available. Free GPUs and immediate slots still exclude all occupied GPUs.

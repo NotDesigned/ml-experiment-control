@@ -729,7 +729,17 @@ fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
 
 impl ExcludeMatcher {
     fn from_root_and_extra(root_dir: &Path, extra: &[String]) -> Self {
-        let mut lines: Vec<String> = Vec::new();
+        let mut lines: Vec<String> = [
+            "metrics.jsonl",
+            "train_metrics.jsonl",
+            "stdout.log",
+            "stderr.log",
+            "wandb/",
+            "mlruns/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let ignore_path = root_dir.join(".mlexpignore");
         if let Ok(meta) = std::fs::symlink_metadata(&ignore_path) {
             if meta.is_file() && meta.len() <= 256 * 1024 {
@@ -870,6 +880,15 @@ pub fn pack_directory_with_excludes(
     }
     // Ignored names are not part of the source, so they neither count nor must stay still.
     let visible = |dir: &Directory, relative: &str, names: Vec<OsString>| -> Vec<OsString> {
+        // A complete result bundle also contains generated JSON, images and
+        // nested work/training trees. Prune it before hashing or walking children.
+        if source_contract::result_directory(relative)
+            && ["metrics.jsonl", "stdout.log", "stderr.log"]
+                .iter()
+                .all(|marker| names.iter().any(|n| n == *marker))
+        {
+            return Vec::new();
+        }
         let git_filtered: Vec<OsString> = match &selection {
             None => names,
             Some(selection) => names

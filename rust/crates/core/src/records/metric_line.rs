@@ -10,7 +10,7 @@ use crate::metrics::{ObservationInput, float_token, json_text};
 
 /// A parsed line with each nonfinite number replaced by its text token.
 pub(super) struct MetricLine {
-    value: Value,
+    pub(super) value: Value,
     /// Top-level fields holding a nonfinite number, directly or in a container.
     nonfinite: Vec<String>,
 }

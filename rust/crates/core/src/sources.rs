@@ -6,6 +6,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Recognize downloaded run trees, without banning source files just because
+/// the project uses a directory called scratch or artifacts.
+pub fn result_directory(path: &str) -> bool {
+    path.split('/')
+        .any(|part| matches!(part, "scratch" | "artifacts" | "results" | "outputs"))
+}
+
 pub const CHUNK_BYTES: usize = 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;

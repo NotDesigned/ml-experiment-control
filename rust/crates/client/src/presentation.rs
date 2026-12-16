@@ -628,6 +628,7 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
         }
     }
     lines.extend(next_lines(value));
+    lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
 }
 
@@ -2597,7 +2598,78 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
     }
 
+    lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
+}
+
+fn metric_health_lines(value: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let metrics = &value["metrics"];
+    if let Some(count) = metrics["records"].as_u64() {
+        let invalid = metrics["invalid"].as_u64().unwrap_or(0);
+        let mut line = format!("Metrics: {count} records · {invalid} invalid");
+        if metrics["latest_step"].is_number() {
+            line.push_str(&format!(" · step {}", metrics["latest_step"]));
+        }
+        if let Some(at) = metrics["last_received_at"].as_str() {
+            line.push_str(&format!(" · received {at}"));
+        }
+        lines.push(line);
+        for issue in metrics["issues"].as_array().into_iter().flatten() {
+            lines.push(format!(
+                "  WARNING {}  {} (×{})",
+                show(&issue["name"]),
+                show(&issue["reason"]),
+                show(&issue["count"])
+            ));
+            if issue["reason"] == "ML_EXP_SDK_REQUIRED" {
+                lines.push(
+                    "  Migrate training to import ml_exp and ml_exp.log(). Run ml-exp update."
+                        .into(),
+                );
+            }
+        }
+    }
+    let tracking = &value["tracking"];
+    if let Some(status) = tracking["status"].as_str() {
+        lines.push(format!("Tracking: {status}"));
+    }
+    for (key, label) in [("wandb", "W&B"), ("mlflow", "MLflow")] {
+        let provider = &tracking[key];
+        if let Some(status) = provider["status"].as_str() {
+            let mut line = format!("{label}: {status}");
+            if status != "SKIPPED_NO_METRICS" {
+                if let (Some(done), Some(total)) =
+                    (provider["confirmed"].as_u64(), provider["total"].as_u64())
+                {
+                    line.push_str(&format!("  {done}/{total} events"));
+                }
+            }
+            if let Some(error) = provider["error"]
+                .as_str()
+                .or_else(|| provider["reason"].as_str())
+            {
+                line.push_str(&format!(" ({error})"));
+            }
+            if let Some(n) = provider["skipped_points"].as_u64().filter(|n| *n > 0) {
+                line.push_str(&format!(
+                    " · WARNING skipped {n} points {}",
+                    provider["skipped_names"]
+                ));
+            }
+            if provider["skipped_params"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                line.push_str(&format!(
+                    " · WARNING skipped params {}",
+                    provider["skipped_params"]
+                ));
+            }
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 fn capacity_is_offline(doc: &Value) -> bool {
@@ -4144,6 +4216,9 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
         "STEP".to_owned(),
         "METRIC".to_owned(),
         "TIMING".to_owned(),
+        "INVALID".to_owned(),
+        "W&B".to_owned(),
+        "MLFLOW".to_owned(),
     ];
     let raw_run_ids: Vec<String> = statuses
         .iter()
@@ -4228,7 +4303,24 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
                 }
             })
             .unwrap_or_else(|| "-".into());
-        rows.push(vec![run_id, state, gpu, step, metric, timing]);
+        let tracking = &val["tracking"];
+        let provider = |key: &str| {
+            text(
+                &tracking[key]["status"],
+                tracking["status"].as_str().unwrap_or("-"),
+            )
+        };
+        rows.push(vec![
+            run_id,
+            state,
+            gpu,
+            step,
+            metric,
+            timing,
+            text(&val["metrics"]["invalid"], "-"),
+            provider("wandb"),
+            provider("mlflow"),
+        ]);
     }
     fmt_table(&headers, &rows)
 }

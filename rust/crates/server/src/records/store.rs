@@ -306,6 +306,8 @@ impl Store {
             tx.query_row(&format!("SELECT {}", self.total_sql("?1")), [scope], |row| {
                 row.get(0)
             })?;
+        let before = seq;
+        let mut accepted = Vec::new();
         // Identity, idempotency and dedup are those of the full canonical
         // payload, whatever form the row is stored in.
         for (event, prepared) in events.iter().zip(prepared) {
@@ -341,12 +343,14 @@ impl Store {
             seq = seq
                 .checked_add(1)
                 .ok_or(Error::Invalid("record sequence overflow"))?;
+            accepted.push(&event.payload);
             let (form, body) = keyed.stored(tx, &event.payload, prepared.body)?;
             tx.execute(
                 "INSERT INTO events VALUES (?,?,?,?,?,?)",
                 params![keyed.key, seq, prepared.event_id, form, body, dedup],
             )?;
         }
+        health::advance(tx, &keyed, before, seq, &accepted)?;
         tx.execute("UPDATE scopes SET status='PENDING' WHERE confirmed<? AND error IS NULL AND status NOT IN ('LOCAL_ONLY','PENDING') AND id=?",params![seq,scope])?;
         self.require_guard(guard)?;
             Ok(seq)
@@ -719,6 +723,8 @@ fn last_observation(
 
 #[path = "derived.rs"]
 mod derived;
+#[path = "health.rs"]
+mod health;
 #[path = "rebuild.rs"]
 mod rebuild;
 pub use rebuild::WandbRebuild;
@@ -1044,6 +1050,7 @@ where
     F: FnOnce(&str) -> Option<Value>,
 {
     let mut resolved = ml_exp_core::tracking::resolve_routes(wandb, mlflow, settings, project);
+    resolved["metrics_protocol"] = json!(records::SDK_PROTOCOL);
     let lineage_parent = (resolved["enabled"] == true && !wandb.is_some_and(|w| w.fork_new_run))
         .then(|| wandb.and_then(|w| w.resume_from.as_deref()))
         .flatten();

@@ -709,7 +709,7 @@ mod tests {
             runs: root.clone(),
             datasets: temp.path().join("datasets"),
         };
-        let argv=vec!["/bin/sh".into(),"-c".into(),"printf once >> \"$STATE_DIR/count\"; printf '{\"name\":\"loss\",\"value\":1,\"unit\":\"nats/token\",\"step\":1}\\n' > \"$METRICS_PATH\"".into()];
+        let argv=vec!["/bin/sh".into(),"-c".into(),r#"test -z "$METRICS_PATH" && test -f "$PYTHONPATH/ml_exp.py" && printf once >> "$STATE_DIR/count" && printf '{"ml_exp":1,"name":"loss","value":1,"unit":"nats/token","step":1}\n' > "$ML_EXP_METRICS_FILE""#.into()];
         let package = ml_exp_core::cloud::launch::compile(ml_exp_core::cloud::launch::Input {
             root: root.to_str().unwrap(),
             project: "demo",

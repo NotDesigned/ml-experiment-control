@@ -117,7 +117,7 @@ fn worker_fetch(method: &Method, path: &str) -> Option<String> {
         .then(|| format!("{}/{}/{} {}", parts[3], parts[4], parts[5], parts[6]))
 }
 
-const MIN_CLIENT_VERSION: &str = "0.36.0";
+const MIN_CLIENT_VERSION: &str = "0.39.0";
 
 async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     // Scoped agent data-plane routes enforce their own revocable `ml_exp_agt_...`
@@ -190,6 +190,7 @@ fn health_document(
     let mut capabilities = vec!["bearer-auth.v1", "deployment-readiness.v1"];
     if reads {
         capabilities.push("feedback.v1");
+        capabilities.push("metric-health.v1");
     }
     if lifecycle {
         capabilities.push("project-lifecycle.v1");

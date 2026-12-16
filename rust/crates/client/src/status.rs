@@ -712,11 +712,104 @@ pub fn observe(
     let mut step = begin(client.base_url(), health, saved, selection, details)?;
     loop {
         step = match step {
-            Step::Complete(value) => return Ok(value),
+            Step::Complete(mut value) => {
+                if capability(health, "metric-health.v1") && value["attempt_id"].is_string() {
+                    let path = format!(
+                        "/api/runs/{}/{}/tracking",
+                        observation::segment(value["project"].as_str().ok_or(Error::Response)?)?,
+                        observation::segment(value["run_id"].as_str().ok_or(Error::Response)?)?
+                    );
+                    match client.get(&path) {
+                        Ok(doc) => attach_tracking(&mut value, &doc),
+                        Err(_) => value["tracking"] = json!({"status":"UNAVAILABLE"}),
+                    }
+                }
+                return Ok(value);
+            }
             Step::Read(read) => {
                 let response = client.get(read.path());
                 read.accept(response)?
             }
         };
+    }
+}
+
+// Join only the requested Attempt. A publishing outage must not hide training.
+fn attach_tracking(value: &mut Value, tracking: &Value) {
+    if tracking["project"] != value["project"] || tracking["run_id"] != value["run_id"] {
+        value["tracking"] = json!({"status":"UNAVAILABLE"});
+        return;
+    }
+    let Some(scope) = tracking["scopes"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["attempt"] == value["attempt_id"]))
+    else {
+        value["tracking"] = json!({"status":"NOT_STARTED"});
+        return;
+    };
+    value["metrics"] = scope["metrics"].clone();
+    let mut view = json!({});
+    for (name, state, route) in [
+        ("wandb", scope, &tracking["wandb"]),
+        ("mlflow", &scope["mlflow"], &tracking["wandb"]["mlflow"]),
+    ] {
+        if route["enabled"] != true {
+            view[name] = json!({"status":"DISABLED","reason":route["reason"]});
+            continue;
+        }
+        let mut target = json!({});
+        for field in [
+            "status",
+            "error",
+            "confirmed",
+            "total",
+            "pending",
+            "last_confirmed_at",
+            "skipped_points",
+            "skipped_names",
+            "skipped_params",
+            "url",
+        ] {
+            if !state[field].is_null() {
+                target[field] = state[field].clone();
+            }
+        }
+        if target["status"].is_null() {
+            target["status"] = json!("UNAVAILABLE");
+        }
+        view[name] = target;
+    }
+    value["tracking"] = view;
+}
+
+#[test]
+fn tracking_follows_the_selected_attempt_and_disabled_route() {
+    let mut v = json!({"project":"p","run_id":"r","attempt_id":"attempt-002"});
+    attach_tracking(
+        &mut v,
+        &json!({"project":"p","run_id":"r","wandb":{"enabled":false,"mlflow":{"enabled":true}},
+        "scopes":[{"attempt":"attempt-001","metrics":{"records":100}},{"attempt":"attempt-002","metrics":{"records":3},"mlflow":{"status":"MLFLOW_SYNCED","confirmed":6,"total":6}}]}),
+    );
+    assert_eq!(v["metrics"]["records"], 3);
+    assert_eq!(v["tracking"]["wandb"]["status"], "DISABLED");
+    assert_eq!(v["tracking"]["mlflow"]["confirmed"], 6);
+}
+
+#[test]
+fn metric_warnings_and_independent_provider_cursors_are_visible() {
+    let doc = json!({"project":"p","run_id":"r","attempt_id":"attempt-001",
+        "metrics":{"records":14,"invalid":2,"issues":[{"name":"train/loss","reason":"UNIT_MISMATCH","count":2}]},
+        "tracking":{"wandb":{"status":"RETRY_PENDING","confirmed":7,"total":19},
+                    "mlflow":{"status":"MLFLOW_SYNCED","confirmed":19,"total":19}}});
+    for rendered in [
+        crate::presentation::concise_status_for(&doc, false).unwrap(),
+        crate::presentation::status_summary(&doc).unwrap(),
+    ] {
+        assert!(
+            rendered.contains("UNIT_MISMATCH")
+                && rendered.contains("7/19")
+                && rendered.contains("19/19"),
+            "{rendered}"
+        );
     }
 }

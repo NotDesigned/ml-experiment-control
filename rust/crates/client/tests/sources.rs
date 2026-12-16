@@ -707,3 +707,42 @@ fn an_ignored_directory_is_refused_for_what_it_is() {
     assert!(text.contains(".gitignore"), "{text}");
     assert!(!text.contains("stable regular directory"), "{text}");
 }
+
+#[test]
+fn downloaded_training_trees_do_not_change_source_identity() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path();
+    fs::create_dir(src.join("scratch")).unwrap();
+    fs::write(src.join("scratch/train.py"), "pass").unwrap();
+    fs::write(src.join("figure.png"), "ref").unwrap();
+    let first = sources::pack_directory(src).unwrap();
+    for name in [
+        "scratch/trial",
+        "research/r-gdn/artifacts/model/attempt/outputs",
+    ] {
+        let path = src.join(name);
+        fs::create_dir_all(path.join("training")).unwrap();
+        for file in [
+            "metrics.jsonl",
+            "training/metrics.jsonl",
+            "stdout.log",
+            "stderr.log",
+            "summary.json",
+            "chart.png",
+        ] {
+            fs::write(path.join(file), "training").unwrap();
+        }
+    }
+    fs::write(src.join("metrics.jsonl"), "stream").unwrap();
+    let second = sources::pack_directory(src).unwrap();
+    assert_eq!(first.sha256, second.sha256);
+    assert_eq!(second.paths, ["figure.png", "scratch/train.py"]);
+    fs::write(src.join(".mlexpignore"), "!metrics.jsonl\n").unwrap();
+    assert!(
+        sources::pack_directory(src)
+            .unwrap()
+            .paths
+            .contains(&"metrics.jsonl".into())
+    );
+}

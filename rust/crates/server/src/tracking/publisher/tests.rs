@@ -143,7 +143,7 @@ impl Fixture {
             assert_eq!(row.len(), 1, "record {step} must appear exactly once");
             assert_eq!(row[0]["ml_expd/sequence"], step);
             assert_eq!(row[0]["loss"], step as f64 / 4.0);
-            assert_eq!(row[0]["ml_expd/axes/loss/step"], step);
+            assert_eq!(row[0]["global_step"], step);
             assert!(
                 row[0]["ml_expd/record"]
                     .as_str()
@@ -597,7 +597,7 @@ fn exercise_derived_batch(state: &str, remote_state: &str) {
     assert_eq!(derived.len(), 2);
     for (row, (step, value)) in derived.iter().zip([(1, 3.0), (2, 2.5)]) {
         assert_eq!(row["eval/fid"], value);
-        assert_eq!(row["ml_expd/axes/eval/fid/step"], step);
+        assert_eq!(row["global_step"], step);
         assert_eq!(row["ml_expd/kind"], "derived_metrics");
         assert_eq!(row["ml_expd/derived_sha256"], sha256.as_str());
     }

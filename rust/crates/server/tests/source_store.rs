@@ -214,3 +214,32 @@ fn writable_or_mismatched_receipts_are_not_accepted() {
     assert!(store.find_archive("demo", &digest).is_err());
     assert!(store.read("demo", metadata.source_id()).is_ok());
 }
+
+#[test]
+fn raw_archives_cannot_reimport_downloaded_training_trees() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    Store::initialize(temp.path(), Policy::default()).unwrap();
+    let store = Store::open(temp.path(), Policy::default()).unwrap();
+    let mut tar = Builder::new(Vec::new());
+    for name in ["stdout.log", "stderr.log", "metrics.jsonl"] {
+        let mut h = Header::new_gnu();
+        h.set_size(1);
+        h.set_mode(0o400);
+        h.set_cksum();
+        tar.append_data(&mut h, format!("scratch/test/{name}"), &b"x"[..])
+            .unwrap();
+    }
+    let bytes = tar.into_inner().unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    assert!(matches!(
+        store.import_archive(
+            "demo",
+            &mut Cursor::new(bytes),
+            &sha,
+            "2026-12-16T00:00:00Z"
+        ),
+        Err(Error::TrainingOutputs)
+    ));
+    assert!(store.find_archive("demo", &sha).unwrap().is_none());
+}

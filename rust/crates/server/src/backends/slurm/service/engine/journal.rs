@@ -64,7 +64,9 @@ impl Service {
                 return Err(Error::ObservationConflict);
             }
         }
-        let mut scopes = store.run_scopes(&guard).map_err(why!(Error::Authority))?;
+        let mut scopes = store
+            .tracking_scopes(&guard)
+            .map_err(why!(Error::Authority))?;
         let frozen = binding
             .as_ref()
             .map(|b| b["route"].clone())

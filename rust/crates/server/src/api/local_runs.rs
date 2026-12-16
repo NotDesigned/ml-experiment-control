@@ -239,12 +239,13 @@ impl Api {
                 ));
             }
         } else {
-            let route = ml_exp_core::tracking::resolve_routes(
+            let mut route = ml_exp_core::tracking::resolve_routes(
                 request.wandb.as_ref(),
                 request.mlflow.as_ref(),
                 &self.local_tracking,
                 project,
             );
+            route["metrics_protocol"] = json!(ml_exp_core::records::SDK_PROTOCOL);
             let manifest = request.manifest(project, route, now).map_err(decision)?;
             let raw = serde_json::to_vec(&manifest).map_err(why!(invalid()))?;
             let binding = ml_exp_core::records::native_binding(
@@ -352,7 +353,7 @@ impl Api {
         let cursor = saved.stream;
         let store = self.local_store(project, run, &manifest, &sha, false)?;
         let guard = store.guard(project, run).map_err(record)?;
-        let scopes = store.run_scopes(&guard).map_err(record)?;
+        let scopes = store.tracking_scopes(&guard).map_err(record)?;
         Ok(
             json!({"project":project,"run_id":run,"attempt_id":"attempt-001","execution_id":manifest["local_execution"]["execution_id"],
             "execution_kind":"local","process_control":false,"process_liveness":"UNKNOWN","completion_source":"client_reported",

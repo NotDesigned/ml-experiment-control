@@ -4078,7 +4078,9 @@ fn a_submitted_purge_without_a_job_is_asked_once_and_a_failed_job_once_more() {
 /// One record as Python's `json.dumps` writes it, which is how training code writes
 /// `METRICS_PATH`.
 fn metric_line(text: &mut String, name: &str, value: f64, step: u64, dataset: &str) {
-    text.push_str(&format!("{{\"name\": \"{name}\", \"value\": {value}, "));
+    text.push_str(&format!(
+        "{{\"ml_exp\":1, \"name\": \"{name}\", \"value\": {value}, "
+    ));
     text.push_str(&format!("\"unit\": \"nats/token\", \"step\": {step}, "));
     text.push_str(&format!("\"dataset_id\": \"{dataset}\"}}\n"));
 }

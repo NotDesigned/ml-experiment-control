@@ -76,6 +76,7 @@ pub(super) fn extract(file: &mut File, tree: &Directory, policy: &Policy) -> Res
     };
     let mut archive = tar::Archive::new(reader);
     let mut state = ArchiveState::new(policy.clone())?;
+    let mut result_markers = BTreeMap::<String, u8>::new();
     let mut pending_path = None::<String>;
     let mut pending_size = None::<u64>;
     let mut headers = 0usize;
@@ -159,6 +160,21 @@ pub(super) fn extract(file: &mut File, tree: &Directory, policy: &Policy) -> Res
             continue;
         }
         let (parent, name) = path_name(&path);
+        if ml_exp_core::sources::result_directory(parent) {
+            let bit = match name {
+                "metrics.jsonl" => 1,
+                "stdout.log" => 2,
+                "stderr.log" => 4,
+                _ => 0,
+            };
+            if bit != 0 {
+                let found = result_markers.entry(parent.to_owned()).or_default();
+                *found |= bit;
+                if *found == 7 {
+                    return Err(Error::TrainingOutputs);
+                }
+            }
+        }
         let parent = directory(tree, parent, true)?;
         let mut output = parent.create_new_regular(OsStr::new(name))?;
         let mut remaining = size;

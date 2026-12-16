@@ -31,6 +31,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("source archive or immutable metadata is invalid")]
     Archive,
+    #[error("training outputs found in source archive")]
+    TrainingOutputs,
     #[error("source archive exceeds an explicit bound")]
     Limit,
     #[error("source storage identity or policy is invalid")]

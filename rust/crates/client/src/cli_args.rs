@@ -1015,6 +1015,8 @@ Repeating the same command finds the same job and sends nothing new."
         #[command(subcommand)]
         command: Config,
     },
+    /// Print the standalone Python training module for local use (ml-exp sdk > ml_exp.py).
+    Sdk,
     /// Print the installed `ml-exp` version.
     #[command(hide = true)]
     Version,
@@ -2467,7 +2469,7 @@ pub(crate) struct SubmitArgs {
     /// Send `SIGUSR1` to the training process group this long before `--time` expiry for clean checkpoint + `exit 99` (e.g. `4m`, `10s..=1h`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) drain_grace: Option<u64>,
-    /// Terminate and auto-continue the attempt if stdout/stderr, `METRICS_PATH`, and `$ML_EXP_HEARTBEAT_PATH` all stop updating (e.g. `20m`, `1m..=24h`).
+    /// Terminate and auto-continue the attempt if stdout/stderr, the SDK metrics file, and `$ML_EXP_HEARTBEAT_PATH` all stop updating (e.g. `20m`, `1m..=24h`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) stall_timeout: Option<u64>,
     /// Resume weights/state (deep copy) from an existing Run (`RUN` or `RUN:CHECKPOINT`).

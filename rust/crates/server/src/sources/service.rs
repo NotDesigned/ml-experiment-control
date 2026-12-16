@@ -244,6 +244,11 @@ impl Service {
 fn store_error(error: super::Error) -> crate::error::Error {
     // Refined typed mapping lives here, outside pure source identity reducers.
     match error {
+        super::Error::TrainingOutputs => crate::error::Error {
+            status: 422,
+            code: "TRAINING_OUTPUTS_IN_SOURCE",
+            detail: "Remove training outputs from source archives. Run ml-exp update and repack, or exclude the result directory in .mlexpignore.",
+        },
         super::Error::EffectUncertain(_) => uncertain(),
         _ => unavailable(),
     }
