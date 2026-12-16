@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+bash rust/tests/slurm-qos.sh
+
 # No provider configuration, production workspace, Python or real user token.
 smoke_bins="$(cd "${CARGO_TARGET_DIR:-rust/target}/${NATIVE_PROFILE:-debug}" && pwd)"
 smoke_root="$(mktemp -d)"

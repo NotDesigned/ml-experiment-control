@@ -324,9 +324,16 @@ pub fn parse_submit_response(output: &str) -> Result<JobId, Error> {
     Ok(id)
 }
 
-pub fn allocation_plan(ssh: &SshConnection, partition: &str) -> Result<CommandPlan, Error> {
+pub fn allocation_plan(
+    ssh: &SshConnection,
+    partition: &str,
+    qos: &str,
+) -> Result<CommandPlan, Error> {
     if !component(partition) {
         return Err(Error::Configuration("partition"));
+    }
+    if !component(qos) {
+        return Err(Error::Configuration("qos"));
     }
     // Project only node names and TRES on the login host. Missing permission,
     // incomplete output or unsupported formats leave RESERVED nodes excluded.
@@ -344,8 +351,12 @@ pub fn allocation_plan(ssh: &SshConnection, partition: &str) -> Result<CommandPl
         }'
     fi"#;
     let script = format!(
-        "nodes=$(scontrol show nodes --oneliner) && printf '%s\\n' \"$nodes\" && {reservations} && printf '\\nML_EXPD_QUEUE\\n' && squeue -h -p {} -t PENDING -o '%i'",
-        shell_quote(partition)?
+        "nodes=$(scontrol show nodes --oneliner) && printf '%s\\n' \"$nodes\" && {reservations} && printf '\\nML_EXPD_QUEUE\\n' && squeue -h -p {} -t PENDING -o '%i' && \
+         if extra=$(timeout -k 1 5 bash -c {} _ {} {}); then printf '\\nML_EXPD_QOS\\n%s\\n' \"$extra\"; fi",
+        shell_quote(partition)?,
+        shell_quote(include_str!("qos.sh"))?,
+        shell_quote(partition)?,
+        shell_quote(qos)?
     );
     let command = format!(
         "bash -o pipefail -c {}",

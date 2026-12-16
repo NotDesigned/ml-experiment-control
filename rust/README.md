@@ -120,6 +120,15 @@ configured executors; capacity GETs read the cache only. An explicit refresh
 queries the provider and retains the original time of the latest accepted data.
 UNKNOWN and STALE observations do not promise availability or a start time.
 
+On Slurm clusters with QoS preemption, `backend EXECUTOR --refresh` reports
+`data.queue_summary.slurm_qos` when job and node GPU totals agree. Preemptible
+GPUs belong to jobs the configured QoS may cancel or requeue. Standard counts
+the other allocated GPUs. Only Slurm can decide whether preemption will happen.
+Free GPUs and immediate slots exclude both groups. Personal usage covers the
+SSH user under the configured QoS across partitions. The CLI shows this usage
+alongside the per-user GPU limit when that limit is known. Missing QoS data
+leaves the original capacity view intact.
+
 ## Temporary SSH machines
 
 `ml-exp debug list` shows the configured DSW profiles. Create a request

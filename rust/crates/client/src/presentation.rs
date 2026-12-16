@@ -2977,6 +2977,21 @@ pub fn backend_summary(value: &Value) -> String {
                 }
                 gpu_line.push(')');
                 lines.push(gpu_line);
+                let qos = &queue_summary_val["slurm_qos"];
+                if let (Some(standard), Some(preemptible)) = (
+                    qos["standard_gpus_allocated"].as_u64(),
+                    qos["preemptible_gpus_allocated"].as_u64(),
+                ) {
+                    lines.push(format!(
+                        "GPU allocation: {standard} standard, {preemptible} preemptible (subject to scheduling)"
+                    ));
+                }
+                if let (Some(used), Some(limit)) = (
+                    qos["personal_gpus_used"].as_u64(),
+                    qos["personal_gpu_limit"].as_u64(),
+                ) {
+                    lines.push(format!("Your QoS GPU quota: {used} / {limit} used"));
+                }
             } else {
                 if let Some(sq) = queue_summary_val
                     .get("self_quota")
@@ -3482,7 +3497,10 @@ pub fn backend_multi_table(results: &[Value]) -> String {
             let free = qs["usable_gpus_free"]
                 .as_u64()
                 .or_else(|| get(data, "summary")["gpus_free"].as_u64());
-            let total = get(data, "summary")["gpus_total"].as_u64();
+            let total = data
+                .pointer("/resources/gpus/total")
+                .and_then(Value::as_u64)
+                .or_else(|| get(data, "summary")["gpus_total"].as_u64());
             match (free, total) {
                 (Some(f), Some(t)) => format!("{f}/{t}"),
                 _ => "-".into(),
@@ -3509,7 +3527,13 @@ pub fn backend_multi_table(results: &[Value]) -> String {
         } else {
             "-".into()
         };
-        let self_cell = if let Some(sq) = qs.get("self_quota").and_then(Value::as_object) {
+        let qos = &qs["slurm_qos"];
+        let self_cell = if let (Some(used), Some(limit)) = (
+            qos["personal_gpus_used"].as_u64(),
+            qos["personal_gpu_limit"].as_u64(),
+        ) {
+            format!("{used}/{limit} QoS")
+        } else if let Some(sq) = qs.get("self_quota").and_then(Value::as_object) {
             let gr = sq
                 .get("guaranteed_running_gpus")
                 .and_then(Value::as_u64)
@@ -3565,6 +3589,11 @@ pub fn backend_multi_table(results: &[Value]) -> String {
                 .map(|s| format!(" {}", format_duration_short(Some(s))))
                 .unwrap_or_default();
             format!("{model} ({sess}/{max_s}s{dl})")
+        } else if let (Some(standard), Some(preemptible)) = (
+            qos["standard_gpus_allocated"].as_u64(),
+            qos["preemptible_gpus_allocated"].as_u64(),
+        ) {
+            format!("{standard} standard, {preemptible} preemptible")
         } else {
             qs["dispatch_hint"]
                 .as_str()
@@ -4998,6 +5027,31 @@ mod tests {
             no_cap_rendered.contains("Self Guaranteed: 6 running\n"),
             "{no_cap_rendered}"
         );
+    }
+
+    #[test]
+    fn slurm_preemption_and_user_quota_stay_separate_from_free_gpus() {
+        let doc = json!({
+            "executor_id":"cluster", "status":"FRESH",
+            "data":{"source":"slurm", "partition":"gpu",
+                "resources":{"gpus":{"allocated":128,"total":128,"unallocated":0}},
+                "queue_summary":{"usable_gpus_free":0, "slurm_qos":{
+                    "standard_gpus_allocated":120, "preemptible_gpus_allocated":8,
+                    "personal_gpus_used":0, "personal_gpu_limit":32
+                }}
+            }
+        });
+        let single = backend_summary(&doc);
+        assert!(single.contains("0 free / 128 total"), "{single}");
+        assert!(single.contains("120 standard, 8 preemptible"), "{single}");
+        assert!(
+            single.contains("Your QoS GPU quota: 0 / 32 used"),
+            "{single}"
+        );
+        let multi = backend_multi_table(&[doc]);
+        assert!(multi.contains("0/128"), "{multi}");
+        assert!(multi.contains("120 standard, 8 preemptible"), "{multi}");
+        assert!(multi.contains("0/32 QoS"), "{multi}");
     }
 
     #[test]

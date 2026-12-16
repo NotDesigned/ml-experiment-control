@@ -268,6 +268,7 @@ impl Service {
                         control_path: None,
                     },
                     &backend.profile.partition,
+                    &backend.profile.qos,
                 )
                 .map_err(why!(Error::Configuration))?;
                 let mut argv = backend.ssh.argv();
@@ -303,15 +304,8 @@ impl Service {
                 }
                 let output =
                     std::str::from_utf8(&result.stdout.bytes).map_err(why!(Error::Authority))?;
-                let snapshot =
-                    ml_exp_core::slurm::parse_allocation(output, &backend.profile.partition)
-                        .map_err(why!(Error::Authority))?;
-                let mut value = json!(snapshot);
-                value["source"] = json!("slurm");
-                value["scope"] = json!("partition");
-                value["partition"] = json!(backend.profile.partition);
-                value["queue_summary"] = ml_exp_core::slurm::summarize_allocation(&snapshot);
-                Ok(value)
+                ml_exp_core::slurm::parse_capacity(output, &backend.profile.partition)
+                    .map_err(why!(Error::Authority))
             })()
         };
         let refresh_ok = data.is_ok();

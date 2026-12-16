@@ -108,6 +108,44 @@ fn partial_cpu_reservation(rows: &str, node: &str, total: u64) -> Option<u64> {
     (reserved > 0 && reserved < total).then_some(reserved)
 }
 
+/// Supplement the node snapshot only if the independently observed job totals
+/// reconcile. QoS eligibility never changes physical capacity or placement hints.
+pub fn parse_capacity(output: &str, partition: &str) -> Result<serde_json::Value, Error> {
+    use serde_json::json;
+    let (primary, extra) = output.split_once("\nML_EXPD_QOS\n").unwrap_or((output, ""));
+    let snapshot = parse_allocation(primary, partition)?;
+    let mut value = json!(snapshot);
+    value["source"] = json!("slurm");
+    value["scope"] = json!("partition");
+    value["partition"] = json!(partition);
+    let mut summary = summarize_allocation(&snapshot);
+    if let Some(qos) = qos_summary(extra, snapshot.resources.gpus.allocated) {
+        summary["slurm_qos"] = qos;
+    }
+    value["queue_summary"] = summary;
+    Ok(value)
+}
+
+fn qos_summary(extra: &str, allocated: u64) -> Option<serde_json::Value> {
+    let mut fields = extra.split_whitespace();
+    let standard = count(fields.next()?).ok()?;
+    let preemptible = count(fields.next()?).ok()?;
+    let used = count(fields.next()?).ok()?;
+    let limit = match fields.next()? {
+        "-" => None,
+        n => Some(count(n).ok()?),
+    };
+    if fields.next().is_some() || standard.checked_add(preemptible)? != allocated {
+        return None;
+    }
+    Some(serde_json::json!({
+        "standard_gpus_allocated": standard,
+        "preemptible_gpus_allocated": preemptible,
+        "personal_gpus_used": used,
+        "personal_gpu_limit": limit,
+    }))
+}
+
 /// Parse the deployed `scontrol show nodes --oneliner` + queue marker protocol.
 /// Down/drained nodes remain part of scheduler totals. Unallocated is arithmetic
 /// headroom and never a promise of immediately usable GPUs.
@@ -403,6 +441,32 @@ pub fn summarize_allocation(snapshot: &AllocationSnapshot) -> serde_json::Value 
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    #[test]
+    fn qos_is_optional_and_never_increases_available_slots() {
+        let raw = "NodeName=n1 Partitions=gpu CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=64,gres/gpu=8 CPUTot=64 CPUAlloc=64 RealMemory=512000 AllocMem=256000 State=ALLOCATED\nML_EXPD_QUEUE\n1001\n";
+        let primary = parse_capacity(raw, "gpu").unwrap();
+        let with_qos =
+            |extra: &str| parse_capacity(&format!("{raw}\nML_EXPD_QOS\n{extra}\n"), "gpu").unwrap();
+        for invalid in [
+            "",
+            "4 5 0 32",
+            "4 4 ? 32",
+            "4 4 0 32 extra",
+            "18446744073709551615 1 0 32",
+        ] {
+            assert_eq!(with_qos(invalid), primary);
+        }
+        let doc = with_qos("4 4 12 32");
+        let summary = &doc["queue_summary"];
+        assert_eq!(summary["slurm_qos"]["personal_gpus_used"], 12);
+        assert_eq!(summary["slurm_qos"]["personal_gpu_limit"], 32);
+        assert_eq!(summary["slurm_qos"]["preemptible_gpus_allocated"], 4);
+        assert_eq!(summary["queued_workloads"], 1);
+        assert_eq!(summary["usable_gpus_free"], 0);
+        assert_eq!(summary["slots_by_gpus"]["1"], 0);
+        assert!(with_qos("8 0 1 -")["queue_summary"]["slurm_qos"]["personal_gpu_limit"].is_null());
+    }
 
     #[test]
     fn partial_reservations_require_positive_cpu_only_evidence() {

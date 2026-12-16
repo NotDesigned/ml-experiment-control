@@ -382,12 +382,13 @@ fn parsable_submit_response_and_read_only_query_plans_are_bounded() {
         assert!(parse_submit_response(value).is_err(), "{value}");
     }
     let s = ssh();
-    let plan = allocation_plan(&s, "accelerator").unwrap();
+    let plan = allocation_plan(&s, "accelerator", "standard").unwrap();
     assert!(!plan.argv.last().unwrap().contains("sbatch "));
     assert!(!plan.argv.last().unwrap().contains("scancel "));
     assert!(plan.max_stdout_bytes <= 1024 * 1024);
     assert_eq!(plan.timeout_seconds, 20);
-    assert!(allocation_plan(&s, "gpu;touch").is_err());
+    assert!(allocation_plan(&s, "gpu;touch", "standard").is_err());
+    assert!(allocation_plan(&s, "gpu", "bad;qos").is_err());
 }
 #[test]
 fn allocation_fixtures_preserve_units_filtering_down_nodes_and_unknown_failures() {

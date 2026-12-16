@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.38.0 (2026-12-16)
+
+- Slurm capacity views now separate standard and preemptible GPU allocations and show the SSH user's GPU usage against the configured QoS limit when available. Free GPUs and immediate slots still exclude all occupied GPUs.
+- Multi-executor capacity tables now read Slurm GPU totals from the node snapshot.
+
 ## 0.37.0 (2026-12-16)
 
 - Run `ml-exp session-start` at the beginning of an agent session to install verified updates and show release notes. Routine commands no longer self-update. Set `ML_EXPD_PIN_VERSION=1` to keep the installed version.
