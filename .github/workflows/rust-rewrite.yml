@@ -12,10 +12,11 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: native-quality-${{ github.event.pull_request.number || github.ref }}
+  group: native-quality-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: .ops/cargo-target
 
 jobs:
@@ -31,37 +32,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # Supersede stale checks independently. Never cancel a job creating a tag
+  # or dispatching native-release on behalf of an already tested commit.
   native:
+    concurrency:
+      group: check-${{ github.event_name == 'push' && github.ref || github.run_id }}-native-${{ matrix.suite }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lint, server, workspace]
     needs: plan
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.plan.outputs.full == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: ./.github/actions/native-checks
         with:
-          components: rustfmt,clippy
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .ops/cargo-target
-          key: rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
-      - run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-      - run: cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
-      - run: cargo build --locked --manifest-path rust/Cargo.toml --workspace --bins
-      - name: Test standalone training SDK exported by the client
-        run: |
-          "$CARGO_TARGET_DIR/debug/ml-exp" sdk > "$RUNNER_TEMP/ml_exp.py"
-          PYTHONPATH="$RUNNER_TEMP" python3 rust/tests/test_metrics_sdk.py
-      - name: Exercise native binaries with isolated temporary configuration
-        run: bash rust/tests/smoke.sh
+          suite: ${{ matrix.suite }}
+          smoke: 'true'
 
   image-effects:
+    concurrency:
+      group: check-${{ github.event_name == 'push' && github.ref || github.run_id }}-image
+      cancel-in-progress: true
     needs: plan
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.plan.outputs.full == 'true') }}
     runs-on: ubuntu-latest
@@ -87,9 +82,11 @@ jobs:
       - run: python -m unittest discover -s tests -p test_oss_verify.py -v
 
   client-platforms:
+    concurrency:
+      group: check-${{ github.event_name == 'push' && github.ref || github.run_id }}-client-${{ matrix.target }}
+      cancel-in-progress: true
     env:
       RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static -C link-arg=/Brepro' || '' }}
-    needs: plan
     # Pull requests are Linux only, to save minutes. A PR's evidence therefore cannot
     # cover the other platforms, so this always runs on main rather than reusing it.
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -110,15 +107,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - id: deps
+        shell: bash
+        run: bash rust/tests/ci-cache.sh key
+      - id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             .ops/cargo-target
-          key: native-client-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            native-client-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+          key: native-client-v2-${{ runner.os }}-${{ runner.arch }}-1.85-${{ matrix.target }}-${{ steps.deps.outputs.key }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - name: Test client commands, uploads and verified transfers on the target OS
@@ -126,7 +125,10 @@ jobs:
         run: cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-client --target ${{ matrix.target }}
       - if: runner.os == 'Windows'
         name: Test Windows retained handles and credential permissions
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-io --lib
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-io --lib --target ${{ matrix.target }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash rust/tests/ci-cache.sh clean --target ${{ matrix.target }}
 
   test:
     needs: [plan, native, image-effects, client-platforms]

@@ -36,7 +36,6 @@ jobs:
           key: native-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
             native-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-
-            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
       - name: Select and validate exact version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -96,7 +95,6 @@ jobs:
           key: native-worker-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
             native-worker-release-v2-${{ runner.os }}-${{ runner.arch }}-1.85-
-            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
       - name: Build a worker independent of the training image's glibc
         run: |
           sudo apt-get update -qq
@@ -122,38 +120,21 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lint, server, workspace]
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: .ops/cargo-target
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
-        with:
-          components: rustfmt,clippy
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - id: cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: ./.github/actions/native-checks
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .ops/cargo-target
-          key: rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            rust-rewrite-v1-${{ runner.os }}-${{ runner.arch }}-1.85-
-      - run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-      - run: cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
-      # A tag's cache is readable only by that tag, so only branch runs save one.
-      - if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .ops/cargo-target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          suite: ${{ matrix.suite }}
 
   clients:
     env:
@@ -194,7 +175,6 @@ jobs:
           key: native-client-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
             native-client-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
-            native-client-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - if: runner.os == 'macOS'

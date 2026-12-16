@@ -1,0 +1,71 @@
+name: Linux native checks
+description: Run one disjoint part of the full Rust suite
+inputs:
+  suite:
+    description: lint, server or workspace
+    required: true
+  smoke:
+    description: Build every workspace binary and exercise the CLI in the workspace lane
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@1.85.0
+      with:
+        components: rustfmt,clippy
+    - id: deps
+      shell: bash
+      run: |
+        bash rust/tests/ci-cache.sh key
+        if command -v ld.lld >/dev/null; then
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+        fi
+    - id: cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          .ops/cargo-target
+        key: linux-checks-v2-${{ runner.arch }}-1.85-${{ inputs.suite }}-${{ steps.deps.outputs.key }}
+    - name: Run required checks
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+      run: |
+        set -euo pipefail
+        args=(--locked --manifest-path rust/Cargo.toml)
+        case "$SUITE" in
+          lint)
+            cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+            cargo clippy "${args[@]}" --workspace --all-targets -- -D warnings
+            ;;
+          server)
+            cargo test "${args[@]}" -p ml-exp-server
+            ;;
+          workspace)
+            cargo test "${args[@]}" --workspace --exclude ml-exp-server
+            ;;
+          *) exit 1 ;;
+        esac
+    - name: Test exported SDK and native binaries in isolation
+      if: inputs.suite == 'workspace' && inputs.smoke == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --locked --manifest-path rust/Cargo.toml --workspace --bins
+        "$CARGO_TARGET_DIR/debug/ml-exp" sdk > "$RUNNER_TEMP/ml_exp.py"
+        PYTHONPATH="$RUNNER_TEMP" python3 rust/tests/test_metrics_sdk.py
+        bash rust/tests/smoke.sh
+    - name: Drop workspace binaries before caching third-party dependencies
+      if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash rust/tests/ci-cache.sh clean
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          .ops/cargo-target
+        key: ${{ steps.cache.outputs.cache-primary-key }}
