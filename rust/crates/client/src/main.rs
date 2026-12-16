@@ -779,6 +779,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
             .transpose()?;
         let proxy_policy =
             settings.resolve_proxy(cli_or_env_proxy.as_deref(), env_use_system_proxy)?;
+        let installed_path = std::env::current_exe().ok();
         let value =
             ml_exp_client::update::run_with_proxy(version.as_deref(), *check, &proxy_policy)?;
         if args.json {
@@ -789,8 +790,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
             let upgraded = value["installed"] == true
                 && value["version"].as_str().is_some_and(|v| v != old_ver);
             if upgraded {
-                let notes = std::env::current_exe()
-                    .ok()
+                let notes = installed_path
                     .and_then(|exe| {
                         std::process::Command::new(exe)
                             .args(["changelog", "--since", old_ver])

@@ -115,7 +115,8 @@ pub fn session_start(
         return Ok(result);
     }
     ml_exp_io::create_private_dir(dir).map_err(|_| Error::Config)?;
-    let directory = Directory::open(dir, false).map_err(|_| Error::Config)?;
+    let absolute = std::path::absolute(dir).map_err(|_| Error::Config)?;
+    let directory = Directory::open(&absolute, false).map_err(|_| Error::Config)?;
     let _guard = match directory.lock(
         "session-update.lock".as_ref(),
         LockOptions {

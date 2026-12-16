@@ -14,7 +14,7 @@ pub struct Report {
     pub run: Option<String>,
 }
 static KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:--[\w-]*(?:token|secret|password|passwd|credential|proxy|api-key|access-key|authorization|cookie)[\w-]*\s+(?:"[^"]*"|'[^']*'|\S+)|(?:ml_exp_agt_|gh[pousr]_|github_pat_|sk-|LTAI|AKIA)[a-z0-9_-]{6,}|[a-z0-9_+/=-]{40,})"#).unwrap()
+    Regex::new(r#"(?i)(?:--[\w-]*(?:token|secret|password|passwd|credential|proxy|api-key|access-key|authorization|cookie)[\w-]*\s+(?:"[^"]*"|'[^']*'|\S+)|(?:ml_exp_agt_|gh[pousr]_|github_pat_|sk-|LTAI|AKIA)[a-z0-9_-]{6,}|[a-z0-9+/=]{40,})"#).unwrap()
 });
 impl Report {
     pub fn sanitize(mut self, token: &str) -> Option<Self> {

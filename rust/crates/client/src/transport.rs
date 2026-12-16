@@ -547,6 +547,47 @@ mod tests {
     }
 
     #[test]
+    fn blocked_report_is_bounded_and_a_failed_feedback_post_is_not_replayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            let body = r#"{"status":"BLOCKED","blocked_by":["SYNC_REQUIRED"],"detail":"do-not-copy","run_id":"r","project":"p","executor":"cpu"}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nX-ML-Exp-Feedback: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            drop(socket);
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..500 {
+                if let Ok((mut socket, _)) = listener.accept() {
+                    socket.set_nonblocking(false).unwrap();
+                    let headers = read_request(&mut socket);
+                    assert!(headers.starts_with("post /api/feedback "));
+                    let length = headers
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    let mut data = vec![0; length];
+                    socket.read_exact(&mut data).unwrap();
+                    let text = String::from_utf8(data).unwrap();
+                    assert!(text.contains("BLOCKED SYNC_REQUIRED") && text.contains("p/r"));
+                    assert!(!text.contains("do-not-copy") && !text.contains("native-test"));
+                    socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no feedback received");
+        });
+        let client = Client::new(&base, "native-test".into()).unwrap();
+        let result = client.get("/api/test").unwrap();
+        client.report_exit("purge", None, None, None);
+        assert_eq!(result["status"], "BLOCKED");
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn a_signed_put_carries_its_bytes_and_no_override_but_not_the_api_token() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

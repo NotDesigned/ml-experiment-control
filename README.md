@@ -29,10 +29,12 @@ bash install-native.sh --version X.Y.Z
 
 Keep the token in a private file. Subsequent calls reuse the saved URL and token.
 `ml-exp update` selects the latest stable native release and refuses an
-automatic downgrade. During everyday human CLI usage, `ml-exp` automatically detects
-newer versions (both instantly from the connected server's `/api/health` and via a
-throttled 12-hour release check) and prints a one-line notice; set `auto_update = true`
-in `ml-exp.toml` (or `ML_EXPD_AUTO_UPDATE=1`) for hands-free self-updates. Windows users
+automatic downgrade.
+Run `ml-exp session-start` once at the start of each agent session. It checks for
+updates daily and prints the release notes after installation. Set
+`ML_EXPD_PIN_VERSION=1` to freeze the current binary. Use
+`ml-exp feedback "description" --kind bug --run PROJECT/RUN` to report a problem.
+See [configuration](docs/configuration.md) for feedback privacy controls. Windows users
 download `install-native.ps1` from the same release and run `./install-native.ps1 -Version X.Y.Z`
 in PowerShell.
 

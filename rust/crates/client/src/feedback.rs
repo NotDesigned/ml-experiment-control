@@ -55,7 +55,13 @@ impl Signals {
             let run = v["project"]
                 .as_str()
                 .map_or_else(|| id.to_owned(), |p| format!("{p}/{id}"));
-            *self.context.lock().unwrap() = (Some(run), executor(v));
+            let mut context = self.context.lock().unwrap();
+            if let Some(backend) = executor(v) {
+                context.1 = Some(backend);
+            } else if context.0.as_deref() != Some(&run) {
+                context.1 = None;
+            }
+            context.0 = Some(run);
         }
         if v["status"] == "BLOCKED" || v["state"] == "BLOCKED" {
             let reasons = v["blocked_by"]
@@ -78,6 +84,9 @@ fn executor(v: &Value) -> Option<String> {
         "/backend_id",
         "/execution/executor",
         "/current_attempt/executor",
+        "/evidence/scheduler/detail/backend",
+        "/manifest/metadata/backend/executor",
+        "/manifest/metadata/native_cloud/target/backend_id",
     ]
     .iter()
     .find_map(|p| v.pointer(p)?.as_str().map(str::to_owned))
@@ -137,7 +146,7 @@ impl Client {
             message,
             version: env!("CARGO_PKG_VERSION").into(),
             command: Some(command.into()),
-            run: run.or(seen),
+            run: seen.or(run),
             executor: observed.or(backend),
         };
         let _ = self.feedback(r, true);

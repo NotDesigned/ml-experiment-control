@@ -1056,6 +1056,7 @@ mod schema_tests {
                 path.as_str(),
                 "/api/projects"
                     | "/api/debug"
+                    | "/api/feedback"
                     | "/api/projects/{project}/runtimes"
                     | "/api/projects/{project}/datasets/{executor}"
                     | "/api/projects/{project}/dataset-aliases"
