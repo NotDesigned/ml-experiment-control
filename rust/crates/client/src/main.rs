@@ -4181,7 +4181,7 @@ fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     let effective_timeout_secs = timeout
                         .or(ambient_repo_cfg.backend_timeout_seconds)
-                        .unwrap_or(if refresh { 8 } else { 5 });
+                        .unwrap_or(if refresh { 30 } else { 5 });
                     let req_timeout = std::time::Duration::from_secs(effective_timeout_secs);
                     let get_path = |cli: &Client, p: &str| cli.get_timeout(p, req_timeout);
                     let post_path = |cli: &Client, p: &str, b: &serde_json::Value| {

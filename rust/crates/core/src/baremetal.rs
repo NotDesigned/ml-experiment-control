@@ -498,6 +498,7 @@ pub fn build_capacity_document(
     let snapshot = AllocationSnapshot {
         resources: node_resources.clone(),
         nodes: vec![AllocationNode {
+            reserved_cpus: None,
             node: host.node_name.clone(),
             state: state.into(),
             resources: node_resources,

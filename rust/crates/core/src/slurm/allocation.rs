@@ -47,6 +47,9 @@ pub struct AllocationResources {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocationNode {
+    /// Only set for a confirmed partial CPU-only reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_cpus: Option<u64>,
     pub node: String,
     pub state: String,
     pub resources: AllocationResources,
@@ -85,6 +88,26 @@ fn tres(value: &str) -> Result<BTreeMap<&str, &str>, Error> {
     }
     Ok(result)
 }
+// Keep RESERVED excluded unless every active reservation is attributable to
+// a single node and all reservations on this node cover only part of its CPUs.
+fn partial_cpu_reservation(rows: &str, node: &str, total: u64) -> Option<u64> {
+    let mut reserved = 0u64;
+    for row in rows.lines().filter(|r| !r.is_empty()) {
+        let (name, resources) = row.split_once(' ')?;
+        if !component(name) || name == "ALL" {
+            return None;
+        }
+        if name == node {
+            let cpus = count(resources.strip_prefix("cpu=")?).ok()?;
+            if cpus == 0 {
+                return None;
+            }
+            reserved = reserved.checked_add(cpus)?;
+        }
+    }
+    (reserved > 0 && reserved < total).then_some(reserved)
+}
+
 /// Parse the deployed `scontrol show nodes --oneliner` + queue marker protocol.
 /// Down/drained nodes remain part of scheduler totals. Unallocated is arithmetic
 /// headroom and never a promise of immediately usable GPUs.
@@ -101,6 +124,9 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
     if queue.contains(ALLOCATION_QUEUE_MARKER) {
         return Err(Error::Evidence("duplicate queue marker"));
     }
+    let (nodes_text, reservations) = nodes_text
+        .split_once("\nML_EXPD_RESERVATIONS\n")
+        .unwrap_or((nodes_text, ""));
     let mut nodes = Vec::new();
     let mut names = BTreeSet::new();
     for line in nodes_text.lines() {
@@ -142,6 +168,11 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
             return Err(Error::Evidence("node state"));
         }
         nodes.push(AllocationNode {
+            reserved_cpus: if state.split('+').any(|flag| flag == "RESERVED") {
+                partial_cpu_reservation(reservations, name, cpu_total)
+            } else {
+                None
+            },
             node: name.into(),
             state: state.into(),
             resources: AllocationResources {
@@ -188,12 +219,16 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
 /// Excludes `DOWN`, `DRAIN*`, `MAINT`, `FAIL*`, `RESERVED`, `NOT_RESPONDING`,
 /// `POWER_DOWN`, `REBOOT_*`, `FUTURE`, and `UNKNOWN` flags/states.
 pub fn node_is_schedulable(state: &str) -> bool {
+    schedulable(state, false)
+}
+
+fn schedulable(state: &str, partial: bool) -> bool {
     let mut saw_token = false;
     for raw_part in state.split('+') {
         let token = raw_part
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .to_ascii_uppercase();
-        if token.is_empty() {
+        if token.is_empty() || (partial && token == "RESERVED") {
             continue;
         }
         saw_token = true;
@@ -244,9 +279,13 @@ pub fn summarize_allocation(snapshot: &AllocationSnapshot) -> serde_json::Value 
     for n in &snapshot.nodes {
         let g_free = n.resources.gpus.unallocated;
         let g_tot = n.resources.gpus.total;
-        let c_free = n.resources.cpus.unallocated;
+        let c_free = n
+            .resources
+            .cpus
+            .unallocated
+            .saturating_sub(n.reserved_cpus.unwrap_or(0));
         let m_free = n.resources.memory_bytes.unallocated;
-        if node_is_schedulable(&n.state) {
+        if schedulable(&n.state, n.reserved_cpus.is_some()) {
             usable_nodes += 1;
             usable_cpus_free = usable_cpus_free.saturating_add(c_free);
             usable_memory_bytes_free = usable_memory_bytes_free.saturating_add(m_free);
@@ -311,7 +350,7 @@ pub fn summarize_allocation(snapshot: &AllocationSnapshot) -> serde_json::Value 
     let dispatch_hint = if usable_gpus_free == 0 {
         if unavailable_gpus_free > 0 {
             format!(
-                "{pending} pending in partition; 0 usable GPUs free ({unavailable_gpus_free} unallocated on {unavailable_nodes} drained/down node(s))"
+                "{pending} pending in partition; 0 usable GPUs free ({unavailable_gpus_free} unallocated on {unavailable_nodes} unavailable node(s))"
             )
         } else {
             format!("{pending} pending in partition; 0 GPUs free now")
@@ -364,6 +403,27 @@ pub fn summarize_allocation(snapshot: &AllocationSnapshot) -> serde_json::Value 
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    #[test]
+    fn partial_reservations_require_positive_cpu_only_evidence() {
+        for (state, rows, free) in [
+            ("IDLE+RESERVED", "n1 cpu=88", 8),
+            ("IDLE+RESERVED", "n1 cpu=88\nn1 cpu=104", 0),
+            ("IDLE+RESERVED", "n1 cpu=88,gres/gpu=1", 0),
+            ("IDLE+RESERVED", "n1 cpu=88\nn[1-3] cpu=1", 0),
+            ("IDLE+RESERVED", "", 0),
+            ("IDLE+RESERVED+DRAIN", "n1 cpu=88", 0),
+        ] {
+            let raw = format!(
+                "NodeName=n1 Partitions=gpu CfgTRES=cpu=192,gres/gpu=8 AllocTRES= CPUTot=192 CPUAlloc=0 RealMemory=512000 AllocMem=0 State={state}\nML_EXPD_RESERVATIONS\n{rows}\nML_EXPD_QUEUE\n123\n"
+            );
+            let snap = parse_allocation(&raw, "gpu").unwrap();
+            let sum = summarize_allocation(&snap);
+            assert_eq!(sum["usable_gpus_free"], free);
+            assert_eq!(sum["usable_cpus_free"], if free == 8 { 104 } else { 0 });
+            assert_eq!(sum["queued_workloads"], 1);
+        }
+    }
 
     #[test]
     fn summarize_allocation_detects_fragmentation_and_excludes_drained_nodes() {

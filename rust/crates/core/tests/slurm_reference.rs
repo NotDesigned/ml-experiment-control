@@ -386,7 +386,7 @@ fn parsable_submit_response_and_read_only_query_plans_are_bounded() {
     assert!(!plan.argv.last().unwrap().contains("sbatch "));
     assert!(!plan.argv.last().unwrap().contains("scancel "));
     assert!(plan.max_stdout_bytes <= 1024 * 1024);
-    assert_eq!(plan.timeout_seconds, 12);
+    assert_eq!(plan.timeout_seconds, 20);
     assert!(allocation_plan(&s, "gpu;touch").is_err());
 }
 #[test]
