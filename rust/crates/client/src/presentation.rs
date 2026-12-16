@@ -577,6 +577,14 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
         member(get(scheduler, "state"), &["QUEUED", "PENDING"])?,
     )?);
     lines.push(training_line(training)?);
+    if let Some(code) = training["diagnostic"].as_str() {
+        lines.push(format!("Training evidence missing ({code})"));
+    }
+    if matches!(scheduler["state"].as_str(), Some("FAILED" | "PREEMPTED")) {
+        if let Some(reason) = scheduler["reason"].as_str() {
+            lines.push(format!("Scheduler reason: {reason}"));
+        }
+    }
     lines.extend(worker_lines(worker)?);
     lines.extend(startup_failure_line(get(value, "startup_failure")));
     let step = model
@@ -4242,7 +4250,10 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
                 .or_else(|| val.pointer("/worker/state").and_then(Value::as_str)),
             Some("STARTED" | "RUNNING" | "FINISHED")
         );
-        let state = if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
+        let state = if val["training"]["diagnostic"] == "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
+        {
+            "UNVERIFIED".to_owned()
+        } else if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
             && matches!(raw_state.as_str(), "RUNNING" | "UNKNOWN")
         {
             "STOPPING".to_owned()
@@ -4322,7 +4333,19 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
             provider("mlflow"),
         ]);
     }
-    fmt_table(&headers, &rows)
+    let mut table = fmt_table(&headers, &rows);
+    for val in statuses {
+        if let Some(code) = val["training"]["diagnostic"].as_str() {
+            let reason = val["scheduler"]["reason"].as_str().unwrap_or("");
+            use std::fmt::Write;
+            let _ = write!(
+                table,
+                "\n{}  {code} {reason}",
+                text(get(val, "run_id"), "-")
+            );
+        }
+    }
+    table
 }
 
 fn shell_quote_arg(arg: &str) -> String {

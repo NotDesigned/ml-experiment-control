@@ -194,6 +194,8 @@ pub struct AgentJobRecord {
     pub priority: u8,
     pub provider_state: String,
     pub enqueued_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
     pub updated_at: String,
     pub updated_unix: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1534,6 +1536,8 @@ impl AgentBroker {
                 continue;
             };
             job_mut.provider_state = "Claimed".into();
+            job_mut.claimed_at = Some(now_rfc.clone());
+            job_mut.reason = None;
             job_mut.session_id = Some(req.session_id.clone());
             job_mut.lease_id = Some(lease_id.clone());
             job_mut.assigned_gpu_indices = assigned.clone();
@@ -1918,6 +1922,7 @@ impl AgentBroker {
                 job.provider_state = AgentJobState::Cancelled.provider_state().into();
             } else {
                 job.provider_state = "QueuedForAgent".into();
+                job.claimed_at = None;
                 job.session_id = None;
                 job.lease_id = None;
                 job.assigned_gpu_indices.clear();
@@ -2366,6 +2371,33 @@ impl AgentBroker {
         ))
     }
 
+    pub(super) fn attempt_timing(&self, job: &Job) -> Option<Value> {
+        let id = agent::Profile::job_id_for(&job.submission_token).ok()?;
+        let guard = self.state.lock().ok()?;
+        let stored = guard.jobs.get(&id)?;
+        if stored.project != job.project
+            || stored.run_id != job.run_id
+            || stored.attempt_id != job.attempt_id
+            || stored.submission_token != job.submission_token
+        {
+            return None;
+        }
+        let reason = stored
+            .reason
+            .as_deref()
+            .filter(|_| stored.is_terminal())
+            .map(|r| {
+                experiment_redact::redact_lines(r)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect::<String>()
+            });
+        Some(
+            json!({"enqueued_at":stored.enqueued_at,"claimed_at":stored.claimed_at,"reason":reason}),
+        )
+    }
+
     fn job_row_locked(state: &BrokerState, job: &AgentJobRecord) -> Value {
         let mut row = json!({
             "job_id": job.job_id,
@@ -2468,6 +2500,7 @@ impl Transport for AgentBroker {
                             priority: job.priority,
                             provider_state: "QueuedForAgent".into(),
                             enqueued_at: now_rfc.clone(),
+                            claimed_at: None,
                             updated_at: now_rfc,
                             updated_unix: now_unix,
                             session_id: None,

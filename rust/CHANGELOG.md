@@ -9,6 +9,7 @@ Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp -
 - Check reserved environment keys, read-only mount support on ht-run and cross-executor restore before creating a Run. FB-071b55208d2690c6, FB-3fb451eca984c183, FB-800a95ff2cddc174.
 - Finish the first SDK writer before using `ml_exp.init(append=True)` in a second process of the same Attempt. Upgrade agents to 0.41.0 for this feature. Agents before 0.39.0 cannot claim training jobs. FB-8ddfd896f2c859da.
 - A graceful daemon restart stops new agent claims and suspends heartbeat expiry while HTTP is offline. Sessions get a fresh lease window on startup. FB-288f655f466ac318.
+- Status flags missing training receipts and shows terminal agent reasons. Agent queue time uses the attempt enqueue and claim times. Earlier attempts without a recorded claim omit that duration. FB-1d7b18d58dea0be1, FB-9b262545392ef391.
 - Known server upgrades bypass the daily session check cache. Pinned clients receive a reminder. Feedback separates wait outcomes, submission validation and recovered HTTP errors, with counts by version and executor. FB-a7bf9bec3fb235fb, FB-44b0a7c22fd80c30, FB-0a49f448e843b8eb, FB-1ada760edd495ff1.
 
 ## 0.40.0 (2026-12-16)

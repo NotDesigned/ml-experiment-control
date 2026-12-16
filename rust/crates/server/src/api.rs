@@ -1121,6 +1121,8 @@ impl Api {
             .get("created_at")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let mut agent_timing = Value::Null;
+        let mut attempt_created = None;
         let mut started_at: Option<String> = None;
         let mut finished_at: Option<String> = None;
         let mut state = read_model::run_summary(snapshot, now_unix)
@@ -1137,6 +1139,8 @@ impl Api {
                     if created_at.is_none() {
                         created_at = meta["created_at"].as_str().map(str::to_owned);
                     }
+                    agent_timing = meta["agent_timing"].clone();
+                    attempt_created = meta["created_at"].as_str().map(str::to_owned);
                     started_at = meta["started_at"].as_str().map(str::to_owned);
                     finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
                 }
@@ -1174,7 +1178,7 @@ impl Api {
         }
 
         let now_i = now_unix as i64;
-        let created_ts = parse_rfc3339(created_at.as_deref());
+        let created_ts = parse_rfc3339(attempt_created.as_deref().or(created_at.as_deref()));
         let started_ts = parse_rfc3339(started_at.as_deref());
         let finished_ts = parse_rfc3339(finished_at.as_deref());
         let is_running = state == "RUNNING";
@@ -1187,12 +1191,29 @@ impl Api {
             "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
         );
 
+        let enqueued = parse_rfc3339(agent_timing["enqueued_at"].as_str());
+        let claimed = parse_rfc3339(agent_timing["claimed_at"].as_str());
+        if agent_timing.is_object() {
+            started_at = agent_timing["claimed_at"].as_str().map(str::to_owned);
+        }
+        let started_ts = if agent_timing.is_object() {
+            claimed
+        } else {
+            started_ts
+        };
+        let created_ts = if agent_timing.is_object() {
+            enqueued
+        } else {
+            created_ts
+        };
         let queued_seconds = match (created_ts, started_ts) {
             (Some(c), Some(s)) if !is_queued => (s >= c).then_some((s - c) as u64),
             (Some(c), _) if is_queued => (now_i >= c).then_some((now_i - c) as u64),
             _ => None,
         };
-        let running_seconds = if is_running {
+        let running_seconds = if agent_timing.is_object() && claimed.is_none() {
+            None
+        } else if is_running {
             started_ts
                 .or(created_ts)
                 .and_then(|s| (now_i >= s).then_some((now_i - s) as u64))
@@ -1214,6 +1235,9 @@ impl Api {
             "started_at": started_at,
             "finished_at": if is_terminal { finished_at } else { None },
             "walltime_seconds": walltime_seconds,
+            "attempt_id":attempt_id,
+            "agent_reason":agent_timing["reason"],
+            "enqueued_at":agent_timing["enqueued_at"],
             "queued_seconds": queued_seconds,
             "running_seconds": running_seconds,
             "remaining_seconds": remaining_seconds,

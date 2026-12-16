@@ -682,9 +682,20 @@ impl Flow {
         if self.run.get("shape").is_some_and(Value::is_object) {
             value["shape"] = self.run["shape"].clone();
         }
-        if self.run.get("timing").is_some_and(Value::is_object) {
+        if self.run.get("timing").is_some_and(Value::is_object)
+            && (self.run["timing"]["attempt_id"].is_null()
+                || self.run["timing"]["attempt_id"] == value["attempt_id"])
+        {
             value["timing"] = self.run["timing"].clone();
+            if let Some(reason) = value["timing"]
+                .as_object_mut()
+                .and_then(|t| t.remove("agent_reason"))
+                .filter(Value::is_string)
+            {
+                value["scheduler"]["reason"] = reason;
+            }
         }
+        annotate_training(&mut value);
         if self
             .run
             .get("eval_metrics")
@@ -698,6 +709,37 @@ impl Flow {
         }
         value
     }
+}
+
+fn annotate_training(v: &mut Value) {
+    if v["scheduler"]["state"] == "SUCCEEDED"
+        && v["worker"]["state"] != "FINISHED"
+        && v["training"]["status"] == "UNKNOWN"
+        && v["publication"]["download_available"] != true
+    {
+        v["training"]["diagnostic"] = json!("SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT");
+    } else if v["scheduler"]["state"] == "FAILED"
+        && v["worker"]["state"] == "PREPARED"
+        && v["training"]["status"] == "UNKNOWN"
+    {
+        v["training"]["diagnostic"] = json!("WORKER_FAILED_BEFORE_START_RECEIPT");
+    }
+}
+#[test]
+fn terminal_scheduler_state_does_not_prove_training_success() {
+    let mut v = json!({"scheduler":{"state":"SUCCEEDED"},"worker":{"state":"STARTED"},"training":{"status":"UNKNOWN"}});
+    annotate_training(&mut v);
+    assert_eq!(
+        v["training"]["diagnostic"],
+        "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
+    );
+    assert_eq!(v["scheduler"]["state"], "SUCCEEDED");
+    let mut v = json!({"scheduler":{"state":"FAILED"},"worker":{"state":"PREPARED"},"training":{"status":"UNKNOWN"}});
+    annotate_training(&mut v);
+    assert_eq!(
+        v["training"]["diagnostic"],
+        "WORKER_FAILED_BEFORE_START_RECEIPT"
+    );
 }
 
 /// Explicit effect shell: every planned operation is a GET. No provider refresh,

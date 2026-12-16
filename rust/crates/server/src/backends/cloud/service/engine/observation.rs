@@ -288,6 +288,7 @@ impl Service {
         };
         Ok(Some(json!({
             "attempt_id": selected,
+            "agent_timing": if is_agent && include_action {self.agent_broker.attempt_timing(&prepared.execution.job)}else{None},
             "allocation": allocation,
             "gpus": prepared.execution.job.gpus,
             "backend_id": prepared.execution.backend_id,
