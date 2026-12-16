@@ -18,6 +18,7 @@ pub enum WaitExit {
 }
 
 fn classify(
+    command: &str,
     event: Option<String>,
     err: Option<&(dyn std::error::Error + 'static)>,
 ) -> Option<(&'static str, String)> {
@@ -42,6 +43,7 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
+            Error::Submit(_) if command == "results" => ("friction", "RESULTS_ERROR".into()),
             Error::Submit(s) => (
                 "friction",
                 if s.starts_with("invalid or reserved environment") {
@@ -195,7 +197,7 @@ impl Client {
             return;
         }
         let event = self.signals.event.lock().unwrap().take();
-        let Some((kind, message)) = classify(event, err) else {
+        let Some((kind, message)) = classify(command, event, err) else {
             return;
         };
         let (seen, observed) = self.signals.context.lock().unwrap().clone();
@@ -215,26 +217,49 @@ impl Client {
 mod tests {
     use super::*;
     #[test]
+    fn classify_results_errors_by_command() {
+        let sample = Error::Submit("sample".into());
+        assert_eq!(
+            classify("results", None, Some(&sample)),
+            Some(("friction", "RESULTS_ERROR".into()))
+        );
+        assert_eq!(
+            classify("submit", None, Some(&sample)).unwrap().1,
+            "SUBMIT_VALIDATION"
+        );
+        let sample = Error::Submit("sample --resume-from".into());
+        let event = Some("HTTP 503 API_ERROR".to_owned());
+        assert_eq!(
+            classify("results", event, Some(&sample)).unwrap().1,
+            "RESULTS_ERROR after HTTP 503 API_ERROR"
+        );
+        assert_eq!(
+            classify("submit", None, Some(&sample)).unwrap().1,
+            "SUBMIT_RESUME_INVALID"
+        );
+    }
+
+    #[test]
     fn classify_final_outcome_without_forwarding_details() {
         let event = Some("HTTP 503 API_ERROR".to_owned());
         assert_eq!(
-            classify(event.clone(), None).unwrap().1,
+            classify("wait", event.clone(), None).unwrap().1,
             "recovered: HTTP 503 API_ERROR"
         );
         assert_eq!(
-            classify(event, Some(&WaitExit::Timeout)).unwrap().1,
+            classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
             "WAIT_TIMEOUT after HTTP 503 API_ERROR"
         );
         assert_eq!(
-            classify(None, Some(&WaitExit::Failed)).unwrap().1,
+            classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,
             "WAIT_RUN_FAILED"
         );
         assert_eq!(
-            classify(None, Some(&Error::Submit("secret".into())))
+            classify("submit", None, Some(&Error::Submit("secret".into())))
                 .unwrap()
                 .1,
             "SUBMIT_VALIDATION"
         );
-        assert_eq!(classify(None, None), None);
+        assert_eq!(classify("wait", None, None), None);
     }
 }
