@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.2 (2026-12-16)
+
+- Automatic CLI feedback now records `RESULTS_ERROR` when `ml-exp results` encounters a shared submit error, such as an invalid archive path. Submit diagnostics and command exit codes are unchanged. FB-9d85688133fa7cfa (#271).
+
 ## 0.41.1 (2026-12-16)
 
 - The server now keeps redacted startup errors after PREPARED, including checkpoint restore failures. STARTED and FINISHED suppress these reports. Earlier discarded reports cannot be recovered. FB-a8a6221a87bf7691.
