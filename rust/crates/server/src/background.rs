@@ -19,6 +19,8 @@ const REDISCOVER_SECONDS: u64 = 30;
 /// How a sample should move the schedule.
 pub enum Sample {
     Done,
+    /// A terminal scheduler sample needs the matching worker on the next tick.
+    WorkerNext,
     Failed,
     /// Retry the same phase soon.
     Busy,
@@ -126,6 +128,7 @@ pub struct Cycle {
     schedule: Schedule,
     candidates: BTreeSet<String>,
     discover_at: u64,
+    next_worker: Option<String>,
 }
 impl Cycle {
     pub fn new(policy: Policy) -> Self {
@@ -134,6 +137,7 @@ impl Cycle {
             schedule: Schedule::default(),
             candidates: BTreeSet::new(),
             discover_at: 0,
+            next_worker: None,
         }
     }
     pub fn step(&mut self, polled: &impl Polled, clock: &dyn Fn() -> u64, stop: &AtomicBool) {
@@ -147,14 +151,29 @@ impl Cycle {
             self.discover_at = clock().saturating_add(REDISCOVER_SECONDS);
         }
         let elapsed = clock();
-        let (next, selected) =
-            std::mem::take(&mut self.schedule).select(&self.candidates, elapsed, &self.policy);
-        self.schedule = next;
+        // One extra turn only. Keep the round-robin cursor, and never resurrect a
+        // candidate removed by discovery. Busy/failed workers rejoin normal rotation.
+        let selected = if let Some(action) = self
+            .next_worker
+            .take()
+            .filter(|a| self.candidates.contains(a))
+        {
+            Some((action, Phase::Worker))
+        } else {
+            let (next, selected) =
+                std::mem::take(&mut self.schedule).select(&self.candidates, elapsed, &self.policy);
+            self.schedule = next;
+            selected
+        };
         if let Some((action, phase)) = selected {
             let sample = polled.sample(&action, phase, stop);
             let (now, policy) = (clock(), &self.policy);
             let schedule = std::mem::take(&mut self.schedule);
             self.schedule = match sample {
+                Sample::WorkerNext => {
+                    self.next_worker = Some(action.clone());
+                    schedule.outcome(&action, now, policy, true, false)
+                }
                 Sample::Done => schedule.outcome(&action, now, policy, true, false),
                 Sample::Failed => schedule.outcome(&action, now, policy, false, false),
                 Sample::Busy => schedule.outcome(&action, now, policy, false, true),
@@ -311,6 +330,37 @@ mod tests {
         assert!(during > before, "None must not drop the known candidate");
         walk(&mut cycle, &fake, 60..120);
         assert_eq!(fake.script().samples.len(), during);
+    }
+
+    #[test]
+    fn worker_follow_up_precedes_the_next_job_without_starving_it() {
+        struct Terminal(Mutex<Vec<(String, Phase)>>);
+        impl Polled for Terminal {
+            fn discover(&self) -> Option<BTreeSet<String>> {
+                Some(BTreeSet::from(["a".into(), "b".into()]))
+            }
+            fn sample(&self, action: &str, phase: Phase, _: &AtomicBool) -> Sample {
+                self.0.lock().unwrap().push((action.into(), phase));
+                if phase == Phase::Scheduler {
+                    Sample::WorkerNext
+                } else {
+                    Sample::Done
+                }
+            }
+        }
+        let backend = Terminal(Mutex::default());
+        let mut cycle = Cycle::new(policy());
+        for t in 0..3 {
+            cycle.step(&backend, &|| t, &AtomicBool::new(false));
+        }
+        assert_eq!(
+            backend.0.into_inner().unwrap(),
+            vec![
+                ("a".into(), Phase::Scheduler),
+                ("a".into(), Phase::Worker),
+                ("b".into(), Phase::Scheduler)
+            ]
+        );
     }
 
     #[test]

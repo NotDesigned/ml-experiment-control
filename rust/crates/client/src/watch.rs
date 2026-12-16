@@ -115,14 +115,16 @@ impl Watch {
             _ => return Err(fail("watch received malformed Attempt identity")),
         }
         let terminal = matches!(
-            reported_state(&value, "scheduler", "state")?,
+            value["run_state"]
+                .as_str()
+                .or(reported_state(&value, "scheduler", "state")?),
             Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT")
         );
         let published = matches!(
             reported_state(&value, "publication", "status")?,
             Some("AVAILABLE" | "RELEASED" | "FAILED")
         );
-        if terminal && published {
+        if (terminal && published) || value["run_state"] == "UNVERIFIED" {
             Ok(Decision::Complete {
                 value,
                 reason: End::Settled,

@@ -696,6 +696,7 @@ impl Flow {
             }
         }
         annotate_training(&mut value);
+        apply_run_state(&mut value, &scheduler_detail["run_state"]);
         if self
             .run
             .get("eval_metrics")
@@ -709,6 +710,34 @@ impl Flow {
         }
         value
     }
+}
+
+// The scheduler layer is exact-attempt scoped. Never take a verdict from a
+// different attempt or infer training success from downloadable artifacts.
+fn apply_run_state(v: &mut Value, verdict: &Value) {
+    if v["scheduler"]["state"] != "SUCCEEDED"
+        || (verdict.is_null() && v["scheduler"]["native_state"] != "COMPLETED")
+    {
+        return;
+    }
+    let state = match verdict.as_str() {
+        Some("FAILED" | "CANCELLED" | "TIMEOUT" | "UNVERIFIED" | "FINALIZING") => verdict.clone(),
+        _ if v["training"]["status"] == "FAILED" => json!("FAILED"),
+        _ if v["training"]["status"] == "TIMED_OUT" => json!("TIMEOUT"),
+        _ if v["training"]["status"] == "CANCELLED" => json!("CANCELLED"),
+        _ if v["worker"]["state"] == "FINISHED"
+            && v["training"]["status"] == "COMPLETED"
+            && v["training"]["exit_code"] == 0 =>
+        {
+            json!("SUCCEEDED")
+        }
+        // Older servers omit the verdict. Separate GETs can also straddle the receipt.
+        _ => json!("FINALIZING"),
+    };
+    if state == "FINALIZING" || state == "UNVERIFIED" {
+        v["training"]["diagnostic"] = json!("SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT");
+    }
+    v["run_state"] = state;
 }
 
 fn annotate_training(v: &mut Value) {
@@ -725,6 +754,31 @@ fn annotate_training(v: &mut Value) {
         v["training"]["diagnostic"] = json!("WORKER_FAILED_BEFORE_START_RECEIPT");
     }
 }
+#[test]
+fn slurm_success_waits_for_exact_receipt_independently_of_publication() {
+    let mut v = json!({"project":"p","run_id":"r","scheduler":{"state":"SUCCEEDED","native_state":"COMPLETED"},"worker":{"state":"STARTED"},"training":{"status":"UNKNOWN"},"publication":{"download_available":true}});
+    apply_run_state(&mut v, &Value::Null);
+    assert_eq!(v["run_state"], "FINALIZING");
+    assert_eq!(v["scheduler"]["state"], "SUCCEEDED");
+    let rendered = crate::presentation::concise_status_for(&v, false).unwrap();
+    assert!(rendered.contains("State: FINALIZING"));
+    assert!(!rendered.contains("State: SUCCEEDED"));
+    assert_eq!(
+        crate::presentation::compact_status_json(&v)["run_state"],
+        "FINALIZING"
+    );
+    apply_run_state(&mut v, &json!("UNVERIFIED"));
+    assert_eq!(v["run_state"], "UNVERIFIED");
+    v["worker"]["state"] = json!("FINISHED");
+    v["training"] = json!({"status":"COMPLETED","exit_code":0});
+    v["publication"]["download_available"] = json!(false);
+    apply_run_state(&mut v, &json!("SUCCEEDED"));
+    assert_eq!(v["run_state"], "SUCCEEDED");
+    v["training"] = json!({"status":"FAILED","exit_code":1});
+    apply_run_state(&mut v, &json!("FAILED"));
+    assert_eq!(v["run_state"], "FAILED");
+}
+
 #[test]
 fn terminal_scheduler_state_does_not_prove_training_success() {
     let mut v = json!({"scheduler":{"state":"SUCCEEDED"},"worker":{"state":"STARTED"},"training":{"status":"UNKNOWN"}});

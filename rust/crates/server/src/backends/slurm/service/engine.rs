@@ -455,6 +455,9 @@ impl Service {
             result["native_scheduler_observation"] = json!(true);
         }
         result["background_observation"] = self.polling_status(&prepared)?;
+        if result["execution"]["result"]["observation"]["status"]["state"] == "SUCCEEDED" {
+            result["run_state"] = json!(self.completion_state(&prepared)?);
+        }
         Ok(result)
     }
     pub fn execute(

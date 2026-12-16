@@ -43,6 +43,7 @@ struct CachedRunListRow {
     created_at: Option<String>,
     started_at: Option<String>,
     end_at: Option<String>,
+    slurm_elapsed: Option<u64>,
     note: Option<String>,
     is_terminal: bool,
 }
@@ -719,13 +720,22 @@ impl Api {
         } else {
             ml_exp_core::first_submission::native::project_run(value, &submission)
         };
-        projected.map_err(why!({
+        let mut view = projected.map_err(why!({
             error(
                 409,
                 "SUBMISSION_EVIDENCE_UNAVAILABLE",
                 "native scheduler receipt cannot be projected onto this exact Attempt",
             )
-        }))
+        }))?;
+        if view["evidence"]["scheduler"]["state"] == "SUCCEEDED" {
+            let state = submission["run_state"].as_str().unwrap_or("UNVERIFIED");
+            view["evidence"]["scheduler"]["detail"]["run_state"] = serde_json::json!(state);
+            view["run_state"] = serde_json::json!(state);
+            if view.get("is_terminal").is_some() {
+                view["is_terminal"] = serde_json::json!(state != "FINALIZING");
+            }
+        }
+        Ok(view)
     }
     pub fn query(&self, query: Query, now_unix: f64) -> Result<Value, Error> {
         validate_id(&query.project).map_err(|_| invalid_query())?;
@@ -1122,6 +1132,7 @@ impl Api {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut agent_timing = Value::Null;
+        let mut slurm_elapsed = None;
         let mut attempt_created = None;
         let mut started_at: Option<String> = None;
         let mut finished_at: Option<String> = None;
@@ -1153,8 +1164,15 @@ impl Api {
                 if created_at.is_none() {
                     created_at = meta["created_at"].as_str().map(str::to_owned);
                 }
-                started_at = meta["started_at"].as_str().map(str::to_owned);
-                finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                // Action start and observer read times are not job timestamps.
+                if matches!(
+                    state.as_str(),
+                    "SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELLED" | "PREEMPTED"
+                ) {
+                    slurm_elapsed = meta["elapsed_seconds"].as_u64();
+                } else {
+                    started_at = meta["started_at"].as_str().map(str::to_owned);
+                }
             }
         }
 
@@ -1217,6 +1235,8 @@ impl Api {
             started_ts
                 .or(created_ts)
                 .and_then(|s| (now_i >= s).then_some((now_i - s) as u64))
+        } else if is_terminal && kind != RunKind::Cloud {
+            slurm_elapsed
         } else if is_terminal {
             match (started_ts.or(created_ts), finished_ts) {
                 (Some(s), Some(e)) if e >= s => Some((e - s) as u64),

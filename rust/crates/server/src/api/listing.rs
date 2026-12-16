@@ -110,6 +110,7 @@ impl Api {
                     .map(str::to_owned);
                 let mut started_at: Option<String> = None;
                 let mut end_at: Option<String> = None;
+                let mut slurm_elapsed = None;
                 let mut note: Option<String> = None;
 
                 if let Ok(Some(local)) = self.local_tracking_status(project, &reference.run_id) {
@@ -185,7 +186,7 @@ impl Api {
                         if let Some(a) = meta["attempt_id"].as_str() {
                             attempt_id = Some(a.to_owned());
                         }
-                        if let Some(st) = meta["state"].as_str() {
+                        if let Some(st) = meta["run_state"].as_str() {
                             state = st.to_uppercase();
                         }
                         if let Some(g) = meta["gpus"].as_u64() {
@@ -200,12 +201,22 @@ impl Api {
                         if created_at.is_none() {
                             created_at = meta["created_at"].as_str().map(str::to_owned);
                         }
-                        started_at = meta["started_at"].as_str().map(str::to_owned);
-                        end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
-                        note = meta["queue_reason"]
-                            .as_str()
-                            .or_else(|| meta["raw_state"].as_str())
-                            .map(str::to_owned);
+                        if matches!(
+                            meta["state"].as_str(),
+                            Some("SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELLED" | "PREEMPTED")
+                        ) {
+                            slurm_elapsed = meta["elapsed_seconds"].as_u64();
+                        } else {
+                            started_at = meta["started_at"].as_str().map(str::to_owned);
+                        }
+                        note = match state.as_str() {
+                            "FINALIZING" => Some("Waiting for training receipt".into()),
+                            "UNVERIFIED" => Some("Training receipt unconfirmed".into()),
+                            _ => meta["queue_reason"]
+                                .as_str()
+                                .or_else(|| meta["raw_state"].as_str())
+                                .map(str::to_owned),
+                        };
                     }
                 }
                 let created_unix = parse_ts(created_at.as_deref())
@@ -224,6 +235,7 @@ impl Api {
                     created_at,
                     started_at,
                     end_at,
+                    slurm_elapsed,
                     note,
                     is_terminal,
                 };
@@ -378,7 +390,7 @@ impl Api {
         let selected_candidates: Vec<Candidate<'_>> = if active_first {
             let state_rank = |state: &str| -> u8 {
                 match state {
-                    "RUNNING" => 0,
+                    "RUNNING" | "FINALIZING" => 0,
                     "STARTING" => 1,
                     "PREPARING_IMAGE" => 2,
                     "BUILDING" => 3,
@@ -475,19 +487,21 @@ impl Api {
                 row_meta.state.as_str(),
                 "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE"
             );
-            let elapsed_seconds = parse_ts(
-                row_meta
-                    .started_at
-                    .as_deref()
-                    .or(row_meta.created_at.as_deref()),
-            )
-            .and_then(|start| {
-                let end = if is_active {
-                    now_unix as i64
-                } else {
-                    parse_ts(row_meta.end_at.as_deref())?
-                };
-                (end >= start).then_some((end - start) as u64)
+            let elapsed_seconds = row_meta.slurm_elapsed.or_else(|| {
+                parse_ts(
+                    row_meta
+                        .started_at
+                        .as_deref()
+                        .or(row_meta.created_at.as_deref()),
+                )
+                .and_then(|start| {
+                    let end = if is_active {
+                        now_unix as i64
+                    } else {
+                        parse_ts(row_meta.end_at.as_deref())?
+                    };
+                    (end >= start).then_some((end - start) as u64)
+                })
             });
             let latest_obs = self
                 .latest_live_metric(&snapshot, row_meta.attempt_id.as_deref())
@@ -632,6 +646,7 @@ impl Api {
             Some(
                 [
                     "running",
+                    "finalizing",
                     "starting",
                     "queued",
                     "building",

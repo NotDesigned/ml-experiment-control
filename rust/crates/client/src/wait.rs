@@ -70,8 +70,9 @@ pub enum RunOutcome {
 }
 
 fn scheduler_state(val: &Value) -> String {
-    let raw = val["scheduler"]["state"]
+    let raw = val["run_state"]
         .as_str()
+        .or_else(|| val["scheduler"]["state"].as_str())
         .or_else(|| val["status"].as_str())
         .unwrap_or("UNKNOWN");
     if !raw.is_empty() && !matches!(raw, "NOT_OBSERVED" | "NOT_SUBMITTED" | "UNKNOWN") {
@@ -114,12 +115,15 @@ fn current_step(val: &Value) -> Option<i64> {
 fn is_terminal(state: &str) -> bool {
     matches!(
         state,
-        "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
+        "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT" | "UNVERIFIED"
     )
 }
 
 fn is_failure(state: &str) -> bool {
-    matches!(state, "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT")
+    matches!(
+        state,
+        "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT" | "UNVERIFIED"
+    )
 }
 
 pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
@@ -469,6 +473,22 @@ mod tests {
         );
         assert!(WaitUntil::parse("step>=-1").is_err());
         assert!(WaitUntil::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn wait_does_not_finish_on_slurm_success_alone() {
+        for until in [
+            WaitUntil::Succeeded,
+            WaitUntil::Terminal,
+            WaitUntil::StepAtLeast(99),
+        ] {
+            let mut v = json!({"scheduler":{"state":"SUCCEEDED"}, "run_state":"FINALIZING"});
+            assert_eq!(evaluate_run(&v, until), RunOutcome::Pending);
+            v["run_state"] = json!("UNVERIFIED");
+            assert_eq!(evaluate_run(&v, until), RunOutcome::FailedEarly);
+            v["run_state"] = json!("SUCCEEDED");
+            assert_eq!(evaluate_run(&v, until), RunOutcome::Satisfied);
+        }
     }
 
     #[test]

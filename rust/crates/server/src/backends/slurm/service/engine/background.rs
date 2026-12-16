@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 struct Samples {
     request_sha256: String,
     phases: BTreeMap<String, Sample>,
+    // Count post-success worker probes only, including readable but stale STARTED.
+    #[serde(default)]
+    receipt_misses: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +72,17 @@ impl Polled for Polling {
             outcome.as_ref().map(|_| ()),
         );
         match outcome {
+            Ok(value)
+                if phase == Phase::Scheduler
+                    && value["scheduler_observation"]["status"]["state"] == "SUCCEEDED"
+                    && self
+                        .service
+                        .load(action)
+                        .and_then(|p| self.service.completion_state(&p))
+                        .is_ok_and(|state| state == "FINALIZING") =>
+            {
+                crate::background::Sample::WorkerNext
+            }
             Ok(_) => crate::background::Sample::Done,
             Err(Error::Busy) => crate::background::Sample::Busy,
             Err(_) => crate::background::Sample::Failed,
@@ -124,6 +138,21 @@ impl Service {
             let prepared = self.load(action)?;
             let name = Self::polling_name(&prepared)?;
             let mut samples = self.polling_samples(&prepared)?;
+            if phase == "Worker"
+                && !matches!(result, Err(Error::Busy))
+                && self.scheduler_observation(&prepared)?.is_some_and(|s| {
+                    s.observation.status.state == ml_exp_core::state::RunState::Succeeded
+                })
+            {
+                let finished = self.observation(&prepared)?.is_some_and(|s| {
+                    s.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
+                });
+                samples.receipt_misses = if finished {
+                    0
+                } else {
+                    samples.receipt_misses.saturating_add(1)
+                };
+            }
             let previous = samples.phases.get(phase);
             let failures = if code.is_none() {
                 0
@@ -281,9 +310,13 @@ impl Service {
                     // history completion. Check local settled files BEFORE opening
                     // SQLite via actions.observe to avoid scanning historical actions
                     // on every 30-second discovery pass.
-                    let terminal = self
-                        .scheduler_observation(&prepared)?
+                    let scheduler = self.scheduler_observation(&prepared)?;
+                    let terminal = scheduler
+                        .as_ref()
                         .is_some_and(|saved| saved.observation.status.state.is_terminal());
+                    let succeeded = scheduler.as_ref().is_some_and(|saved| {
+                        saved.observation.status.state == ml_exp_core::state::RunState::Succeeded
+                    });
                     let finished = self.observation(&prepared)?.is_some_and(|saved| {
                         saved.evidence.worker.phase
                             == ml_exp_core::managed::evidence::Phase::Finished
@@ -295,7 +328,8 @@ impl Service {
                                     && self.journal_terminal_recorded(&prepared))
                                     || self.polling_samples(&prepared)?.exhausted("History", 8))
                         } else {
-                            self.terminal_unrecoverable(&prepared)?
+                            self.polling_samples(&prepared)?
+                                .stop_without_receipt(succeeded)
                         }
                     {
                         if let Ok(mut guard) = self.settled_attempts.lock() {
@@ -358,8 +392,8 @@ impl Service {
     /// the container) may never produce a worker receipt or metrics history. After
     /// repeated History/Worker polling failures on a terminal job, settle it so the
     /// background observer stops hammering SSH and holding `.submissions.lock` forever.
-    fn terminal_unrecoverable(&self, prepared: &Prepared) -> Result<bool> {
-        Ok(self.polling_samples(prepared)?.is_terminal_unrecoverable())
+    pub(super) fn receipt_exhausted(&self, prepared: &Prepared) -> Result<bool> {
+        Ok(self.polling_samples(prepared)?.stop_without_receipt(true))
     }
     fn background_admitted(prepared: &Prepared) -> Result<()> {
         let (manifest, _) = prepared
@@ -392,7 +426,12 @@ impl Samples {
     fn exhausted(&self, phase: &str, limit: u32) -> bool {
         self.phases.get(phase).is_some_and(|s| s.failures >= limit)
     }
-    fn is_terminal_unrecoverable(&self) -> bool {
+    fn stop_without_receipt(&self, succeeded: bool) -> bool {
+        // A long job may have no metrics. History failures before COMPLETED
+        // must never exhaust its opportunity to fetch a training receipt.
+        if succeeded {
+            return self.receipt_misses >= Self::TERMINAL_POLL_TRIES;
+        }
         self.phases
             .get("History")
             .is_some_and(|s| s.failures >= Self::TERMINAL_POLL_TRIES)
@@ -419,11 +458,14 @@ mod terminal_settle_tests {
     #[test]
     fn terminal_attempt_with_repeated_history_or_worker_failures_settles() {
         let mut s = Samples::default();
-        assert!(!s.is_terminal_unrecoverable());
+        assert!(!s.stop_without_receipt(false));
         s.phases.insert("History".into(), sample(4));
-        assert!(!s.is_terminal_unrecoverable());
+        assert!(!s.stop_without_receipt(false));
         s.phases.insert("History".into(), sample(5));
-        assert!(s.is_terminal_unrecoverable());
+        assert!(s.stop_without_receipt(false));
+        assert!(!s.stop_without_receipt(true));
+        s.receipt_misses = 5;
+        assert!(s.stop_without_receipt(true));
         assert!(!s.exhausted("Collection", 5));
         s.phases.insert("Collection".into(), sample(5));
         assert!(s.exhausted("Collection", 5));
@@ -431,6 +473,6 @@ mod terminal_settle_tests {
 
         let mut w = Samples::default();
         w.phases.insert("Worker".into(), sample(5));
-        assert!(w.is_terminal_unrecoverable());
+        assert!(w.stop_without_receipt(false));
     }
 }

@@ -3757,7 +3757,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             observation::segment(&project)?
                         );
                         let effective_state = if active {
-                            Some("running,starting,queued,building,preparing_image")
+                            Some("running,starting,queued,building,preparing_image,finalizing")
                         } else {
                             state.as_deref()
                         };
@@ -5609,7 +5609,7 @@ fn fetch_active_runs(
         Some(
             cleaned_state
                 .as_deref()
-                .unwrap_or("running,starting,queued,building,preparing_image"),
+                .unwrap_or("running,starting,queued,building,preparing_image,finalizing"),
         )
     };
     let mut rows: Vec<serde_json::Value> = Vec::new();

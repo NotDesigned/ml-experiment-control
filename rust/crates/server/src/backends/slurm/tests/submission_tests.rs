@@ -1827,7 +1827,31 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
     let config = plan.managed.unwrap().config;
     ml_exp_worker::managed::initialize(&config).unwrap();
     ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
+    // The job has finished on the cluster. Only sacct has been sampled.
+    let file = f.root.path().join("evidence");
+    let job = fs::read_to_string(&file)
+        .unwrap()
+        .replace("|RUNNING|0:01|", "|COMPLETED|00:00:54|");
+    fs::write(file, job).unwrap();
+    service
+        .refresh_scheduler(id, NOW, &AtomicBool::new(false))
+        .unwrap();
+    let meta = service
+        .run_list_meta("demo", "train", Some("attempt-001"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["state"], "SUCCEEDED");
+    assert_eq!(meta["run_state"], "FINALIZING");
+    assert_eq!(meta["elapsed_seconds"], 54);
+    assert_eq!(service.get(id, NOW).unwrap()["run_state"], "FINALIZING");
     let refreshed = service.refresh(id, NOW, &AtomicBool::new(false)).unwrap();
+    let meta = service
+        .run_list_meta("demo", "train", Some("attempt-001"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["run_state"], "SUCCEEDED");
+    assert_eq!(meta["elapsed_seconds"], 54);
+    assert_eq!(service.get(id, NOW).unwrap()["run_state"], "SUCCEEDED");
     assert_eq!(refreshed["execution"], submitted["execution"]);
     assert_eq!(refreshed["worker_observation"]["phase"], "FINISHED");
     assert_eq!(

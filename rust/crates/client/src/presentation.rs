@@ -543,6 +543,9 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
     if !get(preparation, "status").is_null() && get(preparation, "status") != "NOT_OBSERVED" {
         lines.push(format!("Preparation: {}", show(get(preparation, "status"))));
     }
+    if let Some(state) = value["run_state"].as_str() {
+        lines.insert(1, format!("State: {state}"));
+    }
     let observed_scheduler = observed(scheduler)?;
     lines.push(format!(
         "Scheduler: {}{}",
@@ -2308,7 +2311,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let progress = object(get(value, "progress"));
     let model = object(get(value, "model"));
 
-    let raw_sched = get(scheduler, "state").as_str().unwrap_or("");
+    let raw_sched = value["run_state"]
+        .as_str()
+        .or_else(|| get(scheduler, "state").as_str())
+        .unwrap_or("");
     let prep_status = get(preparation, "status").as_str().unwrap_or("");
     let prep_runtime = object(get(preparation, "runtime"));
     let rt_progress = object(get(prep_runtime, "progress"));
@@ -2411,6 +2417,14 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     }
 
     let mut lines = vec![heading(value, named), state_line];
+    match state.as_str() {
+        "FINALIZING" => lines.push("Slurm completed. Waiting for the training receipt.".into()),
+        "UNVERIFIED" => lines.push(
+            "Slurm completed. Training success could not be verified. Check logs before retrying."
+                .into(),
+        ),
+        _ => {}
+    }
     if let Some(shape) = value.get("shape").filter(|v| v.is_object()) {
         if let Some(gpus) = shape.get("gpus").and_then(Value::as_u64) {
             let unit = if gpus == 1 { "GPU" } else { "GPUs" };
@@ -2443,7 +2457,13 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let is_running = state == "RUNNING";
     let is_terminal = matches!(
         state.as_str(),
-        "SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED" | "TIMEOUT"
+        "SUCCEEDED"
+            | "FAILED"
+            | "CANCELLED"
+            | "PREEMPTED"
+            | "TIMEOUT"
+            | "UNVERIFIED"
+            | "FINALIZING"
     );
 
     if let Some(timing) = value.get("timing").filter(|v| v.is_object()) {
@@ -4250,8 +4270,9 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
                 .or_else(|| val.pointer("/worker/state").and_then(Value::as_str)),
             Some("STARTED" | "RUNNING" | "FINISHED")
         );
-        let state = if val["training"]["diagnostic"] == "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
-        {
+        let state = if let Some(state) = val["run_state"].as_str() {
+            state.to_owned()
+        } else if val["training"]["diagnostic"] == "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT" {
             "UNVERIFIED".to_owned()
         } else if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
             && matches!(raw_state.as_str(), "RUNNING" | "UNKNOWN")

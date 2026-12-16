@@ -3,7 +3,10 @@
 use super::*;
 use crate::backends::slurm::{CallOutcome, call};
 use crate::experiments::Snapshot;
-use ml_exp_core::managed::remote::Evidence;
+use ml_exp_core::managed::{
+    evidence::{Phase as WorkerPhase, Training},
+    remote::Evidence,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -17,7 +20,51 @@ pub(super) struct Saved {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) stderr_head: Vec<String>,
 }
+// A Slurm exit status is evidence about the batch job. Training success also
+// requires an exact, validated worker receipt; publication has its own state.
+fn completion(
+    finished: bool,
+    training: Option<Training>,
+    verified: bool,
+    exhausted: bool,
+) -> &'static str {
+    if !finished {
+        return if exhausted {
+            "UNVERIFIED"
+        } else {
+            "FINALIZING"
+        };
+    }
+    match training {
+        Some(Training::Completed) if verified => "SUCCEEDED",
+        Some(Training::Failed) => "FAILED",
+        Some(Training::TimedOut) => "TIMEOUT",
+        Some(Training::Cancelled) => "CANCELLED",
+        _ => "UNVERIFIED",
+    }
+}
+
+fn elapsed_seconds(raw: &str) -> Option<u64> {
+    if raw == "00:00:00" {
+        return Some(0);
+    }
+    ml_exp_core::slurm::walltime_seconds(raw).ok()
+}
+
 impl Service {
+    pub(super) fn completion_state(&self, prepared: &Prepared) -> Result<&'static str> {
+        let saved = self.observation(prepared)?;
+        let worker = saved.as_ref().map(|s| &s.evidence.worker);
+        let finished = worker.is_some_and(|w| w.phase == WorkerPhase::Finished);
+        let receipt = worker.and_then(|w| w.receipt.as_ref());
+        Ok(completion(
+            finished,
+            receipt.map(|r| r.training),
+            receipt.is_some_and(|r| r.succeeded() && r.process.exit_code == Some(0)),
+            !finished && self.receipt_exhausted(prepared)?,
+        ))
+    }
+
     fn observation_name(prepared: &Prepared) -> Result<String> {
         Ok(format!(
             "{}.observation.json",
@@ -320,11 +367,15 @@ impl Service {
                 (None, None) => None,
             }
         });
-        let worker_observed_at = self
-            .observation(&prepared)
-            .ok()
-            .flatten()
-            .map(|w| w.observed_at);
+        let elapsed = status_val
+            .as_ref()
+            .and_then(|s| s["elapsed"].as_str())
+            .and_then(elapsed_seconds);
+        let run_state = if state.as_deref() == Some("SUCCEEDED") {
+            Some(self.completion_state(&prepared).unwrap_or("UNVERIFIED"))
+        } else {
+            state.as_deref()
+        };
 
         Ok(Some(json!({
             "attempt_id": prepared.binding.attempt_id,
@@ -336,7 +387,48 @@ impl Service {
             "queue_reason": queue_note,
             "created_at": created_at,
             "started_at": started_at,
-            "worker_observed_at": worker_observed_at,
+            "run_state": run_state,
+            "elapsed_seconds": elapsed,
         })))
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_success_requires_verified_training_and_preserves_failures() {
+        assert_eq!(completion(false, None, false, false), "FINALIZING");
+        assert_eq!(completion(false, None, false, true), "UNVERIFIED");
+        assert_eq!(completion(true, None, false, false), "UNVERIFIED");
+        assert_eq!(
+            completion(true, Some(Training::Completed), false, false),
+            "UNVERIFIED"
+        );
+        assert_eq!(
+            completion(true, Some(Training::Failed), false, false),
+            "FAILED"
+        );
+        assert_eq!(
+            completion(true, Some(Training::TimedOut), false, false),
+            "TIMEOUT"
+        );
+        assert_eq!(
+            completion(true, Some(Training::Cancelled), false, false),
+            "CANCELLED"
+        );
+        assert_eq!(
+            completion(true, Some(Training::Completed), true, true),
+            "SUCCEEDED"
+        );
+    }
+
+    #[test]
+    fn slurm_elapsed_excludes_observer_lag() {
+        assert_eq!(elapsed_seconds("00:00:54"), Some(54));
+        assert_eq!(elapsed_seconds("1-01:02:03"), Some(90123));
+        assert_eq!(elapsed_seconds("00:00:00"), Some(0));
+        assert_eq!(elapsed_seconds("Unknown"), None);
     }
 }
