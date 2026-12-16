@@ -153,3 +153,42 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+
+  release:
+    needs: test
+    if: >-
+      github.repository == 'NotDesigned/ml-experiment-control' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.test.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: rust
+      - name: Publish a new workspace version only after main passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="native-v$version"
+          repo="repos/$GITHUB_REPOSITORY"
+          latest=$(gh api "$repo/releases/latest" --jq .tag_name)
+          if [[ "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -1)" != "$tag" || "$tag" == "$latest" ]]; then
+            echo "No newer release version ($tag, latest $latest)"
+            exit 0
+          fi
+          [[ "$(gh api "$repo/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || exit 0
+          existing=$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref==\"refs/tags/$tag\") | .object.sha")
+          if [[ -z "$existing" ]]; then
+            gh api -X POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          else
+            [[ "$existing" == "$GITHUB_SHA" ]] || { echo "Version already tagged on another commit"; exit 1; }
+          fi
+          # Tags created by GITHUB_TOKEN do not start a push workflow.
+          gh workflow run native-release.yml --ref "$tag" -f version="$version"

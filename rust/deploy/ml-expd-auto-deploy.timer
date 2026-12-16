@@ -1,0 +1,10 @@
+[Unit]
+Description=Check verified ML-Exp releases every five minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=5min
+Unit=ml-expd-auto-deploy.service
+
+[Install]
+WantedBy=timers.target

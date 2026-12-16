@@ -584,3 +584,20 @@ sends remain reserved until remote proof; a missing Run is not permission
 to replay them. An operator may recover an explicitly selected zero-confirmation
 scope only after an atomic create-if-absent of its exact original W&B ID proves
 there was no earlier history, and must retain a recovery receipt.
+
+### Automatic native releases
+
+On the canonical repository, merge a higher workspace version with matching
+Cargo.lock and CHANGELOG.md entries into main. After native-quality passes,
+the release job creates an immutable version tag and dispatches native-release.
+Unchanged versions skip publication. To retry a failed release, rerun the
+failed workflow on its original tag.
+
+On a provisioned host, install both deploy Python scripts as root-owned
+files in /opt/ml-expd/tools and the ml-expd-auto-deploy service and timer in
+/etc/systemd/system. Enable the timer with systemctl enable --now
+ml-expd-auto-deploy.timer. It reads the public release feed, verifies the
+tag, both workflow results, checksums and source commit, and invokes the
+existing deployment and rollback tool. It does not pull source onto the host.
+Create /opt/ml-expd/.hold-auto-deploy to pause new attempts. After rollback,
+a successful manual deployment is required to resume unattended upgrades.

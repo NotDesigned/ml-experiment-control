@@ -1,0 +1,11 @@
+[Unit]
+Description=Install the latest verified ML-Exp release
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/opt/ml-expd/.hold-auto-deploy
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/ml-expd/tools/auto_deploy.py --root /opt/ml-expd --client /usr/local/bin/ml-exp --apply
+TimeoutStartSec=15min
+UMask=0022

@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.37.0 (2026-12-16)
+
+- Run `ml-exp session-start` at the beginning of an agent session to install verified updates and show release notes. Routine commands no longer self-update. Set `ML_EXPD_PIN_VERSION=1` to keep the installed version.
+- Send feedback with `ml-exp feedback "description" --kind bug --run PROJECT/RUN` and review grouped reports with `ml-exp feedback --list`. The client automatically reports structured failures to compatible servers. Set `ML_EXPD_FEEDBACK=0` to disable automatic reports.
+- `ml-exp backend --refresh` now waits up to 30 seconds by default. Slurm counts remaining capacity on nodes with confirmed partial CPU-only reservations.
+- `ml-exp purge RUN --dry-run` now rejects explicit names before making any changes, including when combined with `--unpin`. Batch previews remain available.
+
 ## 0.36.0 (2026-12-16)
 
 - Slurm profiles can choose the step launcher (`apptainer` or `ht-run`) separately from the GPU request syntax (`typed-gres` or `gpus-per-node`). Existing profiles retain their previous defaults.
