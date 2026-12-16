@@ -265,6 +265,19 @@ fn first_preparation_reuses_original_private_intent_across_service_restart() {
     assert_eq!(prepared["status"], "PREPARED");
     assert_eq!(prepared["attempt_id"], "attempt-001");
     let private = f.prepared();
+    for attempt in [None, Some("attempt-001")] {
+        let rows = service
+            .submissions_for_attempt("demo", "train", attempt)
+            .unwrap();
+        assert_eq!(rows[0]["submission_id"], private.plan["action_id"]);
+        assert_eq!(rows[0]["attempt_id"], "attempt-001");
+    }
+    assert!(
+        service
+            .submissions_for_attempt("demo", "train", Some("attempt-002"))
+            .unwrap()
+            .is_empty()
+    );
     let (_, script) = private.request.prepared_content().unwrap();
     assert!(script.contains("sha256sum --check --status"));
     assert!(script.contains(&f.runtime.sif_sha256[7..]));

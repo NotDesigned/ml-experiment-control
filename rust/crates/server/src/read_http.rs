@@ -124,11 +124,8 @@ async fn experiment_submissions(
     let Ok(Path((project, run))) = path else {
         return bad_path();
     };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return failure(error);
-    }
     execute(state, OnTimeout::NoEffect, move |api, _| {
-        api.experiment_submissions(&project, &run)
+        api.experiment_submissions(&project, &run, raw.as_deref())
     })
     .await
 }

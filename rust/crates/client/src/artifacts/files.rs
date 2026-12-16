@@ -125,44 +125,9 @@ pub fn download(
         }
         let mut temporary = tempfile::NamedTempFile::new_in(output.parent().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
-        if value["download"]["kind"] == "oss-parts" {
-            let count = receipt.bytes.div_ceil(multipart::PART_BYTES);
-            if count == 0
-                || count > multipart::MAX_PARTS
-                || value["download"]["part_bytes"] != multipart::PART_BYTES
-                || value["download"]["part_count"] != count
-            {
-                return Err(Error::Response);
-            }
-            let mut parts = Parts {
-                client,
-                action,
-                bytes: receipt.bytes,
-                count,
-                number: 0,
-                remaining: 0,
-                response: None,
-            };
-            ml_exp_io::artifacts::copy_result_file(
-                &mut parts,
-                receipt,
-                path,
-                temporary.as_file_mut(),
-            )
+        let mut source = archive_reader(client, action, &value, receipt)?;
+        ml_exp_io::artifacts::copy_result_file(&mut source, receipt, path, temporary.as_file_mut())
             .map_err(|_| invalid())?;
-        } else {
-            let mut response = client.artifact_reader(&DownloadPlan {
-                path: format!("/api/submissions/{action}/artifacts/{}", receipt.sha256),
-                bytes: receipt.bytes,
-            })?;
-            ml_exp_io::artifacts::copy_result_file(
-                &mut response,
-                receipt,
-                path,
-                temporary.as_file_mut(),
-            )
-            .map_err(|_| invalid())?;
-        }
         temporary.as_file().sync_all().map_err(|_| invalid())?;
         temporary
             .persist_noclobber(&output)
@@ -261,34 +226,9 @@ pub fn cat(
             ))
         })?;
     let mut temp = tempfile::tempfile().map_err(|_| invalid())?;
-    if value["download"]["kind"] == "oss-parts" {
-        let count = receipt.bytes.div_ceil(multipart::PART_BYTES);
-        if count == 0
-            || count > multipart::MAX_PARTS
-            || value["download"]["part_bytes"] != multipart::PART_BYTES
-            || value["download"]["part_count"] != count
-        {
-            return Err(Error::Response);
-        }
-        let mut parts = Parts {
-            client,
-            action,
-            bytes: receipt.bytes,
-            count,
-            number: 0,
-            remaining: 0,
-            response: None,
-        };
-        ml_exp_io::artifacts::copy_result_file(&mut parts, receipt, &record.path, &mut temp)
-            .map_err(|_| invalid())?;
-    } else {
-        let mut response = client.artifact_reader(&DownloadPlan {
-            path: format!("/api/submissions/{action}/artifacts/{}", receipt.sha256),
-            bytes: receipt.bytes,
-        })?;
-        ml_exp_io::artifacts::copy_result_file(&mut response, receipt, &record.path, &mut temp)
-            .map_err(|_| invalid())?;
-    }
+    let mut reader = archive_reader(client, action, &value, receipt)?;
+    ml_exp_io::artifacts::copy_result_file(&mut reader, receipt, &record.path, &mut temp)
+        .map_err(|_| invalid())?;
     temp.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
     let buf = if max_bytes == 0 {
         let mut all = Vec::with_capacity(record.bytes as usize);
@@ -313,4 +253,60 @@ pub fn cat(
         "truncated": truncated,
         "content": content,
     }))
+}
+
+fn archive_reader<'a>(
+    client: &'a Client,
+    action: &'a str,
+    value: &Value,
+    receipt: &artifacts::ArchiveReceipt,
+) -> Result<Box<dyn Read + 'a>, Error> {
+    if value["download"]["kind"] == "oss-parts" {
+        let count = receipt.bytes.div_ceil(multipart::PART_BYTES);
+        if count == 0
+            || count > multipart::MAX_PARTS
+            || value["download"]["part_bytes"] != multipart::PART_BYTES
+            || value["download"]["part_count"] != count
+        {
+            return Err(Error::Response);
+        }
+        let parts = Parts {
+            client,
+            action,
+            bytes: receipt.bytes,
+            count,
+            number: 0,
+            remaining: 0,
+            response: None,
+        };
+
+        Ok(Box::new(parts))
+    } else {
+        Ok(Box::new(client.artifact_reader(&DownloadPlan {
+            path: format!("/api/submissions/{action}/artifacts/{}", receipt.sha256),
+            bytes: receipt.bytes,
+        })?))
+    }
+}
+pub fn logs(
+    client: &Client,
+    action: &str,
+    names: &[&str],
+    health: &Value,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
+    let value = observe(client, action, false, health)?;
+    let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
+    if !state.available().map_err(|_| invalid())? {
+        return Err(invalid());
+    }
+    let receipt = &state.bundle.archive;
+    if !receipt
+        .files
+        .iter()
+        .any(|f| names.contains(&f.path.strip_prefix("outputs/").unwrap_or(&f.path)))
+    {
+        return Ok(Default::default());
+    }
+    let mut reader = archive_reader(client, action, &value, receipt)?;
+    ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
 }

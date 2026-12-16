@@ -40,6 +40,14 @@ pub enum Error {
     ObservationConflict,
     #[error("backend results cannot be verified, collected or streamed")]
     ArtifactsUnavailable,
+    #[error("archive not yet published")]
+    ArtifactsPending,
+    #[error("artifact handshake timed out")]
+    ArtifactTimeout,
+    #[error("incomplete artifact control frame")]
+    ArtifactIncomplete,
+    #[error("artifact SSH channel unavailable")]
+    ArtifactTransport,
     #[error("the generated archive has been released after a verified download")]
     ArtifactsReleased,
     #[error("checkpoint files or ready marker cannot be verified on backend storage")]

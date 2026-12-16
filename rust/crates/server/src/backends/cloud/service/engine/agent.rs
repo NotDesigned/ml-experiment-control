@@ -1440,7 +1440,7 @@ impl AgentBroker {
         if req.supports_exec {
             sess.supports_exec = true;
         }
-        if sess.draining {
+        if sess.draining || !version_at_least(&sess.agent_version, 0, 39) {
             return Ok(None);
         }
         let executor_id = sess.executor_id.clone();
@@ -2064,6 +2064,7 @@ impl AgentBroker {
                 "session_id": s.session_id,
                 "hostname": s.hostname,
                 "agent_version": s.agent_version,
+                "sdk_ready": !s.draining && !s.force_disconnect && version_at_least(&s.agent_version,0,39),
                 "worker_sha256": s.worker_sha256,
                 "work_root": s.work_root,
                 "ephemeral": s.ephemeral,

@@ -2,6 +2,22 @@
 use super::*;
 
 impl Service {
+    pub fn submissions_for_attempt(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let _guard = self
+            .fence
+            .existing_observation_guard(project, run)
+            .map_err(why!(Error::Authority))?;
+        let saved = match attempt {
+            Some(id) => self.saved_attempt(project, run, id)?,
+            None => self.saved(project, run)?,
+        };
+        Ok(saved.into_iter().map(|p|json!({"project":project,"run_id":run,"attempt_id":p.binding.attempt_id,"submission_id":p.plan["action_id"]})).collect())
+    }
     pub(super) fn lock(&self) -> Result<FileLock> {
         self.directory
             .lock(

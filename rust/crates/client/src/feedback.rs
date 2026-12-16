@@ -9,6 +9,67 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[derive(Debug, thiserror::Error)]
+pub enum WaitExit {
+    #[error("wait ended with TIMEOUT")]
+    Timeout,
+    #[error("wait ended with FAILED")]
+    Failed,
+}
+
+fn classify(
+    event: Option<String>,
+    err: Option<&(dyn std::error::Error + 'static)>,
+) -> Option<(&'static str, String)> {
+    let Some(err) = err else {
+        return event.map(|s| {
+            if s.starts_with("HTTP ") {
+                ("friction", format!("recovered: {s}"))
+            } else {
+                ("friction", s)
+            }
+        });
+    };
+    let (kind, mut message) = if let Some(exit) = err.downcast_ref::<WaitExit>() {
+        (
+            "friction",
+            match exit {
+                WaitExit::Timeout => "WAIT_TIMEOUT",
+                WaitExit::Failed => "WAIT_RUN_FAILED",
+            }
+            .to_owned(),
+        )
+    } else if let Some(error) = err.downcast_ref::<Error>() {
+        match error {
+            Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
+            Error::Submit(s) => (
+                "friction",
+                if s.starts_with("invalid or reserved environment") {
+                    "SUBMIT_ENV_INVALID"
+                } else if s.contains("uses ht-run") {
+                    "SUBMIT_MOUNT_UNSUPPORTED"
+                } else if s.contains("--resume-from") {
+                    "SUBMIT_RESUME_INVALID"
+                } else if s.contains("metrics SDK support") {
+                    "SUBMIT_AGENT_OUTDATED"
+                } else {
+                    "SUBMIT_VALIDATION"
+                }
+                .into(),
+            ),
+            Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
+            _ => ("bug", code(&error.code()).to_owned()),
+        }
+    } else {
+        ("bug", "COMMAND_FAILED".into())
+    };
+    if let Some(previous) = event.filter(|s| s != &message) {
+        message.push_str(" after ");
+        message.push_str(&previous);
+    }
+    Some((kind, message))
+}
+
 #[derive(Default)]
 pub(crate) struct Signals {
     supported: AtomicBool,
@@ -134,18 +195,12 @@ impl Client {
             return;
         }
         let event = self.signals.event.lock().unwrap().take();
-        let message = match (event, err) {
-            (Some(msg), _) => msg,
-            (None, Some(e)) => match e.downcast_ref::<Error>() {
-                Some(Error::Http(f)) => format!("HTTP {} {}", f.status, code(&f.error_code)),
-                Some(Error::Transport) => "transport failure".into(),
-                _ => "non-zero exit".into(),
-            },
-            _ => return,
+        let Some((kind, message)) = classify(event, err) else {
+            return;
         };
         let (seen, observed) = self.signals.context.lock().unwrap().clone();
         let r = Report {
-            kind: "bug".into(),
+            kind: kind.into(),
             message,
             version: env!("CARGO_PKG_VERSION").into(),
             command: Some(command.into()),
@@ -153,5 +208,33 @@ impl Client {
             executor: observed.or(backend),
         };
         let _ = self.feedback(r, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn classify_final_outcome_without_forwarding_details() {
+        let event = Some("HTTP 503 API_ERROR".to_owned());
+        assert_eq!(
+            classify(event.clone(), None).unwrap().1,
+            "recovered: HTTP 503 API_ERROR"
+        );
+        assert_eq!(
+            classify(event, Some(&WaitExit::Timeout)).unwrap().1,
+            "WAIT_TIMEOUT after HTTP 503 API_ERROR"
+        );
+        assert_eq!(
+            classify(None, Some(&WaitExit::Failed)).unwrap().1,
+            "WAIT_RUN_FAILED"
+        );
+        assert_eq!(
+            classify(None, Some(&Error::Submit("secret".into())))
+                .unwrap()
+                .1,
+            "SUBMIT_VALIDATION"
+        );
+        assert_eq!(classify(None, None), None);
     }
 }

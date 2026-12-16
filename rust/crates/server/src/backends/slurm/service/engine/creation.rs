@@ -79,6 +79,14 @@ impl Service {
             .backends
             .get(&request.executor)
             .ok_or(Error::Authority)?;
+        if !backend.profile.kind.is_baremetal()
+            && !backend.profile.launcher.is_apptainer()
+            && (!request.data.is_empty() || !request.shared_data.is_empty())
+        {
+            return Err(Error::Admission(native::Error(
+                "ht-run cannot enforce read-only data or shared_data mounts; choose another executor",
+            )));
+        }
         let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
         if request.data_preparation.is_some() && !backend.script_preparation {
             return Err(Error::Configuration);
@@ -103,6 +111,12 @@ impl Service {
             .resume_from
             .as_ref()
             .map(|reference| {
+                if let Ok(src)=self.resolve(project,&reference.run_id) {
+                    let snapshot=self.evidence.snapshot_metadata(&src).map_err(why!(Error::Authority))?;
+                    if ml_exp_core::records::RunKind::of(&snapshot.run.metadata)==ml_exp_core::records::RunKind::Cloud {
+                        return Err(Error::Admission(native::Error("cross-executor restore from cloud to Slurm is not supported; use a cloud or agent executor with OSS restore")));
+                    }
+                }
                 self.checkpoints(
                     project,
                     &reference.run_id,

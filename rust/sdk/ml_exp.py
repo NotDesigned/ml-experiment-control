@@ -3,11 +3,12 @@ import atexit
 import json
 import math
 import os
+import stat
 from pathlib import Path
 import threading
 import time
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 _active = None
 _lock = threading.RLock()
 _context = {"epoch", "timestamp", "dataset_id", "variant_id", "checkpoint_id",
@@ -58,7 +59,7 @@ class _Summary(dict):
 
 
 class Run:
-    def __init__(self, config, units, path):
+    def __init__(self, config, units, path, append=False):
         self.config = dict(config or {})
         self.units = dict(units or {})
         self.summary = _Summary(self)
@@ -75,12 +76,74 @@ class Run:
         if self._rank != 0:
             return
         header = _encode({"ml_exp": 1, "config": self.config}, 16384) if self.config else None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # One stream per execution. Never truncate or mix independent experiments.
-        self._file = self.path.open("xb")
-        if header:
-            self._file.write(header)
-            self._file.flush()
+        if not isinstance(append, bool) or (append and not managed and path is None):
+            raise ValueError("append needs the current worker destination or an explicit local path")
+        if not append:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        def opener(name, flags):
+            if append:
+                flags &= ~os.O_CREAT
+            return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+
+        stream = open(self.path, "a+b" if append else "x+b", opener=opener)
+        try:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("metrics destination must be a regular file")
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if append:
+                self._restore(stream, config is not None)
+            elif header:
+                stream.write(header)
+                stream.flush()
+            self._file = stream
+        except BaseException:
+            stream.close()
+            raise
+
+    def _restore(self, stream, supplied_config):
+        stream.seek(0)
+        previous = {}
+        first = True
+        units = {}
+        while True:
+            line = stream.readline(65537)
+            if not line:
+                break
+            if len(line) > 65536 or not line.endswith(b"\n"):
+                raise ValueError("incomplete or oversized metric record")
+            row = json.loads(line)
+            if not isinstance(row, dict) or type(row.get("ml_exp")) is not int or row["ml_exp"] != 1:
+                raise ValueError("expected an ML-Exp SDK stream")
+            if "config" in row:
+                if not first or len(line) > 16384 or set(row) != {"ml_exp", "config"} or not isinstance(row["config"], dict):
+                    raise ValueError("invalid or duplicate config header")
+                previous = row["config"]
+            else:
+                name, step, value = _label(row.get("name")), row.get("step"), row.get("value")
+                units[name] = _label(row.get("unit"))
+                if type(step) is not int or not 0 <= step < 2**63 or type(row.get("summary", False)) is not bool:
+                    raise ValueError("invalid metric step or summary")
+                if "value" not in row or (value is None and row.get("status") not in ("FAILED", "MISSING")):
+                    raise ValueError("missing metric value")
+                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                    raise ValueError("invalid metric value")
+                if row.get("summary"):
+                    dict.__setitem__(self.summary, name, value)
+                else:
+                    self._last, self._next = step, max(self._next, step + 1)
+            first = False
+        if supplied_config and self.config != previous:
+            raise ValueError("cannot change config when continuing an existing stream")
+        self.config = previous
+        self.units = {**units, **self.units}
+        stream.seek(0, os.SEEK_END)
 
     def log(self, data, *, step=None, units=None, summary=False, **context):
         with _lock:
@@ -137,13 +200,13 @@ class Run:
         self.finish()
 
 
-def init(*, config=None, units=None, path=None):
-    """Start a fresh run. Config is public experiment metadata, never credentials."""
+def init(*, config=None, units=None, path=None, append=False):
+    """Use append=True only for sequential processes in this attempt. Config is public experiment metadata, never credentials."""
     global _active, summary
     with _lock:
         if _active is not None:
             raise RuntimeError("finish the current ML-Exp run before starting another")
-        _active = Run(config, units, path)
+        _active = Run(config, units, path, append)
         summary = _active.summary
         return _active
 

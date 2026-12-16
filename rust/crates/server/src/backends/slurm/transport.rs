@@ -184,6 +184,13 @@ impl SshConfig {
         }
         Ok(())
     }
+    pub(crate) fn compressed_argv(&self) -> Vec<String> {
+        let mut argv = self.argv();
+        if self.ssh_binary.file_name() == Some(std::ffi::OsStr::new("ssh")) {
+            argv.insert(1, "-C".into());
+        }
+        argv
+    }
     pub(crate) fn argv(&self) -> Vec<String> {
         let mut argv = vec![
             self.ssh_binary.to_string_lossy().into_owned(),
@@ -296,7 +303,7 @@ pub fn call(
     }
     let deadline = Instant::now() + config.budget.timeout;
     let frame = helper::encode_request(request).map_err(why!(ValidationError::Request))?;
-    let argv = config.argv();
+    let argv = config.compressed_argv();
     let environment = config.environment();
     let outcome = match process::execute(process::Request {
         argv: &argv,

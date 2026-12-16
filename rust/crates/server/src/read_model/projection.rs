@@ -827,6 +827,32 @@ pub fn attempt_logs(snapshot: &Snapshot, attempt_id: &str, query: &LogQuery) -> 
         "read_mode": "bounded_exact_attempt",
         "diagnostics": snapshot.diagnostics
     });
+    if ml_exp_core::records::RunKind::of(&snapshot.run.metadata)
+        == ml_exp_core::records::RunKind::Slurm
+    {
+        let state = collected
+            .get("native_artifacts")
+            .map(|v| {
+                serde_json::from_value::<ml_exp_core::artifacts::publication::State>(v.clone())
+            })
+            .transpose()
+            .map_err(why!(Error::Identity))?;
+        payload["archive_ready"] = json!(
+            state
+                .as_ref()
+                .is_some_and(|s| s.available().unwrap_or(false))
+        );
+        if let Some(s) = state {
+            for name in ["stdout", "stderr"] {
+                let path = format!("{name}.log");
+                if let Some(file) = s.bundle.archive.files.iter().find(|f| f.path == path) {
+                    if let Some(stream) = payload["streams"][name].as_object_mut() {
+                        stream.insert("archive_bytes".into(), json!(file.bytes));
+                    }
+                }
+            }
+        }
+    }
     if collected["process_evidence"]["launch_error"].is_object() {
         payload["launch_error"] = sanitize(&collected["process_evidence"]["launch_error"]);
         if let Some(cmd) = spawned_argv0(&snapshot.run.metadata) {

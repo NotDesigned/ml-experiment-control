@@ -101,6 +101,13 @@ pub fn pinned() -> bool {
     std::env::var_os("ML_EXPD_PIN_VERSION")
         .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
+fn known_update(dir: &Path, current: &str) -> Option<String> {
+    let bytes = ml_exp_io::read_private(&dir.join("update-check.json"), 65536, true).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let latest = v["latest_version"].as_str()?;
+    is_newer(latest, current).then(|| latest.to_owned())
+}
+
 pub fn session_start(
     dir: &Path,
     enabled: bool,
@@ -110,7 +117,15 @@ pub fn session_start(
     use serde_json::json;
     let current = env!("CARGO_PKG_VERSION");
     let mut result = json!({"version":current,"installed":false,"context":""});
+    let known = known_update(dir, current);
     if pinned() || checks_disabled() || !enabled {
+        if pinned() && enabled && !checks_disabled() {
+            if let Some(latest) = known {
+                result["context"] = json!(format!(
+                    "ml-exp {current} is pinned. Server version {latest} is newer. No update installed."
+                ));
+            }
+        }
         result["status"] = json!("disabled");
         return Ok(result);
     }
@@ -140,7 +155,8 @@ pub fn session_start(
         .ok()
         .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
         .unwrap_or_default();
-    if previous["version"] == current
+    if known.is_none()
+        && previous["version"] == current
         && previous["checked_at"]
             .as_u64()
             .is_some_and(|t| t <= now && now - t < 86400)
@@ -503,6 +519,16 @@ mod discovery_tests {
         }
     }
 
+    #[test]
+    fn server_hint_supersedes_session_cache_only_until_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_update_cache(dir.path(), "0.41.0");
+        assert_eq!(
+            known_update(dir.path(), "0.40.0").as_deref(),
+            Some("0.41.0")
+        );
+        assert_eq!(known_update(dir.path(), "0.41.0"), None);
+    }
     #[test]
     fn semver_comparison_detects_strictly_newer_versions() {
         assert!(is_newer("0.16.1", "0.16.0"));

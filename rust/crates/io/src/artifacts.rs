@@ -429,7 +429,7 @@ pub fn verify_stream(
         receipt.bytes,
         &receipt.files,
         "outputs/",
-        None,
+        &mut [],
     )?;
     let proof = artifacts::DownloadProof {
         archive_sha256: receipt.sha256.clone(),
@@ -450,7 +450,7 @@ pub fn verify_data_stream(
         definition.archive_bytes,
         &definition.files,
         "",
-        None,
+        &mut [],
     )?;
     Ok(())
 }
@@ -460,7 +460,7 @@ fn verify_members(
     bytes: u64,
     files: &[FileReceipt],
     prefix: &str,
-    mut selected: Option<(&str, &mut dyn Write)>,
+    selected: &mut [(&str, &mut dyn Write)],
 ) -> io::Result<std::collections::BTreeMap<String, FileReceipt>> {
     let mut reader = HashReader {
         inner: reader.take(bytes.checked_add(1).ok_or_else(invalid)?),
@@ -482,7 +482,7 @@ fn verify_members(
                 return Err(invalid());
             }
             let (digest, bytes) =
-                if let Some((_, writer)) = selected.as_mut().filter(|(path, _)| *path == local) {
+                if let Some((_, writer)) = selected.iter_mut().find(|(path, _)| *path == local) {
                     let mut reader = HashReader {
                         inner: &mut row,
                         hash: Sha256::new(),
@@ -505,6 +505,48 @@ fn verify_members(
         return Err(invalid());
     }
     Ok(proofs)
+}
+
+/// Return log bytes only after checking every member and the full archive.
+pub fn verified_logs(
+    reader: &mut impl Read,
+    receipt: &artifacts::ArchiveReceipt,
+    names: &[&str],
+) -> io::Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    artifacts::validate_receipt(receipt).map_err(|_| invalid())?;
+    let mut buffers = std::collections::BTreeMap::new();
+    for name in names {
+        if !matches!(*name, "stdout.log" | "stderr.log") {
+            return Err(invalid());
+        }
+        if let Some(row) = receipt.files.iter().find(|f| f.path == *name).or_else(|| {
+            receipt
+                .files
+                .iter()
+                .find(|f| f.path.strip_prefix("outputs/") == Some(*name))
+        }) {
+            buffers.insert(row.path.clone(), Vec::new());
+        }
+    }
+    if buffers.is_empty() {
+        return Ok(buffers);
+    }
+    let mut selected: Vec<(&str, &mut dyn Write)> = buffers
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), v as &mut dyn Write))
+        .collect();
+    verify_members(
+        reader,
+        &receipt.sha256,
+        receipt.bytes,
+        &receipt.files,
+        "outputs/",
+        &mut selected,
+    )?;
+    Ok(buffers
+        .into_iter()
+        .map(|(k, v)| (k.trim_start_matches("outputs/").to_owned(), v))
+        .collect())
 }
 
 /// Retain just one file locally, but verify all archive bytes and member hashes
@@ -530,7 +572,7 @@ pub fn copy_result_file(
         receipt.bytes,
         &receipt.files,
         "outputs/",
-        Some((path, output)),
+        &mut [(path, output)],
     )?;
     Ok(record.clone())
 }
@@ -785,6 +827,26 @@ mod tests {
             .iter()
             .map(|row| (row.path.as_str(), row.reason))
             .collect()
+    }
+    #[test]
+    fn both_logs_are_verified_in_one_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["stdout.log", "stderr.log"];
+        for name in names {
+            std::fs::write(root.path().join(name), name).unwrap();
+        }
+        let dir = Directory::open(root.path(), false).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let (sha, bytes, files, _) = pack(&dir, &mut file, &Policy::default()).unwrap();
+        let receipt = receipt(sha, bytes, files);
+        file.rewind().unwrap();
+        let logs = verified_logs(&mut file, &receipt, &names).unwrap();
+        for name in names {
+            assert_eq!(logs[name], name.as_bytes());
+        }
+        file.set_len(bytes - 1).unwrap();
+        file.rewind().unwrap();
+        assert!(verified_logs(&mut file, &receipt, &names).is_err());
     }
     #[test]
     fn hidden_names_and_an_outputs_entry_leave_with_the_rest_and_verify() {

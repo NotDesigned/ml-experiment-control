@@ -76,8 +76,10 @@ fn record(dir: &Directory, r: Report, now: i64) -> Result<Value, Error> {
     .map_err(|_| unavailable())?;
     let id = format!("FB-{}", &sig[..16]);
     let mut row = json!({"id":id,"count":1,"first_seen":now,"last_seen":now,"report":r});
+    let mut contexts = Vec::new();
     if let Some(i) = rows.iter().position(|v| v["id"] == id) {
         let old = rows.remove(i);
+        contexts = old["contexts"].as_array().cloned().unwrap_or_default();
         row["first_seen"] = old["first_seen"].clone();
         row["count"] = json!(
             old["count"]
@@ -86,6 +88,34 @@ fn record(dir: &Directory, r: Report, now: i64) -> Result<Value, Error> {
                 .saturating_add(1)
         );
     }
+    // Bound cardinality without attributing historical totals to the latest sample.
+    let mut bucket = json!({"version":r.version,"executor":r.executor,"sample_run":r.run,"count":1,"first_seen":now,"last_seen":now});
+    if let Some(i) = contexts
+        .iter()
+        .position(|b| b["version"] == bucket["version"] && b["executor"] == bucket["executor"])
+    {
+        let old = contexts.remove(i);
+        bucket["first_seen"] = old["first_seen"].clone();
+        bucket["count"] = json!(
+            old["count"]
+                .as_u64()
+                .ok_or_else(unavailable)?
+                .saturating_add(1)
+        );
+    }
+    contexts.insert(0, bucket);
+    contexts.truncate(16);
+    let tracked = contexts
+        .iter()
+        .filter_map(|c| c["count"].as_u64())
+        .fold(0u64, u64::saturating_add);
+    row["unattributed_count"] = json!(
+        row["count"]
+            .as_u64()
+            .ok_or_else(unavailable)?
+            .saturating_sub(tracked)
+    );
+    row["contexts"] = Value::Array(contexts);
     rows.insert(0, row.clone());
     let data = serde_json::to_vec(&rows).map_err(|_| unavailable())?;
     if data.len() as u64 > MAX {
@@ -112,10 +142,16 @@ mod tests {
         };
         let first = record(&dir, r.clone(), 1).unwrap();
         r.run = Some("test/run".into());
-        let second = record(&dir, r, 2).unwrap();
+        r.executor = Some("polaris".into());
+        let second = record(&dir, r.clone(), 2).unwrap();
+        assert_eq!(second["contexts"][0]["count"], 1);
+        assert_eq!(second["contexts"][1]["count"], 1);
         assert_eq!(first["id"], second["id"]);
         assert_eq!(second["count"], 2);
         assert_eq!(second["first_seen"], 1);
         assert_eq!(load(&dir).unwrap(), vec![second]);
+        let third = record(&dir, r, 3).unwrap();
+        assert_eq!(third["contexts"][0]["count"], 2);
+        assert_eq!(third["unattributed_count"], 0);
     }
 }

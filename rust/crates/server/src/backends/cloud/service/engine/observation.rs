@@ -104,16 +104,26 @@ impl Service {
     }
     /// The current Attempt's Submission, as a listing for clients without saved state.
     pub fn run_submissions(&self, project: &str, run: &str) -> cloud::Result<Vec<Value>> {
+        self.submissions_for_attempt(project, run, None)
+    }
+    pub fn submissions_for_attempt(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+    ) -> cloud::Result<Vec<Value>> {
         self.authority(project, run)?;
-        Ok(self
-            .saved(project, run)?
-            .into_iter()
-            .map(|prepared| {
-                json!({"project":project,"run_id":run,
+        Ok(match attempt {
+            Some(id) => self.saved_attempt(project, run, id)?,
+            None => self.saved(project, run)?,
+        }
+        .into_iter()
+        .map(|prepared| {
+            json!({"project":project,"run_id":run,
                     "attempt_id":prepared.execution.binding.attempt_id,
                     "submission_id":prepared.plan["action_id"]})
-            })
-            .collect())
+        })
+        .collect())
     }
     pub fn for_run(&self, project: &str, run: &str, now: &str) -> cloud::Result<Value> {
         self.authority(project, run)?;

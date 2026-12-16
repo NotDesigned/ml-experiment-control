@@ -1281,7 +1281,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             rows.iter()
                                 .map(|v| {
                                     format!(
-                                        "{} ×{} [{}] {}  (v{}{}{}{})",
+                                        "{} ×{} [{}] {}  (latest v{}{}{}{}){}",
                                         v["id"].as_str().unwrap_or("?"),
                                         v["count"],
                                         v["report"]["kind"].as_str().unwrap_or("?"),
@@ -1298,6 +1298,31 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         v["report"]["run"]
                                             .as_str()
                                             .map(|s| format!(" · {s}"))
+                                            .unwrap_or_default(),
+                                        v["contexts"]
+                                            .as_array()
+                                            .map(|items| {
+                                                use std::fmt::Write;
+                                                let mut counts = String::new();
+                                                for c in items {
+                                                    let _ = write!(
+                                                        counts,
+                                                        "  v{}/{} ×{}",
+                                                        c["version"].as_str().unwrap_or("?"),
+                                                        c["executor"].as_str().unwrap_or("?"),
+                                                        c["count"]
+                                                    );
+                                                }
+                                                if v["unattributed_count"].as_u64().unwrap_or(0) > 0
+                                                {
+                                                    let _ = write!(
+                                                        counts,
+                                                        "  unknown ×{}",
+                                                        v["unattributed_count"]
+                                                    );
+                                                }
+                                                counts
+                                            })
                                             .unwrap_or_default()
                                     )
                                 })
@@ -1595,6 +1620,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                     project,
                     output,
                     keep: _,
+                    attempt,
                     purge_server,
                     keep_state,
                     collect,
@@ -1670,14 +1696,14 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             }
                         };
                     if let Some(rel_path) = cat_file {
-                        let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                        let latest = ml_exp_client::submit::result_submission(
                             &client,
                             &state_dir,
                             project.as_deref(),
                             default_proj,
                             &targets[0],
+                            attempt.as_deref(),
                         )?;
-                        let latest = ml_exp_client::submit::latest(&chosen_dir)?;
                         let submission =
                             latest
                                 .submission_id
@@ -1739,14 +1765,14 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         let mut collected: Vec<(String, String, serde_json::Value)> =
                             Vec::with_capacity(targets.len());
                         for raw_target in &targets {
-                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                            let latest = ml_exp_client::submit::result_submission(
                                 &client,
                                 &state_dir,
                                 project.as_deref(),
                                 default_proj,
                                 raw_target,
+                                attempt.as_deref(),
                             )?;
-                            let latest = ml_exp_client::submit::latest(&chosen_dir)?;
                             let submission = latest.submission_id.ok_or(
                                 ml_exp_client::Error::Observation(
                                     "this Run is still being prepared, so it has no results yet",
@@ -1931,10 +1957,12 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         } else {
                             eprintln!("{}", presentation::wait_summary(&res.value));
                         }
-                        return Err(format!(
-                            "wait ended with {}",
-                            res.value["status"].as_str().unwrap_or("FAILED")
-                        )
+                        use ml_exp_client::feedback::WaitExit;
+                        return Err(if res.value["status"] == "TIMEOUT" {
+                            WaitExit::Timeout
+                        } else {
+                            WaitExit::Failed
+                        }
                         .into());
                     }
                     if args.json {
@@ -5312,58 +5340,74 @@ fn enrich_full_logs(
     };
     let mut archived_done = [false; 2];
 
-    // 1. When `--all` is requested on a finished Run whose verified result archive is ready,
-    // pull the complete byte-0-to-EOF `stdout.log` / `stderr.log` from the archive.
-    if full_scan && saved.is_none() && target.attempt.is_none() {
-        let proj = target
-            .project
-            .as_deref()
-            .or_else(|| value["project"].as_str());
-        let run_id = target.run.as_deref().or_else(|| value["run_id"].as_str());
+    // A local tail can start at byte zero and still omit lines or lag the final archive.
+    for (idx, (name, _)) in want_streams.iter().enumerate() {
+        let st = &value["streams"][*name];
+        archived_done[idx] = st["mode"] == "local_file"
+            && st["truncated"] == false
+            && st["offset_bytes"] == 0
+            && st["lines"]
+                .as_array()
+                .is_some_and(|ls| st["available_lines"] == ls.len())
+            && st["sampled_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| st["archive_bytes"] == bytes);
+    }
+    if full_scan
+        && saved.is_none()
+        && value["archive_ready"] != false
+        && !archived_done.iter().take(want_streams.len()).all(|v| *v)
+    {
+        let proj = value["project"].as_str().or(target.project.as_deref());
+        let run_id = value["run_id"].as_str().or(target.run.as_deref());
         if let (Some(p), Some(r)) = (proj, run_id) {
             let state_dir = submissions_directory(config);
-            if let Ok(chosen_dir) =
-                ml_exp_client::submit::sync_run_directory(client, &state_dir, Some(p), None, r)
-            {
-                if let Some(sub_id) = ml_exp_client::submit::latest(&chosen_dir)
-                    .ok()
-                    .and_then(|l| l.submission_id)
-                {
-                    if artifacts::files(client, &sub_id, health).is_ok() {
+            let attempt = value["attempt_id"].as_str().or(target.attempt.as_deref());
+            if let Ok(rec) = ml_exp_client::submit::result_submission(
+                client,
+                &state_dir,
+                Some(p),
+                None,
+                r,
+                attempt,
+            ) {
+                if let Some(sub_id) = rec.submission_id {
+                    let names: Vec<_> = want_streams
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !archived_done[*i])
+                        .map(|(_, (_, file))| *file)
+                        .collect();
+                    if let Ok(logs) = artifacts::verified_logs(client, &sub_id, &names, health) {
                         for (idx, (sname, fname)) in want_streams.iter().enumerate() {
-                            if let Ok(cat_doc) =
-                                artifacts::cat_file(client, &sub_id, fname, 0, health)
-                            {
-                                if let Some(text) = cat_doc["content"].as_str() {
-                                    let all_lines: Vec<serde_json::Value> = text
-                                        .lines()
-                                        .map(|l| {
-                                            serde_json::Value::String(
-                                                l.trim_end_matches('\r').to_owned(),
-                                            )
-                                        })
-                                        .collect();
-                                    let count = all_lines.len();
-                                    if let Some(st_obj) = value
-                                        .get_mut("streams")
-                                        .and_then(|s| s.get_mut(*sname))
-                                        .and_then(|s| s.as_object_mut())
-                                    {
-                                        st_obj.insert(
-                                            "lines".into(),
-                                            serde_json::Value::Array(all_lines),
-                                        );
-                                        st_obj.insert(
-                                            "available_lines".into(),
-                                            serde_json::json!(count),
-                                        );
-                                        st_obj.insert("truncated".into(), serde_json::json!(false));
-                                        st_obj.insert(
-                                            "mode".into(),
-                                            serde_json::json!("verified_result_archive"),
-                                        );
-                                        archived_done[idx] = true;
-                                    }
+                            if let Some(bytes) = logs.get(*fname) {
+                                let text = String::from_utf8_lossy(bytes);
+                                let all_lines: Vec<serde_json::Value> = text
+                                    .lines()
+                                    .map(|l| {
+                                        serde_json::Value::String(
+                                            l.trim_end_matches('\r').to_owned(),
+                                        )
+                                    })
+                                    .collect();
+                                let count = all_lines.len();
+                                if let Some(st_obj) = value
+                                    .get_mut("streams")
+                                    .and_then(|s| s.get_mut(*sname))
+                                    .and_then(|s| s.as_object_mut())
+                                {
+                                    st_obj.insert(
+                                        "lines".into(),
+                                        serde_json::Value::Array(all_lines),
+                                    );
+                                    st_obj
+                                        .insert("available_lines".into(), serde_json::json!(count));
+                                    st_obj.insert("truncated".into(), serde_json::json!(false));
+                                    st_obj.insert(
+                                        "mode".into(),
+                                        serde_json::json!("verified_result_archive"),
+                                    );
+                                    archived_done[idx] = true;
                                 }
                             }
                         }

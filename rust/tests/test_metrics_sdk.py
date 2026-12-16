@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -45,6 +47,36 @@ class Tests(unittest.TestCase):
         with ml_exp.init(path=self.path, config={"foo": 1}):
             ml_exp.log({"loss": 3})
         self.assertFalse(self.path.exists())
+
+    def test_sequential_workers(self):
+        os.environ["ML_EXP_METRICS_FILE"] = str(self.path)
+        os.environ["PYTHONPATH"] = str(Path(ml_exp.__file__).resolve().parent)
+        child = [sys.executable, "-c", "import ml_exp; ml_exp.init(append=True); ml_exp.log({'loss': 1})"]
+        with ml_exp.init(config={"lr": 1}, units={"loss": "nats"}) as run:
+            run.log({"loss": 3}, step=42)
+            run.summary["best"] = 3
+            self.assertNotEqual(subprocess.run(child, stderr=subprocess.PIPE).returncode, 0)
+        subprocess.run(child, check=True)
+        with ml_exp.init(append=True) as run:
+            self.assertEqual(run.config, {"lr": 1})
+            self.assertEqual(run.summary["best"], 3)
+            run.log({"acc": 0.8})
+        rows = [json.loads(line) for line in self.path.read_text().splitlines()]
+        self.assertEqual([row.get("step") for row in rows], [None, 42, 42, 43, 44])
+        self.assertEqual(rows[-2]["unit"], "nats")
+        with self.assertRaises(ValueError):
+            ml_exp.init(append=True, config={"lr": 2})
+
+    def test_append_refuses_missing_or_damaged_history(self):
+        with self.assertRaises(FileNotFoundError):
+            ml_exp.init(path=self.path, append=True)
+        with self.assertRaises(ValueError):
+            ml_exp.init(append=True)
+        for bad in [b'{"ml_exp":1}', b'{}\n', b'{"ml_exp":1,"config":{}}\n' * 2]:
+            self.path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                ml_exp.init(path=self.path, append=True)
+            self.assertEqual(self.path.read_bytes(), bad)
 
     def test_no_partial_batch(self):
         os.environ["ML_EXP_METRICS_FILE"] = str(self.path)

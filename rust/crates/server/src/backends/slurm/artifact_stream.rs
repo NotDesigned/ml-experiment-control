@@ -44,7 +44,7 @@ impl Download {
         {
             return Err(invalid());
         }
-        let mut argv = config.argv();
+        let mut argv = config.compressed_argv();
         let flag = argv
             .iter_mut()
             .find(|v| v.as_str() == "--stdio")
@@ -123,7 +123,10 @@ impl Download {
                     &flag,
                 )?;
                 if count == 0 {
-                    return Err(invalid());
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "artifact payload incomplete",
+                    ));
                 }
                 left -= count as u64;
                 hash.update(&buffer[..count]);
@@ -133,7 +136,10 @@ impl Download {
                         != self.expected.bundle.archive.sha256
                         || framing::read_payload(&self.stdout, &mut [0], self.deadline, &flag)? != 0
                     {
-                        return Err(invalid());
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "artifact payload digest or length mismatch",
+                        ));
                     }
                     loop {
                         if let Some(status) = self.child.try_wait()? {

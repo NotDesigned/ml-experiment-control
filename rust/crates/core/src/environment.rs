@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 pub struct Error;
 
 pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
+    invalid_key(values).map_or(Ok(()), |_| Err(Error))
+}
+pub fn invalid_key(values: &BTreeMap<String, String>) -> Option<&str> {
     for (key, value) in values {
         let mut chars = key.bytes();
         if !chars
@@ -35,10 +38,10 @@ pub fn validate(values: &BTreeMap<String, String>) -> Result<(), Error> {
                     | "SHARED_DATASETS_JSON"
             )
         {
-            return Err(Error);
+            return Some(key);
         }
     }
-    Ok(())
+    None
 }
 
 /// Canonical environment variable name for a mounted run alias (e.g. `gdn2-base` -> `ML_EXP_MOUNT_GDN2_BASE`).

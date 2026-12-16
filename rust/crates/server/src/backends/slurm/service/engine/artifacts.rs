@@ -111,7 +111,7 @@ impl Service {
         let prepared = self.load(action)?;
         let state = self
             .artifact_saved(&prepared)?
-            .ok_or(Error::ArtifactsUnavailable)?;
+            .ok_or(Error::ArtifactsPending)?;
         Ok(
             json!({"submission_id":action,"state":state,"download_available":state.available().map_err(why!(Error::Authority))?,"scheduler_mutation_performed":false}),
         )
@@ -159,7 +159,7 @@ impl Service {
         {
             let state = self
                 .artifact_saved(&prepared)?
-                .ok_or(Error::ArtifactsUnavailable)?;
+                .ok_or(Error::ArtifactsPending)?;
             let state = state
                 .acknowledge(proof.clone(), verified_at, *release)
                 .map_err(why!(Error::Conflict))?;
@@ -191,7 +191,7 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         let state = self
             .artifact_saved(&prepared)?
-            .ok_or(Error::ArtifactsUnavailable)?;
+            .ok_or(Error::ArtifactsPending)?;
         if !state.available().map_err(why!(Error::Authority))? {
             return Err(
                 if state.retention.status == artifacts::RetentionStatus::Released {
@@ -212,7 +212,14 @@ impl Service {
         )?;
         let stream =
             crate::backends::slurm::artifact_stream::Download::open(&ssh, &request, &state)
-                .map_err(why!(Error::ArtifactsUnavailable))?;
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::TimedOut => Error::ArtifactTimeout,
+                    std::io::ErrorKind::UnexpectedEof => Error::ArtifactIncomplete,
+                    std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData => {
+                        Error::ArtifactsUnavailable
+                    }
+                    _ => Error::ArtifactTransport,
+                })?;
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;

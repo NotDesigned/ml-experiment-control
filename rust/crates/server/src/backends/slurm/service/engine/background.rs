@@ -46,12 +46,28 @@ impl Polled for Polling {
         let Ok((now, _)) = crate::projects::transition_context() else {
             return crate::background::Sample::Failed;
         };
-        let outcome = self
-            .service
-            .background_sample(action, phase, &now, stop, self.limit);
-        let _ =
+        // Keep the one-RPC budget. Give a terminal worker a separate collection
+        // turn even if its metrics history could not be read.
+        let mut label = format!("{phase:?}");
+        let outcome = if phase == Phase::History {
+            self.service.collection_due(action).and_then(|due| {
+                if due {
+                    label = "Collection".into();
+                    self.service.collect_artifacts(action, stop)
+                } else {
+                    self.service
+                        .background_sample(action, phase, &now, stop, self.limit)
+                }
+            })
+        } else {
             self.service
-                .background_report(Some(action), Some(phase), outcome.as_ref().map(|_| ()));
+                .background_sample(action, phase, &now, stop, self.limit)
+        };
+        let _ = self.service.background_report(
+            Some(action),
+            Some(&label),
+            outcome.as_ref().map(|_| ()),
+        );
         match outcome {
             Ok(_) => crate::background::Sample::Done,
             Err(Error::Busy) => crate::background::Sample::Busy,
@@ -94,7 +110,7 @@ impl Service {
     fn background_report(
         &self,
         action: Option<&str>,
-        phase: Option<Phase>,
+        phase: Option<&str>,
         result: std::result::Result<(), &Error>,
     ) -> Result<()> {
         let (at, _) = crate::projects::transition_context().map_err(why!(Error::Configuration))?;
@@ -108,10 +124,11 @@ impl Service {
             let prepared = self.load(action)?;
             let name = Self::polling_name(&prepared)?;
             let mut samples = self.polling_samples(&prepared)?;
-            let phase = format!("{phase:?}");
-            let previous = samples.phases.get(&phase);
+            let previous = samples.phases.get(phase);
             let failures = if code.is_none() {
                 0
+            } else if matches!(result, Err(Error::Busy)) {
+                previous.map_or(0, |sample| sample.failures)
             } else {
                 previous.map_or(1, |sample| sample.failures.saturating_add(1))
             };
@@ -121,7 +138,7 @@ impl Service {
                 previous.and_then(|sample| sample.last_success_at.clone())
             };
             samples.phases.insert(
-                phase,
+                phase.to_string(),
                 Sample {
                     at: at.clone(),
                     error: code.map(str::to_owned),
@@ -136,7 +153,7 @@ impl Service {
                 )
                 .map_err(why!(Error::Uncertain))?;
         }
-        self.directory.replace_regular(OsStr::new("observer.json"),&serde_json::to_vec(&json!({"status":if code.is_some(){"RETRY_PENDING"}else if action.is_some(){"OBSERVING"}else{"IDLE"},"at":at,"submission_id":action,"phase":phase.map(|p|format!("{p:?}")),"error":code,"provider_mutations":false,"heartbeat_proven":false})).map_err(why!(Error::Configuration))?).map_err(why!(Error::Uncertain))
+        self.directory.replace_regular(OsStr::new("observer.json"),&serde_json::to_vec(&json!({"status":if code.is_some(){"RETRY_PENDING"}else if action.is_some(){"OBSERVING"}else{"IDLE"},"at":at,"submission_id":action,"phase":phase,"error":code,"provider_mutations":false,"heartbeat_proven":false})).map_err(why!(Error::Configuration))?).map_err(why!(Error::Uncertain))
     }
     fn background_stopped(&self) -> Result<()> {
         let (at, _) = crate::projects::transition_context().map_err(why!(Error::Configuration))?;
@@ -178,11 +195,13 @@ impl Service {
         ))
         .map_err(why!(Error::Authority))?;
         if samples.request_sha256 != request_sha256
-            || samples.phases.len() > 3
-            || samples
-                .phases
-                .keys()
-                .any(|key| !matches!(key.as_str(), "Scheduler" | "Worker" | "History"))
+            || samples.phases.len() > 4
+            || samples.phases.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "Scheduler" | "Worker" | "History" | "Collection"
+                )
+            })
         {
             return Err(Error::Authority);
         }
@@ -270,11 +289,14 @@ impl Service {
                             == ml_exp_core::managed::evidence::Phase::Finished
                     });
                     if terminal
-                        && ((finished
-                            && self.history_complete(&prepared)?
-                            && self.journal_terminal_recorded(&prepared)
-                            && self.results_settled(&prepared)?)
-                            || self.terminal_unrecoverable(&prepared)?)
+                        && if finished {
+                            self.results_settled(&prepared)?
+                                && ((self.history_complete(&prepared)?
+                                    && self.journal_terminal_recorded(&prepared))
+                                    || self.polling_samples(&prepared)?.exhausted("History", 8))
+                        } else {
+                            self.terminal_unrecoverable(&prepared)?
+                        }
                     {
                         if let Ok(mut guard) = self.settled_attempts.lock() {
                             guard.insert(key);
@@ -309,37 +331,19 @@ impl Service {
                 Ok(value)
             }
             Phase::Worker => self.refresh_with_limit(action, now, cancelled, Some(timeout)),
-            Phase::History => {
-                let value = self.ingest_history_with_limit(action, cancelled, Some(timeout))?;
-                self.collect_when_finished(&prepared, action, cancelled)?;
-                Ok(value)
-            }
+            Phase::History => self.ingest_history_with_limit(action, cancelled, Some(timeout)),
         }
     }
-    /// Results of a finished attempt are packaged on the gateway without a
-    /// client request, as PAI publishes them at job end. A collection that keeps
-    /// failing counts as History failures and stops after `COLLECT_TRIES`, so
-    /// `ml-exp results --collect` remains the manual path.
-    fn collect_when_finished(
-        &self,
-        prepared: &Prepared,
-        action: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<()> {
-        let terminal = self
-            .scheduler_observation(prepared)?
-            .is_some_and(|saved| saved.observation.status.state.is_terminal());
-        let finished = self.observation(prepared)?.is_some_and(|saved| {
-            saved.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
-        });
-        if !terminal
-            || !finished
-            || !self.history_complete(prepared)?
-            || self.results_settled(prepared)?
-        {
-            return Ok(());
-        }
-        self.collect_artifacts(action, cancelled).map(|_| ())
+    fn collection_due(&self, action: &str) -> Result<bool> {
+        let prepared = self.load(action)?;
+        Self::background_admitted(&prepared)?;
+        Ok(self
+            .scheduler_observation(&prepared)?
+            .is_some_and(|saved| saved.observation.status.state.is_terminal())
+            && self.observation(&prepared)?.is_some_and(|saved| {
+                saved.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
+            })
+            && !self.results_settled(&prepared)?)
     }
     fn results_settled(&self, prepared: &Prepared) -> Result<bool> {
         const COLLECT_TRIES: u32 = 5;
@@ -348,9 +352,7 @@ impl Service {
         }
         Ok(self
             .polling_samples(prepared)?
-            .phases
-            .get("History")
-            .is_some_and(|sample| sample.failures >= COLLECT_TRIES))
+            .exhausted("Collection", COLLECT_TRIES))
     }
     /// A job that already terminated in Slurm (e.g. failed in 1s before launching
     /// the container) may never produce a worker receipt or metrics history. After
@@ -387,6 +389,9 @@ impl Service {
 impl Samples {
     const TERMINAL_POLL_TRIES: u32 = 5;
 
+    fn exhausted(&self, phase: &str, limit: u32) -> bool {
+        self.phases.get(phase).is_some_and(|s| s.failures >= limit)
+    }
     fn is_terminal_unrecoverable(&self) -> bool {
         self.phases
             .get("History")
@@ -419,6 +424,10 @@ mod terminal_settle_tests {
         assert!(!s.is_terminal_unrecoverable());
         s.phases.insert("History".into(), sample(5));
         assert!(s.is_terminal_unrecoverable());
+        assert!(!s.exhausted("Collection", 5));
+        s.phases.insert("Collection".into(), sample(5));
+        assert!(s.exhausted("Collection", 5));
+        assert!(!s.exhausted("History", 8));
 
         let mut w = Samples::default();
         w.phases.insert("Worker".into(), sample(5));

@@ -1273,13 +1273,7 @@ pub fn resolve(spec: &Spec, identity: Identity, executor: &Value) -> Result<Plan
         )));
     }
     let allocation = allocation(spec, &chosen, executor, gpus)?;
-    ml_exp_core::environment::validate(&spec.env).map_err(|_| {
-        Error::Submit(
-            "an environment variable has an invalid or reserved name; \
-             the platform sets directories, Run identity and ML_EXPD_ names itself"
-                .into(),
-        )
-    })?;
+    validate_environment(spec)?;
     Ok(Plan {
         request_id: identity.request_id,
         preparation_id: identity.preparation_id,
@@ -2101,6 +2095,59 @@ pub fn split_project_run<'a>(
     }
 }
 
+/// Historical results must never overwrite the current submission pointer.
+pub fn result_submission(
+    client: &Client,
+    directory: &Path,
+    project: Option<&str>,
+    default_project: Option<&str>,
+    raw: &str,
+    attempt: Option<&str>,
+) -> Result<Latest, Error> {
+    let Some(id) = attempt else {
+        return latest(&sync_run_directory(
+            client,
+            directory,
+            project,
+            default_project,
+            raw,
+        )?);
+    };
+    identity::validate_attempt(id).map_err(|_| {
+        Error::Submit("use --attempt attempt-001 (or another exact Attempt ID)".into())
+    })?;
+    let (inline, run) = split_project_run(project, raw)?;
+    let project = inline
+        .or(default_project)
+        .map(str::to_owned)
+        .or_else(|| {
+            run_directory(directory, None, run)
+                .ok()
+                .and_then(|p| latest(&p).ok())
+                .map(|l| l.project)
+        })
+        .ok_or_else(|| Error::Submit("specify PROJECT/RUN with --attempt".into()))?;
+    let doc = client.get(&format!(
+        "/api/experiments/{}/{}/submissions?attempt={id}",
+        observation::segment(&project)?,
+        observation::segment(run)?
+    ))?;
+    let action = doc["submissions"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["attempt_id"] == id && r["project"] == project && r["run_id"] == run)
+        })
+        .and_then(|r| r["submission_id"].as_str())
+        .ok_or_else(|| Error::Submit(format!("no submission for {project}/{run}/{id}")))?;
+    Ok(Latest {
+        project,
+        run_id: run.into(),
+        submission_id: Some(action.into()),
+        unsettled: false,
+    })
+}
+
 /// Resolve a named Run (`RUN` or `PROJECT/RUN`) to its local record directory,
 /// refreshing or populating from the server (`/api/experiments/{project}/{run}/submissions`)
 /// so Runs created in another session or via auto-retry/continuation always work.
@@ -2132,11 +2179,22 @@ pub fn sync_run_directory(
     identity::validate_id(&project)
         .map_err(|_| Error::Submit(format!("{project} is not a valid Project name")))?;
 
-    if let Ok(resp) = client.get(&format!(
+    let response = client.get(&format!(
         "/api/experiments/{}/{}/submissions",
         observation::segment(&project)?,
         observation::segment(run)?
-    )) {
+    ));
+    let resp = match response {
+        Ok(doc) => doc,
+        Err(err) => match local_dir {
+            Some(dir) => {
+                eprintln!("warning: submission lookup failed ({err}), using cached record");
+                return Ok(dir);
+            }
+            None => return Err(err),
+        },
+    };
+    {
         if let Some(sub_id) = resp["submissions"]
             .as_array()
             .and_then(|arr| arr.last())
@@ -2161,7 +2219,7 @@ pub fn sync_run_directory(
 
     local_dir.ok_or_else(|| {
         Error::Submit(format!(
-            "Run `{project}/{run}` was not found on the server or on this machine"
+            "Run `{project}/{run}` has no submission yet and no local record"
         ))
     })
 }
@@ -2610,11 +2668,37 @@ fn pre_029_agent_session_version(cap_doc: &Value) -> Option<String> {
         .find_map(|s| s["agent_version"].as_str().map(str::to_owned))
 }
 
-fn validate_shared_datasets_on_executor(
-    spec: &Spec,
-    executor_id: &str,
-    executor: &Value,
-) -> Result<(), Error> {
+fn validate_environment(spec: &Spec) -> Result<(), Error> {
+    if let Some(key) = ml_exp_core::environment::invalid_key(&spec.env) {
+        let key = if key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            key
+        } else {
+            "<invalid name>"
+        };
+        return Err(Error::Submit(format!(
+            "invalid or reserved environment variable `{key}`; remove this --env entry. The worker sets platform variables automatically"
+        )));
+    }
+    Ok(())
+}
+fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) -> Result<(), Error> {
+    validate_environment(spec)?;
+    if executor.pointer("/capabilities/agent/sdk_ready") == Some(&Value::Bool(false)) {
+        return Err(Error::Submit(format!(
+            "{executor_id} has no available agent with metrics SDK support (>= 0.39.0); run `ml-exp agent upgrade {executor_id}` and wait for reconnection"
+        )));
+    }
+    if executor
+        .pointer("/capabilities/launcher")
+        .and_then(Value::as_str)
+        == Some("ht-run")
+        && (!spec.data.is_empty() || !spec.shared_datasets.is_empty())
+    {
+        return Err(Error::Submit(format!(
+            "{executor_id} uses ht-run, which cannot enforce read-only mounts for --data or --shared-data. Remove these options or choose an executor supporting read-only mounts"
+        )));
+    }
     if spec.shared_datasets.is_empty() {
         return Ok(());
     }
@@ -2777,6 +2861,16 @@ fn preflight_resume_check(
                 other => other,
             })?;
         let source_executor = run_executor_from_doc(&run_doc);
+        if let Some(src) = source_executor.filter(|s| *s != target_executor) {
+            if matches!(
+                target_exec_doc["kind"].as_str(),
+                Some("slurm" | "baremetal")
+            ) {
+                return Err(Error::Submit(format!(
+                    "cross-executor --resume-from ({src} -> {target_executor}) is not supported on Slurm or baremetal; use a cloud or agent executor with OSS checkpoint restore"
+                )));
+            }
+        }
         let resolved_attempt = match rf
             .get("attempt_id")
             .and_then(Value::as_str)
@@ -2874,6 +2968,7 @@ pub fn preflight_with_seeds(
             return Err(Error::Submit(msg));
         }
     }
+    validate_executor_inputs(&spec, &chosen_id, chosen)?;
     let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
     let spec = apply_path_prepend(&spec, prebuilt.is_some());
     let (base, prebuilt_runtime_id) = match prebuilt {
@@ -2947,24 +3042,6 @@ pub fn preflight_with_seeds(
                 "workspace_link": format!("./data/{wanted}"),
                 "env_var": ml_exp_core::environment::shared_dataset_env_key(wanted),
                 "available": true,
-            }));
-        } else {
-            let names: Vec<&str> = available_shared
-                .iter()
-                .filter_map(|d| d["name"].as_str())
-                .collect();
-            let avail_note = if names.is_empty() {
-                "none registered on this executor".to_owned()
-            } else {
-                format!("available: {}", names.join(", "))
-            };
-            warnings.push(format!(
-                "shared dataset `{wanted}` is not registered on {chosen_id} ({avail_note}; run `ml-exp data ls --shared`)"
-            ));
-            resolved_shared.push(json!({
-                "name": wanted,
-                "path": Value::Null,
-                "available": false,
             }));
         }
     }
@@ -3340,12 +3417,13 @@ fn run_with_archive(
                 .ok_or(Error::Response)?
                 .as_slice();
             let executor = choose(spec, rows)?;
-            validate_shared_datasets_on_executor(
+            validate_executor_inputs(
                 spec,
                 executor["executor_id"].as_str().unwrap_or(&spec.executor),
                 executor,
             )?;
             let plan = resolve(spec, identity, executor)?;
+            preflight_resume_check(client, spec, &plan.executor, executor, &mut Vec::new())?;
             if executor["enabled"] != true || executor["run_creation"] != true {
                 return Err(Error::Submit(format!(
                     "{} is not accepting new Runs",
@@ -4813,6 +4891,36 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn preflight_and_submit_input_guards() {
+        let mut s = spec();
+        s.env.insert("DATASETS_JSON".into(), "secret-value".into());
+        let err = validate_executor_inputs(&s, "a", &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DATASETS_JSON") && !err.contains("secret-value"));
+        s.env.clear();
+        assert!(
+            validate_executor_inputs(
+                &s,
+                "a",
+                &json!({"capabilities":{"agent":{"sdk_ready":false}}})
+            )
+            .is_err()
+        );
+        s.shared_datasets.push("ds".into());
+        let mut ex =
+            json!({"capabilities":{"launcher":"ht-run","shared_datasets":[{"name":"ds"}]}});
+        assert!(
+            validate_executor_inputs(&s, "a", &ex)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        ex["capabilities"]["launcher"] = json!("apptainer");
+        validate_executor_inputs(&s, "a", &ex).unwrap();
+    }
+
     #[test]
     fn environment_reads_key_equals_value() {
         assert_eq!(parse_env("A=b=c"), Ok(("A".to_owned(), "b=c".to_owned())));

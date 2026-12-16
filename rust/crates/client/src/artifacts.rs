@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod files;
-pub use files::{cat as cat_file, download as download_file, list as files};
+pub use files::{cat as cat_file, download as download_file, list as files, logs as verified_logs};
 #[derive(Clone)]
 pub struct Plan {
     path: String,

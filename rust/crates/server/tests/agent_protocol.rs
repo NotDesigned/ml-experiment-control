@@ -173,7 +173,7 @@ fn sample_register(executor_id: &str, host: &str, gpu_name: &str, work_root: &st
     serde_json::to_value(RegisterRequest {
         executor_id: executor_id.into(),
         hostname: host.into(),
-        agent_version: "0.27.0".into(),
+        agent_version: env!("CARGO_PKG_VERSION").into(),
         worker_sha256: format!("sha256:{}", "a".repeat(64)),
         work_root: work_root.into(),
         ephemeral: true,
@@ -270,12 +270,16 @@ async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
         Method::POST,
         "/api/agent/v1/register",
         &agent_token,
-        Some(sample_register(
-            "auto",
-            "colab-vm-2",
-            "NVIDIA A100-SXM4-40GB",
-            "/content/ml-exp",
-        )),
+        Some({
+            let mut req = sample_register(
+                "auto",
+                "colab-vm-2",
+                "NVIDIA A100-SXM4-40GB",
+                "/content/ml-exp",
+            );
+            req["agent_version"] = json!("0.32.0");
+            req
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "reg2 failed: {reg2}");
@@ -394,6 +398,28 @@ async fn prefix_token_pool_lifecycle_auth_isolation_and_fencing() {
         "QUEUED"
     );
 
+    // A legacy session may stay online but cannot claim SDK training.
+    let (st, _) = call_json(
+        &f.router,
+        Method::POST,
+        "/api/agent/v1/claim",
+        &agent_token,
+        Some(
+            serde_json::to_value(ClaimRequest {
+                session_id: sess2,
+                free_gpu_indices: vec![0],
+                free_cpus: 12,
+                free_memory_mb: 80_000,
+                disk_avail_bytes: 150 * 1024 * 1024 * 1024,
+                supported_runtimes: vec!["host".into()],
+                wait_seconds: 0,
+                supports_exec: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
     // 6. Session 1 claims the queued job via `/api/agent/v1/claim`!
     let (st, claim_resp) = call_json(
         &f.router,
@@ -764,12 +790,12 @@ async fn agent_ephemeral_exec_and_capacity_status_work_end_to_end() {
         Method::POST,
         "/api/agent/v1/register",
         &agent_token,
-        Some(sample_register(
-            "colab-l4",
-            "colab-l4-host",
-            "NVIDIA L4",
-            "/content/ml-exp",
-        )),
+        Some({
+            let mut req =
+                sample_register("colab-l4", "colab-l4-host", "NVIDIA L4", "/content/ml-exp");
+            req["agent_version"] = json!("0.27.0");
+            req
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

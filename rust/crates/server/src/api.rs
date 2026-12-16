@@ -291,17 +291,32 @@ impl Api {
             "availability":"NOT_REPORTED"}),
         )
     }
-    pub fn experiment_submissions(&self, project: &str, run: &str) -> Result<Value, Error> {
+    pub fn experiment_submissions(
+        &self,
+        project: &str,
+        run: &str,
+        raw: Option<&str>,
+    ) -> Result<Value, Error> {
         if ml_exp_core::identity::validate_id(project).is_err()
             || ml_exp_core::identity::validate_observation_id(run).is_err()
         {
             return Err(invalid_query());
         }
-        // Only a cloud Run has anything to list here, and cloud authority refuses the
-        // layouts another backend's Run may use.
-        let submissions = match &self.cloud {
-            Some(cloud) if self.run_kind(project, run)? == RunKind::Cloud => {
-                cloud.run_submissions(project, run)?
+
+        let params = query::parameters(raw)?;
+        let attempt = match params.as_slice() {
+            [] => None,
+            [(k, v)] if k == "attempt" => {
+                Some(ml_exp_core::identity::validate_attempt(v).map_err(|_| invalid_query())?)
+            }
+            _ => return Err(invalid_query()),
+        };
+        let submissions = match (self.run_kind(project, run)?, &self.cloud, &self.submissions) {
+            (RunKind::Cloud, Some(cloud), _) => {
+                cloud.submissions_for_attempt(project, run, attempt)?
+            }
+            (RunKind::Slurm, _, Some(service)) => {
+                service.submissions_for_attempt(project, run, attempt)?
             }
             _ => Vec::new(),
         };

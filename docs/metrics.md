@@ -63,6 +63,25 @@ ml-exp run metrics --project my-study --run trial-001 \
   --name train_loss --name validation_loss --max-points 2000
 ```
 
+## Sequential training and evaluation
+
+With a 0.41.0 or newer worker, finish training with `ml_exp.finish()` or leave
+the training context before starting the evaluation process in the same Attempt.
+The worker assigns a separate metrics file to each Attempt. In the second process use
+
+```python
+import ml_exp
+
+with ml_exp.init(append=True) as run:
+    run.log({"eval/accuracy": 0.86}, step=28001)
+```
+
+The SDK locks the file, checks the existing stream and restores the config and
+step counter. Specify the evaluated checkpoint's global step explicitly. An
+implicit step continues after the highest history step. A missing file, partial
+line, conflicting config or concurrent writer stops the append. Local append
+requires an explicit path. Use a fresh stream for a new Attempt, including retries.
+
 ## Record format
 
 The SDK writes one JSON object per line after an optional config header. Example of the on-disk wire format:

@@ -154,6 +154,7 @@ impl Service {
                         "cpu_collection": false,
                         "capacity_query": true,
                         "agent": {
+                            "sdk_ready": if snap.online && !snap.draining { Some(snap.sessions_view.iter().any(|s|s["sdk_ready"]==true)) }else{None},
                             "ephemeral": p.ephemeral,
                             "max_sessions": p.max_sessions,
                             "require_gpu_model": p.require_gpu_model,

@@ -263,6 +263,9 @@ Repeating the same command finds the same job and sends nothing new."
         /// Optional Project override.
         #[arg(long)]
         project: Option<String>,
+        /// Exact historical Attempt ID (e.g. attempt-001). Defaults to the current attempt.
+        #[arg(long)]
+        attempt: Option<String>,
         /// Destination directory (`./results/<run>` by default), `.tar` file if ending in `.tar`, or file path with `--cat`.
         #[arg(long, short = 'o', visible_aliases = ["out", "out-dir"])]
         output: Option<PathBuf>,
