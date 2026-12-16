@@ -1298,6 +1298,7 @@ async fn session_persistence_lease_adoption_and_worker_upgrade_compatibility() {
     assert_eq!(st, StatusCode::OK);
 
     // 3. Simulate `ml-expd` restart AND `builds.worker_sha256` upgrade to `worker_v2_sha`!
+    cloud1.agent_broker().begin_shutdown().unwrap();
     drop(router1);
     drop(cloud1);
     let (cloud2, router2) = open_instance(&worker_v2_sha);

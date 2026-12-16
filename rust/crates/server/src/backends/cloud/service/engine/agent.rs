@@ -352,6 +352,8 @@ pub struct ProvisionerLease {
 
 #[derive(Default)]
 struct BrokerState {
+    // Process-local only. The next daemon restores sessions with a fresh lease window.
+    stopping: bool,
     tokens: Vec<SavedToken>,
     executors: BTreeMap<String, SavedAgentExecutor>,
     jobs: BTreeMap<String, AgentJobRecord>,
@@ -602,6 +604,11 @@ impl AgentBroker {
     /// reconciling any non-terminal jobs leased by dead/orphaned sessions against their
     /// sealed worker receipts (or transitioning unfinished ones to `Preempted`).
     fn reap_expired_locked(&self, state: &mut BrokerState, now_unix: i64, now_rfc: &str) -> bool {
+        // HTTP is offline during publisher/observer shutdown. Missing heartbeats
+        // during that period are not evidence of agent failure.
+        if state.stopping {
+            return false;
+        }
         let mut expired_sessions: Vec<(String, u64)> = Vec::new();
         for (sid, sess) in &state.sessions {
             let ttl = state
@@ -693,6 +700,12 @@ impl AgentBroker {
             let _ = self.save_jobs_locked(state);
         }
         jobs_dirty
+    }
+
+    pub fn begin_shutdown(&self) -> cloud::Result<()> {
+        let mut state = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        state.stopping = true;
+        self.save_sessions_locked(&mut state, now_utc().0)
     }
 
     pub fn reap_expired(&self) {
@@ -1423,6 +1436,9 @@ impl AgentBroker {
     ) -> cloud::Result<Option<ClaimedJob>> {
         let (now_unix, now_rfc) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        if guard.stopping {
+            return Ok(None);
+        }
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
 
         let Some(sess) = guard.sessions.get_mut(&req.session_id) else {
@@ -1688,6 +1704,9 @@ impl AgentBroker {
         }
         let (now_unix, now_rfc) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
+        if guard.stopping {
+            return Ok(None);
+        }
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
         let Some(sess) = guard.sessions.get_mut(&req.session_id) else {
             return Err(agent_err(404, "AGENT_SESSION_NOT_FOUND"));
@@ -2756,5 +2775,41 @@ impl Service {
             .ok_or_else(|| agent_err(404, "AGENT_WORKER_BINARY_UNAVAILABLE"))?;
         let content = self.stored_worker(&builds.worker_sha256)?;
         Ok((builds.worker_sha256.clone(), content))
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn publisher_shutdown_beyond_ttl_does_not_expire_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AgentBroker::open(root.path()).unwrap();
+        let (now, stamp) = now_utc();
+        let session: LiveSession = serde_json::from_value(json!({
+            "session_id":"test", "executor_id":"test", "token_id":"id", "hostname":"host",
+            "agent_version":"0.41.0", "worker_sha256":"worker", "work_root":"/work",
+            "registered_at":stamp, "last_heartbeat_at":stamp, "last_heartbeat_unix":now
+        }))
+        .unwrap();
+        broker
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert("test".into(), session);
+        broker.begin_shutdown().unwrap();
+        {
+            let mut state = broker.state.lock().unwrap();
+            broker.reap_expired_locked(&mut state, now + 120, &stamp);
+            assert!(state.sessions.contains_key("test"));
+        }
+        drop(broker);
+        let restored = AgentBroker::open(root.path()).unwrap();
+        let mut state = restored.state.lock().unwrap();
+        assert!(state.sessions.contains_key("test"));
+        restored.reap_expired_locked(&mut state, now + 120, &stamp);
+        assert!(state.sessions.is_empty());
     }
 }

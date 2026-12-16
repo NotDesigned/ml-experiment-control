@@ -42,6 +42,8 @@ pub enum Error {
     ArtifactsUnavailable,
     #[error("archive not yet published")]
     ArtifactsPending,
+    #[error("scheduler confirmation pending")]
+    ArtifactNeedsReconciliation,
     #[error("artifact handshake timed out")]
     ArtifactTimeout,
     #[error("incomplete artifact control frame")]

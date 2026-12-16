@@ -514,6 +514,7 @@ async fn main() -> std::process::ExitCode {
         drop(mlflow_publisher);
         drop(publisher);
     });
+    let cloud_on_stop = reads.as_ref().and_then(|api| api.cloud());
     let result = axum::serve(listener, ml_exp_server::app(auth, reads))
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
@@ -527,6 +528,11 @@ async fn main() -> std::process::ExitCode {
             #[cfg(not(unix))]
             {
                 let _ = tokio::signal::ctrl_c().await;
+            }
+            if let Some(cloud) = cloud_on_stop {
+                if cloud.agent_broker().begin_shutdown().is_err() {
+                    eprintln!("could not persist agent sessions during shutdown");
+                }
             }
             let _ = stopping.send(());
         })

@@ -109,9 +109,12 @@ impl Service {
     }
     pub fn artifacts(&self, action: &str) -> Result<Value> {
         let prepared = self.load(action)?;
-        let state = self
-            .artifact_saved(&prepared)?
-            .ok_or(Error::ArtifactsPending)?;
+        let Some(state) = self.artifact_saved(&prepared)? else {
+            if self.actions.observe(action)?["execution"]["status"] == "RECONCILE_REQUIRED" {
+                return Err(Error::ArtifactNeedsReconciliation);
+            }
+            return Err(Error::ArtifactsPending);
+        };
         Ok(
             json!({"submission_id":action,"state":state,"download_available":state.available().map_err(why!(Error::Authority))?,"scheduler_mutation_performed":false}),
         )
