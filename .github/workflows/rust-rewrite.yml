@@ -162,7 +162,10 @@ jobs:
 
   release:
     needs: test
+    # The test gate verifies the exact PR tree when native and image-effects skip.
+    # Override the implicit success() check on those skipped ancestors.
     if: >-
+      !cancelled() &&
       github.repository == 'NotDesigned/ml-experiment-control' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.test.result == 'success'
