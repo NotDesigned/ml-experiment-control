@@ -231,7 +231,7 @@ impl Service {
         run: &str,
         attempt: Option<&str>,
     ) -> cloud::Result<Option<Value>> {
-        self.run_list_meta_inner(project, run, attempt, true)
+        self.run_list_meta_inner(project, run, attempt, true, None)
     }
 
     /// Lightweight variant that skips SQLite `actions.observe` (useful when scanning
@@ -242,7 +242,17 @@ impl Service {
         run: &str,
         attempt: Option<&str>,
     ) -> cloud::Result<Option<Value>> {
-        self.run_list_meta_inner(project, run, attempt, false)
+        self.run_list_meta_filtered(project, run, attempt, None)
+    }
+
+    pub fn run_list_meta_filtered(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+        executor: Option<&str>,
+    ) -> cloud::Result<Option<Value>> {
+        self.run_list_meta_inner(project, run, attempt, false, executor)
     }
 
     fn run_list_meta_inner(
@@ -251,6 +261,7 @@ impl Service {
         run: &str,
         attempt: Option<&str>,
         include_action: bool,
+        executor: Option<&str>,
     ) -> cloud::Result<Option<Value>> {
         let selected = match attempt {
             Some(a) => a.to_owned(),
@@ -265,6 +276,9 @@ impl Service {
         }
         let prepared: Prepared = serde_json::from_value(read(&self.slots, &slot)?)
             .map_err(why!(cloud::Error::evidence()))?;
+        if executor.is_some_and(|wanted| wanted != prepared.execution.backend_id.as_str()) {
+            return Ok(None);
+        }
         let action_doc = if include_action {
             let action_id = prepared.plan["action_id"]
                 .as_str()

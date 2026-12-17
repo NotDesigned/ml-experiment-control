@@ -1842,6 +1842,16 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
         .unwrap();
     assert_eq!(meta["state"], "SUCCEEDED");
     assert_eq!(meta["run_state"], "FINALIZING");
+    let filtered = |executor| {
+        service
+            .run_list_meta_filtered("demo", "train", Some("attempt-001"), Some(executor))
+            .unwrap()
+    };
+    assert!(filtered("other-executor").is_none());
+    assert_eq!(
+        filtered(meta["backend_id"].as_str().unwrap()).unwrap(),
+        meta
+    );
     assert_eq!(meta["elapsed_seconds"], 54);
     assert_eq!(service.get(id, NOW).unwrap()["run_state"], "FINALIZING");
     let refreshed = service.refresh(id, NOW, &AtomicBool::new(false)).unwrap();

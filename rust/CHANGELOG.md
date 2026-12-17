@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.6 (2026-12-17)
+
+- Speed up cold list queries. Skip unrelated executor and group observations before reading receipts and reuse each Slurm row's committed action for scheduler and worker checks. FB-b846840a701a5e0c.
+
 ## 0.41.5 (2026-12-17)
 
 - Cloud runs with scheduler success and no verified training receipt now report `UNVERIFIED`. Update the CLI to see the training verdict in status and wait. FB-9b262545392ef391.

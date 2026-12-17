@@ -22,6 +22,13 @@ impl Service {
         ))
     }
     pub(super) fn scheduler_observation(&self, prepared: &Prepared) -> Result<Option<Saved>> {
+        self.scheduler_with_action(prepared, None)
+    }
+    pub(super) fn scheduler_with_action(
+        &self,
+        prepared: &Prepared,
+        action: Option<&Value>,
+    ) -> Result<Option<Saved>> {
         let name = Self::scheduler_name(prepared)?;
         if !self
             .slots
@@ -39,11 +46,7 @@ impl Service {
         ))
         .map_err(why!(Error::Authority))?;
         let original: JobStatus = serde_json::from_value(
-            self.actions.observe(
-                prepared.plan["action_id"]
-                    .as_str()
-                    .ok_or(Error::Authority)?,
-            )?["execution"]["result"]["observation"]["status"]
+            self.row_action(prepared, action)?["execution"]["result"]["observation"]["status"]
                 .clone(),
         )
         .map_err(why!(Error::Authority))?;

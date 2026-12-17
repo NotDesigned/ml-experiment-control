@@ -1303,6 +1303,20 @@ async fn session_persistence_lease_adoption_and_worker_upgrade_compatibility() {
         .unwrap();
     assert!(meta["agent_timing"]["enqueued_at"].is_string());
     assert!(meta["agent_timing"]["claimed_at"].is_string());
+    let filtered = |executor| {
+        cloud1
+            .run_list_meta_filtered(
+                "demo",
+                "loc-upgrade-run-1",
+                Some("attempt-001"),
+                Some(executor),
+            )
+            .unwrap()
+    };
+    assert!(filtered("other-executor").is_none());
+    let matched = filtered(meta["backend_id"].as_str().unwrap()).unwrap();
+    assert_eq!(matched["attempt_id"], meta["attempt_id"]);
+    assert_eq!(matched["backend_id"], meta["backend_id"]);
 
     // 3. Simulate `ml-expd` restart AND `builds.worker_sha256` upgrade to `worker_v2_sha`!
     cloud1.agent_broker().begin_shutdown().unwrap();

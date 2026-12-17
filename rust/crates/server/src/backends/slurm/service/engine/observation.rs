@@ -53,7 +53,15 @@ fn elapsed_seconds(raw: &str) -> Option<u64> {
 
 impl Service {
     pub(super) fn completion_state(&self, prepared: &Prepared) -> Result<&'static str> {
-        let saved = self.observation(prepared)?;
+        self.completion_with_action(prepared, None)
+    }
+
+    fn completion_with_action(
+        &self,
+        prepared: &Prepared,
+        action: Option<&Value>,
+    ) -> Result<&'static str> {
+        let saved = self.observation_with_action(prepared, action)?;
         let worker = saved.as_ref().map(|s| &s.evidence.worker);
         let finished = worker.is_some_and(|w| w.phase == WorkerPhase::Finished);
         let receipt = worker.and_then(|w| w.receipt.as_ref());
@@ -76,6 +84,14 @@ impl Service {
         ))
     }
     pub(super) fn observation(&self, prepared: &Prepared) -> Result<Option<Saved>> {
+        self.observation_with_action(prepared, None)
+    }
+
+    fn observation_with_action(
+        &self,
+        prepared: &Prepared,
+        action: Option<&Value>,
+    ) -> Result<Option<Saved>> {
         let name = Self::observation_name(prepared)?;
         if !self
             .slots
@@ -111,15 +127,33 @@ impl Service {
             &time::format_description::well_known::Rfc3339,
         )
         .map_err(why!(Error::Authority))?;
-        self.validate_observation(prepared, &saved.evidence)?;
+        self.validate_observation(prepared, &saved.evidence, action)?;
         Ok(Some(saved))
     }
-    fn validate_observation(&self, prepared: &Prepared, evidence: &Evidence) -> Result<()> {
-        let snapshot = self.actions.observe(
-            prepared.plan["action_id"]
-                .as_str()
-                .ok_or(Error::Authority)?,
-        )?;
+    // The list already read this immutable plan and committed execution.
+    // Reuse it only within this row. Other reads still observe independently.
+    pub(super) fn row_action<'a>(
+        &self,
+        prepared: &Prepared,
+        cached: Option<&'a Value>,
+    ) -> Result<std::borrow::Cow<'a, Value>> {
+        let id = prepared.plan["action_id"]
+            .as_str()
+            .ok_or(Error::Authority)?;
+        match cached {
+            Some(s) if s["action_id"] == id => Ok(std::borrow::Cow::Borrowed(s)),
+            Some(_) => Err(Error::Authority),
+            None => Ok(std::borrow::Cow::Owned(self.actions.observe(id)?)),
+        }
+    }
+
+    fn validate_observation(
+        &self,
+        prepared: &Prepared,
+        evidence: &Evidence,
+        action: Option<&Value>,
+    ) -> Result<()> {
+        let snapshot = self.row_action(prepared, action)?;
         let job = snapshot["execution"]["result"]["submission"]["backend_job_id"]
             .as_str()
             .ok_or(Error::Authority)?;
@@ -187,7 +221,7 @@ impl Service {
         let helper::ReplyOutcome::WorkerObserved { mut evidence } = reply.outcome else {
             return Err(Error::ObservationUnavailable);
         };
-        self.validate_observation(&prepared, &evidence)?;
+        self.validate_observation(&prepared, &evidence, None)?;
         let (prev_out_head, prev_err_head) = if let Some(previous) = self.observation(&prepared)? {
             evidence
                 .follows(&previous.evidence)
@@ -284,6 +318,16 @@ impl Service {
         run: &str,
         attempt: Option<&str>,
     ) -> Result<Option<Value>> {
+        self.run_list_meta_filtered(project, run, attempt, None)
+    }
+
+    pub fn run_list_meta_filtered(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: Option<&str>,
+        executor: Option<&str>,
+    ) -> Result<Option<Value>> {
         let prepared = match attempt {
             Some(a) => self.saved_attempt(project, run, a)?,
             None => self.saved(project, run)?,
@@ -294,6 +338,14 @@ impl Service {
         let Some(action_id) = prepared.plan["action_id"].as_str() else {
             return Ok(None);
         };
+        let backend_id = prepared
+            .plan
+            .pointer("/preflight_summary/backend")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if executor.is_some_and(|wanted| Some(wanted) != backend_id.as_deref()) {
+            return Ok(None);
+        }
         let action_doc = self.actions.observe(action_id).ok();
         let created_at = prepared
             .plan
@@ -303,11 +355,6 @@ impl Service {
         let started_at = action_doc
             .as_ref()
             .and_then(|d| d["execution"]["started_at"].as_str())
-            .map(str::to_owned);
-        let backend_id = prepared
-            .plan
-            .pointer("/preflight_summary/backend")
-            .and_then(Value::as_str)
             .map(str::to_owned);
         let gpus = prepared
             .plan
@@ -321,7 +368,7 @@ impl Service {
             .filter(|c| c.termination_verified)
             .and_then(|c| c.observation);
         let sched_obs = self
-            .scheduler_observation(&prepared)
+            .scheduler_with_action(&prepared, action_doc.as_ref())
             .ok()
             .flatten()
             .map(|s| s.observation);
@@ -372,7 +419,10 @@ impl Service {
             .and_then(|s| s["elapsed"].as_str())
             .and_then(elapsed_seconds);
         let run_state = if state.as_deref() == Some("SUCCEEDED") {
-            Some(self.completion_state(&prepared).unwrap_or("UNVERIFIED"))
+            Some(
+                self.completion_with_action(&prepared, action_doc.as_ref())
+                    .unwrap_or("UNVERIFIED"),
+            )
         } else {
             state.as_deref()
         };

@@ -92,6 +92,14 @@ impl Api {
                             .filter(|c| !c.is_empty() && *c != default_campaign)
                             .map(str::to_owned)
                     });
+                if group_filter.is_some_and(|wanted| group.as_deref() != Some(wanted)) {
+                    return None;
+                }
+                // A retry may select a backend different from the manifest. A
+                // provider can discard a nonmatching slot early only when the
+                // manifest fallback also cannot match.
+                let slot_filter =
+                    executor_filter.filter(|wanted| executor.as_deref() != Some(*wanted));
                 let mut gpus = snapshot
                     .run
                     .metadata
@@ -124,10 +132,11 @@ impl Api {
                         let meta_res = if include_cloud_action {
                             cloud.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
                         } else {
-                            cloud.run_list_meta_fast(
+                            cloud.run_list_meta_filtered(
                                 project,
                                 &reference.run_id,
                                 attempt_id.as_deref(),
+                                slot_filter,
                             )
                         };
                         if let Ok(Some(meta)) = meta_res {
@@ -184,9 +193,12 @@ impl Api {
                         }
                     }
                 } else if let Some(slurm) = &self.submissions {
-                    if let Ok(Some(meta)) =
-                        slurm.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
-                    {
+                    if let Ok(Some(meta)) = slurm.run_list_meta_filtered(
+                        project,
+                        &reference.run_id,
+                        attempt_id.as_deref(),
+                        slot_filter,
+                    ) {
                         if let Some(a) = meta["attempt_id"].as_str() {
                             attempt_id = Some(a.to_owned());
                         }
@@ -222,6 +234,10 @@ impl Api {
                                 .map(str::to_owned),
                         };
                     }
+                }
+                // Never cache a partial row skipped by the provider filter.
+                if executor_filter.is_some_and(|wanted| executor.as_deref() != Some(wanted)) {
+                    return None;
                 }
                 let created_unix = parse_ts(created_at.as_deref())
                     .or_else(|| parse_ts(started_at.as_deref()))
