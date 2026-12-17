@@ -99,7 +99,7 @@ pub fn observe(
     {
         let digest = ml_exp_core::canonical::digest(&json!(["native-cloud-collect.v1", action]))
             .map_err(|_| Error::Response)?;
-        if result["synchronization"]["request_id"] != &digest[..32]
+        if result["synchronization"]["request_id"] != digest[..32]
             || result["synchronization"]["training_replayed"] != false
         {
             return Err(Error::Response);
