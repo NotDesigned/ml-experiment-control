@@ -715,9 +715,7 @@ impl Flow {
 // The scheduler layer is exact-attempt scoped. Never take a verdict from a
 // different attempt or infer training success from downloadable artifacts.
 fn apply_run_state(v: &mut Value, verdict: &Value) {
-    if v["scheduler"]["state"] != "SUCCEEDED"
-        || (verdict.is_null() && v["scheduler"]["native_state"] != "COMPLETED")
-    {
+    if v["scheduler"]["state"] != "SUCCEEDED" {
         return;
     }
     let state = match verdict.as_str() {
@@ -754,6 +752,28 @@ fn annotate_training(v: &mut Value) {
         v["training"]["diagnostic"] = json!("WORKER_FAILED_BEFORE_START_RECEIPT");
     }
 }
+#[test]
+fn scheduler_success_without_verdict_waits_for_training_receipt() {
+    let mut v = json!({
+        "project": "demo",
+        "run_id": "sample",
+        "scheduler": {"state": "SUCCEEDED", "native_state": "Succeeded"},
+        "worker": {"state": "STARTED"},
+        "training": {"status": "UNKNOWN"},
+        "publication": {"download_available": false}
+    });
+    apply_run_state(&mut v, &Value::Null);
+    assert_eq!(v["run_state"], "FINALIZING");
+    assert_eq!(v["scheduler"]["state"], "SUCCEEDED");
+    assert_eq!(
+        v["training"]["diagnostic"],
+        "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
+    );
+    let rendered = crate::presentation::concise_status_for(&v, false).unwrap();
+    assert!(rendered.contains("State: FINALIZING"));
+    assert!(!rendered.contains("State: SUCCEEDED"));
+}
+
 #[test]
 fn slurm_success_waits_for_exact_receipt_independently_of_publication() {
     let mut v = json!({"project":"p","run_id":"r","scheduler":{"state":"SUCCEEDED","native_state":"COMPLETED"},"worker":{"state":"STARTED"},"training":{"status":"UNKNOWN"},"publication":{"download_available":true}});
