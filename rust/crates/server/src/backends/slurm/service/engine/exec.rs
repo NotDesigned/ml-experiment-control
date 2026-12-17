@@ -18,6 +18,59 @@ pub struct SlurmExecRequest {
     pub script: Option<String>,
     pub max_time_seconds: u64,
     pub env: BTreeMap<String, String>,
+    pub code_source_id: Option<String>,
+}
+
+impl SlurmExecRequest {
+    fn prepare_code(&mut self, deliver: impl FnOnce(&str, &str) -> Result<String>) -> Result<()> {
+        let Some(code) = self.code_source_id.as_deref() else {
+            return Ok(());
+        };
+        let project = self.project.as_deref().ok_or(Error::Authority)?;
+        let source = deliver(project, code)?;
+        let mut search = source.clone();
+        if let Some(previous) = self.env.get("PYTHONPATH").filter(|s| !s.is_empty()) {
+            search.push(':');
+            search.push_str(previous);
+        }
+        self.env.insert("SOURCE_DIR".into(), source);
+        self.env.insert("PYTHONPATH".into(), search);
+        self.env
+            .insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+        Ok(())
+    }
+}
+
+#[test]
+fn exec_with_code_exports_only_the_delivered_tree() {
+    let code = format!("source.{}", "a".repeat(64));
+    let mut request = SlurmExecRequest {
+        executor: "synthetic".into(),
+        project: None,
+        mount_runs: Vec::new(),
+        command: Vec::new(),
+        script: None,
+        max_time_seconds: 30,
+        env: BTreeMap::from([("PYTHONPATH".into(), "extra".into())]),
+        code_source_id: Some(code.clone()),
+    };
+    assert!(request.prepare_code(|_, _| unreachable!()).is_err());
+    request.project = Some("demo".into());
+    assert!(
+        request
+            .prepare_code(|_, _| Err(Error::DeliveryRefused))
+            .is_err()
+    );
+    assert!(!request.env.contains_key("SOURCE_DIR"));
+    request
+        .prepare_code(|project, source| {
+            assert_eq!(project, "demo");
+            assert_eq!(source, code);
+            Ok("sealed-tree".into())
+        })
+        .unwrap();
+    assert_eq!(request.env["SOURCE_DIR"], "sealed-tree");
+    assert_eq!(request.env["PYTHONPATH"], "sealed-tree:extra");
 }
 
 fn sanitize_env_alias(alias: &str) -> String {
@@ -106,7 +159,7 @@ impl Service {
     /// creating any Run record.
     pub fn run_ephemeral_exec(
         &self,
-        req: SlurmExecRequest,
+        mut req: SlurmExecRequest,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
         if !self.enabled {
@@ -124,6 +177,9 @@ impl Service {
             return Err(Error::Authority);
         }
 
+        if req.mount_runs.len() > 16 {
+            return Err(Error::Authority);
+        }
         let mut mounted_runs = BTreeMap::new();
         let mut env_aliases = BTreeMap::new();
         for (raw_alias, run_ref) in &req.mount_runs {
@@ -135,7 +191,8 @@ impl Service {
                 ),
             };
             let prepared = self.saved(&proj, &run_id)?.ok_or(Error::Missing)?;
-            let attempt_id = &prepared.request.intent().scope.attempt_id;
+            self.check_mount(backend, &prepared)?;
+            let attempt_id = &prepared.binding.attempt_id;
             let state_path = format!(
                 "{}/{proj}/{run_id}/attempts/{attempt_id}/state",
                 backend.profile.run_root.trim_end_matches('/')
@@ -145,9 +202,18 @@ impl Service {
             } else {
                 raw_alias.trim().to_owned()
             };
-            env_aliases.insert(alias.clone(), sanitize_env_alias(&alias));
+            ml_exp_core::identity::validate_id(&alias).map_err(why!(Error::Authority))?;
+            let key = sanitize_env_alias(&alias);
+            if env_aliases.values().any(|existing| existing == &key) {
+                return Err(Error::Authority);
+            }
+            env_aliases.insert(alias.clone(), key);
             mounted_runs.insert(alias, state_path);
         }
+
+        req.prepare_code(|project, code| {
+            self.deliver_exec_code(backend, project, code, cancelled)
+        })?;
 
         let (_, nonce) =
             crate::projects::transition_context().map_err(why!(Error::Configuration))?;

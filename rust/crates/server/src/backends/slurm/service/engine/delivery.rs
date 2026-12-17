@@ -164,6 +164,31 @@ impl Service {
             .map_err(why!(Error::Configuration))?;
         self.ensure_worker(backend, &current, true, cancelled)
     }
+    pub(super) fn deliver_exec_code(
+        &self,
+        backend: &Backend,
+        project: &str,
+        code: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<String> {
+        ml_exp_core::identity::validate_id(project).map_err(why!(Error::Authority))?;
+        self.require_active(project)?;
+        let (settings, worker) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
+        let frozen = settings
+            .freeze(&worker, Some(code))
+            .map_err(why!(Error::Authority))?;
+        let workdir = frozen.workdir().ok_or(Error::Authority)?;
+        // Even a gateway cache hit must belong to this project and meet source limits.
+        self.sources
+            .check_code(project, code)
+            .map_err(why!(Error::Authority))?;
+        let lock = self.delivery_lock(&backend.profile.target.backend_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_worker(backend, &frozen, false, cancelled)?;
+        self.ensure_code(backend, project, &frozen, cancelled)?;
+        Ok(workdir)
+    }
+
     fn code_state(
         &self,
         backend: &Backend,

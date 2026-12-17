@@ -682,19 +682,14 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         ml_exp_io::datasets::verify_file_sizes(&root, &dataset.receipt.definition)
             .map_err(|_| Error::Binding)?;
     }
-    // This fsync completes before any spawn attempt. Any later error leaves a
-    // non-replayable STARTED record, including setup errors with no known child.
-    held.append(
-        Phase::Started,
-        None,
+    let frozen_config = config;
+    let config = start_config(
+        &held,
+        config,
+        &manifest.environment,
+        &environment,
         initial.runtime_environment_sha256.clone(),
     )?;
-    // Only link `./data/<name>` and `./mounted_runs/<name>` AFTER `require_published`
-    // has verified the frozen source tree and `Phase::Started` has been committed,
-    // and never inside a shared cross-Run Slurm code directory (`code_source_id`).
-    if config.code_source_id.is_none() {
-        link_workspace_inputs(&config.workdir, &environment);
-    }
     // Keep the SDK private to this Attempt, outside frozen source and results.
     // The signed launch manifest keeps the transport path for the worker.
     if let Some(path) = environment.remove("METRICS_PATH") {
@@ -750,11 +745,101 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
     )
     .map_err(|_| Error::Uncertain)?;
     // The FINISHED line must read back from the ledger this run has held.
-    let finished = held.observe(config)?;
+    let finished = held.observe(frozen_config)?;
     if finished.phase != Phase::Finished {
         return Err(Error::Uncertain);
     }
     Ok(finished)
+}
+
+fn start_config<'a>(
+    held: &Held,
+    config: &'a Config,
+    manifest_env: &BTreeMap<String, String>,
+    environment: &BTreeMap<String, String>,
+    runtime_sha256: Option<String>,
+) -> Result<std::borrow::Cow<'a, Config>> {
+    use std::borrow::Cow;
+    let plan = match (
+        &config.code_source_id,
+        manifest_env.get("MOUNTED_RUNS_JSON"),
+    ) {
+        (Some(_), Some(raw)) => Some(check_workspace(&held.root, &config.workdir, raw)?),
+        _ => None,
+    };
+    // Fsync before creating any links or attempting a spawn. Failures after
+    // this point must leave the attempt non-replayable.
+    held.append(Phase::Started, None, runtime_sha256)?;
+    if let Some(plan) = plan {
+        let workdir = mounted_workspace(&held.root, &config.attempt_root, &config.workdir, plan)?;
+        return Ok(Cow::Owned(Config {
+            workdir,
+            ..config.clone()
+        }));
+    }
+    if config.code_source_id.is_none() {
+        link_workspace_inputs(&config.workdir, environment);
+    }
+    Ok(Cow::Borrowed(config))
+}
+
+struct WorkspacePlan {
+    mounts: BTreeMap<String, String>,
+    names: Vec<std::ffi::OsString>,
+}
+
+fn check_workspace(root: &Directory, source: &Path, raw: &str) -> Result<WorkspacePlan> {
+    let mounts: BTreeMap<String, String> = serde_json::from_str(raw).map_err(|_| Error::Binding)?;
+    if mounts.is_empty() || mounts.len() > 16 {
+        return Err(Error::Binding);
+    }
+    for (alias, target) in &mounts {
+        if ml_exp_core::identity::validate_id(alias).is_err() || !absolute(Path::new(target)) {
+            return Err(Error::Binding);
+        }
+        Directory::open(Path::new(target), false).map_err(storage_failure!())?;
+    }
+    let tree = Directory::open(source, false).map_err(storage_failure!())?;
+    let names = tree
+        .entry_names_limited(ml_exp_core::artifacts::MAX_FILES)
+        .map_err(storage_failure!())?;
+    if names.iter().any(|name| name == "mounted_runs") {
+        return Err(Error::Binding);
+    }
+    if root
+        .entry_exists(OsStr::new("workspace"))
+        .map_err(storage_failure!())?
+    {
+        return Err(Error::Binding);
+    }
+    Ok(WorkspacePlan { mounts, names })
+}
+
+/// Project the verified shared source into a fresh, attempt-private cwd.
+/// Only the cwd changes. SOURCE_DIR and the ledger binding keep the sealed tree.
+fn mounted_workspace(
+    root: &Directory,
+    attempt: &Path,
+    source: &Path,
+    WorkspacePlan { mounts, names }: WorkspacePlan,
+) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::symlink;
+    let workspace = root
+        .create_new_child(OsStr::new("workspace"))
+        .map_err(storage_failure!())?;
+    let cwd = attempt.join("workspace");
+    let aliases = workspace
+        .create_new_child(OsStr::new("mounted_runs"))
+        .map_err(storage_failure!())?;
+    for (alias, target) in mounts {
+        symlink(target, cwd.join("mounted_runs").join(alias)).map_err(storage_failure!())?;
+    }
+    for name in names {
+        symlink(source.join(&name), cwd.join(name)).map_err(storage_failure!())?;
+    }
+    aliases.source_mode(true).map_err(storage_failure!())?;
+    workspace.source_mode(true).map_err(storage_failure!())?;
+    Ok(cwd)
 }
 
 #[cfg(unix)]
@@ -905,6 +990,102 @@ fn normalize_runtime_path(environment: &mut BTreeMap<String, String>, relative_a
 #[cfg(test)]
 mod runtime_path_tests {
     use super::*;
+
+    #[test]
+    fn shared_code_mounts_are_private_to_each_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("code");
+        let tree = Directory::open(&source, true).unwrap();
+        tree.publish_new(OsStr::new("model.py"), b"model").unwrap();
+        tree.source_mode(true).unwrap();
+        for id in ["attempt-001", "attempt-002"] {
+            let attempt = base.join(id).join("worker");
+            let root = Directory::open(&attempt, true).unwrap();
+            let state = base
+                .join("training")
+                .join("attempts")
+                .join(id)
+                .join("state");
+            let checkpoints = state.join("outputs/full/checkpoints");
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "manifest_path": attempt.join(MANIFEST),
+                "attempt_root": attempt,
+                "workdir": source,
+                "maximum_timeout_seconds": 60,
+                "code_source_id": format!("source.{}", sha(b"model")),
+            }))
+            .unwrap();
+            let lock = root
+                .lock(
+                    OsStr::new(LOCK),
+                    LockOptions {
+                        create: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut held = Held {
+                file: lock.try_clone().unwrap(),
+                _lock: Some(lock),
+                binding: config.digest().unwrap(),
+                root,
+            };
+            held.append(Phase::Prepared, None, None).unwrap();
+            let env = BTreeMap::from([(
+                "MOUNTED_RUNS_JSON".into(),
+                serde_json::json!({"state": state}).to_string(),
+            )]);
+            let invalid = serde_json::json!({"../escape": state}).to_string();
+            assert!(start_config(&held, &config, &env, &env, None).is_err());
+            assert_eq!(held.state().unwrap().phase, Phase::Prepared);
+            Directory::open(&checkpoints, true).unwrap();
+            assert!(check_workspace(&held.root, &source, &invalid).is_err());
+            let conflict = base.join(id).join("other-code");
+            Directory::open(&conflict.join("mounted_runs"), true).unwrap();
+            let conflicting = Config {
+                workdir: conflict,
+                ..config.clone()
+            };
+            assert!(matches!(
+                start_config(&held, &conflicting, &env, &env, None),
+                Err(Error::Binding)
+            ));
+            assert_eq!(held.state().unwrap().phase, Phase::Prepared);
+            assert!(!held.root.entry_exists(OsStr::new("workspace")).unwrap());
+            let duplicate =
+                check_workspace(&held.root, &source, &env["MOUNTED_RUNS_JSON"]).unwrap();
+            let launch = start_config(&held, &config, &env, &env, None).unwrap();
+            assert_eq!(held.state().unwrap().phase, Phase::Started);
+            assert_eq!(
+                held.state().unwrap().binding_sha256,
+                config.digest().unwrap()
+            );
+            assert_eq!(config.workdir, source);
+            let cwd = launch.workdir.clone();
+            assert_eq!(cwd, attempt.join("workspace"));
+            assert_eq!(
+                cwd.join("mounted_runs/state/outputs/full/checkpoints")
+                    .canonicalize()
+                    .unwrap(),
+                checkpoints
+            );
+            assert_eq!(
+                cwd.join("model.py").canonicalize().unwrap(),
+                source.join("model.py")
+            );
+            assert!(!tree.entry_exists(OsStr::new("mounted_runs")).unwrap());
+            assert_eq!(tree.mode().unwrap() & 0o222, 0);
+            assert!(mounted_workspace(&held.root, &attempt, &source, duplicate).is_err());
+            for dir in [cwd.join("mounted_runs"), cwd] {
+                Directory::open(&dir, false)
+                    .unwrap()
+                    .source_mode(false)
+                    .unwrap();
+            }
+        }
+        tree.source_mode(false).unwrap();
+    }
 
     #[test]
     fn virtual_env_and_path_prepend_preserve_host_path_with_venv_first() {

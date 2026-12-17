@@ -157,6 +157,14 @@ impl Service {
                 manifest["native_creation"].get("project_cache").cloned(),
             )
         } else {
+            // Pin the requested attempt even if the source run has since advanced.
+            for mount in &request.mount_runs {
+                let owner = mount.project.as_deref().unwrap_or(project);
+                let prepared = self
+                    .saved_attempt(owner, &mount.run_id, &mount.attempt_id)?
+                    .ok_or(Error::Missing)?;
+                self.check_mount(backend, &prepared)?;
+            }
             let resolved = crate::records::resolve_tracking_route(
                 &self.settings.registry_root,
                 &self.tracking,
