@@ -2417,6 +2417,24 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     }
 
     let mut lines = vec![heading(value, named), state_line];
+    if state == "UNKNOWN" {
+        if let Some(id) = value["reconcile_submission"]
+            .as_str()
+            .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+        {
+            lines.push(format!(
+                "Submission unconfirmed. Check `ml-exp run reconcile {id}` before resubmitting."
+            ));
+        } else if matches!(
+            progress["diagnostic"].as_str(),
+            Some("NO_EXACT_SUBMISSION" | "AMBIGUOUS_SUBMISSIONS")
+        ) {
+            lines.push(
+                "No unique submission for this attempt. Check the scheduler before resubmitting."
+                    .into(),
+            );
+        }
+    }
     match state.as_str() {
         "FINALIZING" => lines.push("Slurm completed. Waiting for the training receipt.".into()),
         "UNVERIFIED" => lines.push(
@@ -5291,6 +5309,43 @@ mod tests {
         assert!(
             failed_rendered.contains("Image Error: OCI_TO_SIF_UNCONFIRMED — disk full in /tmp"),
             "{failed_rendered}"
+        );
+    }
+
+    #[test]
+    fn concise_status_guides_unconfirmed_submission_only() {
+        let mut value = json!({
+            "project": "sample",
+            "run_id": "example",
+            "attempt_id": "attempt-001",
+            "scheduler": {"state": "UNKNOWN"},
+            "progress": {
+                "availability": "UNAVAILABLE",
+                "diagnostic": "NO_EXACT_SUBMISSION"
+            }
+        });
+        let rendered = concise_status_for(&value, false).unwrap();
+        assert!(rendered.contains("State: UNKNOWN"));
+        assert!(rendered.contains("Check the scheduler before resubmitting"));
+        assert!(!rendered.contains("reconcile"));
+        value["progress"]["diagnostic"] = json!("AMBIGUOUS_SUBMISSIONS");
+        assert!(
+            !concise_status_for(&value, false)
+                .unwrap()
+                .contains("reconcile")
+        );
+        value["progress"] = json!({});
+        value["reconcile_submission"] = json!("action-0123456789abcdef");
+        assert!(
+            concise_status_for(&value, false)
+                .unwrap()
+                .contains("ml-exp run reconcile action-0123456789abcdef")
+        );
+        value["scheduler"]["state"] = json!("RUNNING");
+        assert!(
+            !concise_status_for(&value, true)
+                .unwrap()
+                .contains("reconcile")
         );
     }
 
