@@ -503,11 +503,12 @@ impl Service {
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
                 let delivery = self.deliver(backend, &prepared, cancelled);
-                if self.note_delivery(&prepared, &delivery).is_err() {
-                    crate::why::record(
+                if let Err(cause) = self.note_delivery(&prepared, &delivery) {
+                    crate::why::record_static(
                         file!(),
                         line!(),
                         "could not save Slurm delivery diagnostic",
+                        &cause,
                     );
                 }
                 delivery?;

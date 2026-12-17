@@ -720,9 +720,9 @@ fn apply_delivery_failure(run: &Value, value: &mut Value) {
     let native = &run["native_submission"];
     if native["status"] != "PREPARED"
         || native["source"] != "native-action-commit"
-        || !native["submission_id"]
+        || native["submission_id"]
             .as_str()
-            .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+            .is_none_or(|id| ml_exp_core::operations::validate_action_id(id).is_err())
         || run["project"] != value["project"]
         || run["run_id"] != value["run_id"]
         || !value["attempt_id"].is_string()
@@ -769,6 +769,21 @@ fn prepared_delivery_failure_survives_status_without_changing_scheduler_state() 
         apply_delivery_failure(&projected, &mut other);
         assert!(other.get("delivery_failure").is_none());
     }
+    let mut invalid = projected;
+    invalid["native_submission"]["submission_id"] = json!("invalid");
+    let mut other = original.clone();
+    apply_delivery_failure(&invalid, &mut other);
+    assert!(other.get("delivery_failure").is_none());
+
+    submission["delivery_failure"] = json!("UNCONFIRMED");
+    let generic =
+        ml_exp_core::first_submission::native::project_run(run.clone(), &submission).unwrap();
+    apply_delivery_failure(&generic, &mut other);
+    let rendered = crate::presentation::concise_status_for(&other, true).unwrap();
+    assert!(rendered.contains("SLURM_DELIVERY_UNCONFIRMED"));
+    assert!(!rendered.contains("SSH connection"));
+    assert_eq!(other["scheduler"], original["scheduler"]);
+
     submission["delivery_failure"] = json!("untrusted text");
     let rejected = ml_exp_core::first_submission::native::project_run(run, &submission).unwrap();
     assert!(
