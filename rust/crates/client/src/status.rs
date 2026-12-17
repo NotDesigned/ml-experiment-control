@@ -695,9 +695,7 @@ impl Flow {
                 value["scheduler"]["reason"] = reason;
             }
         }
-        if let Some(id) = reconcile_submission(&self.run, &value["attempt_id"]) {
-            value["reconcile_submission"] = json!(id);
-        }
+        annotate_submission(&mut value, &self.run);
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
         if self
@@ -717,17 +715,79 @@ impl Flow {
 
 // Use only a server-confirmed binding. The last submission for a run can be
 // from an earlier attempt, even when the current attempt has no submission.
-fn reconcile_submission<'a>(run: &'a Value, attempt: &Value) -> Option<&'a str> {
+fn annotate_submission(value: &mut Value, run: &Value) {
+    if value["project"] != run["project"] || value["run_id"] != run["run_id"] {
+        return;
+    }
     let native = &run["native_submission"];
-    if !attempt.is_string()
-        || run["current_attempt_id"] != *attempt
-        || native["status"] != "RECONCILE_REQUIRED"
+    if let Some(id) = reconcile_submission(run, &value["attempt_id"]) {
+        value["reconcile_submission"] = json!(id);
+    } else if native["source"] == "native-action-commit"
+        && current_submission(run, &value["attempt_id"]).is_some()
+        && (native["status"] == "EXECUTING"
+            || (native["status"] == "PREPARED" && native["next_action"] == "EXECUTE"))
     {
+        value["submission_status"] = native["status"].clone();
+    }
+}
+
+fn reconcile_submission<'a>(run: &'a Value, attempt: &Value) -> Option<&'a str> {
+    if run["native_submission"]["status"] != "RECONCILE_REQUIRED" {
         return None;
     }
-    native["submission_id"]
+    current_submission(run, attempt)
+}
+
+fn current_submission<'a>(run: &'a Value, attempt: &Value) -> Option<&'a str> {
+    if !attempt.is_string() || run["current_attempt_id"] != *attempt {
+        return None;
+    }
+    run["native_submission"]["submission_id"]
         .as_str()
         .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+}
+
+#[test]
+fn ready_preparation_does_not_hide_slurm_submission_during_an_outage() {
+    use crate::presentation::concise_status_for;
+    use ml_exp_core::first_submission::native::project_run;
+
+    for (status, expected) in [
+        ("PREPARED", "SUBMISSION_PREPARED"),
+        ("EXECUTING", "SUBMITTING"),
+        ("RECONCILE_REQUIRED", "UNKNOWN"),
+    ] {
+        let run = project_run(
+            json!({"project":"sample","run_id":"trial","current_attempt_id":"attempt-001",
+                "evidence":{"scheduler":{"attempt_id":"attempt-001","state":"NOT_SUBMITTED"}}}),
+            &json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+                "operation":"SUBMIT_RUN","submission_id":"action-0123456789abcdef",
+                "status":status,"execution":{"status":status},
+                "next_action":if status == "PREPARED" {"EXECUTE"} else {"WAIT"}}),
+        )
+        .unwrap();
+        let mut value = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+            "scheduler":run["evidence"]["scheduler"],
+            "preparation":{"status":"READY","phase":"SUBMISSION_PREPARED",
+                "runtime":{"status":"EXISTING"}}});
+        for key in ["project", "run_id", "attempt_id"] {
+            let mut other = value.clone();
+            other[key] = json!("other");
+            annotate_submission(&mut other, &run);
+            assert!(other.get("submission_status").is_none());
+            assert!(other.get("reconcile_submission").is_none());
+        }
+
+        annotate_submission(&mut value, &run);
+        let shown = concise_status_for(&value, false).unwrap();
+        assert!(shown.contains(&format!("State: {expected}")), "{shown}");
+        assert!(shown.contains("before resubmitting"), "{shown}");
+        assert_eq!(shown.contains("reconcile"), status == "RECONCILE_REQUIRED");
+        value["scheduler"] = json!({"state":"SUCCEEDED","job_id":"42"});
+        let done = concise_status_for(&value, false).unwrap();
+        assert!(done.contains("State: SUCCEEDED"));
+        assert!(!done.contains("resubmitting"));
+    }
 }
 
 #[test]

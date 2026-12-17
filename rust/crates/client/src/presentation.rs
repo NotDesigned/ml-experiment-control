@@ -2348,6 +2348,16 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         } else {
             raw_sched.to_owned()
         }
+    } else if value["reconcile_submission"]
+        .as_str()
+        .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+    {
+        "UNKNOWN".to_owned()
+    } else if value["submission_status"] == "EXECUTING" {
+        "SUBMITTING".to_owned()
+    } else if value["submission_status"] == "PREPARED" && raw_sched == "NOT_SUBMITTED" {
+        // SSH delivery can still be underway before the durable execution claim.
+        "SUBMISSION_PREPARED".to_owned()
     } else if has_pending_prep {
         let classified = ml_exp_core::preparation::classify_pending(preparation, None);
         if classified.state == "PREPARING_IMAGE" {
@@ -2436,6 +2446,12 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
     }
     match state.as_str() {
+        "SUBMITTING" => lines.push(
+            "Submission unconfirmed. Recheck this run before resubmitting.".into(),
+        ),
+        "SUBMISSION_PREPARED" => lines.push(
+            "No confirmed job yet. Delivery may still be in progress. Recheck this run before resubmitting.".into(),
+        ),
         "FINALIZING" => lines.push("Slurm completed. Waiting for the training receipt.".into()),
         "UNVERIFIED" => lines.push(
             "Scheduler completed. Training success could not be verified. Check logs before retrying."
