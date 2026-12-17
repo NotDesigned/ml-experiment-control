@@ -19,6 +19,24 @@ fn read_retry_backoff(attempt: usize) -> Duration {
     }
 }
 
+// Retry only the immutable archive GET before handing any bytes to the caller.
+fn open_archive_with_retry<T>(
+    mut open: impl FnMut() -> Result<T, Error>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, Error> {
+    for attempt in 0..READ_GET_RETRIES {
+        match open() {
+            Err(Error::Http(failure))
+                if failure.status == 503 && failure.error_code == "ARTIFACT_CONTROL_TIMEOUT" =>
+            {
+                sleep(read_retry_backoff(attempt));
+            }
+            outcome => return outcome,
+        }
+    }
+    open()
+}
+
 fn is_retryable_read_error(err: &Error) -> bool {
     match err {
         Error::Transport => true,
@@ -439,19 +457,23 @@ impl Client {
         plan: &crate::artifacts::DownloadPlan,
     ) -> Result<reqwest::blocking::Response, Error> {
         let endpoint = api_url(&self.base, plan.path())?;
-        let response = self
-            .http
-            .get(endpoint)
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(3600))
-            .send()
-            .map_err(|_| Error::Transport)?;
-        if !response.status().is_success() {
-            return match self.decode(response) {
-                Err(e) => Err(e),
-                Ok(_) => Err(Error::Response),
-            };
-        }
+        let response = open_archive_with_retry(
+            || {
+                let response = self
+                    .http
+                    .get(endpoint.clone())
+                    .bearer_auth(&self.token)
+                    .timeout(Duration::from_secs(3600))
+                    .send()
+                    .map_err(|_| Error::Transport)?;
+                if !response.status().is_success() {
+                    self.decode(response)?;
+                    return Err(Error::Response);
+                }
+                Ok(response)
+            },
+            std::thread::sleep,
+        )?;
         if response.content_length() != Some(plan.bytes())
             || response
                 .headers()
@@ -521,6 +543,69 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    fn archive_error(status: u16, code: &str) -> Error {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                status,
+                Some(code),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    #[test]
+    fn archive_open_recovers_from_control_timeout_before_streaming() {
+        let mut responses = [
+            Err(archive_error(503, "ARTIFACT_CONTROL_TIMEOUT")),
+            Ok(b"archive"),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let stream =
+            open_archive_with_retry(|| responses.next().unwrap(), |delay| delays.push(delay))
+                .unwrap();
+        assert_eq!(stream, b"archive");
+        assert_eq!(delays, [Duration::from_millis(250)]);
+    }
+
+    #[test]
+    fn archive_open_limits_retries_and_preserves_the_failure() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = open_archive_with_retry(
+            || {
+                attempts += 1;
+                assert!(attempts <= 3);
+                Err::<(), _>(archive_error(503, "ARTIFACT_CONTROL_TIMEOUT"))
+            },
+            |delay| delays.push(delay),
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            delays,
+            [Duration::from_millis(250), Duration::from_millis(750)]
+        );
+        assert!(matches!(result, Err(Error::Http(f))
+            if f.status == 503 && f.error_code == "ARTIFACT_CONTROL_TIMEOUT"));
+
+        for error in [
+            archive_error(503, "ARTIFACT_STREAM_UNAVAILABLE"),
+            archive_error(409, "ARTIFACT_CONTROL_TIMEOUT"),
+            Error::Response,
+            Error::Transport,
+        ] {
+            let mut once = Some(error);
+            let result = open_archive_with_retry(
+                || Err::<(), _>(once.take().unwrap()),
+                |_| panic!("unexpected archive retry"),
+            );
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn a_part_is_checked_against_the_crc_its_ticket_names() {
