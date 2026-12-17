@@ -211,6 +211,11 @@ impl Flow {
         if let Some(frozen) = value.get("frozen").filter(|v| !v.is_null()) {
             prep["frozen"] = frozen.clone();
         }
+        for key in ["auto_submit", "auto_submitted"] {
+            if let Some(flag) = value[key].as_bool() {
+                prep[key] = json!(flag);
+            }
+        }
         self.preparation = prep;
         self.evidence.insert("preparation".into(), value);
     }
@@ -332,6 +337,8 @@ impl Flow {
                     Err(Error::Http(error))
                         if error.status == 404
                             && self.preparations_enabled
+                            && self.attempt.is_none()
+                            && !self.saved
                             && !self.evidence.contains_key("preparation") =>
                     {
                         let path = format!("{}/preparation", self.endpoint()?);
@@ -700,6 +707,15 @@ impl Flow {
         }
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
+        if let Some(prep) = self.evidence.get("preparation") {
+            let pending = observation::pending_image(&self.reference, prep)
+                .filter(|_| !self.materialized && self.attempt.is_none() && !truth(&self.run));
+            // Preserve the eligibility decision without exposing the Submission payload.
+            value["preparation"]["pending_image"] = json!(pending.is_some());
+            if let Some(state) = pending {
+                value["run_state"] = json!(state);
+            }
+        }
         if self
             .run
             .get("eval_metrics")

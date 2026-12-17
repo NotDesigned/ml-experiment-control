@@ -5198,7 +5198,9 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         head: head && !all,
                                     },
                                 )?;
-                                if all || (grep.is_some() && !head) {
+                                if value["availability"] != "NO_ATTEMPT"
+                                    && (all || (grep.is_some() && !head))
+                                {
                                     enrich_full_logs(
                                         &client,
                                         &health,
