@@ -47,6 +47,12 @@ pub(crate) fn version_at_least(ver: &str, min_major: u32, min_minor: u32) -> boo
     }
 }
 
+const MIN_CLAIM_VERSION: (u32, u32) = (0, 39);
+
+fn supports_training_claim(ver: &str) -> bool {
+    version_at_least(ver, MIN_CLAIM_VERSION.0, MIN_CLAIM_VERSION.1)
+}
+
 fn version_supports_exec(ver: &str) -> bool {
     version_at_least(ver, 0, 27)
 }
@@ -374,7 +380,58 @@ pub struct ClaimPackageInfo {
     pub package_sha256: String,
 }
 
+impl BrokerState {
+    fn claim_blocker(&self, executor: &str) -> Option<(&'static str, String)> {
+        let mut sessions = self
+            .sessions
+            .values()
+            .filter(|s| s.executor_id == executor && !s.force_disconnect)
+            .peekable();
+        sessions.peek()?;
+        let executor_draining = self.executors.get(executor).is_some_and(|e| e.draining);
+        let mut all_draining = true;
+        let mut compatible = false;
+        for session in sessions {
+            all_draining &= session.draining;
+            if supports_training_claim(&session.agent_version) {
+                compatible = true;
+                if !executor_draining && !session.draining {
+                    return None;
+                }
+            }
+        }
+        let drain = if executor_draining {
+            Some("agent executor is draining")
+        } else if all_draining {
+            Some("all active agent sessions are draining")
+        } else {
+            None
+        };
+        let (major, minor) = MIN_CLAIM_VERSION;
+        let requirement = format!("training claims require ml-exp-worker-rs >= {major}.{minor}.0");
+        if let Some(reason) = drain {
+            return Some((
+                "AGENT_DRAINING",
+                if compatible {
+                    reason.to_owned()
+                } else {
+                    format!("{reason}; {requirement}")
+                },
+            ));
+        }
+        Some((
+            "AGENT_VERSION_REQUIRED",
+            if compatible {
+                format!("compatible sessions are draining; {requirement}")
+            } else {
+                requirement
+            },
+        ))
+    }
+}
+
 pub struct ExecutorSnapshot {
+    pub claim_blocker: Option<String>,
     pub online: bool,
     pub draining: bool,
     pub session_count: usize,
@@ -1458,7 +1515,7 @@ impl AgentBroker {
         if req.supports_exec {
             sess.supports_exec = true;
         }
-        if sess.draining || !version_at_least(&sess.agent_version, 0, 39) {
+        if sess.draining || !supports_training_claim(&sess.agent_version) {
             return Ok(None);
         }
         let executor_id = sess.executor_id.clone();
@@ -1979,6 +2036,7 @@ impl AgentBroker {
         let (now_unix, now_rfc) = now_utc();
         let Ok(mut guard) = self.state.lock() else {
             return ExecutorSnapshot {
+                claim_blocker: None,
                 online: false,
                 draining: false,
                 session_count: 0,
@@ -2088,7 +2146,7 @@ impl AgentBroker {
                 "session_id": s.session_id,
                 "hostname": s.hostname,
                 "agent_version": s.agent_version,
-                "sdk_ready": !s.draining && !s.force_disconnect && version_at_least(&s.agent_version,0,39),
+                "sdk_ready": !s.draining && !s.force_disconnect && supports_training_claim(&s.agent_version),
                 "worker_sha256": s.worker_sha256,
                 "work_root": s.work_root,
                 "ephemeral": s.ephemeral,
@@ -2167,6 +2225,7 @@ impl AgentBroker {
 
         ExecutorSnapshot {
             online: !sessions.is_empty(),
+            claim_blocker: guard.claim_blocker(executor).map(|(_, reason)| reason),
             draining,
             session_count: sessions.len(),
             total_gpus,
@@ -2417,10 +2476,6 @@ impl AgentBroker {
                 .sessions
                 .values()
                 .any(|s| s.executor_id == job.executor && !s.force_disconnect);
-            let draining = state
-                .executors
-                .get(&job.executor)
-                .is_some_and(|e| e.draining);
             let (code, reason) = if !online {
                 (
                     "AGENT_OFFLINE",
@@ -2429,11 +2484,8 @@ impl AgentBroker {
                         job.executor
                     ),
                 )
-            } else if draining {
-                (
-                    "AGENT_DRAINING",
-                    format!("agent executor '{}' is draining", job.executor),
-                )
+            } else if let Some(blocker) = state.claim_blocker(&job.executor) {
+                blocker
             } else {
                 (
                     "AGENT_BUSY",
@@ -2808,6 +2860,58 @@ impl Service {
             .ok_or_else(|| agent_err(404, "AGENT_WORKER_BINARY_UNAVAILABLE"))?;
         let content = self.stored_worker(&builds.worker_sha256)?;
         Ok((builds.worker_sha256.clone(), content))
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn queued_job_distinguishes_old_workers_from_draining_and_busy_pools() {
+        let mut state = BrokerState::default();
+        let job: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":"j","executor":"pool","project":"demo","run_id":"trial",
+            "attempt_id":"attempt-002","submission_token":"synthetic",
+            "gpus":1,"cpus":1,"memory_gb":1,"max_time_seconds":60,"priority":5,
+            "provider_state":"QueuedForAgent","enqueued_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-01T00:00:00Z","updated_unix":1767225600
+        }))
+        .unwrap();
+        let row = |state: &BrokerState| AgentBroker::job_row_locked(state, &job);
+        let mut session: LiveSession = serde_json::from_value(json!({
+            "session_id":"a","executor_id":"pool","token_id":"synthetic","hostname":"host",
+            "agent_version":"0.32.0","worker_sha256":"synthetic","work_root":"synthetic",
+            "registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z",
+            "last_heartbeat_unix":1767225600
+        }))
+        .unwrap();
+        assert_eq!(row(&state)["queue_code"], "AGENT_OFFLINE");
+        state.sessions.insert("a".into(), session.clone());
+        assert_eq!(row(&state)["queue_code"], "AGENT_VERSION_REQUIRED");
+        session.draining = true;
+        state.sessions.insert("a".into(), session.clone());
+        let waiting = row(&state);
+        assert_eq!(waiting["queue_code"], "AGENT_DRAINING");
+        assert!(
+            waiting["queue_reason"]
+                .as_str()
+                .unwrap()
+                .contains(">= 0.39.0")
+        );
+        session.agent_version = "0.39.0".into();
+        session.session_id = "b".into();
+        state.sessions.insert("b".into(), session.clone());
+        assert_eq!(
+            row(&state)["queue_reason"],
+            "all active agent sessions are draining"
+        );
+        session.draining = false;
+        state.sessions.insert("b".into(), session.clone());
+        assert_eq!(row(&state)["queue_code"], "AGENT_BUSY");
+        session.force_disconnect = true;
+        state.sessions.insert("b".into(), session);
+        assert_eq!(row(&state)["queue_reason"], waiting["queue_reason"]);
     }
 }
 
