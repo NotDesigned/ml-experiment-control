@@ -176,10 +176,7 @@ impl Service {
             .position(|s| s == "--")
             .ok_or(Error::Authority)?;
         argv.truncate(sep + 2); // keep up to `-- <alias>`
-        argv.push(
-            "python3 -u -c 'import json,os,pathlib,shutil,subprocess,sys; cfg=json.load(sys.stdin); work=pathlib.Path(f\"/tmp/ml-exp-exec-{cfg[\\\"exec_id\\\"]}\"); mdir=work/\"mounted_runs\"; mdir.mkdir(parents=True,exist_ok=True); env=os.environ.copy(); mounts=cfg.get(\"mounted_runs\") or {}; [os.symlink(p,mdir/a) for a,p in mounts.items()]; [env.__setitem__(\"ML_EXP_MOUNT_\"+cfg[\"env_aliases\"][a],p) for a,p in mounts.items()]; (env.__setitem__(\"MOUNTED_RUNS_JSON\",json.dumps(mounts,sort_keys=True)) if mounts else None); [env.__setitem__(k,v) for k,v in (cfg.get(\"env\") or {}).items()]; cmd=list(cfg.get(\"command\") or []); sc=cfg.get(\"script\"); sp=work/\"script.py\"; (sp.write_text(sc,encoding=\"utf-8\"),env.__setitem__(\"ML_EXP_SCRIPT\",str(sp))) if sc is not None else None; cmd=(cmd or [sys.executable or \"python3\",\"-u\",str(sp)]); env[\"PYTHONUNBUFFERED\"]=\"1\"; p=subprocess.run(cmd,cwd=str(work),env=env); shutil.rmtree(work,ignore_errors=True); print(f\"ML_EXPD_EXEC_EXIT={p.returncode}\",flush=True); sys.exit(p.returncode)'"
-                .into(),
-        );
+        argv.push(SLURM_EXEC_LAUNCHER.into());
         let environment = ssh.environment();
         let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
             argv: &argv,
@@ -228,4 +225,21 @@ impl Service {
             "exit_code": exit_code,
         }))
     }
+}
+
+const SLURM_EXEC_LAUNCHER: &str = "python3 -u -c 'import json,os,pathlib,shutil,subprocess,sys; cfg=json.load(sys.stdin); work=pathlib.Path(\"/tmp/ml-exp-exec-\"+cfg[\"exec_id\"]); mdir=work/\"mounted_runs\"; mdir.mkdir(parents=True,exist_ok=True); env=os.environ.copy(); mounts=cfg.get(\"mounted_runs\") or {}; [os.symlink(p,mdir/a) for a,p in mounts.items()]; [env.__setitem__(\"ML_EXP_MOUNT_\"+cfg[\"env_aliases\"][a],p) for a,p in mounts.items()]; (env.__setitem__(\"MOUNTED_RUNS_JSON\",json.dumps(mounts,sort_keys=True)) if mounts else None); [env.__setitem__(k,v) for k,v in (cfg.get(\"env\") or {}).items()]; cmd=list(cfg.get(\"command\") or []); sc=cfg.get(\"script\"); sp=work/\"script.py\"; (sp.write_text(sc,encoding=\"utf-8\"),env.__setitem__(\"ML_EXP_SCRIPT\",str(sp))) if sc is not None else None; cmd=(cmd or [sys.executable or \"python3\",\"-u\",str(sp)]); env[\"PYTHONUNBUFFERED\"]=\"1\"; p=subprocess.run(cmd,cwd=str(work),env=env); shutil.rmtree(work,ignore_errors=True); print(f\"ML_EXPD_EXEC_EXIT={p.returncode}\",flush=True); sys.exit(p.returncode)'";
+
+#[test]
+fn slurm_exec_inline_python_parses_before_any_command_runs() {
+    let script = SLURM_EXEC_LAUNCHER
+        .strip_prefix("python3 -u -c '")
+        .unwrap()
+        .strip_suffix('\'')
+        .unwrap();
+    assert!(!script.contains('\''));
+    let status = std::process::Command::new("python3")
+        .args(["-c", "import ast,sys; ast.parse(sys.argv[1])", script])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

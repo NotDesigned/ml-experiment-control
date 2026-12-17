@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.4 (2026-12-17)
+
+- Fix quoting in the Slurm exec launcher so Python can parse the command before execution. FB-8ec3ddb3d52cd180, FB-f2477c1e6eec9981.
+
 ## 0.41.3 (2026-12-16)
 
 - Slurm now checks the worker on the next observer turn after scheduler success. Status, lists and wait report `FINALIZING` until a verified training receipt arrives. Five unsuccessful post-completion worker checks yield `UNVERIFIED` and a failed wait. Use `run_state` for the training verdict when present. `scheduler.state` remains scheduler evidence and publication is separate. Update the CLI for single-run status and wait. FB-ff3d5f090916123b, FB-b2dcdedde86167b1, FB-0cf031e02ae1996a, FB-a1f187fe5e425702.
