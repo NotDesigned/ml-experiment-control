@@ -184,7 +184,7 @@ async fn continue_run(
         return http_effect::failure(invalid());
     };
     let Some(req) = ml_exp_core::json::mapping(&body).ok().and_then(|m| {
-        serde_json::from_value::<super::engine::authorship::ContinueRequest>(
+        serde_json::from_value::<crate::runs::continuation::ContinueRequest>(
             serde_json::Value::Object(m),
         )
         .ok()
@@ -196,9 +196,8 @@ async fn continue_run(
         OnTimeout::Effect,
         std::time::Duration::from_secs(60),
         move |api, now| {
-            api.cloud_only()?
+            api.run_owner(&project, &run)?
                 .continue_run(&project, &run, req, &clock(now)?)
-                .map_err(Into::into)
         },
     )
     .await

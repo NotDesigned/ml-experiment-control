@@ -3924,6 +3924,9 @@ pub fn continue_with_overrides(
         "runtime_id": overrides.runtime_id,
     });
     if let Some(obj) = body.as_object_mut() {
+        if current.get("cloud_observation").is_none() {
+            obj.insert("parent_submission_id".into(), json!(parent));
+        }
         if let Some(tg) = effective_target_gpus {
             obj.insert("target_gpus".into(), json!(tg));
         }
@@ -3957,7 +3960,13 @@ pub fn continue_with_overrides(
         &submissions::plan(submissions::Command::Prepare {
             project: &latest.project,
             run: &new_run,
-            max_gpu_hours: 0.0,
+            max_gpu_hours: match created.get("max_gpu_hours") {
+                Some(hours) => hours
+                    .as_f64()
+                    .filter(|v| *v >= 0.0)
+                    .ok_or(Error::Response)?,
+                None => 0.0,
+            },
             reason: "ml-exp retry continuation",
         })?,
         &health,

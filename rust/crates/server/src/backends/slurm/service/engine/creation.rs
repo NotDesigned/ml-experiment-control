@@ -38,21 +38,141 @@ impl Service {
         }
         Ok(self)
     }
-    pub fn create_run(&self, project: &str, mut request: Request, now: &str) -> Result<Value> {
-        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
+    pub(crate) fn continue_run(
+        &self,
+        project: &str,
+        run: &str,
+        changes: crate::runs::continuation::ContinueRequest,
+        now: &str,
+    ) -> Result<Value> {
+        let root = self.creation_root(project)?;
+        let guard = self
+            .fence
+            .existing_observation_guard(project, run)
             .map_err(why!(Error::Authority))?;
-        request.validate(project)?;
-        // The Run freezes the reference with its Attempt, whether or not it was given.
-        let resolved = match request.resume_from.as_mut() {
-            Some(reference) => {
-                crate::checkpoints::resolve(&self.settings.registry_root, project, reference)
-                    .map_err(why!(Error::CheckpointConflict))?
-            }
-            None => true,
-        };
-        if !resolved {
-            return Err(Error::CheckpointMissing);
+        let facts = self.facts(project, run)?;
+        let binding = &facts.binding;
+        if facts.reference.root_index != 0 || facts.reference.relative_components != [run] {
+            return Err(Error::Authority);
         }
+        let parent = self
+            .saved_attempt(project, run, &binding.attempt_id)?
+            .ok_or(Error::Missing)?;
+        if parent.binding != *binding {
+            return Err(Error::Conflict);
+        }
+        let directory = root
+            .child(OsStr::new(run), false)
+            .map_err(why!(Error::Authority))?;
+        let mut req: Request = serde_json::from_value(read_json(&directory, "request.json")?)
+            .map_err(why!(Error::Authority))?;
+        if req.run_id != run
+            || req.executor != facts.backend
+            || req.runtime_id != facts.runtime
+            || facts.run["native_creation"]["request_sha256"] != req.identity(project)?
+        {
+            return Err(Error::Authority);
+        }
+        if changes
+            .executor
+            .as_ref()
+            .is_some_and(|v| v != &req.executor)
+            || changes
+                .runtime_id
+                .as_ref()
+                .is_some_and(|v| v != &req.runtime_id)
+            || changes.allocation.is_some()
+            || changes.priority.is_some()
+            || changes.command.is_some()
+        {
+            return Err(Error::Admission(native::Error(
+                "Slurm continuation requires the original executor, runtime, scheduling and command",
+            )));
+        }
+        let action = parent.plan["action_id"].as_str().ok_or(Error::Authority)?;
+        if changes
+            .parent_submission_id
+            .as_deref()
+            .is_some_and(|id| id != action)
+        {
+            return Err(Error::Conflict);
+        }
+        let refreshed = self.refresh_scheduler(action, now, &AtomicBool::new(false))?;
+        let observed: ml_exp_core::slurm::StatusObservation =
+            serde_json::from_value(refreshed["scheduler_observation"].clone())
+                .map_err(why!(Error::Authority))?;
+        if observed.retained_previous || !observed.status.state.is_terminal() {
+            return Err(Error::Conflict);
+        }
+        req.resources.gpus = changes.gpus.unwrap_or(req.resources.gpus);
+        req.resources.cpus = changes.cpus.unwrap_or(req.resources.cpus);
+        req.resources.memory_gb = changes.memory_gb.or(req.resources.memory_gb);
+        req.walltime_seconds = changes.walltime_seconds.unwrap_or(req.walltime_seconds);
+        req.retry_on_preempt = changes.retry_on_preempt.unwrap_or(req.retry_on_preempt);
+        req.max_continuations = changes.max_continuations.unwrap_or(req.max_continuations);
+        req.drain_grace_seconds = changes.drain_grace_seconds.or(req.drain_grace_seconds);
+        req.stall_timeout_seconds = changes.stall_timeout_seconds.or(req.stall_timeout_seconds);
+        req.min_gpus = changes.min_gpus.or(req.min_gpus);
+        req.fallback_timeout_seconds = changes
+            .fallback_timeout_seconds
+            .or(req.fallback_timeout_seconds);
+        req.target_gpus = changes.target_gpus.or(req.target_gpus);
+        req.code_source_id = changes.code_source_id.or(req.code_source_id);
+        req.env.extend(changes.env);
+        crate::runs::continuation::apply_command_overrides(
+            &mut req.command,
+            &mut req.parameters,
+            &changes.overrides,
+        )
+        .map_err(|message| Error::Admission(native::Error(message)))?;
+        req.resume_state_from = Some(creation::StateSource {
+            project: None,
+            run_id: run.into(),
+            attempt_id: binding.attempt_id.clone(),
+        });
+        req.resume_from =
+            changes
+                .checkpoint_id
+                .map(|checkpoint_id| ml_exp_core::checkpoints::Reference {
+                    run_id: run.into(),
+                    attempt_id: String::new(),
+                    checkpoint_id,
+                });
+        // State follows the current parent, but an earlier Attempt may own the checkpoint.
+        // Freeze its registered owner before computing the continuation identity.
+        self.resolve_checkpoint_owner(project, &mut req)?;
+        if changes.new_wandb_run {
+            let options = req.wandb.get_or_insert_with(Default::default);
+            options.resume_from = None;
+            options.fork_new_run = true;
+        } else if facts.run["tracking_route"]["enabled"] == true
+            && req
+                .wandb
+                .as_ref()
+                .is_none_or(|w| w.enabled && !w.fork_new_run)
+        {
+            req.wandb.get_or_insert_with(Default::default).resume_from = Some(run.into());
+        }
+        req.run_id = match changes.new_run_id {
+            Some(id) => id,
+            None => {
+                let digest = canonical::digest(&json!(["native-continuation.v1", project, req]))
+                    .map_err(why!(Error::Authority))?;
+                format!("continue-{digest}")
+            }
+        };
+        req.validate(project)?;
+        guard
+            .require_observed_live(project, run)
+            .map_err(why!(Error::Authority))?;
+        let hours =
+            (f64::from(req.resources.gpus) * req.walltime_seconds as f64 / 36.0).ceil() / 100.0;
+        let mut receipt = self.publish_run(project, req, now, Some(binding))?;
+        receipt["max_gpu_hours"] = json!(hours);
+        Ok(receipt)
+    }
+
+    fn creation_root(&self, project: &str) -> Result<Directory> {
         let root = if let Some(directory) = self.creation_roots.get(project) {
             directory.clone()
         } else if self.run_creation_enabled {
@@ -65,11 +185,51 @@ impl Service {
         } else {
             return Err(Error::RunCreationDisabled);
         };
+        Ok(root)
+    }
+
+    pub fn create_run(&self, project: &str, request: Request, now: &str) -> Result<Value> {
+        self.publish_run(project, request, now, None)
+    }
+
+    fn resolve_checkpoint_owner(&self, project: &str, request: &mut Request) -> Result<()> {
+        if let Some(reference) = request.resume_from.as_mut() {
+            reference
+                .validate_received()
+                .map_err(|_| Error::Admission(native::Error("checkpoint reference")))?;
+            if !crate::checkpoints::resolve(&self.settings.registry_root, project, reference)
+                .map_err(why!(Error::CheckpointConflict))?
+            {
+                return Err(Error::CheckpointMissing);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_run(
+        &self,
+        project: &str,
+        mut request: Request,
+        now: &str,
+        parent: Option<&Binding>,
+    ) -> Result<Value> {
+        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
+            .map_err(why!(Error::Authority))?;
+        request.validate(project)?;
+        // The Run freezes the reference with its Attempt, whether or not it was given.
+        self.resolve_checkpoint_owner(project, &mut request)?;
+        let root = self.creation_root(project)?;
         let _guard = self
             .fence
             .existing_observation_guard(project, &request.run_id)
             .map_err(why!(Error::Authority))?;
         let _lock = self.lock()?;
+        // A concurrent retry must not change the source Attempt during publication.
+        if let Some(binding) = parent {
+            if self.facts(project, &binding.run_id)?.binding != *binding {
+                return Err(Error::Conflict);
+            }
+        }
         self.validate_workspace(project, &request.run_id)?;
         let project_document = self
             .evidence

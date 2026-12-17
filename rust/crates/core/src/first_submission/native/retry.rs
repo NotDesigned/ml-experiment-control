@@ -307,8 +307,16 @@ pub fn plan_with_resources(
     }
     attempt["attempt_id"] = json!(attempt_id);
     attempt["attempt_created_at"] = json!(now);
-    attempt["resume_from"] = json!(request.resume_from);
-    attempt["native_checkpoint"] = checkpoint.clone();
+    if let Some(reference) = &request.resume_from {
+        attempt["resume_from"] = json!(reference);
+        attempt["native_checkpoint"] = checkpoint.clone();
+    } else {
+        // A restart must drop inherited evidence. Admission and staging distinguish
+        // an absent checkpoint from a present but invalid null document.
+        let fields = attempt.as_object_mut().ok_or(Error("retry manifest"))?;
+        fields.remove("resume_from");
+        fields.remove("native_checkpoint");
+    }
     attempt["native_retry"] = json!(receipt);
     Ok(attempt)
 }
