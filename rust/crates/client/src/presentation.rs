@@ -2302,23 +2302,6 @@ pub fn metrics_compare_at_steps(
 /// Clean single-state stage-folded status summary (`ml-exp status <run>`).
 /// Suppresses `NOT_OBSERVED` / protocol noise unless `--verbose` is requested.
 pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
-    let mut rendered = concise_status_body(value, named)?;
-    if !named
-        && value["run_state"]
-            .as_str()
-            .or_else(|| value["scheduler"]["state"].as_str())
-            == Some("UNKNOWN")
-        && value["progress"]["diagnostic"] == "NO_EXACT_SUBMISSION"
-    {
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered.push_str("Submission unconfirmed. Check with `ml-exp reconcile PROJECT/RUN` before resubmitting.");
-    }
-    Ok(rendered)
-}
-
-fn concise_status_body(value: &Value, named: bool) -> Result<String> {
     root(value)?;
     let preparation = object(get(value, "preparation"));
     let scheduler = object(get(value, "scheduler"));
@@ -2434,6 +2417,24 @@ fn concise_status_body(value: &Value, named: bool) -> Result<String> {
     }
 
     let mut lines = vec![heading(value, named), state_line];
+    if state == "UNKNOWN" {
+        if let Some(id) = value["reconcile_submission"]
+            .as_str()
+            .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+        {
+            lines.push(format!(
+                "Submission unconfirmed. Check `ml-exp run reconcile {id}` before resubmitting."
+            ));
+        } else if matches!(
+            progress["diagnostic"].as_str(),
+            Some("NO_EXACT_SUBMISSION" | "AMBIGUOUS_SUBMISSIONS")
+        ) {
+            lines.push(
+                "No unique submission for this attempt. Check the scheduler before resubmitting."
+                    .into(),
+            );
+        }
+    }
     match state.as_str() {
         "FINALIZING" => lines.push("Slurm completed. Waiting for the training receipt.".into()),
         "UNVERIFIED" => lines.push(
@@ -5325,15 +5326,27 @@ mod tests {
         });
         let rendered = concise_status_for(&value, false).unwrap();
         assert!(rendered.contains("State: UNKNOWN"));
-        assert!(rendered.contains("ml-exp reconcile PROJECT/RUN"));
-        assert!(rendered.contains("before resubmitting"));
-
-        let named = concise_status_for(&value, true).unwrap();
-        assert!(!named.contains("ml-exp reconcile"));
-
+        assert!(rendered.contains("Check the scheduler before resubmitting"));
+        assert!(!rendered.contains("reconcile"));
         value["progress"]["diagnostic"] = json!("AMBIGUOUS_SUBMISSIONS");
-        let ambiguous = concise_status_for(&value, false).unwrap();
-        assert!(!ambiguous.contains("ml-exp reconcile"));
+        assert!(
+            !concise_status_for(&value, false)
+                .unwrap()
+                .contains("reconcile")
+        );
+        value["progress"] = json!({});
+        value["reconcile_submission"] = json!("action-0123456789abcdef");
+        assert!(
+            concise_status_for(&value, false)
+                .unwrap()
+                .contains("ml-exp run reconcile action-0123456789abcdef")
+        );
+        value["scheduler"]["state"] = json!("RUNNING");
+        assert!(
+            !concise_status_for(&value, true)
+                .unwrap()
+                .contains("reconcile")
+        );
     }
 
     #[test]

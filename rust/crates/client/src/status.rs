@@ -695,6 +695,9 @@ impl Flow {
                 value["scheduler"]["reason"] = reason;
             }
         }
+        if let Some(id) = reconcile_submission(&self.run, &value["attempt_id"]) {
+            value["reconcile_submission"] = json!(id);
+        }
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
         if self
@@ -710,6 +713,33 @@ impl Flow {
         }
         value
     }
+}
+
+// Use only a server-confirmed binding. The last submission for a run can be
+// from an earlier attempt, even when the current attempt has no submission.
+fn reconcile_submission<'a>(run: &'a Value, attempt: &Value) -> Option<&'a str> {
+    let native = &run["native_submission"];
+    if !attempt.is_string()
+        || run["current_attempt_id"] != *attempt
+        || native["status"] != "RECONCILE_REQUIRED"
+    {
+        return None;
+    }
+    native["submission_id"]
+        .as_str()
+        .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+}
+
+#[test]
+fn reconciliation_requires_an_uncertain_current_attempt() {
+    let mut run = json!({"current_attempt_id":"attempt-002","native_submission":{"status":"RECONCILE_REQUIRED","submission_id":"action-0123456789abcdef"}});
+    assert_eq!(
+        reconcile_submission(&run, &json!("attempt-002")),
+        Some("action-0123456789abcdef")
+    );
+    assert_eq!(reconcile_submission(&run, &json!("attempt-001")), None);
+    run["native_submission"]["status"] = json!("VERIFIED");
+    assert_eq!(reconcile_submission(&run, &json!("attempt-002")), None);
 }
 
 // The scheduler layer is exact-attempt scoped. Never take a verdict from a
