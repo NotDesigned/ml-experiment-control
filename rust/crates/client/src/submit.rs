@@ -2699,6 +2699,12 @@ fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) ->
             "{executor_id} uses ht-run, which cannot enforce read-only mounts for --data or --shared-data. Remove these options or choose an executor supporting read-only mounts"
         )));
     }
+    // Slurm verifies explicit ready manifests and has no automatic glob scanner.
+    if executor["kind"] == "slurm" && spec.extra.contains_key("checkpoint_glob") {
+        return Err(Error::Submit(format!(
+            "{executor_id} (Slurm) does not support --checkpoint-glob. Matching files will not be registered or archived automatically. Remove the glob or choose an executor with checkpoint scanning."
+        )));
+    }
     if spec.shared_datasets.is_empty() {
         return Ok(());
     }
@@ -4900,6 +4906,24 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn checkpoint_glob_requires_scanning_even_without_shared_datasets() {
+        let mut s = spec();
+        let slurm = row("compute", "slurm");
+        assert!(s.shared_datasets.is_empty());
+        validate_executor_inputs(&s, "compute", &slurm).unwrap();
+
+        let glob = "work/model/checkpoints/step_*.pt";
+        ml_exp_core::checkpoints::validate_glob(glob).unwrap();
+        s.extra.insert("checkpoint_glob".into(), json!(glob));
+        validate_executor_inputs(&s, "compute", &row("compute", "pai-dlc")).unwrap();
+        let err = validate_executor_inputs(&s, "compute", &slurm)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Slurm") && err.contains("--checkpoint-glob"));
+        assert!(!err.contains(glob));
+    }
+
     #[test]
     fn preflight_and_submit_input_guards() {
         let mut s = spec();
