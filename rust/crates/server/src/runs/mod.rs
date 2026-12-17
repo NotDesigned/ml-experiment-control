@@ -77,6 +77,24 @@ impl Owner {
         owner.gate(project, run)?;
         Ok(owner)
     }
+    pub(crate) fn append_derived(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        sha256: &str,
+        bytes: &[u8],
+        now: &str,
+    ) -> Result<Value, Error> {
+        match self {
+            Self::Cloud(service) => service
+                .append_derived(project, run, attempt, sha256, bytes, now)
+                .map_err(Into::into),
+            Self::Slurm(service) => {
+                service.append_derived(project, run, attempt, sha256, bytes, now)
+            }
+        }
+    }
     pub(crate) fn gate(&self, project: &str, run: &str) -> Result<(), Error> {
         match self {
             Self::Cloud(service) => service.validate_run(project, run)?,

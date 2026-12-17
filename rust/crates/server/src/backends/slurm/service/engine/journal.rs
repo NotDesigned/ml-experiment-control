@@ -1,22 +1,115 @@
 //! Canonical observation ingress stays independent from optional publication.
 use super::*;
 impl Service {
+    pub(super) fn ended_attempt(&self, facts: &Facts) -> Result<Prepared> {
+        let binding = &facts.binding;
+        let prepared = self
+            .saved_attempt(&binding.project, &binding.run_id, &binding.attempt_id)?
+            .ok_or(Error::Missing)?;
+        if prepared.binding != *binding {
+            return Err(Error::ObservationConflict);
+        }
+        if !matches!(
+            facts.scheduler_state.as_str(),
+            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
+        ) || !self
+            .recorded_lifecycle(&prepared)
+            .as_ref()
+            .is_some_and(ml_exp_core::records::ended)
+        {
+            return Err(Error::DerivedRunNotEnded);
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) fn append_derived(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        sha256: &str,
+        bytes: &[u8],
+        now: &str,
+    ) -> std::result::Result<Value, crate::error::Error> {
+        use crate::error::error;
+        use ml_exp_core::records::DerivedRefusal;
+        if !self.enabled {
+            return Err(Error::Disabled.into());
+        }
+        let facts = self.facts_for(project, run, Some(attempt))?;
+        let prepared = self.ended_attempt(&facts)?;
+        let records = self.journal(&prepared)?;
+        let live = self
+            .fence
+            .existing_observation_guard(project, run)
+            .map_err(why!(Error::Authority))?;
+        self.still_live(&live, project, run)?;
+        let guard = records
+            .guard(project, run)
+            .map_err(why!(Error::Authority))?;
+        let binding = records
+            .binding(&guard)
+            .map_err(why!(Error::Authority))?
+            .ok_or(Error::Authority)?;
+        let observations = ml_exp_core::records::derived_observations(bytes, &binding["config"])
+            .map_err(|refusal| match refusal {
+                DerivedRefusal::TooLarge => {
+                    error(413, "DERIVED_BATCH_TOO_LARGE", "derived batch too large")
+                }
+                DerivedRefusal::Invalid => {
+                    error(422, "DERIVED_METRICS_INVALID", "invalid derived metrics")
+                }
+            })?;
+        let scope = ml_exp_core::records::Scope::new(project, run, attempt)
+            .encoded()
+            .map_err(why!(Error::Authority))?;
+        let batch = records
+            .append_derived(&guard, &scope, sha256, now, &observations)
+            .map_err(|cause| match cause {
+                crate::records::Error::NotEnded | crate::records::Error::Scope => {
+                    crate::error::Error::from(Error::DerivedRunNotEnded)
+                }
+                crate::records::Error::DerivedNameConflict => error(
+                    409,
+                    "DERIVED_METRIC_NAME_CONFLICT",
+                    "metric conflicts with training",
+                ),
+                _ => crate::error::Error::from(Error::ObservationConflict),
+            })?;
+        let status = records
+            .scope_status(&guard, &scope)
+            .map_err(why!(Error::Authority))?
+            .ok_or(Error::Authority)?;
+        Ok(
+            json!({"project":project,"run_id":run,"attempt_id":attempt,"batch":batch.document(),
+            "wandb":{"enabled":binding["route"]["enabled"],"wandb_id":status["wandb_id"]},
+            "training_records_changed":false,"result_archive_changed":false}),
+        )
+    }
+
     pub(super) fn journal_terminal_recorded(&self, prepared: &Prepared) -> bool {
+        self.recorded_lifecycle(prepared)
+            .is_some_and(|value| value["phase"] == "METRICS_DRAINED")
+    }
+
+    fn recorded_lifecycle(&self, prepared: &Prepared) -> Option<Value> {
         let store = crate::records::Store::read_only(&self.settings.registry_root);
-        let Ok(guard) = store.guard(&prepared.binding.project, &prepared.binding.run_id) else {
-            return false;
-        };
-        let Ok(scope) = ml_exp_core::records::Scope::new(
+        let guard = store
+            .guard(&prepared.binding.project, &prepared.binding.run_id)
+            .ok()?;
+        let scope = ml_exp_core::records::Scope::new(
             &prepared.binding.project,
             &prepared.binding.run_id,
             &prepared.binding.attempt_id,
         )
-        .encoded() else {
-            return false;
-        };
-        store
-            .latest_lifecycle(&guard, &scope)
-            .is_ok_and(|value| value["phase"] == "METRICS_DRAINED")
+        .encoded()
+        .ok()?;
+        store.latest_lifecycle(&guard, &scope).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_lifecycle(&self, prepared: &Prepared, data: Value) {
+        self.journal_lifecycle(prepared, data).unwrap();
     }
     pub(super) fn journal_training_end(
         &self,

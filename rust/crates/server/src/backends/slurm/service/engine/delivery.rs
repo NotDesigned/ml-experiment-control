@@ -164,6 +164,27 @@ impl Service {
             .map_err(why!(Error::Configuration))?;
         self.ensure_worker(backend, &current, true, cancelled)
     }
+    pub(super) fn exec_source(
+        &self,
+        backend: &Backend,
+        project: &str,
+        code: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<String> {
+        let (settings, worker) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
+        let frozen = settings
+            .freeze(&worker, Some(code))
+            .map_err(why!(Error::Authority))?;
+        // A hit on shared storage does not prove this project owns the source.
+        self.sources
+            .code_manifest(project, code)
+            .map_err(why!(Error::Authority))?;
+        let lock = self.delivery_lock(&backend.profile.target.backend_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_worker(backend, &frozen, false, cancelled)?;
+        self.ensure_code(backend, project, &frozen, cancelled)?;
+        frozen.workdir().ok_or(Error::Authority)
+    }
     fn code_state(
         &self,
         backend: &Backend,

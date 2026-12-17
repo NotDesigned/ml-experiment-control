@@ -330,13 +330,31 @@ def discover_checkpoint(root_str, hint):
         return scored[-1][3]
     return None
 
+import tempfile
+
+env = os.environ.copy()
 work = pathlib.Path.cwd()
-out_dir = work / "outputs"
-out_dir.mkdir(parents=True, exist_ok=True)
+if env.pop("ML_EXP_SLURM_EVAL_SOURCE", "") == "1":
+    work = pathlib.Path(env["SOURCE_DIR"])
+    previous = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(work) + (os.pathsep + previous if previous else "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+# Never discover results in the source tree or a mounted Run.
+scratch = tempfile.TemporaryDirectory(prefix="attach-eval-")
+out_dir = pathlib.Path(scratch.name).resolve()
+output_identity = out_dir.stat()
+
+def fresh_output(path):
+    try:
+        return (not out_dir.is_symlink()
+                and os.path.samestat(output_identity, out_dir.stat())
+                and path.resolve(strict=True) == path
+                and path.is_file() and path.stat().st_nlink == 1)
+    except (OSError, RuntimeError):
+        return False
 metrics_path = out_dir / "metrics.jsonl"
 eval_results_path = out_dir / "eval_results.json"
 
-env = os.environ.copy()
 env["OUTPUT_DIR"] = str(out_dir)
 env["ML_EXP_METRICS_FILE"] = str(metrics_path)
 env["EVAL_RESULTS_PATH"] = str(eval_results_path)
@@ -378,7 +396,7 @@ if rc != 0:
     sys.exit(rc)
 
 collected = []
-if metrics_path.is_file():
+if fresh_output(metrics_path):
     for ln in metrics_path.read_text(encoding="utf-8", errors="replace").splitlines():
         ln = ln.strip()
         if ln:
@@ -389,29 +407,19 @@ if metrics_path.is_file():
             except Exception:
                 pass
 
-seen_files = set()
-for root_scan in (out_dir, work):
-    for jp in sorted(root_scan.rglob("*.json")):
-        rp = str(jp.resolve())
-        if rp in seen_files or jp.name.startswith("."):
-            continue
-        low_name = jp.name.lower()
-        if root_scan == work and jp.parent == work and not any(t in low_name for t in ("eval", "result", "metric", "score", "summary")):
-            continue
-        if "mounted_runs" in jp.parts:
-            continue
-        seen_files.add(rp)
-        try:
-            data = json.loads(jp.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                collected.append(data)
-            elif isinstance(data, list):
-                for item in data:
-                    if isinstance(item, dict):
-                        collected.append(item)
-        except Exception:
-            pass
+for jp in sorted(out_dir.rglob("*.json")):
+    if jp.name.startswith(".") or not fresh_output(jp):
+        continue
+    try:
+        data = json.loads(jp.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            collected.append(data)
+        elif isinstance(data, list):
+            collected.extend(item for item in data if isinstance(item, dict))
+    except Exception:
+        pass
 
+scratch.cleanup()
 collected.extend(inline_objs)
 payload_json = json.dumps(collected, separators=(",", ":"), ensure_ascii=True)
 print("ML_EXPD_ATTACH_EVAL_JSON=" + payload_json, flush=True)
@@ -635,6 +643,10 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
     env_map.insert(
         "ML_EXP_ATTACH_EVAL_RUN".into(),
         Value::String(opts.run_id.clone()),
+    );
+    env_map.insert(
+        "ML_EXP_ATTACH_EVAL_ATTEMPT".into(),
+        Value::String(attempt_id.clone()),
     );
     if let Some(ref ckpt) = opts.checkpoint {
         env_map.insert(

@@ -256,6 +256,68 @@ fn approval() -> Approval {
 }
 
 #[test]
+fn slurm_derived_metrics_wait_for_drain_and_reuse_the_accepted_batch() {
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::new();
+    let service = f.service("ledger", true);
+    service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let prepared = f.prepared();
+    let scope = ml_exp_core::records::Scope::new("demo", "train", "attempt-001")
+        .encoded()
+        .unwrap();
+    let snapshot = || {
+        let store = crate::records::Store::read_only(&f.settings.registry_root);
+        let guard = store.guard("demo", "train").unwrap();
+        (
+            store.scope_status(&guard, &scope).unwrap().unwrap(),
+            store.derived_batches(&guard, &scope).unwrap().len(),
+        )
+    };
+    let bytes = br#"{"name":"eval/accuracy","value":0.75,"unit":"accuracy","step":1}"#;
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let append =
+        |now: &str| service.append_derived("demo", "train", "attempt-001", &digest, bytes, now);
+    service.seed_lifecycle(&prepared, json!({"phase":"TRAINING","state":"RUNNING"}));
+    let initial = snapshot();
+    assert_eq!(initial.1, 0);
+    let run = f.root.path().join("project/runs/train");
+    for state in ["RUNNING", "SUCCEEDED"] {
+        let status =
+            json!({"project":"demo","run_id":"train","attempt_id":"attempt-001","state":state});
+        write(&run.join("status.json"), &status);
+        write(&run.join("attempts/attempt-001/status.json"), &status);
+        let refusal = append(NOW).unwrap_err();
+        assert_eq!(
+            (refusal.status, refusal.code),
+            (409, "DERIVED_RUN_NOT_ENDED")
+        );
+        assert_eq!(snapshot(), initial);
+    }
+
+    service.seed_lifecycle(
+        &prepared,
+        json!({"phase":"METRICS_DRAINED","state":"SUCCEEDED"}),
+    );
+    let first = append(NOW).unwrap();
+    let accepted = snapshot();
+    assert_eq!(accepted.1, 1);
+    let repeated = append("2026-10-28T00:01:00Z").unwrap();
+    assert_eq!(repeated["batch"], first["batch"]);
+    assert_eq!(snapshot(), accepted);
+
+    edit_project_file(&f);
+    let conflict = append(NOW).unwrap_err();
+    assert_eq!(
+        (conflict.status, conflict.code),
+        (409, "WORKER_OBSERVATION_CONFLICT")
+    );
+    assert_eq!(snapshot(), accepted);
+}
+
+#[test]
 fn first_preparation_reuses_original_private_intent_across_service_restart() {
     let f = Fixture::new();
     let service = f.service("ledger", true);

@@ -122,17 +122,14 @@ async fn append(
     };
     // Repeating the same file is safe: an accepted batch is returned, not added.
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
-        let res = api
-            .cloud_only()?
-            .append_derived(
-                &project,
-                &run,
-                &attempt,
-                &request.sha256,
-                request.records.as_bytes(),
-                &clock(now)?,
-            )
-            .map_err(Error::from)?;
+        let res = api.run_owner(&project, &run)?.append_derived(
+            &project,
+            &run,
+            &attempt,
+            &request.sha256,
+            request.records.as_bytes(),
+            &clock(now)?,
+        )?;
         api.invalidate_run_list_cache(&project, &run);
         Ok(res)
     })
