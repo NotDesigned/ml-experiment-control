@@ -687,6 +687,13 @@ impl Flow {
                 || self.run["timing"]["attempt_id"] == value["attempt_id"])
         {
             value["timing"] = self.run["timing"].clone();
+            if value["attempt_id"].is_null() || value["timing"]["attempt_id"] != value["attempt_id"]
+            {
+                if let Some(timing) = value["timing"].as_object_mut() {
+                    timing.remove("confirmation_reason");
+                    timing.remove("confirmation_wait_seconds");
+                }
+            }
             if let Some(reason) = value["timing"]
                 .as_object_mut()
                 .and_then(|t| t.remove("agent_reason"))
@@ -950,6 +957,74 @@ fn attach_tracking(value: &mut Value, tracking: &Value) {
         view[name] = target;
     }
     value["tracking"] = view;
+}
+
+#[test]
+fn unknown_run_with_empty_discovery_explains_only_exact_confirmation_evidence() {
+    for timing_attempt in [json!("attempt-001"), json!("attempt-002"), Value::Null] {
+        let mut step = begin(
+            "",
+            &json!({"capabilities":["execution-progress.v1"]}),
+            None,
+            Selection {
+                project: Some("sample"),
+                run: Some("example"),
+                attempt: None,
+            },
+            false,
+        )
+        .unwrap();
+        for (path, mut response) in [
+            (
+                "/api/runs/sample/example",
+                json!({
+                    "evidence":{"scheduler":{"state":"UNKNOWN","attempt_id":"attempt-001"}},
+                    "timing":{"attempt_id":timing_attempt,"confirmation_wait_seconds":960,
+                        "confirmation_reason":"MISSING_SLURM_PREPARATION"}
+                }),
+            ),
+            (
+                "/api/runs/sample/example/attempts",
+                json!({
+                    "current_attempt_id":"attempt-001",
+                    "attempts":[{"attempt_id":"attempt-001","identity":"example::attempt-001"}]
+                }),
+            ),
+            (
+                "/api/experiments/sample/example/submissions",
+                json!({"submissions":[]}),
+            ),
+            (
+                "/api/runs/sample/example/attempts/attempt-001/collection",
+                json!({"attempt_id":"attempt-001"}),
+            ),
+        ] {
+            let Step::Read(read) = step else {
+                panic!("missing observation")
+            };
+            assert_eq!(read.path(), path);
+            response["project"] = json!("sample");
+            response["run_id"] = json!("example");
+            step = read.accept(Ok(response)).unwrap();
+        }
+        let Step::Complete(mut value) = step else {
+            panic!("unexpected extra observation")
+        };
+        attach_tracking(
+            &mut value,
+            &json!({"project":"sample","run_id":"example","scopes":[]}),
+        );
+        assert_eq!(value["tracking"]["status"], "NOT_STARTED");
+        assert_eq!(value["progress"]["diagnostic"], "NO_EXACT_SUBMISSION");
+        let rendered = crate::presentation::concise_status_for(&value, false).unwrap();
+        assert!(rendered.contains("State: UNKNOWN"));
+        let exact = timing_attempt == "attempt-001";
+        assert_eq!(rendered.contains("reconciliation is blocked"), exact);
+        assert_eq!(
+            rendered.contains("Waiting for submission confirmation"),
+            exact
+        );
+    }
 }
 
 #[test]

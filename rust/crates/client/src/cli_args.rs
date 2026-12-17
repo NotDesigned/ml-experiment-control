@@ -88,7 +88,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
         #[arg(long)]
         executor: Option<String>,
-        /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image,finalizing`).
+        /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
         #[arg(long)]
         state: Option<String>,
         /// Include terminal Runs across all Projects as well (up to `--limit`).
@@ -125,7 +125,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Comma-separated state filter, e.g. `running,queued,failed`.
         #[arg(long)]
         state: Option<String>,
-        /// Show only active Runs (`running,starting,queued,building,preparing_image,finalizing`).
+        /// Show only active Runs (`running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
         #[arg(long, conflicts_with = "state")]
         active: bool,
         /// Put all active Runs first (`RUNNING > STARTING > PREPARING_IMAGE > QUEUED`), followed by 5 most recent terminal Runs.

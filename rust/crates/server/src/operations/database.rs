@@ -195,6 +195,69 @@ impl Database {
         })
     }
 
+    // Derived lookup only. Older stores gain it on an explicit binding write.
+    // Never enumerate external plans or migrate a database during observation.
+    pub(super) fn index_slurm_binding(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        action: &str,
+    ) -> Result<()> {
+        operations::validate_action_id(action)?;
+        self.transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS slurm_bindings (
+                    project TEXT NOT NULL, run TEXT NOT NULL, attempt TEXT NOT NULL,
+                    action_id TEXT NOT NULL REFERENCES executions(action_id),
+                    PRIMARY KEY(project,run,attempt,action_id)
+                ) WITHOUT ROWID;",
+            )?;
+            tx.execute(
+                "INSERT INTO slurm_bindings VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                params![project, run, attempt, action],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn slurm_binding(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<Option<String>> {
+        if !self.marker_exists()? {
+            return Ok(None);
+        }
+        self.sqlite.read_only(|connection| {
+            let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version != 1 {
+                return Err(Error::UnsupportedSchema);
+            }
+            let present: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='slurm_bindings')",
+                [], |row| row.get(0),
+            )?;
+            if !present {
+                return Ok(None);
+            }
+            // Seek the primary key prefix. A second binding is already ambiguous.
+            let mut statement = connection.prepare(
+                "SELECT action_id FROM slurm_bindings
+                 WHERE project=? AND run=? AND attempt=? LIMIT 2",
+            )?;
+            let mut rows = statement.query(params![project,run,attempt])?;
+            let Some(first) = rows.next()? else { return Ok(None) };
+            let id: String = first.get(0)?;
+            if rows.next()?.is_some() {
+                return Ok(None);
+            }
+            operations::validate_action_id(&id)?;
+            Ok(Some(id))
+        })
+    }
+
     /// Observe an existing execution without initialization, recovery, schema
     /// changes or a write transaction. A plan with no committed execution is
     /// incomplete evidence; a GET must never turn it into PREPARED.
@@ -236,6 +299,35 @@ impl Database {
             connection.execute("INSERT INTO executions VALUES (?,?,?) ON CONFLICT(action_id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",params![action_id,revision,serde_json::to_string(&execution)?])?;
             connection.execute("INSERT INTO events(action_id,event_key,revision,payload) VALUES (?,?,?,?)",params![action_id,format!("transition:{transition_id}"),revision,serde_json::to_string(&event)?])?;
             Ok(execution)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_unrelated_slurm_history(&self) -> Result<()> {
+        self.transaction(|tx| {
+            let mut execution = tx.prepare("INSERT INTO executions VALUES (?,0,?)")?;
+            let mut binding = tx.prepare("INSERT INTO slurm_bindings VALUES (?,?,?,?)")?;
+            for i in 0..4096 {
+                let id = format!("action-{i:016x}");
+                let status = if i < 512 {
+                    "RECONCILE_REQUIRED"
+                } else {
+                    "VERIFIED"
+                };
+                execution.execute(params![
+                    id,
+                    json!({"status":status,"revision":0}).to_string()
+                ])?;
+                let (project, run) = if i == 0 {
+                    ("alternate", "train".to_owned())
+                } else if i <= 300 {
+                    ("demo", "ambiguous".to_owned())
+                } else {
+                    ("demo", format!("history-{i}"))
+                };
+                binding.execute(params![project, run, "attempt-001", id])?;
+            }
+            Ok(())
         })
     }
 
