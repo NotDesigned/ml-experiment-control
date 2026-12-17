@@ -31,17 +31,18 @@ impl Api {
         } else {
             None
         };
-        let references: Vec<_> = match &discovery {
+        let references: Vec<(&RunRef, Option<&str>)> = match &discovery {
             Some(found) => found
                 .runs
                 .iter()
-                .map(|r| &r.reference)
-                .filter(|r| prefix.is_none_or(|p| r.run_id.starts_with(p)))
+                .filter(|r| prefix.is_none_or(|p| r.reference.run_id.starts_with(p)))
+                .map(|r| (&r.reference, r.created_at.as_deref()))
                 .collect(),
             None => self
                 .runs
                 .values()
                 .filter(|r| r.project == project && prefix.is_none_or(|p| r.run_id.starts_with(p)))
+                .map(|r| (r, None))
                 .collect(),
         };
         let parse_ts = |s: Option<&str>| -> Option<i64> {
@@ -275,7 +276,7 @@ impl Api {
         }
 
         let materialized_run_ids: std::collections::HashSet<&str> =
-            references.iter().map(|r| r.run_id.as_str()).collect();
+            references.iter().map(|(r, _)| r.run_id.as_str()).collect();
         let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(references.len());
         if let Some(cloud) = &self.cloud {
             if let Ok(preps) = cloud.pending_preparations(project) {
@@ -354,7 +355,7 @@ impl Api {
             }
             true
         };
-        for reference in references {
+        for (reference, discovered_at) in references {
             let (fp, fallback_ts) = self.store.run_list_fingerprint(reference).unwrap_or((0, 0));
             let cached = self
                 .run_list_cache
@@ -373,13 +374,14 @@ impl Api {
                 continue;
             }
             if !has_post_filter {
-                // Fast-path: sort all runs by lightweight `run.json` created_at (no flock,
-                // no attempts scan, no SQLite) and hydrate only the top `limit` runs below.
-                let created_unix = self
-                    .store
-                    .run_created_at(reference)
-                    .and_then(|s| parse_ts(Some(s.as_str())))
-                    .unwrap_or(fallback_ts);
+                // Discovery already read the authoritative manifest. Reopen only
+                // explicitly bound runs and hydrate only the selected page.
+                let created_unix = if discovery.is_some() {
+                    parse_ts(discovered_at)
+                } else {
+                    parse_ts(self.store.run_created_at(reference).as_deref())
+                }
+                .unwrap_or(fallback_ts);
                 candidates.push(Candidate::Deferred(created_unix, fp, reference));
             } else if let Some((row, snapshot)) = hydrate_run(reference, fp, false) {
                 if !matches_filters(&row) {
@@ -544,7 +546,14 @@ impl Api {
             let mut tok_per_sec: Option<f64> = None;
             let total_steps = extract_total_steps(&snapshot.run.metadata);
             if !metric_columns.is_empty() || is_active {
-                if let Ok(records) = self.live_metrics(&snapshot, row_meta.attempt_id.as_deref()) {
+                let mode = if metric_columns.is_empty() {
+                    MetricRead::Recent
+                } else {
+                    MetricRead::History
+                };
+                if let Ok(records) =
+                    self.journal_metrics(&snapshot, row_meta.attempt_id.as_deref(), mode)
+                {
                     for record in records.iter().rev() {
                         if step.is_null() {
                             if let Some(s) = record.get("step").filter(|v| !v.is_null()) {

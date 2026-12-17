@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.5 (2026-12-17)
+
+- Cloud runs with scheduler success and no verified training receipt now report `UNVERIFIED`. Update the CLI to see the training verdict in status and wait. FB-9b262545392ef391.
+- For uncertain submissions, show the reconcile command only when a matching action requires reconciliation. FB-30a7456797e9740d.
+- Reduce list read work by reusing manifest creation times and limiting the default live step and throughput lookup to the last 16 metric batches (512 KiB). Older samples can be omitted. Explicit metric selection still uses history. FB-b846840a701a5e0c.
+- Generic exec failures now report EXEC_ERROR in feedback while preserving specific diagnostics. FB-b83e98280e45d200.
+
 ## 0.41.4 (2026-12-17)
 
 - Fix quoting in the Slurm exec launcher so Python can parse the command before execution. FB-8ec3ddb3d52cd180, FB-f2477c1e6eec9981.

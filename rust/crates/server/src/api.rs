@@ -48,6 +48,12 @@ struct CachedRunListRow {
     is_terminal: bool,
 }
 
+enum MetricRead {
+    History,
+    Latest,
+    Recent,
+}
+
 pub struct Api {
     store: Store,
     settings: read_config::Settings,
@@ -523,7 +529,7 @@ impl Api {
         snapshot: &Snapshot,
         attempt: Option<&str>,
     ) -> Result<Vec<Value>, Error> {
-        self.journal_metrics(snapshot, attempt, false)
+        self.journal_metrics(snapshot, attempt, MetricRead::History)
     }
     /// Only the latest metric observation, with the same identity checks as the
     /// full history: for status views whose history exceeds the read budget.
@@ -532,13 +538,13 @@ impl Api {
         snapshot: &Snapshot,
         attempt: Option<&str>,
     ) -> Result<Vec<Value>, Error> {
-        self.journal_metrics(snapshot, attempt, true)
+        self.journal_metrics(snapshot, attempt, MetricRead::Latest)
     }
     fn journal_metrics(
         &self,
         snapshot: &Snapshot,
         attempt: Option<&str>,
-        latest_only: bool,
+        mode: MetricRead,
     ) -> Result<Vec<Value>, Error> {
         let project = &snapshot.project;
         let run = &snapshot.run_id;
@@ -617,7 +623,7 @@ impl Api {
                 "canonical journal does not match the frozen Run",
             ));
         }
-        if latest_only {
+        if !matches!(mode, MetricRead::History) {
             let unavailable = || {
                 error(
                     409,
@@ -628,6 +634,11 @@ impl Api {
             let scope = ml_exp_core::records::Scope::new(project, run, attempt)
                 .encoded()
                 .map_err(why!(unavailable()))?;
+            if matches!(mode, MetricRead::Recent) {
+                return records
+                    .recent_metric_observations(&guard, &scope)
+                    .map_err(why!(unavailable()));
+            }
             let latest = records
                 .latest_metric_observation(&guard, &scope)
                 .map_err(why!(unavailable()))?;

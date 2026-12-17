@@ -302,6 +302,22 @@ fn readonly_constructor_and_reads_do_not_create_or_migrate_journal_state() {
 }
 
 #[test]
+fn list_reads_only_the_recent_metric_batches_in_journal_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "run-a", enabled(), json!({}));
+    let guard = store.guard("demo", "run-a").unwrap();
+    let events = (1..=20)
+        .map(|step| event(&format!("m{step}"), metric(1.0, step)))
+        .collect::<Vec<_>>();
+    store.append(&guard, &scope, &events).unwrap();
+    let tail = store.recent_metric_observations(&guard, &scope).unwrap();
+    assert_eq!(tail.len(), 16);
+    assert_eq!(tail[0]["step"], 5);
+    assert_eq!(tail[15]["step"], 20);
+}
+
+#[test]
 fn last_received_metrics_and_worker_stage_do_not_invent_freshness_or_highest_step() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();
@@ -333,6 +349,10 @@ fn last_received_metrics_and_worker_stage_do_not_invent_freshness_or_highest_ste
         worker,
         json!({"phase":"TRAINING","timestamp":null,"event_id":"worker.start","sequence":1})
     );
+    let tail = store.recent_metric_observations(&guard, &scope).unwrap();
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0]["step"], 100);
+    assert_eq!(tail[1]["step"], 2);
     let metric = store
         .latest_metric_observation(&guard, &scope)
         .unwrap()

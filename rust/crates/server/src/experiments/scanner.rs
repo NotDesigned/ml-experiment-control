@@ -43,6 +43,8 @@ pub enum DiscoveryError {
 pub struct LocatedRun {
     pub reference: RunRef,
     pub raw_sha256: String,
+    /// Reuse the decoded manifest for list sorting before loading any attempts.
+    pub created_at: Option<String>,
 }
 pub struct Discovery {
     pub runs: Vec<LocatedRun>,
@@ -175,6 +177,11 @@ pub(super) fn scan(
                     relative_components: components,
                 },
                 raw_sha256: manifest.raw_sha256.clone(),
+                created_at: manifest
+                    .metadata
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
             };
             if guard.is_deleted(project, run_id)? {
                 deleted.push(located);

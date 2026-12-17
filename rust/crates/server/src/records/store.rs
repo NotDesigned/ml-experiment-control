@@ -662,6 +662,34 @@ impl Store {
         row.map(|(seq,event_id,mut observation)|{if observation.get("timestamp").is_none(){observation["timestamp"]=Value::Null;}Ok(json!({"observation":observation,"event_id":event_id,"sequence":seq,"source":"record-journal"}))}).transpose()
     }
 
+    /// A short window for live throughput, independent of the length of a run.
+    pub(crate) fn recent_metric_observations(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+    ) -> Result<Vec<Value>> {
+        self.require_scope(guard, scope)?;
+        let result=self.database.read_only(|connection| -> Result<_> {
+            let keyed=ScopeRow::find(connection,scope)?;
+            let mut stmt=connection.prepare("SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq DESC LIMIT 16")?;
+            let mut rows=stmt.query([keyed.key])?;
+            let mut items=Vec::new();
+            let mut remaining=512*1024usize;
+            while let Some(row)=rows.next()? {
+                let raw=keyed.text(row.get(1)?,row.get(0)?)?;
+                let Some(left)=remaining.checked_sub(raw.len()) else { break; };
+                remaining=left;
+                let event:Value=serde_json::from_str(&raw)?;
+                let metrics=event["observations"].as_array().ok_or(Error::Invalid("metric observations array"))?;
+                items.extend(metrics.iter().rev().cloned());
+            }
+            items.reverse();
+            Ok(items)
+        })?;
+        self.require_scope(guard, scope)?;
+        Ok(result)
+    }
+
     /// Return `true` once `scope` has recorded at least one `metrics` or post-hoc
     /// `derived_events` row (used by `wandb_mirror = "on_metric"` to avoid creating
     /// empty W&B shell runs for failed/diagnostic jobs that never logged a step).

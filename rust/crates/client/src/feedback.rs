@@ -54,6 +54,8 @@ fn classify(
                     "SUBMIT_RESUME_INVALID"
                 } else if s.contains("metrics SDK support") {
                     "SUBMIT_AGENT_OUTDATED"
+                } else if command == "exec" {
+                    "EXEC_ERROR"
                 } else {
                     "SUBMIT_VALIDATION"
                 }
@@ -216,6 +218,22 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
+        let generic = Error::Submit("sample".into());
+        assert_eq!(
+            classify("exec", Some("HTTP 503 API_ERROR".into()), Some(&generic))
+                .unwrap()
+                .1,
+            "EXEC_ERROR after HTTP 503 API_ERROR"
+        );
+        let specific = Error::Submit("invalid or reserved environment".into());
+        assert_eq!(
+            classify("exec", None, Some(&specific)).unwrap().1,
+            "SUBMIT_ENV_INVALID"
+        );
+    }
+
     #[test]
     fn classify_results_errors_by_command() {
         let sample = Error::Submit("sample".into());

@@ -63,6 +63,25 @@ impl Fixture {
 }
 
 #[test]
+fn list_sort_time_uses_the_authoritative_manifest() {
+    let f = Fixture::new();
+    let mut doc: serde_json::Value = serde_json::from_slice(&native("demo-run")).unwrap();
+    let created = "2026-12-17T00:00:00Z";
+    doc["created_at"] = json!(created);
+    write(
+        &f.runs().join("demo-run/manifest.json"),
+        &serde_json::to_vec(&doc).unwrap(),
+    );
+    let found = f.discover().unwrap();
+    let row = &found.runs[0];
+    assert_eq!(row.created_at.as_deref(), Some(created));
+    assert_eq!(
+        f.store.run_created_at(&row.reference).as_deref(),
+        Some(created)
+    );
+}
+
+#[test]
 fn canonical_and_instance_scoped_runs_are_unique_and_payloads_are_not_scanned() {
     let fixture = Fixture::new();
     fixture.add("first", "first");

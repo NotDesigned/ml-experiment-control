@@ -335,7 +335,7 @@ impl Store {
     }
 
     /// Cheap stat-only fingerprint `(mtime_hash, fallback_mtime_secs)` for list caching.
-    /// Changes whenever `run.json`, `status.json`, or `attempts/` is modified (e.g. a retry).
+    /// Changes whenever `manifest.json`, `status.json`, or `attempts/` is modified (e.g. a retry).
     pub fn run_list_fingerprint(&self, reference: &RunRef) -> Option<(u128, i64)> {
         let anchor = self.project_anchor(&reference.project).ok()?;
         let directory = anchor.run_directory(reference).ok()?;
@@ -349,7 +349,7 @@ impl Store {
                 .unwrap_or((0, 0))
         };
         let (d_ns, d_sec) = mtime_ns(&base);
-        let (r_ns, r_sec) = mtime_ns(&base.join("run.json"));
+        let (r_ns, r_sec) = mtime_ns(&base.join(ManifestSource::RunJson.filename()));
         let (s_ns, _) = mtime_ns(&base.join("status.json"));
         let (a_ns, _) = mtime_ns(&base.join("attempts"));
         let fp = d_ns
@@ -362,12 +362,12 @@ impl Store {
         Some((fp, if r_sec > 0 { r_sec } else { d_sec }))
     }
 
-    /// Read only `created_at` from `run.json` without scanning Attempts or locking.
+    /// Read only `created_at` from `manifest.json` without scanning Attempts or locking.
     pub fn run_created_at(&self, reference: &RunRef) -> Option<String> {
         let anchor = self.project_anchor(&reference.project).ok()?;
         let directory = anchor.run_directory(reference).ok()?;
         let bytes = directory
-            .read_regular(OsStr::new("run.json"), 256 * 1024)
+            .read_regular(OsStr::new(ManifestSource::RunJson.filename()), 256 * 1024)
             .ok()?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         value
