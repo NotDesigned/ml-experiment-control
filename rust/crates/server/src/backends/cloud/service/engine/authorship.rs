@@ -1,144 +1,7 @@
 use super::*;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContinueRequest {
-    #[serde(default)]
-    pub new_run_id: Option<String>,
-    #[serde(default)]
-    pub gpus: Option<u32>,
-    #[serde(default)]
-    pub cpus: Option<u32>,
-    #[serde(default)]
-    pub memory_gb: Option<u32>,
-    #[serde(default)]
-    pub walltime_seconds: Option<u64>,
-    #[serde(default)]
-    pub allocation: Option<ml_exp_core::cloud::pai::Allocation>,
-    #[serde(default)]
-    pub priority: Option<u8>,
-    #[serde(default)]
-    pub retry_on_preempt: Option<u32>,
-    #[serde(default)]
-    pub max_continuations: Option<u32>,
-    #[serde(default)]
-    pub drain_grace_seconds: Option<u64>,
-    #[serde(default)]
-    pub stall_timeout_seconds: Option<u64>,
-    #[serde(default)]
-    pub min_gpus: Option<u32>,
-    #[serde(default)]
-    pub fallback_timeout_seconds: Option<u64>,
-    #[serde(default)]
-    pub target_gpus: Option<u32>,
-    #[serde(default)]
-    pub checkpoint_id: Option<String>,
-    /// Optional newly uploaded code source ID (`--update-code` / `--reupload-code`); omitted freezes the parent's exact code snapshot.
-    #[serde(default)]
-    pub code_source_id: Option<String>,
-    /// Optional target executor for cross-executor OSS checkpoint continuation (e.g. `colab-a100` -> `pai-h200`).
-    #[serde(default)]
-    pub executor: Option<String>,
-    /// Optional target runtime ID (or prebuilt runtime name) when switching executors.
-    #[serde(default)]
-    pub runtime_id: Option<String>,
-    /// Optional complete command replacement (`-- <CMD...>`).
-    #[serde(default)]
-    pub command: Option<Vec<String>>,
-    /// Optional `KEY=VALUE` training hyperparameter overrides (`--override train.micro_batch_size=16`).
-    #[serde(default)]
-    pub overrides: Vec<String>,
-    /// Optional environment variable overrides (`--env KEY=VALUE`).
-    #[serde(default)]
-    pub env: std::collections::BTreeMap<String, String>,
-    /// Explicitly start a new W&B Run instead of continuing the parent Run's W&B curve.
-    #[serde(default)]
-    pub new_wandb_run: bool,
-}
-
-fn parse_override_scalar(raw: &str) -> Value {
-    if let Ok(b) = raw.parse::<bool>() {
-        return json!(b);
-    }
-    if let Ok(i) = raw.parse::<i64>() {
-        return json!(i);
-    }
-    if let Ok(f) = raw.parse::<f64>() {
-        if f.is_finite() {
-            return json!(f);
-        }
-    }
-    json!(raw)
-}
-
-/// Apply `KEY=VALUE` training overrides to `command` (updating matching existing
-/// `KEY=...`, `--KEY=...`, `--override KEY=...`, or `--KEY VAL` tokens in place,
-/// or appending cleanly when absent) and mirror them into `parameters`.
-pub(crate) fn apply_command_overrides(
-    command: &mut Vec<String>,
-    parameters: &mut serde_json::Map<String, Value>,
-    overrides: &[String],
-) -> cloud::Result<()> {
-    for item in overrides {
-        let trimmed = item.trim();
-        let Some((raw_key, val)) = trimmed.split_once('=') else {
-            return Err(cloud::Error::configuration());
-        };
-        let key = raw_key.trim().trim_start_matches('-');
-        if key.is_empty() || key.len() > 256 || trimmed.contains('\0') || trimmed.len() > 4096 {
-            return Err(cloud::Error::configuration());
-        }
-        let plain_prefix = format!("{key}=");
-        let flag_prefix = format!("--{key}=");
-        let exact_flag = format!("--{key}");
-        let mut replaced = false;
-
-        let mut i = 0usize;
-        while i < command.len() {
-            if matches!(command[i].as_str(), "--override" | "-o") && i + 1 < command.len() {
-                let next_tok = command[i + 1].trim_start_matches('-');
-                if next_tok.starts_with(&plain_prefix) {
-                    command[i + 1] = format!("{key}={val}");
-                    replaced = true;
-                }
-                i += 2;
-                continue;
-            }
-            if command[i].starts_with(&plain_prefix) {
-                command[i] = format!("{key}={val}");
-                replaced = true;
-            } else if command[i].starts_with(&flag_prefix) {
-                command[i] = format!("--{key}={val}");
-                replaced = true;
-            } else if command[i] == exact_flag
-                && i + 1 < command.len()
-                && !command[i + 1].starts_with("--")
-            {
-                command[i + 1] = val.to_owned();
-                replaced = true;
-                i += 2;
-                continue;
-            }
-            i += 1;
-        }
-
-        if !replaced {
-            let uses_override_flag = command
-                .windows(2)
-                .any(|w| matches!(w[0].as_str(), "--override" | "-o") && w[1].contains('='));
-            if uses_override_flag {
-                command.push("--override".into());
-                command.push(format!("{key}={val}"));
-            } else if raw_key.trim().starts_with("--") {
-                command.push(format!("--{key}={val}"));
-            } else {
-                command.push(format!("{key}={val}"));
-            }
-        }
-        parameters.insert(key.to_owned(), parse_override_scalar(val));
-    }
-    Ok(())
-}
+pub use crate::runs::continuation::ContinueRequest;
+use crate::runs::continuation::apply_command_overrides;
 
 impl Service {
     /// Author a cross-shape continuation Run from an ended Run's exact `request.json`,
@@ -350,7 +213,8 @@ impl Service {
             req.command = cmd.clone();
         }
         if !overrides.overrides.is_empty() {
-            apply_command_overrides(&mut req.command, &mut req.parameters, &overrides.overrides)?;
+            apply_command_overrides(&mut req.command, &mut req.parameters, &overrides.overrides)
+                .map_err(|_| cloud::Error::configuration())?;
         }
         for (k, v) in &overrides.env {
             req.env.insert(k.clone(), v.clone());
