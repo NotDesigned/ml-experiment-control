@@ -421,6 +421,24 @@ impl Service {
         }
         Ok(())
     }
+    /// Called under the artifact lock. Recheck the evidence behind the saved
+    /// report, including any checkpoints registered since it was accepted.
+    pub(super) fn unfinished_artifact_sync(&self, prepared: &Prepared) -> cloud::Result<bool> {
+        if self
+            .syncs_saved(prepared)?
+            .unfinished_delivered_at
+            .is_none()
+        {
+            return Ok(false);
+        }
+        Ok(accepts_unfinished_sync(
+            ended(self.outbox.optional_status(&prepared.execution.job)?)?.is_some(),
+            self.archive_rows(prepared)?
+                .iter()
+                .all(|(_, receipt)| receipt.is_some()),
+        ))
+    }
+
     /// A sync of an Attempt whose worker never reported its end delivered the current
     /// state and has a verified copy of every checkpoint. Kept only after training ended.
     pub(super) fn record_unfinished_sync(

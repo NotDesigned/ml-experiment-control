@@ -1,4 +1,4 @@
-//! Receipt-only cloud results. CPU collectors read existing persistent output;
+//! Verified cloud results. CPU collectors read existing persistent output;
 //! neither collection nor download can replay the training command.
 use super::*;
 use ml_exp_core::{
@@ -9,6 +9,34 @@ use ml_exp_core::{
     cloud::exchange::{ArtifactOperation, ArtifactRequest},
 };
 use subtle::ConstantTimeEq;
+
+// Mirror publish_for_sync without creating or modifying a training receipt.
+fn publication_allowed(
+    phase: ml_exp_core::managed::evidence::Phase,
+    receipt: bool,
+    checkpoint_archive: bool,
+    synced: impl FnOnce() -> cloud::Result<bool>,
+) -> cloud::Result<bool> {
+    use ml_exp_core::managed::evidence::Phase;
+    match (phase, receipt) {
+        (Phase::Finished, true) => Ok(true),
+        (Phase::Started, false) if checkpoint_archive => synced(),
+        _ => Ok(false),
+    }
+}
+
+#[test]
+fn unfinished_results_require_an_accepted_sync_and_never_imply_a_finish() {
+    use ml_exp_core::managed::evidence::Phase::*;
+    assert!(publication_allowed(Started, false, true, || Ok(true)).unwrap());
+    assert!(!publication_allowed(Started, false, true, || Ok(false)).unwrap());
+    assert!(publication_allowed(Started, false, true, || Err(cloud::Error::evidence())).is_err());
+    assert!(!publication_allowed(Started, false, false, || Ok(true)).unwrap());
+    assert!(!publication_allowed(Prepared, false, true, || Ok(true)).unwrap());
+    assert!(!publication_allowed(Finished, false, true, || Ok(true)).unwrap());
+    assert!(publication_allowed(Finished, true, false, || Ok(false)).unwrap());
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Saved {
@@ -165,6 +193,27 @@ impl Service {
         }
         Ok(prepared)
     }
+    fn require_publication_evidence(
+        &self,
+        prepared: &Prepared,
+        checkpoint_archive: bool,
+    ) -> cloud::Result<()> {
+        let observed = self
+            .exchange_saved(prepared)?
+            .ok_or_else(cloud::Error::evidence)?;
+        let worker = &observed.evidence.worker;
+        if publication_allowed(
+            worker.phase,
+            worker.receipt.is_some(),
+            checkpoint_archive,
+            || self.unfinished_artifact_sync(prepared),
+        )? {
+            Ok(())
+        } else {
+            Err(cloud::Error::evidence())
+        }
+    }
+
     pub fn receive_artifacts(
         &self,
         project: &str,
@@ -187,16 +236,7 @@ impl Service {
         if request.package_sha256 != helper::sha256_bytes(&encode(&package)?) {
             return Err(cloud::Error::evidence());
         }
-        // A provider success is insufficient. Require the exact worker's sealed
-        // terminal receipt before accepting any output identity.
-        let observed = self
-            .exchange_saved(&prepared)?
-            .ok_or_else(cloud::Error::evidence)?;
-        if observed.evidence.worker.phase != ml_exp_core::managed::evidence::Phase::Finished
-            || observed.evidence.worker.receipt.is_none()
-        {
-            return Err(cloud::Error::evidence());
-        }
+        self.require_publication_evidence(&prepared, package.checkpoint_archive)?;
         let mut saved = self.artifact_saved(&prepared)?;
         if saved
             .as_ref()
@@ -270,6 +310,8 @@ impl Service {
                         });
                     }
                     let _lock = self.lock("artifacts.receive_artifacts#2")?;
+                    let prepared = self.worker_authority(project, run, attempt, token)?;
+                    self.require_publication_evidence(&prepared, package.checkpoint_archive)?;
                     let mut current = self
                         .artifact_saved(&prepared)?
                         .ok_or_else(cloud::Error::evidence)?;

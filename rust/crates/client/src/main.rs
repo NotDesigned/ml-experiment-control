@@ -1670,31 +1670,17 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let health = client.health()?;
-                    let wait_for_collection =
-                        |submission: &str, timeout_secs: u64| -> Result<(), ml_exp_client::Error> {
-                            if artifacts::files(&client, submission, &health).is_ok() {
-                                return Ok(());
-                            }
-                            let _ = artifacts::observe(&client, submission, true, &health)?;
-                            if !args.json {
-                                eprintln!(
-                                    "waiting for 0-GPU result/state collector (up to {timeout_secs}s)..."
-                                );
-                            }
-                            let deadline = std::time::Instant::now()
-                                + std::time::Duration::from_secs(timeout_secs);
-                            loop {
-                                if artifacts::files(&client, submission, &health).is_ok() {
-                                    return Ok(());
-                                }
-                                if std::time::Instant::now() >= deadline {
-                                    return Err(ml_exp_client::Error::Observation(
-                                        "timed out waiting for 0-GPU collection archive; re-run shortly",
-                                    ));
-                                }
-                                std::thread::sleep(std::time::Duration::from_secs(5));
-                            }
-                        };
+                    let wait_for_collection = |submission: &str, timeout_secs: u64| {
+                        artifacts::collect_files(
+                            &client,
+                            submission,
+                            &health,
+                            false,
+                            Some(timeout_secs),
+                            args.json,
+                        )?
+                        .require_archive()
+                    };
                     if let Some(rel_path) = cat_file {
                         let latest = ml_exp_client::submit::result_submission(
                             &client,
@@ -1779,10 +1765,11 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                 ),
                             )?;
                             let val = if list {
-                                if collect {
-                                    wait_for_collection(&submission, timeout)?;
-                                }
-                                let mut listed = artifacts::files(&client, &submission, &health)?;
+                                let mut listed = if collect {
+                                    wait_for_collection(&submission, timeout)?
+                                } else {
+                                    artifacts::files(&client, &submission, &health)?
+                                };
                                 if !globs.is_empty() {
                                     if let Some(arr) =
                                         listed.get_mut("files").and_then(|v| v.as_array_mut())
@@ -1896,7 +1883,14 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                             .get("status")
                                             .and_then(|x| x.as_str())
                                             .unwrap_or("collection requested");
-                                        format!("{r}: {st}")
+                                        if let Some(summary) = v.get("collector") {
+                                            format!(
+                                                "{r}: {st} ({})",
+                                                artifacts::collector_message(summary)
+                                            )
+                                        } else {
+                                            format!("{r}: {st}")
+                                        }
                                     }
                                 })
                                 .collect();
@@ -3503,40 +3497,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                     let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
                     let state_dir = submissions_directory(&config);
                     let health = client.health()?;
-                    let ensure_files = |submission: &str,
-                                        force_collect: bool,
-                                        wait_ready: bool,
-                                        timeout_secs: u64|
-                     -> Result<
-                        Option<serde_json::Value>,
-                        ml_exp_client::Error,
-                    > {
-                        if !force_collect {
-                            if let Ok(listed) = artifacts::files(&client, submission, &health) {
-                                return Ok(Some(listed));
-                            }
-                        }
-                        let _ = artifacts::observe(&client, submission, true, &health)?;
-                        if !wait_ready {
-                            return Ok(None);
-                        }
-                        if !args.json {
-                            eprintln!(
-                                "waiting for 0-GPU state collector (up to {timeout_secs}s)..."
-                            );
-                        }
-                        let deadline = std::time::Instant::now()
-                            + std::time::Duration::from_secs(timeout_secs);
-                        loop {
-                            if let Ok(listed) = artifacts::files(&client, submission, &health) {
-                                return Ok(Some(listed));
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                return Ok(None);
-                            }
-                            std::thread::sleep(std::time::Duration::from_secs(5));
-                        }
-                    };
+
                     match command {
                         StateCmd::Ls {
                             run,
@@ -3560,8 +3521,15 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                     .ok_or(ml_exp_client::Error::Observation(
                                         "this Run has no submission yet",
                                     ))?;
-                            match ensure_files(&submission, collect, !no_wait, timeout)? {
-                                Some(listed) => {
+                            match artifacts::collect_files(
+                                &client,
+                                &submission,
+                                &health,
+                                collect,
+                                (!no_wait).then_some(timeout),
+                                args.json,
+                            )? {
+                                artifacts::Collection::Published(listed) => {
                                     if args.json {
                                         Output::Json(listed)
                                     } else {
@@ -3573,19 +3541,24 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         ))
                                     }
                                 }
-                                None => {
+                                artifacts::Collection::Pending(summary) => {
                                     let pending = serde_json::json!({
                                         "project": latest.project,
                                         "run_id": latest.run_id,
                                         "submission_id": submission,
-                                        "status": "COLLECTING",
+                                        "status": if no_wait { "COLLECTING" } else { "UNPUBLISHED" },
+                                        "timed_out": !no_wait,
+                                        "collector": summary,
                                     });
                                     if args.json {
                                         Output::Json(pending)
                                     } else {
                                         Output::Text(format!(
-                                            "{}/{}: zero-GPU collection in progress; re-run `ml-exp state ls {}` shortly.",
-                                            latest.project, latest.run_id, latest.run_id
+                                            "{}/{}: archive unpublished ({}). {}",
+                                            latest.project,
+                                            latest.run_id,
+                                            if no_wait { "no wait" } else { "wait timed out" },
+                                            artifacts::collector_message(&summary)
                                         ))
                                     }
                                 }
@@ -3615,7 +3588,15 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         "this Run has no submission yet",
                                     ))?;
                             if collect {
-                                let _ = ensure_files(&submission, true, true, timeout)?;
+                                artifacts::collect_files(
+                                    &client,
+                                    &submission,
+                                    &health,
+                                    true,
+                                    Some(timeout),
+                                    args.json,
+                                )?
+                                .require_archive()?;
                             }
                             if let Some(dest) = output {
                                 let val = artifacts::download_file(

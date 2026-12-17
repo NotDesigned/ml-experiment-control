@@ -97,10 +97,222 @@ pub fn observe(
         && result["training_replayed"] == false
         && result["synchronization"]["resources"]["gpus"] == 0
     {
+        let digest = ml_exp_core::canonical::digest(&json!(["native-cloud-collect.v1", action]))
+            .map_err(|_| Error::Response)?;
+        if result["synchronization"]["request_id"] != &digest[..32]
+            || result["synchronization"]["training_replayed"] != false
+        {
+            return Err(Error::Response);
+        }
+        let mut result = result;
+        result["collector"] = collector_summary(&result["synchronization"]);
         return Ok(result);
     }
     Ok(validate(&plan, result)?.0)
 }
+fn collector_state(sync: &Value) -> ml_exp_core::state::RunState {
+    use ml_exp_core::state::RunState;
+    let job = if sync["retry"].is_object() {
+        &sync["retry"]["job"]
+    } else {
+        &sync["job"]
+    };
+    let observation = &job["observation"];
+    if !job["diagnostic"].is_null()
+        || observation["job_id"].as_str().is_none_or(str::is_empty)
+        || job["handle"]["job_id"] != observation["job_id"]
+    {
+        return RunState::Unknown;
+    }
+    serde_json::from_value(observation["state"].clone()).unwrap_or(RunState::Unknown)
+}
+
+fn collector_summary(sync: &Value) -> Value {
+    json!({"request_id":sync["request_id"], "state":collector_state(sync), "source":"retained-sync-evidence"})
+}
+
+pub fn collector_message(summary: &Value) -> String {
+    format!(
+        "{}collector state={} request={}",
+        if summary["status_read_failed"] == true {
+            "status read failed, "
+        } else {
+            "last recorded "
+        },
+        summary["state"].as_str().unwrap_or("UNKNOWN"),
+        summary["request_id"].as_str().unwrap_or("unknown")
+    )
+}
+
+fn published_files(client: &Client, action: &str, health: &Value) -> Result<Option<Value>, Error> {
+    match files(client, action, health) {
+        Ok(list) => Ok(Some(list)),
+        Err(e)
+            if matches!(
+                e.code().as_str(),
+                "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub enum Collection {
+    Published(Value),
+    Pending(Value),
+}
+
+impl Collection {
+    pub fn require_archive(self) -> Result<Value, Error> {
+        match self {
+            Self::Published(list) => Ok(list),
+            Self::Pending(summary) => Err(Error::Submit(format!(
+                "timed out waiting for verified result publication ({})",
+                collector_message(&summary)
+            ))),
+        }
+    }
+}
+
+pub fn collect_files(
+    client: &Client,
+    action: &str,
+    health: &Value,
+    force: bool,
+    wait: Option<u64>,
+    quiet: bool,
+) -> Result<Collection, Error> {
+    if !force {
+        if let Some(list) = published_files(client, action, health)? {
+            return Ok(Collection::Published(list));
+        }
+    }
+    let response = observe(client, action, true, health)?;
+    if response["status"] != "COLLECTING" {
+        return files(client, action, health).map(Collection::Published);
+    }
+    let sync = &response["synchronization"];
+    let Some(seconds) = wait else {
+        return Ok(Collection::Pending(collector_summary(sync)));
+    };
+    if !quiet {
+        eprintln!(
+            "waiting for 0-GPU result/state collector (up to {seconds}s, {})",
+            collector_message(&collector_summary(sync))
+        );
+    }
+    wait_for_publication(
+        sync,
+        seconds,
+        || published_files(client, action, health),
+        |request_id| {
+            let plan = crate::submissions::plan(crate::submissions::Command::SyncStatus {
+                submission: action,
+                request_id,
+            })?;
+            crate::submissions::execute(client, &plan, health)
+        },
+    )
+}
+
+fn wait_for_publication(
+    sync: &Value,
+    seconds: u64,
+    mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
+    read_status: impl FnOnce(&str) -> Result<Value, Error>,
+) -> Result<Collection, Error> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        if let Some(list) = read_archive()? {
+            return Ok(Collection::Published(list));
+        }
+        let remaining = Duration::from_secs(seconds).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_secs(5)));
+    }
+    let request_id = sync["request_id"].as_str().ok_or(Error::Response)?;
+    let status = read_status(request_id);
+    // Publication can race the status read, even when that read fails.
+    if let Some(list) = read_archive()? {
+        return Ok(Collection::Published(list));
+    }
+    Ok(Collection::Pending(match status {
+        Ok(value) => collector_summary(&value["synchronization"]),
+        Err(_) => json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true}),
+    }))
+}
+
+#[test]
+fn timeout_rechecks_publication_even_when_status_is_unreadable() {
+    let sync = json!({"request_id":"b".repeat(32),"job":{
+        "handle":{"job_id":"sample"},"observation":{"job_id":"sample","state":"RUNNING"}}});
+    assert_eq!(collector_summary(&sync)["state"], "RUNNING");
+    let archive = json!({"source":"verified_result_archive","files":[{"path":"diagnostics.json"}]});
+    for available in [false, true] {
+        let reads = std::cell::Cell::new(0);
+        let result = wait_for_publication(
+            &sync,
+            0,
+            || {
+                reads.set(reads.get() + 1);
+                Ok((available && reads.get() == 3).then(|| archive.clone()))
+            },
+            |id| {
+                assert_eq!(sync["request_id"], id);
+                assert_eq!(reads.replace(2), 1);
+                Err(Error::Observation("sensitive diagnostic"))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 3);
+        if available {
+            assert_eq!(result.require_archive().unwrap(), archive);
+        } else {
+            let message = result.require_archive().unwrap_err().to_string();
+            assert!(message.contains("status read failed"));
+            assert!(message.contains("UNKNOWN"));
+            assert!(!message.contains("RUNNING"));
+            assert!(!message.contains("sensitive"));
+        }
+    }
+}
+
+#[test]
+fn collector_success_without_publication_is_not_a_verified_download() {
+    let mut sync = json!({"request_id":"a".repeat(32),"job":{
+        "handle":{"job_id":"synthetic"}, "observation":{"job_id":"synthetic","state":"SUCCEEDED"}}});
+    let summary = collector_summary(&sync);
+    let rendered = crate::presentation::results(
+        "demo",
+        "sample",
+        &json!({
+            "status":"COLLECTING", "collector":summary, "synchronization":sync
+        }),
+    );
+    assert!(rendered.contains("collector state=SUCCEEDED"));
+    assert!(!rendered.contains("synthetic"));
+    let err = Collection::Pending(summary)
+        .require_archive()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("SUCCEEDED"));
+    assert!(!err.contains("synthetic"));
+    sync["job"]["observation"]["state"] = json!("FAILED");
+    assert_eq!(collector_summary(&sync)["state"], "FAILED");
+    sync["job"]["diagnostic"] = json!("private detail");
+    assert_eq!(collector_summary(&sync)["state"], "UNKNOWN");
+    sync["job"]["diagnostic"] = Value::Null;
+    sync["job"]["handle"]["job_id"] = json!("different");
+    assert_eq!(collector_summary(&sync)["state"], "UNKNOWN");
+    sync["retry"] = json!({"job":null});
+    assert_eq!(collector_summary(&sync)["state"], "UNKNOWN");
+}
+
 pub struct DownloadPlan {
     path: String,
     bytes: u64,

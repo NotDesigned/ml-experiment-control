@@ -809,6 +809,9 @@ pub fn results(project: &str, run: &str, value: &Value) -> String {
         }
     } else if get(value, "local_archive").is_null() {
         // `--collect` starts publication; the download comes after.
+        if let Some(summary) = value.get("collector") {
+            lines.push(crate::artifacts::collector_message(summary));
+        }
         lines.push(format!(
             "Results: {}; `ml-exp results` downloads them once published",
             text(get(value, "status"), "collection requested")
