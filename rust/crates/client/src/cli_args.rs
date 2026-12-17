@@ -2549,12 +2549,19 @@ mod v025_cli_alias_tests {
 
     #[test]
     fn submit_help_identifies_reserved_sdk_metrics_file() {
-        let mut cli = Args::command();
-        let help = cli
-            .find_subcommand_mut("submit")
+        // Building the full clap tree needs the same stack as the CLI in debug builds.
+        let help = std::thread::Builder::new()
+            .stack_size(crate::STACK_BYTES)
+            .spawn(|| {
+                let mut cli = Args::command();
+                cli.find_subcommand_mut("submit")
+                    .unwrap()
+                    .render_long_help()
+                    .to_string()
+            })
             .unwrap()
-            .render_long_help()
-            .to_string();
+            .join()
+            .unwrap();
         assert!(help.contains("reserve $OUTPUT_DIR/metrics.jsonl"));
         assert!(help.contains("$OUTPUT_DIR/history.jsonl"));
     }
