@@ -2669,9 +2669,12 @@ fn metric_health_lines(value: &Value) -> Vec<String> {
                 show(&issue["count"])
             ));
             if issue["reason"] == "ML_EXP_SDK_REQUIRED" {
+                lines.push("  Some records do not match the ml_exp SDK format.".into());
                 lines.push(
-                    "  Migrate training to import ml_exp and ml_exp.log(). Run ml-exp update."
-                        .into(),
+                    "  Already using the SDK? Check whether an exporter overwrote $OUTPUT_DIR/metrics.jsonl. Save custom history as history.jsonl.".into(),
+                );
+                lines.push(
+                    "  Otherwise, migrate training to import ml_exp and call ml_exp.log(). Run ml-exp update.".into(),
                 );
             }
         }
@@ -4840,6 +4843,31 @@ mod run_spec_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sdk_format_warning_explains_possible_overwrite_even_with_valid_records() {
+        let render = |records: u64, reason: &str| {
+            metric_health_lines(&json!({"metrics": {
+                "records": records, "invalid": 2,
+                "issues": [{"name": "metrics.jsonl", "reason": reason, "count": 2}]
+            }}))
+        };
+        for records in [0, 3] {
+            let lines = render(records, "ML_EXP_SDK_REQUIRED");
+            assert_eq!(lines[0], format!("Metrics: {records} records · 2 invalid"));
+            assert_eq!(
+                lines[1],
+                "  WARNING metrics.jsonl  ML_EXP_SDK_REQUIRED (×2)"
+            );
+            let advice = lines[2..].join(" ");
+            assert!(advice.contains("overwrote $OUTPUT_DIR/metrics.jsonl"));
+            assert!(advice.contains("history.jsonl"));
+            assert!(advice.contains("ml_exp.log()"));
+        }
+        let malformed = render(0, "INVALID_METRIC_JSONL");
+        assert_eq!(malformed.len(), 2);
+        assert!(malformed[1].contains("INVALID_METRIC_JSONL"));
+    }
 
     #[test]
     fn bidi_overrides_and_other_unsafe_characters_are_refused_for_the_terminal() {
