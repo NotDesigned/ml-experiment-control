@@ -133,7 +133,10 @@ impl Api {
                             if let Some(a) = meta["attempt_id"].as_str() {
                                 attempt_id = Some(a.to_owned());
                             }
-                            if let Some(st) = meta["state"].as_str() {
+                            if let Some(st) = meta["run_state"]
+                                .as_str()
+                                .or_else(|| meta["state"].as_str())
+                            {
                                 state = st.to_uppercase();
                             }
                             if let Some(alloc) = meta["allocation"].as_str() {

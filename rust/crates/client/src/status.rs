@@ -718,7 +718,10 @@ fn apply_run_state(v: &mut Value, verdict: &Value) {
     if v["scheduler"]["state"] != "SUCCEEDED"
         || (verdict.is_null()
             && v["scheduler"]["native_state"] != "COMPLETED"
-            && v["scheduler"]["native_state"] != "Succeeded")
+            && !matches!(
+                v["scheduler"]["native_state"].as_str(),
+                Some("Succeeded" | "SucceededReserving")
+            ))
     {
         return;
     }
@@ -732,6 +735,14 @@ fn apply_run_state(v: &mut Value, verdict: &Value) {
             && v["training"]["exit_code"] == 0 =>
         {
             json!("SUCCEEDED")
+        }
+        // Legacy cloud servers have no bounded receipt poll after termination.
+        _ if matches!(
+            v["scheduler"]["native_state"].as_str(),
+            Some("Succeeded" | "SucceededReserving")
+        ) =>
+        {
+            json!("UNVERIFIED")
         }
         // Older servers omit the verdict. Separate GETs can also straddle the receipt.
         _ => json!("FINALIZING"),
@@ -757,7 +768,7 @@ fn annotate_training(v: &mut Value) {
     }
 }
 #[test]
-fn scheduler_success_without_verdict_waits_for_training_receipt() {
+fn cloud_success_without_verdict_requires_training_receipt() {
     let mut v = json!({
         "project": "demo",
         "run_id": "sample",
@@ -767,15 +778,24 @@ fn scheduler_success_without_verdict_waits_for_training_receipt() {
         "publication": {"download_available": false}
     });
     apply_run_state(&mut v, &Value::Null);
-    assert_eq!(v["run_state"], "FINALIZING");
+    assert_eq!(v["run_state"], "UNVERIFIED");
     assert_eq!(v["scheduler"]["state"], "SUCCEEDED");
     assert_eq!(
         v["training"]["diagnostic"],
         "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
     );
     let rendered = crate::presentation::concise_status_for(&v, false).unwrap();
-    assert!(rendered.contains("State: FINALIZING"));
+    assert!(rendered.contains("State: UNVERIFIED"));
     assert!(!rendered.contains("State: SUCCEEDED"));
+    assert!(!rendered.contains("Slurm"));
+    assert_eq!(
+        crate::wait::evaluate_run(&v, crate::wait::WaitUntil::Succeeded),
+        crate::wait::RunOutcome::FailedEarly
+    );
+    v["worker"]["state"] = json!("FINISHED");
+    v["training"] = json!({"status":"COMPLETED","exit_code":0});
+    apply_run_state(&mut v, &Value::Null);
+    assert_eq!(v["run_state"], "SUCCEEDED");
 }
 
 #[test]

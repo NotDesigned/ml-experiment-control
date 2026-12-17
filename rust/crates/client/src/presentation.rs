@@ -2420,7 +2420,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     match state.as_str() {
         "FINALIZING" => lines.push("Slurm completed. Waiting for the training receipt.".into()),
         "UNVERIFIED" => lines.push(
-            "Slurm completed. Training success could not be verified. Check logs before retrying."
+            "Scheduler completed. Training success could not be verified. Check logs before retrying."
                 .into(),
         ),
         _ => {}

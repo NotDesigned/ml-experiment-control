@@ -12,6 +12,33 @@ fn scheduler_evidence(observation: &Value, backend: &str, attempt: &str) -> Valu
         "source":"native-cloud-outbox","as_of":null,"stale":null,"freshness":"UNKNOWN"})
 }
 
+// Cloud observations are retired at provider termination. A missing receipt
+// cannot promise another poll. A later exchange may still provide evidence.
+fn cloud_verdict(
+    state: &str,
+    provider: &str,
+    worker: Option<&ml_exp_core::managed::evidence::Observation>,
+) -> Option<&'static str> {
+    use ml_exp_core::managed::evidence::{Phase, Training};
+    if state != "SUCCEEDED" || !matches!(provider, "Succeeded" | "SucceededReserving") {
+        return None;
+    }
+    let receipt = worker
+        .filter(|w| w.phase == Phase::Finished)
+        .and_then(|w| w.receipt.as_ref());
+    Some(match receipt.map(|r| r.training) {
+        Some(Training::Completed)
+            if receipt.is_some_and(|r| r.succeeded() && r.process.exit_code == Some(0)) =>
+        {
+            "SUCCEEDED"
+        }
+        Some(Training::Cancelled) => "CANCELLED",
+        Some(Training::TimedOut) => "TIMEOUT",
+        Some(Training::Failed) => "FAILED",
+        _ => "UNVERIFIED",
+    })
+}
+
 impl Service {
     pub fn apply_observation(
         &self,
@@ -158,7 +185,8 @@ impl Service {
             now,
         )?;
         value["native_submission"] = json!({"submission_id":submission["submission_id"],"status":submission["status"],"source":"native-cloud-action","next_action":submission["next_action"]});
-        if let Some(saved) = self.exchange_saved(&prepared)? {
+        let exchange = self.exchange_saved(&prepared)?;
+        if let Some(saved) = &exchange {
             value["worker_observation"] = json!({"status":"OBSERVED","phase":saved.evidence.worker.phase,"received_at":saved.observed_at,"source":"native-cloud-exchange","sequence":saved.sequence,"metrics_complete":saved.complete,"checkpoint_diagnostic":saved.checkpoint_error});
             value["input_delivery"] = json!(saved.inputs);
         }
@@ -166,6 +194,14 @@ impl Service {
         if observation.is_object() {
             value["evidence"]["scheduler"] =
                 scheduler_evidence(observation, &prepared.execution.backend_id, &selected);
+            if let Some(verdict) = cloud_verdict(
+                observation["state"].as_str().unwrap_or_default(),
+                observation["provider_state"].as_str().unwrap_or_default(),
+                exchange.as_ref().map(|s| &s.evidence.worker),
+            ) {
+                value["run_state"] = json!(verdict);
+                value["evidence"]["scheduler"]["detail"]["run_state"] = json!(verdict);
+            }
             if attempt.is_none() {
                 value["scheduler_state"] = observation["state"].clone();
                 value["is_terminal"] = json!(
@@ -268,6 +304,11 @@ impl Service {
             })
             .map(str::to_owned);
         let exchange = self.exchange_saved(&prepared)?;
+        let run_state = cloud_verdict(
+            state.as_deref().unwrap_or_default(),
+            provider_state.as_deref().unwrap_or_default(),
+            exchange.as_ref().map(|s| &s.evidence.worker),
+        );
         let worker_observed_at = exchange.as_ref().map(|s| s.observed_at.clone());
         let worker_phase = exchange
             .as_ref()
@@ -291,6 +332,7 @@ impl Service {
             "backend_id": prepared.execution.backend_id,
             "state": state,
             "provider_state": provider_state,
+            "run_state":run_state,
             "queue_reason": queue_reason,
             "startup_failure": startup_failure,
             "created_at": created_at,
@@ -304,6 +346,15 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_success_without_a_receipt_has_no_promised_followup_poll() {
+        for native in ["Succeeded", "SucceededReserving"] {
+            assert_eq!(cloud_verdict("SUCCEEDED", native, None), Some("UNVERIFIED"));
+        }
+        assert_eq!(cloud_verdict("SUCCEEDED", "", None), None);
+        assert_eq!(cloud_verdict("RUNNING", "Running", None), None);
+    }
 
     #[test]
     fn cloud_scheduler_summary_retains_job_native_state_and_queue_without_worker_claims() {
