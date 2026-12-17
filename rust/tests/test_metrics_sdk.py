@@ -47,7 +47,17 @@ class Tests(unittest.TestCase):
         script = root / "wrapper.py"
         script.write_text(wrapper.split('r#"', 1)[1].split('"#', 1)[0])
 
+        state = root / "demo" / "created" / "attempts" / "attempt-001" / "state"
+        state.mkdir(parents=True)
+        os.environ.update(MOUNTED_RUNS_JSON=json.dumps({"created": str(state)}),
+                          ML_EXP_ATTACH_EVAL_RUN="created",
+                          ML_EXP_ATTACH_EVAL_ATTEMPT="attempt-001")
+
         def evaluate(argv, *, cwd, env, **kwargs):
+            self.assertEqual(env["STATE_DIR"], str(state))
+            self.assertEqual(env["MOUNT_STATE_DIR"], str(state))
+            self.assertNotIn("ML_EXP_SLURM_EVAL_SOURCE", env)
+            self.assertEqual(env["PYTHONPATH"], expected_path)
             self.assertEqual(Path(cwd), source)
             self.assertEqual((Path(cwd) / "scripts" / "fixture").read_text(), "ready")
             self.assertEqual(argv, [str(source)])
@@ -68,6 +78,7 @@ class Tests(unittest.TestCase):
             else:
                 os.environ["ML_EXP_SLURM_EVAL_SOURCE"] = "1"
                 os.environ["PYTHONPATH"] = "existing"
+            expected_path = str(source) if initial == source else str(source) + os.pathsep + "existing"
             captured = io.StringIO()
             with patch.object(Path, "cwd", return_value=initial), redirect_stdout(captured), \
                     patch.object(subprocess, "Popen", side_effect=evaluate) as launch:
@@ -77,6 +88,20 @@ class Tests(unittest.TestCase):
             self.assertNotRegex(logs, "private_config|old_summary|stale_")
             payload = logs.split("ML_EXPD_ATTACH_EVAL_JSON=", 1)[1]
             self.assertEqual(json.loads(payload), [{"current": 2}, {"fresh": 3}, {"inline": 1}])
+
+        # No code requested: keep the gateway workspace and original import path.
+        del os.environ["SOURCE_DIR"]
+        del os.environ["ML_EXP_SLURM_EVAL_SOURCE"]
+        with patch.object(Path, "cwd", return_value=root), redirect_stdout(io.StringIO()), \
+                patch.object(subprocess, "Popen", return_value=Mock(
+                    stdout=[], wait=Mock(return_value=0))) as launch:
+            runpy.run_path(str(script))
+        launch.assert_called_once()
+        options = launch.call_args.kwargs
+        self.assertEqual(options["cwd"], str(root))
+        self.assertNotIn("SOURCE_DIR", options["env"])
+        self.assertEqual(options["env"]["PYTHONPATH"], "existing")
+        self.assertEqual(options["env"]["STATE_DIR"], str(state))
 
     def test_history(self):
         with ml_exp.init(path=self.path, units={"loss": "nats/token"}, config={"lr": 0.01}) as run:

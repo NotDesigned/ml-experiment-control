@@ -122,7 +122,7 @@ async fn append(
     };
     // Repeating the same file is safe: an accepted batch is returned, not added.
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
-        let res = api.run_owner(&project, &run)?.append_derived(
+        let res = api.derived_owner(&project, &run)?.append_derived(
             &project,
             &run,
             &attempt,

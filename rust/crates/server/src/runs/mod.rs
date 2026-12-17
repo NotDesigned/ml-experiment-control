@@ -107,6 +107,13 @@ impl Api {
     pub fn action_owner(&self, action: &str) -> Result<Owner, Error> {
         Owner::of_action(self.cloud(), self.submissions(), action)
     }
+    pub(crate) fn derived_owner(&self, project: &str, run: &str) -> Result<Owner, Error> {
+        // Preserve the original derived-metrics error before looking up any Run.
+        if self.cloud().is_none() && self.submissions().is_none() {
+            return Err(cloud_absent());
+        }
+        self.run_owner(project, run)
+    }
     pub fn run_owner(&self, project: &str, run: &str) -> Result<Owner, Error> {
         Owner::of_run(
             self.run_kind(project, run)?,
