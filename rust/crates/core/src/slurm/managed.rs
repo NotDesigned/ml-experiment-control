@@ -80,6 +80,118 @@ pub fn plan_with_inputs(
     restore: Option<&serde_json::Value>,
     datasets: &[crate::datasets::Mount],
 ) -> helper::Result<Package> {
+    plan_package(
+        scope,
+        spec,
+        runtime,
+        restore,
+        datasets,
+        spec.command.clone(),
+    )
+}
+
+/// Resolve the executable before validating it. A relative script is an argument
+/// to Python under torchrun, but cannot itself be a managed executable.
+pub fn resolve_argv(
+    command: &[String],
+    torchrun: bool,
+    gpus: u32,
+    ht_run: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, &'static str> {
+    if ht_run {
+        for (key, reason) in [
+            ("TMPDIR", "ht-run reserves --env TMPDIR"),
+            ("TMP", "ht-run reserves --env TMP"),
+            ("TEMP", "ht-run reserves --env TEMP"),
+            (
+                "CUDA_VISIBLE_DEVICES",
+                "ht-run reserves --env CUDA_VISIBLE_DEVICES",
+            ),
+        ] {
+            if env.contains_key(key) {
+                return Err(reason);
+            }
+        }
+    }
+    if command.first().is_none_or(String::is_empty) {
+        return Err("missing Slurm command");
+    }
+    let argv = if torchrun {
+        crate::cloud::run::wrap_torchrun(command, gpus.max(1))
+    } else {
+        command.to_vec()
+    };
+    if argv[0].contains('/') && !managed::absolute(Path::new(&argv[0])) {
+        return Err(
+            "Slurm executable must be a bare name or absolute path. Pass relative scripts as interpreter arguments",
+        );
+    }
+    if !argv[0].contains('/') && env.get("PATH").is_some_and(|path| !valid_search_path(path)) {
+        return Err(
+            "Slurm --env PATH must contain only absolute directories for a bare executable",
+        );
+    }
+    Ok(argv)
+}
+
+fn valid_search_path(path: &str) -> bool {
+    path.split(':')
+        .all(|part| managed::absolute(Path::new(part)))
+}
+
+pub(crate) fn document_package(
+    scope: &helper::Scope,
+    spec: &JobSpec,
+    runtime: &Runtime,
+    document: &serde_json::Value,
+    datasets: &[crate::datasets::Mount],
+) -> Result<Package, &'static str> {
+    let ht_run = spec.backend.launcher == super::Launcher::HtRun;
+    let argv = resolve_argv(
+        &spec.command,
+        document["native_creation"]["torchrun"].as_bool() == Some(true),
+        spec.resources.gpus,
+        ht_run,
+        &spec.execution.env,
+    )?;
+    if ht_run
+        && !runtime
+            .runtime_environment
+            .iter()
+            .any(|key| key == "CUDA_VISIBLE_DEVICES")
+    {
+        return Err("ht-run runtime must forward CUDA_VISIBLE_DEVICES");
+    }
+    if !argv[0].contains('/')
+        && !spec.execution.env.contains_key("PATH")
+        && !runtime.runtime_environment.iter().any(|key| key == "PATH")
+        && !runtime
+            .base_environment
+            .get("PATH")
+            .is_some_and(|path| valid_search_path(path))
+    {
+        return Err("Slurm runtime must provide a valid PATH for a bare executable");
+    }
+    plan_package(
+        scope,
+        spec,
+        runtime,
+        document.get("native_checkpoint"),
+        datasets,
+        argv,
+    )
+    .map_err(|_| "managed worker runtime or environment")
+}
+
+fn plan_package(
+    scope: &helper::Scope,
+    spec: &JobSpec,
+    runtime: &Runtime,
+    restore: Option<&serde_json::Value>,
+    datasets: &[crate::datasets::Mount],
+    argv: Vec<String>,
+) -> helper::Result<Package> {
     scope.validate()?;
     spec.validate().map_err(|_| helper::Error::Metadata)?;
     runtime.validate()?;
@@ -105,7 +217,7 @@ pub fn plan_with_inputs(
             ("METRICS_PATH".into(), format!("{output}/metrics.jsonl")),
             ("DATA_DIR".into(), spec.storage.project_data_root.clone()),
         ]),
-        argv: spec.command.clone(),
+        argv,
         workdir: spec.execution.workdir.clone(),
         timeout_seconds: timeout,
     };
@@ -192,13 +304,8 @@ pub fn plan_for_document(
     document: &serde_json::Value,
     datasets: &[crate::datasets::Mount],
 ) -> helper::Result<Package> {
-    let mut package = plan_with_inputs(
-        scope,
-        spec,
-        runtime,
-        document.get("native_checkpoint"),
-        datasets,
-    )?;
+    let mut package = document_package(scope, spec, runtime, document, datasets)
+        .map_err(|_| helper::Error::Metadata)?;
     if let Some(value) = document.get("data_preparation") {
         let plan = crate::data_preparation::Plan {
             contract: crate::data_preparation::CONTRACT.into(),
@@ -262,8 +369,6 @@ pub fn plan_for_document(
             .map_err(|_| helper::Error::Metadata)?;
     }
     if document["native_creation"].get("torchrun") == Some(&serde_json::json!(true)) {
-        package.manifest.argv =
-            crate::cloud::run::wrap_torchrun(&package.manifest.argv, spec.resources.gpus.max(1));
         package
             .manifest
             .environment

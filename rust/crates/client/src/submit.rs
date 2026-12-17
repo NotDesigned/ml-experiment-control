@@ -2689,12 +2689,21 @@ fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) ->
             "{executor_id} has no available agent with metrics SDK support (>= 0.39.0); run `ml-exp agent upgrade {executor_id}` and wait for reconnection"
         )));
     }
-    if executor
+    let ht_run = executor
         .pointer("/capabilities/launcher")
         .and_then(Value::as_str)
-        == Some("ht-run")
-        && (!spec.data.is_empty() || !spec.shared_datasets.is_empty())
-    {
+        == Some("ht-run");
+    if ht_run || matches!(executor["kind"].as_str(), Some("slurm" | "baremetal")) {
+        ml_exp_core::slurm::managed::resolve_argv(
+            &spec.command,
+            spec.extra.get("torchrun").and_then(Value::as_bool) == Some(true),
+            spec.gpus,
+            ht_run,
+            &spec.env,
+        )
+        .map_err(|reason| Error::Submit(reason.into()))?;
+    }
+    if ht_run && (!spec.data.is_empty() || !spec.shared_datasets.is_empty()) {
         return Err(Error::Submit(format!(
             "{executor_id} uses ht-run, which cannot enforce read-only mounts for --data or --shared-data. Remove these options or choose an executor supporting read-only mounts"
         )));
@@ -4891,6 +4900,25 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn host_torchrun_checks_the_executable_and_reserved_environment_before_upload() {
+        let mut s = spec();
+        s.gpus = 8;
+        s.command = vec!["src/train.py".into()];
+        let ex = json!({"kind":"slurm","capabilities":{"launcher":"ht-run"}});
+        assert!(validate_executor_inputs(&s, "test", &ex).is_err());
+        s.extra.insert("torchrun".into(), json!(true));
+        validate_executor_inputs(&s, "test", &ex).unwrap();
+        for key in ["TMPDIR", "TMP", "TEMP", "CUDA_VISIBLE_DEVICES", "PATH"] {
+            s.env.insert(key.into(), "private-value".into());
+            let error = validate_executor_inputs(&s, "test", &ex)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key) && !error.contains("private-value"));
+            s.env.clear();
+        }
+    }
+
     #[test]
     fn preflight_and_submit_input_guards() {
         let mut s = spec();
