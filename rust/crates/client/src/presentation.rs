@@ -2302,6 +2302,23 @@ pub fn metrics_compare_at_steps(
 /// Clean single-state stage-folded status summary (`ml-exp status <run>`).
 /// Suppresses `NOT_OBSERVED` / protocol noise unless `--verbose` is requested.
 pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
+    let mut rendered = concise_status_body(value, named)?;
+    if !named
+        && value["run_state"]
+            .as_str()
+            .or_else(|| value["scheduler"]["state"].as_str())
+            == Some("UNKNOWN")
+        && value["progress"]["diagnostic"] == "NO_EXACT_SUBMISSION"
+    {
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str("Submission unconfirmed. Check with `ml-exp reconcile PROJECT/RUN` before resubmitting.");
+    }
+    Ok(rendered)
+}
+
+fn concise_status_body(value: &Value, named: bool) -> Result<String> {
     root(value)?;
     let preparation = object(get(value, "preparation"));
     let scheduler = object(get(value, "scheduler"));
@@ -5292,6 +5309,31 @@ mod tests {
             failed_rendered.contains("Image Error: OCI_TO_SIF_UNCONFIRMED — disk full in /tmp"),
             "{failed_rendered}"
         );
+    }
+
+    #[test]
+    fn concise_status_guides_unconfirmed_submission_only() {
+        let mut value = json!({
+            "project": "sample",
+            "run_id": "example",
+            "attempt_id": "attempt-001",
+            "scheduler": {"state": "UNKNOWN"},
+            "progress": {
+                "availability": "UNAVAILABLE",
+                "diagnostic": "NO_EXACT_SUBMISSION"
+            }
+        });
+        let rendered = concise_status_for(&value, false).unwrap();
+        assert!(rendered.contains("State: UNKNOWN"));
+        assert!(rendered.contains("ml-exp reconcile PROJECT/RUN"));
+        assert!(rendered.contains("before resubmitting"));
+
+        let named = concise_status_for(&value, true).unwrap();
+        assert!(!named.contains("ml-exp reconcile"));
+
+        value["progress"]["diagnostic"] = json!("AMBIGUOUS_SUBMISSIONS");
+        let ambiguous = concise_status_for(&value, false).unwrap();
+        assert!(!ambiguous.contains("ml-exp reconcile"));
     }
 
     #[test]
