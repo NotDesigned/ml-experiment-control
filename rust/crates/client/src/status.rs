@@ -715,7 +715,11 @@ impl Flow {
 // The scheduler layer is exact-attempt scoped. Never take a verdict from a
 // different attempt or infer training success from downloadable artifacts.
 fn apply_run_state(v: &mut Value, verdict: &Value) {
-    if v["scheduler"]["state"] != "SUCCEEDED" {
+    if v["scheduler"]["state"] != "SUCCEEDED"
+        || (verdict.is_null()
+            && v["scheduler"]["native_state"] != "COMPLETED"
+            && v["scheduler"]["native_state"] != "Succeeded")
+    {
         return;
     }
     let state = match verdict.as_str() {
