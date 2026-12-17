@@ -98,6 +98,28 @@ impl Api {
             run,
         )
     }
+    pub(crate) fn append_derived(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        sha256: &str,
+        bytes: &[u8],
+        now: &str,
+    ) -> Result<Value, Error> {
+        // Keep the original endpoint error when neither service is configured.
+        if self.cloud().is_none() && self.submissions().is_none() {
+            return Err(cloud_absent());
+        }
+        let owner = self.run_owner(project, run)?;
+        let (_fence, records) = match &owner {
+            Owner::Cloud(service) => service.derived_journal(project, run, attempt)?,
+            Owner::Slurm(service) => service.derived_journal(project, run, attempt)?,
+        };
+        records
+            .append_derived_jsonl(project, run, attempt, sha256, bytes, now)
+            .map_err(Into::into)
+    }
     /// For routes only the cloud service has. This chooses nothing.
     pub fn cloud_only(&self) -> Result<Arc<cloud::Service>, Error> {
         self.cloud().ok_or_else(cloud_absent)
