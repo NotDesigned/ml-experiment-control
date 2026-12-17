@@ -944,6 +944,67 @@ async fn http_request(app: axum::Router, method: &str, path: &str, body: &str) -
     (status, serde_json::from_slice(&body).unwrap())
 }
 #[tokio::test]
+async fn slurm_derived_metrics_use_the_exact_ended_journal_without_cloud() {
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::new();
+    let service = f.service("ledger", true);
+    service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let store = service.tracking_journal("demo", "train").unwrap();
+    let app = http_app(&f, true);
+    let records = r#"{"name":"eval/accuracy","value":0.75,"unit":"accuracy","step":32}"#;
+    let digest = format!("{:x}", Sha256::digest(records.as_bytes()));
+    let body = |attempt: &str| {
+        json!({
+            "confirmation": format!("APPEND demo/train/{attempt}"),
+            "records": records, "sha256": digest
+        })
+        .to_string()
+    };
+    let path = "/api/runs/demo/train/attempts/attempt-001/derived-metrics";
+    let request = body("attempt-001");
+    let scope = {
+        let guard = store.guard("demo", "train").unwrap();
+        store.scope(&guard, "attempt-001").unwrap()
+    };
+    let (status, denied) = http_request(app.clone(), "POST", path, &request).await;
+    assert_eq!(status, 409, "{denied}");
+    assert_eq!(denied["code"], "DERIVED_RUN_NOT_ENDED");
+    {
+        let guard = store.guard("demo", "train").unwrap();
+        let terminal = ml_exp_core::records::Event {
+            event_id: "terminal".into(),
+            payload: json!({"kind":"lifecycle","data":{"phase":"METRICS_DRAINED","state":"SUCCEEDED"}}),
+        };
+        store.append(&guard, &scope, &[terminal]).unwrap();
+    }
+    let (status, denied) = http_request(
+        app.clone(),
+        "POST",
+        "/api/runs/demo/train/attempts/attempt-002/derived-metrics",
+        &body("attempt-002"),
+    )
+    .await;
+    assert_eq!(status, 404, "{denied}");
+    assert_eq!(denied["code"], "SUBMISSION_NOT_FOUND");
+
+    let (status, accepted) = http_request(app.clone(), "POST", path, &request).await;
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["attempt_id"], "attempt-001");
+    assert_eq!(accepted["batch"]["sha256"], digest);
+    assert_eq!(accepted["batch"]["records"], 1);
+    let (status, repeated) = http_request(app, "POST", path, &request).await;
+    assert_eq!(status, 200, "{repeated}");
+    assert_eq!(repeated["batch"], accepted["batch"]);
+    let guard = store.guard("demo", "train").unwrap();
+    let batches = store.derived_batches(&guard, &scope).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].document(), accepted["batch"]);
+}
+
+#[tokio::test]
 async fn native_http_preparation_restart_execute_and_reconcile_keep_one_submission() {
     let f = Fixture::new();
     let app = http_app(&f, true);

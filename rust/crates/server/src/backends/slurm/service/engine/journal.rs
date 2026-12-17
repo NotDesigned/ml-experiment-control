@@ -108,7 +108,31 @@ impl Service {
             )
             .map_err(why_lock!(Error::Busy, Error::Authority))
     }
+    pub(crate) fn derived_journal(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<(crate::deletion::Guard<'_>, crate::records::Store)> {
+        let fence = self
+            .fence
+            .existing_observation_guard(project, run)
+            .map_err(why!(Error::Authority))?;
+        let prepared = self
+            .saved_attempt(project, run, attempt)?
+            .ok_or(Error::Missing)?;
+        let records = self.open_journal(&prepared, true)?;
+        self.still_live(&fence, project, run)?;
+        Ok((fence, records))
+    }
     pub(super) fn journal(&self, prepared: &Prepared) -> Result<crate::records::Store> {
+        self.open_journal(prepared, false)
+    }
+    fn open_journal(
+        &self,
+        prepared: &Prepared,
+        existing_only: bool,
+    ) -> Result<crate::records::Store> {
         let records = crate::records::Store::open(&self.settings.registry_root, &self.workspace)
             .map_err(why!(Error::ObservationConflict))?;
         let guard = records
@@ -126,10 +150,18 @@ impl Service {
             &prepared.binding.run_id,
             Some(&prepared.binding.attempt_id),
         )?;
-        if records
-            .binding(&guard)
-            .map_err(why!(Error::Authority))?
-            .is_none()
+        // Post-hoc metrics may only use the original Run and Attempt journal.
+        if existing_only
+            && (facts.binding.run_sha256 != prepared.binding.run_sha256
+                || facts.binding.attempt_sha256 != prepared.binding.attempt_sha256)
+        {
+            return Err(Error::Conflict);
+        }
+        if !existing_only
+            && records
+                .binding(&guard)
+                .map_err(why!(Error::Authority))?
+                .is_none()
         {
             let binding =
                 ml_exp_core::records::native_binding(&facts.run, &facts.binding.run_sha256)
