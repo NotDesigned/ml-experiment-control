@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.7 (2026-12-17)
+
+- Attach evaluation metrics to the exact ended Slurm attempt with `attach-eval --metrics-file`. Repeating a file reuses the accepted batch. FB-16a4468c4b71b332, FB-40ac662e9ccbd066.
+- Reserve `$OUTPUT_DIR/metrics.jsonl` for the SDK. Submission help and status diagnostics now explain how to spot a conflicting export and suggest a separate history file. FB-1888f31157c86533.
+- Resume an ended Slurm run with updated code or overrides on the original executor and runtime. Check the parent submission and keep the selected checkpoint's owning attempt separate from the current state directory. Update the CLI for parent validation and GPU-hour estimates. FB-09672f161da47e9c, FB-13acf2c159a194f0.
+
 ## 0.41.6 (2026-12-17)
 
 - Speed up cold list queries. Skip unrelated executor and group observations before reading receipts and reuse each Slurm row's committed action for scheduler and worker checks. FB-b846840a701a5e0c.
