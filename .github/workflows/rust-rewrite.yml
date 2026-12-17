@@ -75,6 +75,7 @@ jobs:
         run: python rust/tests/test_native_build_bridge.py
       - run: python rust/tests/test_materialization_launcher.py
       - run: python rust/tests/test_native_deploy.py
+      - run: python -m unittest discover -s tests -p test_ci_evidence.py -v
       - run: python rust/tests/test_no_replay_structure.py
       - run: python rust/tests/test_storage_probe.py
       - run: python rust/tests/test_build_native_release.py
@@ -87,9 +88,15 @@ jobs:
       cancel-in-progress: true
     env:
       RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static -C link-arg=/Brepro' || '' }}
-    # Pull requests are Linux only, to save minutes. A PR's evidence therefore cannot
-    # cover the other platforms, so this always runs on main rather than reusing it.
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    # Overlap target checks with the native suites on same-repository PRs.
+    # A main push without complete, identical PR evidence runs every check.
+    needs: plan
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && needs.plan.outputs.full == 'true')
+      )
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -141,14 +148,14 @@ jobs:
           NATIVE_RESULT: ${{ needs.native.result }}
           IMAGE_RESULT: ${{ needs.image-effects.result }}
           PLATFORMS_RESULT: ${{ needs.client-platforms.result }}
-          EVENT: ${{ github.event_name }}
+          EXTERNAL_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ "$REUSED" != true ]]; then
             test "$NATIVE_RESULT" = success
             test "$IMAGE_RESULT" = success
-          fi
-          if [[ "$EVENT" != pull_request ]]; then
-            test "$PLATFORMS_RESULT" = success
+            if [[ "$EXTERNAL_PR" != true ]]; then
+              test "$PLATFORMS_RESULT" = success
+            fi
           fi
       - uses: actions/checkout@v4
       - run: python3 tools/ci_evidence.py record
@@ -162,7 +169,7 @@ jobs:
 
   release:
     needs: test
-    # The test gate verifies the exact PR tree when native and image-effects skip.
+    # The test gate verifies the exact PR tree when the matrix jobs skip.
     # Override the implicit success() check on those skipped ancestors.
     if: >-
       !cancelled() &&

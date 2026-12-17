@@ -35,6 +35,19 @@ def api(path):
                           timeout=30).stdout
 
 
+REQUIRED = {
+    "native (lint)", "native (server)", "native (workspace)", "image-effects", "test",
+    "client-platforms (ubuntu-24.04-arm, aarch64-unknown-linux-musl)",
+    "client-platforms (windows-latest, x86_64-pc-windows-msvc)",
+}
+
+
+def complete_attempt(jobs):
+    # Do not mix reruns, accept skipped targets, or assume matrix names.
+    return all([job["conclusion"] for job in jobs if job["name"] == name] == ["success"]
+               for name in REQUIRED)
+
+
 def reusable(repo, sha, run_id, tree, read=api):
     def get(path):
         return json.loads(read(f'repos/{repo}/' + path))
@@ -49,6 +62,9 @@ def reusable(repo, sha, run_id, tree, read=api):
                     or run['head_repository']['full_name'] != repo):
                 continue
             attempt = str(run['run_attempt'])
+            jobs = get(f'actions/runs/{run["id"]}/attempts/{attempt}/jobs?per_page=100')
+            if jobs["total_count"] != len(jobs["jobs"]) or not complete_attempt(jobs["jobs"]):
+                continue
             artifacts = get(f'actions/runs/{run["id"]}/artifacts?per_page=100')['artifacts']
             for artifact in artifacts:
                 if (artifact['name'] != 'quality-evidence-' + attempt or artifact['expired']
@@ -79,7 +95,7 @@ def plan():
         try:
             evidence = reusable(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'],
                                 os.environ['GITHUB_RUN_ID'], git('rev-parse', 'HEAD^{tree}'))
-            reason = 'identical tested PR tree' if evidence else 'no matching successful PR evidence'
+            reason = 'identical tested PR tree including Windows and ARM64' if evidence else 'no matching successful PR evidence'
         except Exception as error:
             # A missing/expired artifact or API failure can only add checks.
             reason = 'cannot verify PR evidence: ' + type(error).__name__
