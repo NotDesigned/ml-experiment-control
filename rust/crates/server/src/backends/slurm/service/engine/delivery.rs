@@ -4,6 +4,40 @@
 //! number of Runs and Attempts reuse one copy. Nothing here asks the scheduler for
 //! anything; the one submission stays in `action.rs`.
 use super::*;
+use ml_exp_core::slurm::delivery::DeliveryFailure;
+
+fn gateway_failure(stderr: &[u8]) -> Error {
+    use crate::backends::slurm::SshDiagnostic;
+    Error::DeliveryGateway(
+        match crate::backends::slurm::transport::ssh_diagnostic(stderr) {
+            SshDiagnostic::ConnectionFailed => DeliveryFailure::ConnectionFailed,
+            SshDiagnostic::AuthenticationFailed => DeliveryFailure::AuthenticationFailed,
+            SshDiagnostic::HostKeyRejected => DeliveryFailure::HostKeyRejected,
+            SshDiagnostic::Unclassified => return Error::DeliveryUnavailable,
+        },
+    )
+}
+
+fn failure_of(error: &Error) -> Option<DeliveryFailure> {
+    match error {
+        Error::DeliveryGateway(reason) => Some(*reason),
+        Error::DeliveryUnavailable => Some(DeliveryFailure::Unconfirmed),
+        Error::DeliveryRefused => Some(DeliveryFailure::Refused),
+        Error::WorkerUnavailable => Some(DeliveryFailure::WorkerUnavailable),
+        _ => None,
+    }
+}
+
+// One bounded diagnostic per Attempt. A renewed Action never inherits it.
+fn decode_failure(bytes: &[u8], slot: &str, action: &str) -> Option<DeliveryFailure> {
+    let (saved_slot, saved_action, reason): (String, String, Option<DeliveryFailure>) =
+        serde_json::from_slice(bytes).ok()?;
+    if saved_slot == slot && saved_action == action {
+        reason
+    } else {
+        None
+    }
+}
 use ml_exp_core::slurm::delivery::{self, Frozen, Settings};
 use ml_exp_io::process::{self, Capture, Environment, Input};
 use std::{
@@ -73,6 +107,13 @@ impl Service {
             cancelled,
         })
         .map_err(why!(Error::DeliveryUnavailable))?;
+        if outcome.exit_code == Some(255)
+            && outcome.termination_signal.is_none()
+            && !outcome.timed_out
+            && !outcome.cancelled
+        {
+            return Err(gateway_failure(&outcome.stderr.bytes));
+        }
         if outcome.timed_out
             || outcome.cancelled
             || outcome.failure.is_some()
@@ -231,6 +272,56 @@ impl Service {
             _ => Err(Error::DeliveryUnavailable),
         }
     }
+    fn delivery_slot(prepared: &Prepared) -> Result<String> {
+        let binding = &prepared.binding;
+        Ok(format!(
+            "{}.delivery.json",
+            native::attempt_slot(&binding.project, &binding.run_id, &binding.attempt_id)?
+        ))
+    }
+
+    pub(super) fn delivery_failure(&self, prepared: &Prepared) -> Option<DeliveryFailure> {
+        let slot = Self::delivery_slot(prepared).ok()?;
+        let name = OsStr::new(&slot);
+        let identity = self.slots.regular_identity(name).ok()??;
+        if !identity.is_private_for(effective_uid()) || identity.mode & 0o077 != 0 {
+            return None;
+        }
+        let bytes = self.slots.read_regular(name, 512).ok()?;
+        decode_failure(&bytes, &slot, prepared.plan["action_id"].as_str()?)
+    }
+
+    // Called under the backend delivery lock. Diagnostic I/O cannot authorize,
+    // prevent or replay a submission, or replace the original delivery error.
+    pub(super) fn note_delivery(&self, prepared: &Prepared, result: &Result<()>) -> Result<()> {
+        let reason = result.as_ref().err().and_then(failure_of);
+        if self.delivery_failure(prepared) == reason {
+            return Ok(());
+        }
+        let binding = &prepared.binding;
+        let _guard = self
+            .fence
+            .existing_observation_guard(&binding.project, &binding.run_id)
+            .map_err(why!(Error::Authority))?;
+        let action = prepared.plan["action_id"]
+            .as_str()
+            .ok_or(Error::Authority)?;
+        let current = self
+            .saved_attempt(&binding.project, &binding.run_id, &binding.attempt_id)?
+            .ok_or(Error::Authority)?;
+        if current.plan["action_id"] != action
+            || self.actions.observe(action)?["execution"]["status"] != "PREPARED"
+        {
+            return Ok(());
+        }
+        let slot = Self::delivery_slot(prepared)?;
+        let bytes =
+            serde_json::to_vec(&(&slot, action, reason)).map_err(why!(Error::Configuration))?;
+        self.slots
+            .replace_regular(OsStr::new(&slot), &bytes)
+            .map_err(why!(Error::Uncertain))
+    }
+
     /// Before the one submission of a prepared Attempt. A Run that froze no delivery
     /// works from its image; only the gateway's helper is kept current for it.
     pub(super) fn deliver(
@@ -262,5 +353,38 @@ impl Service {
             self.ensure_code(backend, &prepared.binding.project, &frozen, cancelled)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_failures_preserve_the_http_contract_and_only_fixed_reasons() {
+        let error = gateway_failure(b"Connection refused: synthetic-sensitive-text");
+        let reason = failure_of(&error);
+        assert_eq!(reason, Some(DeliveryFailure::ConnectionFailed));
+        let response = crate::error::Error::from(error);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.code, "SLURM_DELIVERY_UNCONFIRMED");
+        assert!(response.detail.contains("SSH connection"));
+        assert!(!response.detail.contains("synthetic-sensitive-text"));
+        let bytes = serde_json::to_vec(&("slot", "first", reason)).unwrap();
+        assert_eq!(decode_failure(&bytes, "slot", "first"), reason);
+        assert_eq!(decode_failure(&bytes, "other", "first"), None);
+        assert_eq!(decode_failure(&bytes, "slot", "renewed"), None);
+        assert_eq!(
+            decode_failure(br#"["slot","first","unknown"]"#, "slot", "first"),
+            None
+        );
+        assert_eq!(
+            failure_of(&Error::DeliveryUnavailable),
+            Some(DeliveryFailure::Unconfirmed)
+        );
+        assert_eq!(
+            failure_of(&gateway_failure(b"unrecognized")),
+            Some(DeliveryFailure::Unconfirmed)
+        );
     }
 }

@@ -266,7 +266,7 @@ fn evidence(outcome: &process::Outcome) -> LocalEvidence {
         }),
     }
 }
-fn ssh_diagnostic(stderr: &[u8]) -> SshDiagnostic {
+pub(super) fn ssh_diagnostic(stderr: &[u8]) -> SshDiagnostic {
     // Return fixed categories, never untrusted raw output or a secret-bearing
     // remote error string. Stderr itself is bounded and discarded after use.
     let text = String::from_utf8_lossy(stderr);

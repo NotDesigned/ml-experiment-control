@@ -10,6 +10,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const FORMAT: &str = "slurm-delivery.v1";
+
+/// Only fixed categories may cross the gateway diagnostic boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DeliveryFailure {
+    Unconfirmed,
+    ConnectionFailed,
+    AuthenticationFailed,
+    HostKeyRejected,
+    Refused,
+    WorkerUnavailable,
+}
+
+impl DeliveryFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Refused => "SLURM_DELIVERY_REFUSED",
+            Self::WorkerUnavailable => "WORKER_BINARY_UNAVAILABLE",
+            _ => "SLURM_DELIVERY_UNCONFIRMED",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "worker or code delivery to shared storage was not confirmed",
+            Self::ConnectionFailed => {
+                "SSH connection to the Slurm gateway failed during delivery; no scheduler operation was issued"
+            }
+            Self::AuthenticationFailed => {
+                "SSH authentication to the Slurm gateway failed during delivery; no scheduler operation was issued"
+            }
+            Self::HostKeyRejected => {
+                "SSH host key verification failed for the Slurm gateway during delivery; no scheduler operation was issued"
+            }
+            Self::Refused => "the worker or code copy differs from its frozen identity",
+            Self::WorkerUnavailable => "the frozen worker binary is unavailable on the server",
+        }
+    }
+}
 /// Where a Run keeps what it froze. A Run without it works from its image, as every
 /// Run did before delivery existed.
 pub const KEY: &str = "native_slurm_delivery";
