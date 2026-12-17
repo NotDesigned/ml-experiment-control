@@ -71,7 +71,9 @@ pub(crate) enum Command {
     /// Submit an experiment asynchronously (reads defaults from `ml-exp.toml` / `pyproject.toml`).
     #[command(
         after_help = "Examples:\n  ml-exp submit my-run --gpus 4 -- python src/train.py --lr 3e-4\n  ml-exp submit my-run --gpus 4 --seeds 0,1,2 --torchrun -- src/train.py\n\n\
-Repeating the same command finds the same job and sends nothing new."
+Repeating the same command finds the same job and sends nothing new.\n\n\
+Managed runs reserve $OUTPUT_DIR/metrics.jsonl for the ml_exp SDK.\n\
+Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
     )]
     Submit(Box<SubmitArgs>),
     /// Show active Runs across ALL Projects with per-executor GPU/NPU usage summary.
@@ -2544,6 +2546,18 @@ pub(crate) struct SubmitArgs {
 mod v025_cli_alias_tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn submit_help_identifies_reserved_sdk_metrics_file() {
+        let mut cli = Args::command();
+        let help = cli
+            .find_subcommand_mut("submit")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("reserve $OUTPUT_DIR/metrics.jsonl"));
+        assert!(help.contains("$OUTPUT_DIR/history.jsonl"));
+    }
 
     #[test]
     fn high_frequency_aliases_and_new_commands_parse_cleanly() {
