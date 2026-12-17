@@ -13,9 +13,32 @@ fn refused(code: &str, status: u16) -> cloud::Error {
 }
 
 impl Service {
+    pub(crate) fn derived_journal(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+    ) -> cloud::Result<(crate::deletion::Guard<'_>, crate::records::Store)> {
+        let prepared = self
+            .saved_attempt(project, run, attempt)?
+            .ok_or_else(missing)?;
+        let fence = self
+            .fence
+            .existing_observation_guard(project, run)
+            .map_err(why!(cloud::Error::evidence()))?;
+        if prepared.execution.job.attempt_id != attempt {
+            return Err(missing());
+        }
+        let records = self.exchange_records(&prepared)?;
+        self.still_live(&fence, project, run)?;
+        Ok((fence, records))
+    }
+}
+
+impl crate::records::Store {
     /// `sha256` is the digest of `bytes`, checked by the HTTP boundary. The same
     /// file again returns the same document and adds nothing.
-    pub fn append_derived(
+    pub(crate) fn append_derived_jsonl(
         &self,
         project: &str,
         run: &str,
@@ -24,14 +47,7 @@ impl Service {
         bytes: &[u8],
         now: &str,
     ) -> cloud::Result<Value> {
-        let prepared = self
-            .saved_attempt(project, run, attempt)?
-            .ok_or_else(missing)?;
-        self.require_live(project, run)?;
-        if prepared.execution.job.attempt_id != attempt {
-            return Err(missing());
-        }
-        let records = self.exchange_records(&prepared)?;
+        let records = self;
         let guard = records
             .guard(project, run)
             .map_err(why!(cloud::Error::evidence()))?;

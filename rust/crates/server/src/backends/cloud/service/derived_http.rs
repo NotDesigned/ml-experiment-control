@@ -122,9 +122,17 @@ async fn append(
     };
     // Repeating the same file is safe: an accepted batch is returned, not added.
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
-        let res = api
-            .cloud_only()?
-            .append_derived(
+        let owner = api.run_owner(&project, &run)?;
+        let (_fence, records) = match &owner {
+            crate::runs::Owner::Cloud(service) => {
+                service.derived_journal(&project, &run, &attempt)?
+            }
+            crate::runs::Owner::Slurm(service) => {
+                service.derived_journal(&project, &run, &attempt)?
+            }
+        };
+        let res = records
+            .append_derived_jsonl(
                 &project,
                 &run,
                 &attempt,
