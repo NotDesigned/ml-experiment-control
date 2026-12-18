@@ -215,7 +215,11 @@ impl Api {
                             attempt_id = Some(a.to_owned());
                         }
                         if let Some(st) = meta["run_state"].as_str() {
-                            state = st.to_uppercase();
+                            if st != "UNCONFIRMED"
+                                || matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
+                            {
+                                state = st.to_uppercase();
+                            }
                         }
                         if let Some(g) = meta["gpus"].as_u64() {
                             gpus = Some(g);
@@ -238,6 +242,11 @@ impl Api {
                             started_at = meta["started_at"].as_str().map(str::to_owned);
                         }
                         note = match state.as_str() {
+                            "UNCONFIRMED" if meta["confirmation_reason"] == "MISSING_SLURM_PREPARATION" =>
+                                Some("Slurm preparation record missing. Operator verification required before resubmitting".into()),
+                            "UNCONFIRMED" => Some(
+                                "Submission unconfirmed. Check status before resubmitting".into(),
+                            ),
                             "FINALIZING" => Some("Waiting for training receipt".into()),
                             "UNVERIFIED" => Some("Training receipt unconfirmed".into()),
                             _ => meta["queue_reason"]
@@ -427,7 +436,7 @@ impl Api {
                     "STARTING" => 1,
                     "PREPARING_IMAGE" => 2,
                     "BUILDING" => 3,
-                    "QUEUED" => 4,
+                    "QUEUED" | "UNCONFIRMED" => 4,
                     _ => 5,
                 }
             };
@@ -528,7 +537,7 @@ impl Api {
                         .or(row_meta.created_at.as_deref()),
                 )
                 .and_then(|start| {
-                    let end = if is_active {
+                    let end = if is_active || row_meta.state == "UNCONFIRMED" {
                         now_unix as i64
                     } else {
                         parse_ts(row_meta.end_at.as_deref())?
@@ -677,6 +686,7 @@ impl Api {
                 [
                     "running",
                     "finalizing",
+                    "unconfirmed",
                     "starting",
                     "queued",
                     "building",
@@ -730,7 +740,11 @@ impl Api {
         let mut total_gpus: u64 = 0;
         for row in &all_rows {
             let exec = row["executor"].as_str().unwrap_or("unknown").to_owned();
-            let gpus = row["gpus"].as_u64().unwrap_or(0);
+            let gpus = if row["state"] == "UNCONFIRMED" {
+                0
+            } else {
+                row["gpus"].as_u64().unwrap_or(0)
+            };
             let alloc = row["allocation"].as_str().unwrap_or("default").to_owned();
             total_gpus = total_gpus.saturating_add(gpus);
             let entry = by_executor

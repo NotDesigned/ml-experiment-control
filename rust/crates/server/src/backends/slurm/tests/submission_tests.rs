@@ -494,7 +494,7 @@ fn service_claims_only_reviewed_frozen_run_and_native_helper_submits_once() {
 #[test]
 fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
     let f = Fixture::new();
-    let service = f.service("ledger-lost-submit", true);
+    let service = Arc::new(f.service("ledger-lost-submit", true));
     let p = service
         .prepare("demo", "train", approval(), context(1))
         .unwrap();
@@ -511,6 +511,31 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         .unwrap();
     assert_eq!(result["status"], "RECONCILE_REQUIRED");
     assert_eq!(result["execution"]["safe_to_retry"], false);
+    let api = crate::read_api::Api::open(f.settings.clone())
+        .unwrap()
+        .with_sources(f.source.clone())
+        .unwrap()
+        .with_submissions(service.clone())
+        .unwrap();
+    let exact = api.experiment_submissions("demo", "train", None).unwrap();
+    assert_eq!(exact["submissions"][0]["submission_id"], id);
+    assert_eq!(exact["submissions"][0]["attempt_id"], "attempt-001");
+    let query =
+        crate::read_api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
+    let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .unix_timestamp() as f64;
+    for seconds in [60, 960] {
+        let page = api
+            .project_runs("demo", &query, start + f64::from(seconds))
+            .unwrap();
+        let row = &page["runs"][0];
+        assert_eq!(row["run_id"], "train");
+        assert_eq!(row["attempt_id"], "attempt-001");
+        assert_eq!(row["state"], "UNCONFIRMED");
+        assert_eq!(row["elapsed_seconds"], seconds);
+    }
+    drop(api);
     let frozen_slot = fs::read(f.slot()).unwrap();
     let original_argv = fs::read_to_string(f.root.path().join("argv")).unwrap();
     assert!(original_argv.contains("/opt/ml-expd/bin/ml-exp-worker-rs"));
@@ -526,6 +551,11 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         .reconcile(id, NOW, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(done["status"], "VERIFIED");
+    let meta = reopened
+        .run_list_meta("demo", "train", Some("attempt-001"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["run_state"], "RUNNING");
     assert_eq!(fs::read(f.slot()).unwrap(), frozen_slot);
     assert_eq!(
         fs::read_to_string(f.root.path().join("sbatch-calls")).unwrap(),
@@ -1031,6 +1061,101 @@ fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
         .unwrap();
     assert_eq!(recovered["status"], "RECONCILE_REQUIRED");
     assert_eq!(recovered["execution"]["safe_to_retry"], false);
+    assert!(!f.root.path().join("calls").exists());
+
+    // Unrelated claims exceed the old global limit. Their plans are deliberately
+    // absent so opening even one of them would break exact observation.
+    actions.database().seed_unrelated_slurm_history().unwrap();
+    assert!(
+        actions
+            .pending_slurm_plan("demo", "ambiguous", "attempt-001")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        actions
+            .pending_slurm_plan("demo", "history-4095", "attempt-001")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        actions
+            .pending_slurm_plan("absent", "train", "attempt-001")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        actions
+            .pending_slurm_plan("demo", "train", "attempt-001")
+            .unwrap()
+            .unwrap()["action_id"],
+        id
+    );
+
+    // Lose only the slot. Keep the independently committed claim and request.
+    fs::remove_file(f.slot()).unwrap();
+    let service = Arc::new(reopened);
+    let api = crate::read_api::Api::open(f.settings.clone())
+        .unwrap()
+        .with_sources(f.source.clone())
+        .unwrap()
+        .with_submissions(service.clone())
+        .unwrap();
+    let discovery = api.experiment_submissions("demo", "train", None).unwrap();
+    assert_eq!(discovery["submissions"], json!([]));
+    assert!(
+        service
+            .run_list_meta("demo", "train", Some("attempt-002"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .run_list_meta_filtered("demo", "train", Some("attempt-001"), Some("other"))
+            .unwrap()
+            .is_none()
+    );
+    let query =
+        crate::read_api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
+    let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
+        .unwrap()
+        .unix_timestamp() as f64;
+    for seconds in [60, 960] {
+        let now = start + f64::from(seconds);
+        let page = api.project_runs("demo", &query, now).unwrap();
+        let row = &page["runs"][0];
+        assert_eq!(row["run_id"], "train");
+        assert_eq!(row["attempt_id"], "attempt-001");
+        assert_eq!(row["state"], "UNCONFIRMED");
+        assert_eq!(row["elapsed_seconds"], seconds);
+        assert!(
+            row["queue_reason"]
+                .as_str()
+                .unwrap()
+                .contains("record missing")
+        );
+        let detail = api
+            .query(
+                crate::read_api::Query {
+                    project: "demo".into(),
+                    run: "train".into(),
+                    view: crate::read_api::View::Run,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(detail["timing"]["confirmation_wait_seconds"], seconds);
+        assert_eq!(
+            detail["timing"]["confirmation_reason"],
+            "MISSING_SLURM_PREPARATION"
+        );
+        assert!(detail["timing"]["queued_seconds"].is_null());
+    }
+    assert_eq!(
+        actions.observe(id).unwrap()["execution"]["status"],
+        "RECONCILE_REQUIRED"
+    );
+    assert!(!f.slot().exists());
     assert!(!f.root.path().join("calls").exists());
 }
 

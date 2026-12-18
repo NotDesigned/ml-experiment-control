@@ -2365,9 +2365,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         } else {
             raw_sched.to_owned()
         }
-    } else if value["reconcile_submission"]
-        .as_str()
-        .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+    } else if value["timing"]["confirmation_reason"] == "MISSING_SLURM_PREPARATION"
+        || value["reconcile_submission"]
+            .as_str()
+            .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
     {
         "UNKNOWN".to_owned()
     } else if value["submission_status"] == "EXECUTING" {
@@ -2455,7 +2456,11 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             reason.detail()
         ));
     }
-    if state == "UNKNOWN" {
+    if matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
+        && value["timing"]["confirmation_reason"] == "MISSING_SLURM_PREPARATION"
+    {
+        lines.push("Submission unconfirmed. The Slurm preparation record is missing, so reconciliation is blocked. Ask an operator to verify the original job before resubmitting.".into());
+    } else if state == "UNKNOWN" {
         if let Some(id) = value["reconcile_submission"]
             .as_str()
             .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
@@ -2529,6 +2534,14 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     );
 
     if let Some(timing) = value.get("timing").filter(|v| v.is_object()) {
+        if matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED" | "SUBMITTING") {
+            if let Some(wait) = timing["confirmation_wait_seconds"].as_u64() {
+                lines.push(format!(
+                    "Waiting for submission confirmation: {}",
+                    format_duration_short(Some(wait))
+                ));
+            }
+        }
         let queued = timing.get("queued_seconds").and_then(Value::as_u64);
         let running = timing.get("running_seconds").and_then(Value::as_u64);
         let remaining = timing.get("remaining_seconds").and_then(Value::as_u64);
@@ -5418,6 +5431,44 @@ mod tests {
             failed_rendered.contains("Image Error: OCI_TO_SIF_UNCONFIRMED — disk full in /tmp"),
             "{failed_rendered}"
         );
+    }
+
+    #[test]
+    fn confirmation_precedes_stale_preparation_and_retains_wait_time() {
+        let mut value = json!({
+            "project":"demo", "run_id":"sample","attempt_id":"attempt-001",
+            "scheduler":{"state":"UNKNOWN"}, "preparation":{"status":"READY"},
+            "submission_status":"EXECUTING","timing":{"confirmation_wait_seconds":120}
+        });
+        let shown = concise_status_for(&value, false).unwrap();
+        assert!(
+            shown.contains("SUBMITTING") && shown.contains("Waiting for submission confirmation")
+        );
+        value["submission_status"] = Value::Null;
+        value["timing"]["confirmation_reason"] = json!("MISSING_SLURM_PREPARATION");
+        let shown = concise_status_for(&value, false).unwrap();
+        assert!(shown.contains("reconciliation is blocked"));
+        value["scheduler"]["state"] = json!("RUNNING");
+        let shown = concise_status_for(&value, false).unwrap();
+        assert!(!shown.contains("reconciliation is blocked"));
+    }
+
+    #[test]
+    fn confirmation_wait_is_not_scheduler_queue_time() {
+        let value = json!({
+            "project":"sample", "run_id":"example", "attempt_id":"attempt-001",
+            "scheduler":{"state":"UNKNOWN"},
+            "progress":{"availability":"UNAVAILABLE","diagnostic":"NO_EXACT_SUBMISSION"},
+            "timing":{"confirmation_wait_seconds":960,"confirmation_reason":"MISSING_SLURM_PREPARATION"}
+        });
+        let rendered = concise_status_for(&value, false).unwrap();
+        assert!(rendered.contains("State: UNKNOWN"));
+        assert!(rendered.contains(&format!(
+            "Waiting for submission confirmation: {}",
+            format_duration_short(Some(960))
+        )));
+        assert!(!rendered.contains("queued "));
+        assert!(rendered.contains("reconciliation is blocked"));
     }
 
     #[test]

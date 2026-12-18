@@ -333,7 +333,39 @@ impl Service {
             None => self.saved(project, run)?,
         };
         let Some(prepared) = prepared else {
-            return Ok(None);
+            // A committed claim survives loss of the preparation slot. It can
+            // explain uncertainty but cannot authorize execution or recovery.
+            let Some(attempt) = attempt else {
+                return Ok(None);
+            };
+            let Some(plan) = self.actions.pending_slurm_plan(project, run, attempt)? else {
+                return Ok(None);
+            };
+            let Ok(facts) = self.facts(project, run) else {
+                return Ok(None);
+            };
+            if facts.binding.attempt_id != attempt
+                || executor.is_some_and(|wanted| wanted != facts.backend)
+                || !matches!(facts.scheduler_state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
+            {
+                return Ok(None);
+            }
+            if plan["native_admission"]["binding"] != json!(facts.binding)
+                || plan["execution_campaign_sha256"] != facts.binding.run_sha256
+                || plan["preflight_summary"]["backend"] != facts.backend
+                || self.saved_attempt(project, run, attempt)?.is_some()
+            {
+                return Ok(None);
+            }
+            return Ok(Some(json!({
+                "attempt_id": attempt,
+                "backend_id": facts.backend,
+                "gpus": plan["preflight_summary"]["resources"]["gpus"],
+                "created_at": plan["created_at"],
+                "started_at": plan["execution"]["started_at"],
+                "run_state": "UNCONFIRMED",
+                "confirmation_reason": "MISSING_SLURM_PREPARATION"
+            })));
         };
         let Some(action_id) = prepared.plan["action_id"].as_str() else {
             return Ok(None);
@@ -347,6 +379,17 @@ impl Service {
             return Ok(None);
         }
         let action_doc = self.actions.observe(action_id).ok();
+        let unconfirmed = action_doc.as_ref().is_some_and(|doc| {
+            doc["action_id"] == action_id
+                && doc["scope"]["project"] == project
+                && doc["run_id"] == run
+                && doc["attempt_id"] == prepared.binding.attempt_id
+                && doc["operation"] == "SUBMIT_RUN"
+                && matches!(
+                    doc["execution"]["status"].as_str(),
+                    Some("EXECUTING" | "RECONCILE_REQUIRED")
+                )
+        });
         let created_at = prepared
             .plan
             .get("created_at")
@@ -418,7 +461,10 @@ impl Service {
             .as_ref()
             .and_then(|s| s["elapsed"].as_str())
             .and_then(elapsed_seconds);
-        let run_state = if state.as_deref() == Some("SUCCEEDED") {
+        // Keep scheduler state separate from a claim with no scheduler receipt.
+        let run_state = if unconfirmed && status_val.is_none() {
+            Some("UNCONFIRMED")
+        } else if state.as_deref() == Some("SUCCEEDED") {
             Some(
                 self.completion_with_action(&prepared, action_doc.as_ref())
                     .unwrap_or("UNVERIFIED"),

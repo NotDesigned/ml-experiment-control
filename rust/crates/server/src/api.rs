@@ -1144,6 +1144,8 @@ impl Api {
             .map(str::to_owned);
         let mut agent_timing = Value::Null;
         let mut slurm_elapsed = None;
+        let mut confirmation_wait = None;
+        let mut confirmation_reason = Value::Null;
         let mut attempt_created = None;
         let mut started_at: Option<String> = None;
         let mut finished_at: Option<String> = None;
@@ -1175,8 +1177,15 @@ impl Api {
                 if created_at.is_none() {
                     created_at = meta["created_at"].as_str().map(str::to_owned);
                 }
-                // Action start and observer read times are not job timestamps.
-                if matches!(
+                if meta["run_state"] == "UNCONFIRMED"
+                    && matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
+                {
+                    confirmation_reason = meta["confirmation_reason"].clone();
+                    let start = parse_rfc3339(meta["started_at"].as_str())?;
+                    confirmation_wait = (now_unix as i64)
+                        .checked_sub(start)
+                        .and_then(|s| u64::try_from(s).ok());
+                } else if matches!(
                     state.as_str(),
                     "SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELLED" | "PREEMPTED"
                 ) {
@@ -1202,7 +1211,11 @@ impl Api {
                     .and_then(|t| ml_exp_core::slurm::walltime_seconds(t).ok())
             });
 
-        if created_at.is_none() && started_at.is_none() && walltime_seconds.is_none() {
+        if created_at.is_none()
+            && started_at.is_none()
+            && walltime_seconds.is_none()
+            && confirmation_wait.is_none()
+        {
             return None;
         }
 
@@ -1269,6 +1282,8 @@ impl Api {
             "attempt_id":attempt_id,
             "agent_reason":agent_timing["reason"],
             "enqueued_at":agent_timing["enqueued_at"],
+            "confirmation_wait_seconds": confirmation_wait,
+            "confirmation_reason": confirmation_reason,
             "queued_seconds": queued_seconds,
             "running_seconds": running_seconds,
             "remaining_seconds": remaining_seconds,

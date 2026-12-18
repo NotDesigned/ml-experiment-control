@@ -169,6 +169,57 @@ impl Store {
             Ok(Value::Object(value))
         })
     }
+    /// Read-only fallback for a missing preparation slot. Validate the original
+    /// request under the same lock and never expose its private contents.
+    pub(crate) fn pending_slurm_plan(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<Option<Value>> {
+        let Some(id) = self.database.slurm_binding(project, run, attempt)? else {
+            return Ok(None);
+        };
+        // Skip historical executions before taking the global Action lock.
+        if !matches!(
+            self.database.observe(&id)?["status"].as_str(),
+            Some("EXECUTING" | "RECONCILE_REQUIRED")
+        ) {
+            return Ok(None);
+        }
+        self.locked(|lock| {
+            if self.database.slurm_binding(project, run, attempt)?.as_ref() != Some(&id) {
+                return Ok(None);
+            }
+            let execution = self.database.observe(&id)?;
+            if !matches!(
+                execution["status"].as_str(),
+                Some("EXECUTING" | "RECONCILE_REQUIRED")
+            ) || execution["safe_to_retry"] != false
+                || execution["started_at"].as_str().is_none()
+                || !execution["result"]["observation"]["status"].is_null()
+            {
+                return Ok(None);
+            }
+            let mut plan = self.plan(&id, lock)?;
+            if plan["scope"]["project"] != project
+                || plan["run_id"] != run
+                || plan["attempt_id"] != attempt
+                || plan["operation"] != "SUBMIT_RUN"
+                || ml_exp_core::records::ActionKind::of(&plan)
+                    != ml_exp_core::records::ActionKind::Slurm
+            {
+                return Ok(None);
+            }
+            let request = self.read_slurm_request(&id, lock, &plan)?;
+            if plan["preflight_summary"]["backend"] != request.intent().target.backend_id {
+                return Ok(None);
+            }
+            plan["execution"] = execution;
+            Ok(Some(plan))
+        })
+    }
+
     /// Private, immutable execution input; never part of public snapshots or
     /// journals. It must be durable before claiming a native scheduler Action.
     pub fn bind_slurm_request(
@@ -199,13 +250,27 @@ impl Store {
                 }
                 directory.publish_new(name, &frame)?;
             }
-            Ok(())
+            let scope = &request.intent().scope;
+            self.database.index_slurm_binding(
+                &scope.project,
+                &scope.run_id,
+                &scope.attempt_id,
+                action_id,
+            )
         })
     }
     fn slurm_request_unlocked(
         &self,
         action_id: &str,
         lock: &Lock,
+    ) -> Result<ml_exp_core::slurm::helper::Request> {
+        self.read_slurm_request(action_id, lock, &self.plan(action_id, lock)?)
+    }
+    fn read_slurm_request(
+        &self,
+        action_id: &str,
+        lock: &Lock,
+        plan: &Value,
     ) -> Result<ml_exp_core::slurm::helper::Request> {
         use ml_exp_core::slurm::{action, helper};
         let directory = self.action_directory(action_id, false, lock)?;
@@ -217,7 +282,7 @@ impl Store {
         let frame = directory.read_regular(name, helper::MAX_FRAME_BYTES as u64)?;
         let request = helper::decode_request(&frame)
             .map_err(why!(Error::Invalid("native Slurm request frame")))?;
-        action::validate(&self.plan(action_id, lock)?, &request)
+        action::validate(plan, &request)
             .map_err(why!(Error::Invalid("native Slurm Action binding")))?;
         Ok(request)
     }

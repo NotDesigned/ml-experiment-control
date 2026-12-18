@@ -3735,7 +3735,9 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             observation::segment(&project)?
                         );
                         let effective_state = if active {
-                            Some("running,starting,queued,building,preparing_image,finalizing")
+                            Some(
+                                "running,starting,queued,building,preparing_image,finalizing,unconfirmed",
+                            )
                         } else {
                             state.as_deref()
                         };
@@ -5587,15 +5589,14 @@ fn fetch_active_runs(
             })
             .unwrap_or_default()
     };
-    let effective_state = if all_states && cleaned_state.is_none() {
-        None
-    } else {
-        Some(
-            cleaned_state
-                .as_deref()
-                .unwrap_or("running,starting,queued,building,preparing_image,finalizing"),
-        )
-    };
+    let effective_state =
+        if all_states && cleaned_state.is_none() {
+            None
+        } else {
+            Some(cleaned_state.as_deref().unwrap_or(
+                "running,starting,queued,building,preparing_image,finalizing,unconfirmed",
+            ))
+        };
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let projects_scanned = project_list.len();
     for proj in &project_list {
@@ -5629,7 +5630,11 @@ fn fetch_active_runs(
     let mut total_gpus: u64 = 0;
     for r in &rows {
         let exec = r["executor"].as_str().unwrap_or("unknown").to_owned();
-        let gpus = r["gpus"].as_u64().unwrap_or(0);
+        let gpus = if r["state"] == "UNCONFIRMED" {
+            0
+        } else {
+            r["gpus"].as_u64().unwrap_or(0)
+        };
         let alloc = r["allocation"].as_str().unwrap_or("default").to_owned();
         total_gpus = total_gpus.saturating_add(gpus);
         let e = by_executor
