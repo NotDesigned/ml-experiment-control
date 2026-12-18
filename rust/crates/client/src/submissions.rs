@@ -841,7 +841,16 @@ pub(crate) fn observe_operation(
 fn observe_with(
     command: Command<'_>,
     current: &Value,
+    send: impl FnMut(&Plan) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    observe_polling(command, current, send, std::thread::sleep)
+}
+
+fn observe_polling(
+    command: Command<'_>,
+    current: &Value,
     mut send: impl FnMut(&Plan) -> Result<Value, Error>,
+    mut wait: impl FnMut(std::time::Duration),
 ) -> Result<Value, Error> {
     let (submission, executing) = match &command {
         Command::Execute { submission, .. } => (*submission, true),
@@ -860,21 +869,12 @@ fn observe_with(
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
-    let (snapshot, recovery_error) = match send(&plan(command)?) {
-        Ok(value) => (value, None),
+    let (mut initial, recovery_error) = match send(&plan(command)?) {
+        Ok(value) => (Some(value), None),
         Err(Error::Http(failure))
             if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
         {
-            let read = plan(Command::Show { submission })?;
-            let original = Error::Http(failure);
-            let value = match send(&read) {
-                Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
-                Err(_) => return Err(failed("ledger read failed", original)),
-            };
-            (value, Some(original))
+            (None, Some(Error::Http(failure)))
         }
         Err(error)
             if !executing
@@ -890,31 +890,67 @@ fn observe_with(
         }
         Err(error) => return Err(error),
     };
-    if ["submission_id", "project", "run_id", "attempt_id"]
-        .iter()
-        .any(|key| snapshot[*key] != current[*key])
-    {
-        return Err(unconfirmed("ledger identity mismatch".into()));
-    }
     let revision = |value: &Value| {
         value["execution"]["revision"]
             .as_u64()
             .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
     };
-    let previous = revision(current)?;
-    let observed = revision(&snapshot)?;
-    if observed < previous || (observed == previous && snapshot["status"] != current["status"]) {
-        return Err(unconfirmed("ledger revision conflict".into()));
+    // File delivery can outlast the execute response. Only poll the original
+    // ledger entry. A reconciliation error gets one lookup and no further write.
+    let mut delays = [3, 6, 9].into_iter();
+    let mut previous = revision(current)?;
+    let mut prior_status = current["status"]
+        .as_str()
+        .ok_or(Error::Response)?
+        .to_owned();
+    loop {
+        let snapshot = match initial.take() {
+            Some(value) => value,
+            None => match send(&plan(Command::Show { submission })?) {
+                Ok(value) => value,
+                Err(error) if error.http().is_some() => {
+                    return Err(failed("ledger read failed", error));
+                }
+                Err(error) => {
+                    return Err(failed(
+                        "ledger read failed",
+                        recovery_error.unwrap_or(error),
+                    ));
+                }
+            },
+        };
+        if ["submission_id", "project", "run_id", "attempt_id"]
+            .iter()
+            .any(|key| snapshot[*key] != current[*key])
+        {
+            return Err(unconfirmed("ledger identity mismatch".into()));
+        }
+        let observed = revision(&snapshot)?;
+        let status = snapshot["status"].as_str().ok_or(Error::Response)?;
+        if observed < previous
+            || (observed == previous && status != prior_status)
+            || (prior_status == "EXECUTING" && status == "PREPARED")
+        {
+            return Err(unconfirmed("ledger revision conflict".into()));
+        }
+        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+            if let Some(seconds) = delays.next() {
+                previous = observed;
+                prior_status = status.to_owned();
+                wait(std::time::Duration::from_secs(seconds));
+                continue;
+            }
+        }
+        let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
+        if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
+        {
+            return Err(with_source(
+                format!("ledger status {status}, scheduler outcome unavailable"),
+                recovery_error.map(Box::new),
+            ));
+        }
+        return Ok(snapshot);
     }
-    let status = snapshot["status"].as_str().ok_or(Error::Response)?;
-    let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
-    if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending) {
-        return Err(with_source(
-            format!("ledger status {status}, scheduler outcome unavailable"),
-            recovery_error.map(Box::new),
-        ));
-    }
-    Ok(snapshot)
 }
 
 pub fn reconcile_run(
@@ -1034,9 +1070,10 @@ mod recovery_tests {
     #[test]
     fn uncertain_execute_accepts_only_the_original_verified_attempt() {
         let execute = |read: Result<Value, Error>| {
+            let again = read.as_ref().ok().cloned();
             let mut read = Some(read);
             let mut calls = Vec::new();
-            let result = observe_with(
+            let result = observe_polling(
                 Command::Execute {
                     submission: ID,
                     confirmation: &format!("EXECUTE {ID}"),
@@ -1048,10 +1085,17 @@ mod recovery_tests {
                     if request.is_mutation() {
                         return Err(uncertain());
                     }
-                    response(request, read.take().unwrap()?)
+                    response(
+                        request,
+                        read.take().unwrap_or_else(|| Ok(again.clone().unwrap()))?,
+                    )
                 },
+                |_| {},
             );
-            assert_eq!(calls, [true, false]);
+            assert!(matches!(
+                calls.as_slice(),
+                [true, false] | [true, false, false, false, false]
+            ));
             result
         };
         let verified = snapshot("VERIFIED", 4);
@@ -1083,6 +1127,61 @@ mod recovery_tests {
             assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
             assert_eq!(error.http().unwrap().status, 500);
             assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        }
+    }
+
+    #[test]
+    fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
+        let poll = |reads: Vec<Value>, expected: &[u64]| {
+            let mut reads = reads.into_iter();
+            let mut delays = Vec::new();
+            let mut writes = 0;
+            let outcome = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    if request.is_mutation() {
+                        writes += 1;
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(request, reads.next().unwrap())
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(delays, expected);
+            assert!(reads.next().is_none());
+            outcome
+        };
+        let verified = snapshot("VERIFIED", 4);
+        assert_eq!(
+            poll(
+                vec![
+                    snapshot("PREPARED", 1),
+                    snapshot("EXECUTING", 2),
+                    verified.clone()
+                ],
+                &[3, 6]
+            )
+            .unwrap(),
+            verified
+        );
+        let pending = snapshot("EXECUTING", 3);
+        assert_eq!(poll(vec![pending.clone(); 4], &[3, 6, 9]).unwrap(), pending);
+        let error = poll(vec![snapshot("PREPARED", 1); 4], &[3, 6, 9]).unwrap_err();
+        assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        let mut other = verified;
+        other["attempt_id"] = json!("attempt-002");
+        for stale in [other, snapshot("VERIFIED", 2), snapshot("PREPARED", 4)] {
+            assert!(matches!(
+                poll(vec![pending.clone(), stale], &[3]),
+                Err(Error::SubmissionUnconfirmed { .. })
+            ));
         }
     }
 
