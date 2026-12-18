@@ -23,6 +23,8 @@ struct Saved {
     /// same shared `runtime_id`.
     #[serde(default, skip_serializing_if = "is_false")]
     abandoned: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     abandoned_reason: Option<String>,
 }
@@ -266,6 +268,9 @@ impl Service {
             "status":if abandoned{"ABANDONED"}else if saved.submission.is_some(){"READY"}else if saved.started{"PREPARING"}else{"PREPARED"},"phase":if saved.submission.is_some(){"SUBMISSION_PREPARED"}else{"ENVIRONMENT_PREPARATION"},
             "confirmation":format!("PREPARE {id}"),"submission":saved.submission,"training_authorized":false,"scheduler_submitted":false,"auto_submit":saved.auto_submit,"auto_submitted":saved.auto_submitted,"abandoned":abandoned,
             "frozen":{"executor":run.executor,"gpus":run.resources.gpus,"cpus":run.resources.cpus,"memory_gb":run.resources.memory_gb,"max_gpu_hours":saved.request.approval.max_gpu_hours}});
+        if saved.cancelled {
+            value["cancelled"] = json!(true);
+        }
         if let Some(reason) = &saved.abandoned_reason {
             value["abandoned_reason"] = json!(reason);
         }
@@ -351,6 +356,7 @@ impl Service {
             auto_submit: false,
             auto_submitted: false,
             abandoned: false,
+            cancelled: false,
             abandoned_reason: None,
         };
         write(&self.slots, &name(&id)?, &saved)?;
@@ -479,7 +485,7 @@ impl Service {
         let (saved, still_needed) = {
             let _lock = self.lock("preparations.experiment_continue#2")?;
             let mut saved = self.setup_load(project, id)?;
-            if saved.submission.is_some() {
+            if saved.submission.is_some() || saved.is_abandoned() {
                 return self.setup_view(&saved).map(Continue::View);
             }
             saved.started = true;
@@ -585,10 +591,11 @@ impl Service {
     ) -> cloud::Result<Value> {
         let _lock = self.lock("preparations.experiment_finish")?;
         let mut saved = self.setup_load(project, id)?;
-        if saved
-            .submission
-            .as_ref()
-            .is_some_and(|old| old["submission_id"] != submission["submission_id"])
+        if saved.is_abandoned()
+            || saved
+                .submission
+                .as_ref()
+                .is_some_and(|old| old["submission_id"] != submission["submission_id"])
         {
             return Err(cloud::Error::evidence());
         }
@@ -612,6 +619,9 @@ impl Service {
         }
         let _lock = self.lock("preparations.arm_auto_submit")?;
         let mut saved = self.setup_load(project, id)?;
+        if saved.is_abandoned() || saved.auto_submitted {
+            return self.setup_view(&saved);
+        }
         saved.auto_submit = true;
         saved.auto_submitted = false;
         self.slots
@@ -663,12 +673,30 @@ impl Service {
     /// Permanently mark a preparation as abandoned so a subsequent rebuild of its shared
     /// `runtime_id` can never resurrect it back into `PREPARING_IMAGE` or auto-submit.
     pub fn abandon_preparation(&self, project: &str, id: &str, reason: &str) -> cloud::Result<()> {
+        self.settle_unsubmitted(project, id, reason, false)
+    }
+
+    pub(crate) fn cancel_preparation(&self, project: &str, id: &str) -> cloud::Result<()> {
+        self.settle_unsubmitted(project, id, "cancelled before submission", true)
+    }
+
+    fn settle_unsubmitted(
+        &self,
+        project: &str,
+        id: &str,
+        reason: &str,
+        cancelled: bool,
+    ) -> cloud::Result<()> {
         let _lock = self.lock("preparations.abandon")?;
         let mut saved = self.setup_load(project, id)?;
-        if saved.submission.is_some() {
-            return Ok(());
+        if saved.submission.is_some() || saved.is_abandoned() {
+            return if cancelled && !saved.cancelled {
+                Err(cloud::Error::evidence())
+            } else {
+                Ok(())
+            };
         }
-        saved.auto_submitted = true;
+        saved.cancelled = cancelled;
         saved.abandoned = true;
         if !reason.is_empty() {
             saved.abandoned_reason = Some(reason.chars().take(240).collect());

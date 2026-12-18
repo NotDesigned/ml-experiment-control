@@ -542,6 +542,9 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
     ];
     if !get(preparation, "status").is_null() && get(preparation, "status") != "NOT_OBSERVED" {
         lines.push(format!("Preparation: {}", show(get(preparation, "status"))));
+        if let Some(reason) = preparation["abandoned_reason"].as_str() {
+            lines.push(format!("Reason: {}", truncate_cell(reason, 240)));
+        }
     }
     if let Some(state) = value["run_state"].as_str() {
         lines.insert(1, format!("State: {state}"));
@@ -999,6 +1002,15 @@ pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> Stri
 
 /// Diagnostic line shown by `ml-exp logs` when human text output would otherwise be blank.
 pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> String {
+    if value["availability"] == "NO_ATTEMPT"
+        && matches!(value["state"].as_str(), Some("FAILED" | "CANCELLED"))
+    {
+        return format!(
+            "{} before submission: {}. No training logs available.",
+            show(&value["state"]),
+            truncate_cell(value["reason"].as_str().unwrap_or("preparation ended"), 240)
+        );
+    }
     if value["availability"] == "NO_ATTEMPT" && value["state"] == "PREPARING_IMAGE" {
         return "PREPARING_IMAGE: no training Attempt yet; training logs are unavailable.".into();
     }
@@ -1059,7 +1071,7 @@ pub fn logs_summary_structured(
     metrics_val: Option<&Value>,
     preferred_metrics: &[String],
 ) -> Value {
-    if logs_val["availability"] == "NO_ATTEMPT" && logs_val["state"] == "PREPARING_IMAGE" {
+    if logs_val["availability"] == "NO_ATTEMPT" {
         let mut summary = logs_val.clone();
         summary["summary"] = Value::String(empty_logs_hint(logs_val, "both", None));
         return summary;
@@ -2574,6 +2586,14 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         if !t_parts.is_empty() {
             lines.push(format!("Timing: {}", t_parts.join(" · ")));
         }
+    }
+    if prep_status == "ABANDONED"
+        && matches!(state.as_str(), "FAILED" | "CANCELLED")
+        && get(value, "attempt_id").is_null()
+    {
+        let reason =
+            ml_exp_core::preparation::classify_pending(get(value, "preparation"), None).note;
+        lines.push(format!("Preparation: {}", truncate_cell(&reason, 240)));
     }
     if let Some(err_line) = image_error_line {
         lines.push(err_line);

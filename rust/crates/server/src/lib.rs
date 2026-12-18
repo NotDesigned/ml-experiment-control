@@ -271,6 +271,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             enabled.extend([
                 "native-experiment-preparations.v1",
                 "native-preparation-auto-submit.v1",
+                "native-preparation-cancel.v1",
                 "native-cloud-submissions.v1",
                 "execution-progress.v1",
                 "native-submissions.v1",

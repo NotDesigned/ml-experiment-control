@@ -56,6 +56,7 @@ enum MetricRead {
 
 pub struct Api {
     store: Store,
+    pub(crate) advancing_preparations: std::sync::Mutex<BTreeSet<String>>,
     settings: read_config::Settings,
     registry_root: PathBuf,
     registry: Directory,
@@ -130,6 +131,7 @@ impl Api {
                 .collect(),
             local_tracking: Default::default(),
             store,
+            advancing_preparations: Default::default(),
             registry_root: settings.registry_root.clone(),
             settings,
             registry,
@@ -275,6 +277,14 @@ impl Api {
         if let Ok(mut guard) = self.run_list_cache.write() {
             guard.remove(&(project.to_owned(), run.to_owned()));
         }
+    }
+    /// A missing Run is evidence only if the registry lookup succeeded.
+    pub(crate) fn preparation_run_exists(
+        &self,
+        project: &str,
+        run_id: &str,
+    ) -> Result<bool, Error> {
+        Ok(self.run_exists(project, run_id) || self.find_run(project, run_id)?.is_some())
     }
     /// O(1) check whether a Run directory already exists on disk for `(project, run_id)`.
     pub fn run_exists(&self, project: &str, run_id: &str) -> bool {

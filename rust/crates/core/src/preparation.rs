@@ -216,6 +216,15 @@ pub struct PendingStatus {
 /// `age_seconds` is `Some(now - mtime)` when known (e.g. from `.setup.json` on disk).
 pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus {
     if prep["abandoned"] == true || prep["status"] == "ABANDONED" {
+        if prep["cancelled"] == true {
+            return PendingStatus {
+                state: "CANCELLED",
+                note: "cancelled before submission".into(),
+                phase_label: Some("cancelled before submission"),
+                image_error_code: None,
+                image_error_detail: None,
+            };
+        }
         let reason = prep["abandoned_reason"]
             .as_str()
             .filter(|s| !s.is_empty())

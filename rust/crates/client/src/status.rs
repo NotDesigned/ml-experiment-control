@@ -211,7 +211,10 @@ impl Flow {
         if let Some(frozen) = value.get("frozen").filter(|v| !v.is_null()) {
             prep["frozen"] = frozen.clone();
         }
-        for key in ["auto_submit", "auto_submitted"] {
+        if let Some(reason) = value["abandoned_reason"].as_str() {
+            prep["abandoned_reason"] = json!(reason);
+        }
+        for key in ["auto_submit", "auto_submitted", "abandoned", "cancelled"] {
             if let Some(flag) = value[key].as_bool() {
                 prep[key] = json!(flag);
             }
@@ -728,6 +731,10 @@ impl Flow {
             value["preparation"]["pending_image"] = json!(pending.is_some());
             if let Some(state) = pending {
                 value["run_state"] = json!(state);
+            } else if let Some(stopped) = observation::stopped_preparation(&self.reference, prep)
+                .filter(|_| !self.materialized && self.attempt.is_none() && !truth(&self.run))
+            {
+                value["run_state"] = json!(stopped.state);
             }
         }
         annotate_publication(&mut value, &self.collection);

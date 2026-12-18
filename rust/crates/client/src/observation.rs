@@ -56,7 +56,7 @@ fn truth(value: &Value) -> bool {
         Value::Bool(true) => true,
     }
 }
-fn named_hex(value: &str, prefix: &str, len: usize) -> bool {
+pub(crate) fn named_hex(value: &str, prefix: &str, len: usize) -> bool {
     value.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == len
             && suffix
@@ -64,17 +64,27 @@ fn named_hex(value: &str, prefix: &str, len: usize) -> bool {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
-pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'static str> {
-    if reference.attempt_id.is_some()
-        || reference.submission.is_some()
-        || value["project"] != reference.project
-        || value["run_id"] != reference.run_id
-        || !value["preparation_id"]
+fn unbound(reference: &Reference, value: &Value) -> bool {
+    reference.attempt_id.is_none()
+        && reference.submission.is_none()
+        && value["project"] == reference.project
+        && value["run_id"] == reference.run_id
+        && value["preparation_id"]
             .as_str()
             .is_some_and(|id| named_hex(id, "preparation-", 32))
-        || value.get("submission") != Some(&Value::Null)
-        || !value["attempt_id"].is_null()
-        || value["scheduler_submitted"] == true
+        && value.get("submission") == Some(&Value::Null)
+        && value["attempt_id"].is_null()
+        && value["scheduler_submitted"] != true
+}
+pub(crate) fn stopped_preparation(
+    reference: &Reference,
+    value: &Value,
+) -> Option<ml_exp_core::preparation::PendingStatus> {
+    (unbound(reference, value) && value["status"] == "ABANDONED")
+        .then(|| ml_exp_core::preparation::classify_pending(value, None))
+}
+pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'static str> {
+    if !unbound(reference, value)
         || value["auto_submitted"] == true
         || !matches!(value["status"].as_str(), Some("PREPARED" | "PREPARING"))
     {

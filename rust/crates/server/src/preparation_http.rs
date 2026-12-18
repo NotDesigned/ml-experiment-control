@@ -46,6 +46,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             post(advance),
         )
         .route(
+            "/api/projects/{project}/experiment-preparations/{identity}/cancel",
+            post(cancel),
+        )
+        .route(
             "/api/projects/{project}/experiment-preparations/{identity}/auto-submit",
             post(arm_auto_submit),
         )
@@ -182,32 +186,123 @@ async fn advance(
                     .map_err(Into::into);
             }
         }
-        let cloud = api.cloud_only()?;
-        let slurm = api.submissions();
-        match cloud.experiment_continue(
-            &project,
-            &id,
-            &confirmation,
-            external(&slurm).as_ref(),
-            context,
-        )? {
-            Continue::View(view) => Ok(view),
-            // No lock is held across these calls. A repeat reaches the same Run and
-            // the same immutable Slurm slot, and `experiment_finish` refuses any other.
-            Continue::SubmitElsewhere { run, approval } => {
-                let slurm = api.slurm_only()?;
-                let run_id = run.run_id.clone();
-                slurm
-                    .create_run(&project, *run, &now)
-                    .map_err(crate::submission_http::creation_failure)?;
-                let submission = slurm.prepare(&project, &run_id, approval, context)?;
-                cloud
-                    .experiment_finish(&project, &id, submission)
-                    .map_err(Into::into)
-            }
-        }
+        let guard = Transition::claim(api, &id)?;
+        guard.advance(&project, context)
     })
     .await
+}
+
+// A cloud preparation can hand off to Slurm after releasing its storage lock.
+// Serialize cancellation with both continuation paths across that handoff.
+// Never hold a mutex during a build, backend I/O or reconciliation.
+struct Transition<'a> {
+    api: &'a api::Api,
+    id: &'a str,
+}
+impl Drop for Transition<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.api.advancing_preparations.lock() {
+            active.remove(self.id);
+        }
+    }
+}
+impl<'a> Transition<'a> {
+    fn claim(api: &'a api::Api, id: &'a str) -> Result<Self, Error> {
+        let busy = Error {
+            status: 503,
+            code: "CLOUD_RUN_BUSY",
+            detail: "preparation is advancing, check status and retry",
+        };
+        if !api
+            .advancing_preparations
+            .lock()
+            .map_err(|_| busy)?
+            .insert(id.to_owned())
+        {
+            return Err(busy);
+        }
+        Ok(Self { api, id })
+    }
+
+    fn advance(&self, project: &str, context: runs::Context<'_>) -> Result<Value, Error> {
+        let cloud = self.api.cloud_only()?;
+        let id = self.id;
+        let result = (|| -> Result<Value, Error> {
+            match cloud.experiment_continue(
+                project,
+                id,
+                &format!("PREPARE {id}"),
+                external(&self.api.submissions()).as_ref(),
+                context,
+            )? {
+                Continue::View(view) => Ok(view),
+                Continue::SubmitElsewhere { run, approval } => {
+                    let slurm = self.api.slurm_only()?;
+                    let run_id = run.run_id.clone();
+                    slurm
+                        .create_run(project, *run, context.now)
+                        .map_err(crate::submission_http::creation_failure)?;
+                    let submission = slurm.prepare(project, &run_id, approval, context)?;
+                    cloud
+                        .experiment_finish(project, id, submission)
+                        .map_err(Into::into)
+                }
+            }
+        })();
+        // Only deterministic pre-Run refusals are final. Preserve the original
+        // HTTP error for the caller and the public, fixed diagnostic for status.
+        if let Err(err) = &result {
+            if permanent_refusal(err) {
+                let view = cloud.experiment_status(project, id)?;
+                let run = view["run_id"].as_str().ok_or_else(invalid)?;
+                if view["submission"].is_null() && !self.api.preparation_run_exists(project, run)? {
+                    cloud.abandon_preparation(
+                        project,
+                        id,
+                        &format!("{}: {}", err.code, err.detail),
+                    )?;
+                }
+            }
+        }
+        result
+    }
+}
+
+fn permanent_refusal(err: &Error) -> bool {
+    err.status == 422 || err.code == "RUN_CREATION_DISABLED" && err.status == 403
+}
+
+async fn cancel(
+    State(state): State<Arc<AppState>>,
+    Path((project, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if api::no_parameters(query.as_deref()).is_err() {
+        return http_effect::failure(invalid());
+    }
+    let Ok(payload) = ml_exp_core::json::mapping(&body) else {
+        return http_effect::failure(invalid());
+    };
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        let _guard = Transition::claim(api, &id)?;
+        let cloud = api.cloud_only()?;
+        let view = cloud.experiment_status(&project, &id)?;
+        let run = view["run_id"].as_str().ok_or_else(invalid)?;
+        if Value::Object(payload) != json!({"confirmation":format!("CANCEL {id}"),"run_id":run}) {
+            return Err(invalid());
+        }
+        if !view["submission"].is_null() || !view["attempt_id"].is_null()
+            || (view["abandoned"] == true && view["cancelled"] != true)
+            || api.preparation_run_exists(&project, run)? {
+            return Err(Error {
+                status:409, code:"PREPARATION_ALREADY_SETTLED",
+                detail:"preparation has ended or a Run exists, check status before cancelling",
+            });
+        }
+        cloud.cancel_preparation(&project, &id)?;
+        Ok(json!({"project":project,"run_id":run,"preparation_id":id,"status":"CANCELLED","scheduler_submitted":false}))
+    }).await
 }
 
 async fn arm_auto_submit(
@@ -265,9 +360,19 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
         };
         let mut submission_id = existing_sub;
         if submission_id.is_none() {
+            let Ok(guard) = Transition::claim(api, &prep_id) else {
+                continue;
+            };
             let Ok(view) = cloud.experiment_status(&project, &prep_id) else {
                 continue;
             };
+            // The scan can predate a cancellation or a foreground handoff.
+            if view["abandoned"] == true
+                || view["auto_submitted"] == true
+                || !view["submission"].is_null()
+            {
+                continue;
+            }
             // If the Run was already materialized (e.g. via a baremetal/external path or
             // prior attempt), stop retrying this preparation slot so it never loops forever.
             if view["run_id"]
@@ -311,40 +416,8 @@ pub(crate) fn drive_auto_submit_once(api: &crate::api::Api) {
             if !matches!(rt_status, "READY" | "EXISTING") {
                 continue;
             }
-            let confirmation = format!("PREPARE {prep_id}");
-            let slurm = api.submissions();
-            let advanced = match cloud.experiment_continue(
-                &project,
-                &prep_id,
-                &confirmation,
-                external(&slurm).as_ref(),
-                context,
-            ) {
-                Ok(Continue::View(v)) => v,
-                Ok(Continue::SubmitElsewhere { run, approval }) => {
-                    if let Ok(slurm) = api.slurm_only() {
-                        let run_id = run.run_id.clone();
-                        match slurm
-                            .create_run(&project, *run, &now)
-                            .map_err(crate::submission_http::creation_failure)
-                            .and_then(|_| {
-                                slurm
-                                    .prepare(&project, &run_id, approval, context)
-                                    .map_err(Error::from)
-                            })
-                            .and_then(|sub| {
-                                cloud
-                                    .experiment_finish(&project, &prep_id, sub)
-                                    .map_err(Error::from)
-                            }) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                Err(_) => continue,
+            let Ok(advanced) = guard.advance(&project, context) else {
+                continue;
             };
             submission_id = advanced["submission"]["submission_id"]
                 .as_str()
@@ -417,4 +490,20 @@ pub fn start_auto_submit_worker(
             }
         }
     })
+}
+
+#[test]
+fn only_deterministic_admission_refusals_stop_a_preparation() {
+    for status in [404, 409, 429, 500, 503, 504] {
+        assert!(!permanent_refusal(&Error {
+            status,
+            code: "RUN_CREATION_BUSY",
+            detail: ""
+        }));
+    }
+    assert!(permanent_refusal(&Error {
+        status: 422,
+        code: "RUN_CREATION_REJECTED",
+        detail: "unsupported checkpoint"
+    }));
 }

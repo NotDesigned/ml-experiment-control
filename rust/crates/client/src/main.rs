@@ -2197,24 +2197,19 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         let mut cancelled_vals = Vec::with_capacity(targets.len());
                         let mut cancelled_names = Vec::with_capacity(targets.len());
                         for raw in &targets {
-                            let chosen_dir = ml_exp_client::submit::sync_run_directory(
+                            let (run_name, value) = ml_exp_client::submit::cancel_named(
                                 &client,
                                 &state_dir,
                                 project.as_deref(),
                                 default_proj,
                                 raw,
-                            )?;
-                            let rec = ml_exp_client::submit::latest(&chosen_dir)?;
-                            let value = ml_exp_client::submit::cancel(
-                                &client,
-                                &chosen_dir,
                                 hooks(
                                     &mut |summary| confirm(summary, auto_yes),
                                     &mut printed,
                                     false,
                                 ),
                             )?;
-                            cancelled_names.push(rec.run_id);
+                            cancelled_names.push(run_name);
                             cancelled_vals.push(value);
                         }
                         if args.json {
@@ -2224,10 +2219,18 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                 Output::Json(serde_json::json!({ "cancelled": cancelled_vals }))
                             }
                         } else {
+                            let mut before_submission = Vec::new();
                             let mut verified: Vec<String> = Vec::new();
                             let mut pending: Vec<String> = Vec::new();
                             let mut uncertain: Vec<String> = Vec::new();
                             for (name, val) in cancelled_names.iter().zip(cancelled_vals.iter()) {
+                                if val["status"] == "CANCELLED"
+                                    && val["preparation_id"].is_string()
+                                    && val["scheduler_submitted"] == false
+                                {
+                                    before_submission.push(name.clone());
+                                    continue;
+                                }
                                 let is_uncertain = val["delivery_uncertain"] == true;
                                 let is_verified = val["cancellation"]["termination_verified"]
                                     == true
@@ -2244,6 +2247,12 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                 }
                             }
                             let mut lines = Vec::new();
+                            if !before_submission.is_empty() {
+                                lines.push(format!(
+                                    "Cancelled before submission: {}.",
+                                    before_submission.join(", ")
+                                ));
+                            }
                             if !verified.is_empty() {
                                 lines.push(format!(
                                     "Cancelled (termination verified): {}.",

@@ -145,6 +145,12 @@ fn attempt_read(reference: Reference, attempt: String, query: Query) -> Result<S
     }))
 }
 fn preparing_logs(reference: &Reference, preparation: &Value) -> Option<Step> {
+    if let Some(stopped) = observation::stopped_preparation(reference, preparation) {
+        return Some(Step::Complete(json!({
+            "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
+            "state":stopped.state, "reason":stopped.note, "streams":{}, "availability":"NO_ATTEMPT"
+        })));
+    }
     let state = observation::pending_image(reference, preparation)?;
     Some(Step::Complete(json!({
         "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
@@ -429,6 +435,44 @@ mod pending_tests {
             panic!()
         };
         value
+    }
+
+    #[test]
+    fn stopped_preparations_have_a_reason_and_never_wait_for_an_image() {
+        use crate::wait::{RunOutcome, WaitUntil, evaluate_run};
+        for (cancelled, state, reason) in [
+            (
+                false,
+                "FAILED",
+                "RUN_CREATION_REJECTED: unsupported restore",
+            ),
+            (true, "CANCELLED", "cancelled before submission"),
+        ] {
+            let mut prep = preparation();
+            prep["status"] = json!("ABANDONED");
+            prep["abandoned"] = json!(true);
+            prep["cancelled"] = json!(cancelled);
+            prep["abandoned_reason"] = json!(reason);
+            prep["runtime"]["status"] = json!("EXISTING");
+            let value = discovered_status(&prep);
+            assert_eq!(value["run_state"], state);
+            assert_eq!(
+                evaluate_run(&value, WaitUntil::Succeeded),
+                RunOutcome::FailedEarly
+            );
+            let concise = presentation::concise_status_for(&value, false).unwrap();
+            assert!(concise.contains(reason), "{concise}");
+            assert!(
+                presentation::status_summary_for(&value, false)
+                    .unwrap()
+                    .contains(reason)
+            );
+            let Step::Complete(doc) = discover().accept(Ok(prep)).unwrap() else {
+                panic!()
+            };
+            assert_eq!(doc["state"], state);
+            assert!(presentation::empty_logs_hint(&doc, "both", None).contains(reason));
+        }
     }
 
     #[test]

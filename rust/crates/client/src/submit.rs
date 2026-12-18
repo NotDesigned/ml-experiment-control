@@ -1566,6 +1566,9 @@ fn request(
 /// A missing receipt alone proves nothing: after an API restart the build may still be
 /// running, and it reports just that. Only the builder saying it is idle ends that wait.
 fn stopped(view: &Value, builder_idle: bool) -> Option<String> {
+    if view["abandoned"] == true || view["status"] == "ABANDONED" {
+        return Some(ml_exp_core::preparation::classify_pending(view, None).note);
+    }
     if let Some(code) = view["error_code"].as_str() {
         return Some(format!("data preparation failed with {code}"));
     }
@@ -2175,6 +2178,41 @@ pub fn sync_run_directory(
     default_project: Option<&str>,
     raw_run: &str,
 ) -> Result<PathBuf, Error> {
+    match lookup_named(
+        client,
+        directory,
+        explicit_project,
+        default_project,
+        raw_run,
+    )? {
+        NamedRun::Record(dir) => Ok(dir),
+        NamedRun::Unsubmitted {
+            project,
+            run,
+            local_dir,
+        } => local_dir.ok_or_else(|| {
+            Error::Submit(format!(
+                "Run `{project}/{run}` has no submission yet and no local record"
+            ))
+        }),
+    }
+}
+
+enum NamedRun {
+    Record(PathBuf),
+    Unsubmitted {
+        project: String,
+        run: String,
+        local_dir: Option<PathBuf>,
+    },
+}
+fn lookup_named(
+    client: &Client,
+    directory: &Path,
+    explicit_project: Option<&str>,
+    default_project: Option<&str>,
+    raw_run: &str,
+) -> Result<NamedRun, Error> {
     let (inline_proj, run) = split_project_run(explicit_project, raw_run)?;
     identity::validate_id(run)
         .map_err(|_| Error::Submit(format!("{run} is not a valid Run name")))?;
@@ -2206,7 +2244,7 @@ pub fn sync_run_directory(
         Err(err) => match local_dir {
             Some(dir) => {
                 eprintln!("warning: submission lookup failed ({err}), using cached record");
-                return Ok(dir);
+                return Ok(NamedRun::Record(dir));
             }
             None => return Err(err),
         },
@@ -2230,15 +2268,103 @@ pub fn sync_run_directory(
                     let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
                 }
             }
-            return Ok(own);
+            return Ok(NamedRun::Record(own));
         }
     }
 
-    local_dir.ok_or_else(|| {
-        Error::Submit(format!(
-            "Run `{project}/{run}` has no submission yet and no local record"
-        ))
+    if resp["project"] != project
+        || resp["run_id"] != run
+        || !resp["submissions"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(Error::Response);
+    }
+    Ok(NamedRun::Unsubmitted {
+        project,
+        run: run.to_owned(),
+        local_dir,
     })
+}
+
+pub fn cancel_named(
+    client: &Client,
+    directory: &Path,
+    explicit_project: Option<&str>,
+    default_project: Option<&str>,
+    raw_run: &str,
+    hooks: Hooks<'_>,
+) -> Result<(String, Value), Error> {
+    let (project, run) = match lookup_named(
+        client,
+        directory,
+        explicit_project,
+        default_project,
+        raw_run,
+    )? {
+        NamedRun::Record(dir) => {
+            let record = latest(&dir)?;
+            return Ok((record.run_id, cancel(client, &dir, hooks)?));
+        }
+        NamedRun::Unsubmitted { project, run, .. } => (project, run),
+    };
+    let health = client.health()?;
+    if !health["capabilities"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v == "native-preparation-cancel.v1"))
+    {
+        return Err(Error::Submit(
+            "server does not support cancelling a preparation before submission".into(),
+        ));
+    }
+    let view = client.get(&format!(
+        "/api/runs/{}/{}/preparation",
+        observation::segment(&project)?,
+        observation::segment(&run)?
+    ))?;
+    let id = cancellable_preparation(&view, &project, &run)?;
+    if !(hooks.confirm)(&format!(
+        "Cancel preparation for {project}/{run} before submission"
+    ))? {
+        return Err(Error::Observation("not cancelled; nothing was sent"));
+    }
+    let value = client.post(
+        &format!(
+            "/api/projects/{}/experiment-preparations/{id}/cancel",
+            observation::segment(&project)?
+        ),
+        &json!({"confirmation":format!("CANCEL {id}"), "run_id":run}),
+    )?;
+    if value["project"] != project
+        || value["run_id"] != run
+        || value["preparation_id"] != id
+        || value["status"] != "CANCELLED"
+        || value["scheduler_submitted"] != false
+    {
+        return Err(Error::Response);
+    }
+    Ok((run, value))
+}
+
+fn cancellable_preparation<'a>(
+    view: &'a Value,
+    project: &str,
+    run: &str,
+) -> Result<&'a str, Error> {
+    if view["project"] != project
+        || view["run_id"] != run
+        || view.get("submission") != Some(&Value::Null)
+        || !view["attempt_id"].is_null()
+        || view["scheduler_submitted"] != false
+        || !(matches!(view["status"].as_str(), Some("PREPARED" | "PREPARING"))
+            || view["status"] == "ABANDONED" && view["cancelled"] == true)
+    {
+        return Err(Error::Submit(
+            "no pending preparation for this Run, check ml-exp status".into(),
+        ));
+    }
+    view["preparation_id"]
+        .as_str()
+        .filter(|id| observation::named_hex(id, "preparation-", 32))
+        .ok_or(Error::Response)
 }
 
 /// The default output for multi-seed batch submissions too.
@@ -3415,6 +3541,11 @@ fn run_with_archive(
             Err(error) => return Err(error),
         }
     };
+    if let Some(view) = saved.as_ref().filter(|v| v["status"] == "ABANDONED") {
+        return Err(Error::Submit(
+            ml_exp_core::preparation::classify_pending(view, None).note,
+        ));
+    }
     // Before anything about today's executors can refuse: a job that exists stays reachable.
     if let Some(id) = saved
         .as_ref()
@@ -4508,7 +4639,9 @@ fn arm_auto_submit(client: &Client, project: &str, preparation_id: &str, health:
     let path =
         format!("/api/projects/{project}/experiment-preparations/{preparation_id}/auto-submit");
     let body = json!({"confirmation": format!("AUTO_SUBMIT {preparation_id}")});
-    client.post(&path, &body).is_ok()
+    client
+        .post(&path, &body)
+        .is_ok_and(|view| view["auto_submit"] == true && view["abandoned"] != true)
 }
 
 fn prepared(
@@ -4786,6 +4919,30 @@ mod tests {
             Err(Error::Submit(_))
         ));
     }
+    #[test]
+    fn preparation_cancel_is_bound_to_one_unsubmitted_run() {
+        let id = format!("preparation-{}", "1".repeat(32));
+        let view = json!({"project":"demo","run_id":"training","preparation_id":id,"status":"PREPARING",
+            "submission":null,"scheduler_submitted":false,"attempt_id":null});
+        assert_eq!(
+            cancellable_preparation(&view, "demo", "training").unwrap(),
+            id
+        );
+        for (key, value) in [
+            ("project", json!("other")),
+            ("run_id", json!("other")),
+            ("preparation_id", json!("../other")),
+            ("submission", json!({})),
+            ("attempt_id", json!("attempt-001")),
+            ("scheduler_submitted", json!(true)),
+            ("status", json!("ABANDONED")),
+        ] {
+            let mut changed = view.clone();
+            changed[key] = value;
+            assert!(cancellable_preparation(&changed, "demo", "training").is_err());
+        }
+    }
+
     #[test]
     fn a_saved_preparation_is_shown_as_it_was_frozen() {
         let identity = identify(

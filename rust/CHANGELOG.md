@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.19 (2026-12-18)
+
+- Stop automatic submission when Run creation rejects the configuration before any Run exists. Status, wait and logs now distinguish a failed preparation from an image build and preserve the refusal reason. This includes unsupported cloud checkpoint restores on Slurm. FB-819e93a6438f3cc2, FB-800a95ff2cddc174.
+- Use `ml-exp cancel PROJECT/RUN` to stop a pending preparation before it creates a Run. Cancellation disarms automatic submission and leaves shared image builds intact. FB-dc25ae5135a8e352.
+
 ## 0.41.18 (2026-12-18)
 
 - Hide unconfirmed submissions from default lists after 24 hours from the original execution claim. Use `ml-exp ps --state unconfirmed`, `--all` or the individual run status to investigate. Expiration changes visibility only and never permits another submission.

@@ -2962,6 +2962,43 @@ async fn prepared_over_http(app: &axum::Router, request: &Value) -> (String, Str
 }
 
 #[tokio::test]
+async fn cancellation_disarms_exact_preparation_without_creating_a_run() {
+    let f = Fixture::new(Kind::Pai);
+    let side = slurm_preparation_side(&f, true);
+    let app = routing_app(
+        &f,
+        routing_api(&f, Some(side.slurm.clone()), Some(side.cloud.clone())),
+    );
+    let request = slurm_preparation(&side.runtime_id, REQUEST_A, "cancel-before-run");
+    let id = preparation_request(request.clone()).id("demo").unwrap();
+    let (show, advance, body) = prepared_over_http(&app, &request).await;
+    let arm = format!("{show}/auto-submit");
+    let confirm = json!({"confirmation":format!("AUTO_SUBMIT {id}")}).to_string();
+    assert_eq!(routed(&app, "POST", &arm, &confirm).await.0, 200);
+    let path = format!("{show}/cancel");
+    let wrong = json!({"confirmation":format!("CANCEL {id}"),"run_id":"other"}).to_string();
+    assert_eq!(routed(&app, "POST", &path, &wrong).await.0, 422);
+    assert_eq!(side.cloud.pending_auto_submit_preparations().len(), 1);
+    let exact =
+        json!({"confirmation":format!("CANCEL {id}"),"run_id":"cancel-before-run"}).to_string();
+    for _ in 0..2 {
+        let (status, doc) = routed(&app, "POST", &path, &exact).await;
+        assert_eq!(status, 200, "{doc}");
+        assert_eq!(doc["status"], "CANCELLED");
+    }
+    for (path, request) in [(&arm, &confirm), (&advance, &body)] {
+        let (status, doc) = routed(&app, "POST", path, request).await;
+        assert_eq!(status, 200, "{doc}");
+        assert_eq!(doc["cancelled"], true);
+        assert!(doc["submission"].is_null());
+    }
+    assert!(f.open().pending_auto_submit_preparations().is_empty());
+    assert!(!f.run_directory("cancel-before-run").exists());
+    assert!(f.provider.calls().is_empty());
+    assert!(!side.ssh_calls.exists());
+}
+
+#[tokio::test]
 async fn a_slurm_preparation_submits_through_slurm_and_repeats_from_saved_state() {
     for kind in KINDS {
         let f = Fixture::new(kind);
@@ -2985,6 +3022,13 @@ async fn a_slurm_preparation_submits_through_slurm_and_repeats_from_saved_state(
         assert_eq!(ready["submission"]["reused"], false);
         assert!(f.run_directory("prepared").join("manifest.json").exists());
 
+        let cancel = json!({"confirmation":format!("CANCEL {id}"),"run_id":"prepared"}).to_string();
+        assert_eq!(
+            routed(&app, "POST", &format!("{show}/cancel"), &cancel)
+                .await
+                .0,
+            409
+        );
         // Asking Slurm again would answer `reused: true`, so an identical view
         // means this one came from the saved state alone.
         let (status, repeated) = routed(&app, "POST", &advance, &body).await;
@@ -3085,12 +3129,30 @@ async fn a_slurm_refusal_during_a_preparation_reaches_the_client_with_its_own_co
     );
     let mut request = slurm_preparation(&side.runtime_id, REQUEST_A, "too-large");
     request["run"]["resources"]["memory_gb"] = json!(513);
-    let (_, advance, body) = prepared_over_http(&app, &request).await;
+    let (show, advance, body) = prepared_over_http(&app, &request).await;
+    let id = preparation_request(request.clone()).id("demo").unwrap();
+    let arm = json!({"confirmation":format!("AUTO_SUBMIT {id}")}).to_string();
+    assert_eq!(
+        routed(&app, "POST", &format!("{show}/auto-submit"), &arm)
+            .await
+            .0,
+        200
+    );
     let (status, refused) = routed(&app, "POST", &advance, &body).await;
     assert_eq!(
         (status, refused["code"].as_str()),
         (422, Some("RUN_CREATION_REJECTED"))
     );
+    let (_, stopped) = routed(&app, "GET", &show, "").await;
+    assert_eq!(stopped["status"], "ABANDONED", "{stopped}");
+    assert!(
+        stopped["abandoned_reason"]
+            .as_str()
+            .unwrap()
+            .contains("RUN_CREATION_REJECTED")
+    );
+    assert!(side.cloud.pending_auto_submit_preparations().is_empty());
+    assert_eq!(routed(&app, "POST", &advance, &body).await.1, stopped);
     assert!(!f.run_directory("too-large").exists());
     assert!(f.provider.calls().is_empty());
     assert!(!side.ssh_calls.exists());
