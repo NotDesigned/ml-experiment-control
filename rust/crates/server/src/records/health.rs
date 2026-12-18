@@ -213,7 +213,7 @@ impl Store {
         self.tracking_scopes_at(guard, time::OffsetDateTime::now_utc().unix_timestamp())
     }
 
-    pub(super) fn tracking_scopes_at(
+    pub(in crate::records) fn tracking_scopes_at(
         &self,
         guard: &RecordGuard<'_>,
         now: i64,
