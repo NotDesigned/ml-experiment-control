@@ -19,13 +19,16 @@ impl Service {
         Ok(saved.into_iter().map(|p|json!({"project":project,"run_id":run,"attempt_id":p.binding.attempt_id,"submission_id":p.plan["action_id"]})).collect())
     }
     pub(super) fn lock(&self) -> Result<FileLock> {
+        self.lock_cancellable(None)
+    }
+    pub(super) fn lock_cancellable(&self, cancelled: Option<&AtomicBool>) -> Result<FileLock> {
         self.directory
             .lock(
                 OsStr::new(LOCK),
                 LockOptions {
                     wait: ml_exp_io::directory::Wait::Until {
                         deadline: std::time::Instant::now() + std::time::Duration::from_secs(25),
-                        cancelled: None,
+                        cancelled,
                     },
                     ..Default::default()
                 },
