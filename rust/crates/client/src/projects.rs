@@ -290,3 +290,77 @@ pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Er
             }
         })
 }
+
+/// Check the active project catalog before publishing code for exec.
+pub fn ensure_exec_project(client: &Client, project: &str, health: &Value) -> Result<(), Error> {
+    if let Some(create) = exec_project_plan(project, |path| client.get(path))? {
+        execute(client, &create, health)?;
+    }
+    Ok(())
+}
+
+fn exec_project_plan(
+    project: &str,
+    get: impl FnOnce(&str) -> Result<Value, Error>,
+) -> Result<Option<Plan>, Error> {
+    let create = plan(Command::Create {
+        project,
+        title: None,
+    })?;
+    let catalog = get("/api/projects")?;
+    let mut found = false;
+    for row in catalog.as_array().ok_or(Error::Response)? {
+        let id = row["project"].as_str().ok_or(Error::Response)?;
+        identity::validate_id(id).map_err(|_| Error::Response)?;
+        found |= id == project;
+    }
+    Ok((!found).then_some(create))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsupported() -> Error {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(501, None, None, &[], "", 0),
+        ))
+    }
+
+    #[test]
+    fn exec_with_code_uses_catalog_and_only_creates_an_absent_project() {
+        let lookup = |path: &str| {
+            if path == "/api/projects" {
+                Ok(json!([{"project":"sample-extra"}, {"project":"sample"}]))
+            } else {
+                Err(unsupported())
+            }
+        };
+        assert!(exec_project_plan("sample", lookup).unwrap().is_none());
+        let create = exec_project_plan("other", lookup).unwrap().unwrap();
+        assert_eq!(create.path(), "/api/projects");
+        assert_eq!(
+            serde_json::from_slice::<Value>(create.body().unwrap()).unwrap(),
+            json!({"project":"other"})
+        );
+    }
+
+    #[test]
+    fn exec_with_code_never_treats_a_failed_lookup_as_absence() {
+        assert!(matches!(
+            exec_project_plan("sample", |_| Err(unsupported())),
+            Err(Error::Http(f)) if f.status == 501 && f.error_code == "API_ERROR"
+        ));
+        for malformed in [
+            json!({}),
+            json!([{"title":"sample"}]),
+            json!([{"project":"a/b"}]),
+        ] {
+            assert!(matches!(
+                exec_project_plan("sample", |_| Ok(malformed)),
+                Err(Error::Response)
+            ));
+        }
+        assert!(exec_project_plan("a/b", |_| panic!("unexpected lookup")).is_err());
+    }
+}

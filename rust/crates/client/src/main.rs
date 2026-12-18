@@ -2776,16 +2776,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         let proj_for_code = resolved_project
                             .clone()
                             .unwrap_or_else(|| "ephemeral".to_owned());
-                        if client
-                            .get(&format!("/api/projects/{proj_for_code}"))
-                            .is_err()
-                        {
-                            let create = projects::plan(projects::Command::Create {
-                                project: &proj_for_code,
-                                title: None,
-                            })?;
-                            let _ = projects::execute(&client, &create, &health);
-                        }
+                        projects::ensure_exec_project(&client, &proj_for_code, &health)?;
                         let mut merged_excludes = ambient_repo_cfg.exclude.clone();
                         for p in exclude {
                             if !merged_excludes.contains(&p) {
