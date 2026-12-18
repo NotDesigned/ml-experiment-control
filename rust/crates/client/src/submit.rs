@@ -1815,7 +1815,7 @@ pub fn batch_outcomes<T>(
 
 /// Send once and say truthfully what is known afterwards. A lost reply says nothing about
 /// whether the claim happened, so the server's record decides: EXECUTING or later goes on
-/// to reconcile, and still PREPARED is reported as not sent, never as success.
+/// to reconcile. PREPARED may still be delivering files before the claim.
 fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
     let current = match dispatch(client, id, health) {
         Ok(current) => current,
@@ -1824,8 +1824,8 @@ fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
     };
     if unsent(&current["status"]) {
         return Err(Error::Submit(format!(
-            "as far as the server shows, no job has been sent: {id} is still {}. \
-             Run this command again",
+            "The server record shows no job has been sent yet. {id} is still {}. \
+             Delivery may still be in progress. Recheck this run before resubmitting.",
             current["status"].as_str().unwrap_or("unsent")
         )));
     }
@@ -3614,6 +3614,9 @@ fn run_with_archive(
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
+    );
+    (hooks.progress)(
+        "Waiting for submission confirmation. If interrupted, check this run before resubmitting.",
     );
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
