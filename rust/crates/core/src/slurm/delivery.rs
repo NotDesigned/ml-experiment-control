@@ -16,6 +16,8 @@ pub const FORMAT: &str = "slurm-delivery.v1";
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DeliveryFailure {
     Unconfirmed,
+    GatewayTimedOut,
+    InputIncomplete,
     ConnectionFailed,
     AuthenticationFailed,
     HostKeyRejected,
@@ -37,6 +39,12 @@ impl DeliveryFailure {
     pub fn detail(self) -> &'static str {
         match self {
             Self::Unconfirmed => "worker or code delivery to shared storage was not confirmed",
+            Self::GatewayTimedOut => {
+                "the Slurm gateway delivery deadline expired before confirmation; no scheduler operation was issued by this request"
+            }
+            Self::InputIncomplete => {
+                "the server could not send all delivery input to the Slurm gateway; no scheduler operation was issued by this request"
+            }
             Self::ConnectionFailed => {
                 "SSH connection to the Slurm gateway failed during delivery; no scheduler operation was issued"
             }

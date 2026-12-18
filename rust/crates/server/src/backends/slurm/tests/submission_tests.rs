@@ -2449,7 +2449,12 @@ fn code_receive_child() {
             (CODE_REFUSED, 1)
         }
     };
-    fs::write(root.join("code-answer"), line).unwrap();
+    // The gateway prints a login notice before both checks and transfers.
+    fs::write(
+        root.join("code-answer"),
+        format!("Synthetic gateway notice\r\n{line}\n"),
+    )
+    .unwrap();
     fs::write(root.join("code-exit"), exit.to_string()).unwrap();
 }
 /// The server's store of every release's worker, counting what it sends.
