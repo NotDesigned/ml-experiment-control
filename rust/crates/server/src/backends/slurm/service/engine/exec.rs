@@ -211,6 +211,7 @@ impl Service {
         }
         let payload = serde_json::to_vec(&json!({
             "exec_id": exec_id,
+            "eval_root": evaluation.then_some(&backend.profile.run_root),
             "mounted_runs": mounted_runs,
             "env_aliases": env_aliases,
             "env": env,
@@ -280,7 +281,38 @@ impl Service {
     }
 }
 
-const SLURM_EXEC_LAUNCHER: &str = "python3 -u -c 'import json,os,pathlib,shutil,subprocess,sys; cfg=json.load(sys.stdin); work=pathlib.Path(\"/tmp/ml-exp-exec-\"+cfg[\"exec_id\"]); mdir=work/\"mounted_runs\"; mdir.mkdir(parents=True,exist_ok=True); env=os.environ.copy(); mounts=cfg.get(\"mounted_runs\") or {}; [os.symlink(p,mdir/a) for a,p in mounts.items()]; [env.__setitem__(\"ML_EXP_MOUNT_\"+cfg[\"env_aliases\"][a],p) for a,p in mounts.items()]; (env.__setitem__(\"MOUNTED_RUNS_JSON\",json.dumps(mounts,sort_keys=True)) if mounts else None); [env.__setitem__(k,v) for k,v in (cfg.get(\"env\") or {}).items()]; cmd=list(cfg.get(\"command\") or []); sc=cfg.get(\"script\"); sp=work/\"script.py\"; (sp.write_text(sc,encoding=\"utf-8\"),env.__setitem__(\"ML_EXP_SCRIPT\",str(sp))) if sc is not None else None; cmd=(cmd or [sys.executable or \"python3\",\"-u\",str(sp)]); env[\"PYTHONUNBUFFERED\"]=\"1\"; p=subprocess.run(cmd,cwd=str(work),env=env); shutil.rmtree(work,ignore_errors=True); print(f\"ML_EXPD_EXEC_EXIT={p.returncode}\",flush=True); sys.exit(p.returncode)'";
+// Evaluation data belongs on the configured filesystem. Keep it separate
+// from the delivered snapshot and the mounted Attempt, even on child failure.
+const SLURM_EXEC_LAUNCHER: &str = r#"python3 -u -c '
+import json, os, pathlib, subprocess, sys, tempfile
+cfg = json.load(sys.stdin)
+root = cfg.get("eval_root")
+prefix = ".ml-exp-exec-" + cfg["exec_id"] + "-"
+with tempfile.TemporaryDirectory(prefix=prefix, dir=root or "/tmp") as directory:
+    work = pathlib.Path(directory)
+    mdir = work / "mounted_runs"
+    mdir.mkdir()
+    env = os.environ.copy()
+    mounts = cfg.get("mounted_runs") or {}
+    for alias, path in mounts.items():
+        os.symlink(path, mdir / alias)
+        env["ML_EXP_MOUNT_" + cfg["env_aliases"][alias]] = path
+    if mounts:
+        env["MOUNTED_RUNS_JSON"] = json.dumps(mounts, sort_keys=True)
+    env.update(cfg.get("env") or {})
+    if root:
+        env.update(TMPDIR=directory, TEMP=directory, TMP=directory)
+    cmd = list(cfg.get("command") or [])
+    script = cfg.get("script")
+    sp = work / "script.py"
+    if script is not None:
+        sp.write_text(script, encoding="utf-8")
+        env["ML_EXP_SCRIPT"] = str(sp)
+    env["PYTHONUNBUFFERED"] = "1"
+    p = subprocess.run(cmd or [sys.executable or "python3", "-u", str(sp)], cwd=directory, env=env)
+print(f"ML_EXPD_EXEC_EXIT={p.returncode}", flush=True)
+sys.exit(p.returncode)
+'"#;
 
 #[test]
 fn slurm_exec_inline_python_parses_before_any_command_runs() {

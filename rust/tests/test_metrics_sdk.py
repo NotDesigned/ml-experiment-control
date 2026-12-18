@@ -25,6 +25,38 @@ class Tests(unittest.TestCase):
         self.path = Path(temp.name, "metrics.jsonl")
         self.addCleanup(ml_exp.finish)
 
+    def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
+        import io
+        import runpy
+        import shlex
+        from contextlib import redirect_stdout
+        from unittest.mock import Mock
+
+        root = self.path.parent.resolve()
+        server = Path(__file__).resolve().parents[1] / "crates/server/src"
+        source = server / "backends/slurm/service/engine/exec.rs"
+        launcher = source.read_text().split('const SLURM_EXEC_LAUNCHER: &str = r#"', 1)[1]
+        command = shlex.split(launcher.split('"#;', 1)[0])
+        self.assertEqual(command[:3], ["python3", "-u", "-c"])
+        self.assertEqual(len(command), 4)
+        script = root / "launcher.py"
+        script.write_text(command[-1])
+        cfg = {"exec_id": "fixture", "eval_root": str(root), "script": "# fixture",
+               "env": {"TMPDIR": "/tmp"}}
+
+        def child(argv, *, cwd, env):
+            self.assertEqual(Path(cwd).parent, root)
+            for key in ("TMPDIR", "TMP", "TEMP"):
+                self.assertEqual(env[key], cwd)
+            self.assertEqual(Path(argv[-1]).read_text(), cfg["script"])
+            return Mock(returncode=7)
+
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(cfg))), redirect_stdout(io.StringIO()), \
+                patch.object(subprocess, "run", side_effect=child) as run, self.assertRaises(SystemExit) as exc:
+            runpy.run_path(str(script))
+        self.assertEqual(exc.exception.code, 7)
+        self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+
     def test_attach_eval_collects_only_fresh_outputs(self):
         import io
         import runpy

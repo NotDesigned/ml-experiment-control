@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.15 (2026-12-18)
+
+- Slurm attach-eval now delivers the authorized source snapshot, mounts the selected completed attempt, and collects fresh results from an isolated output directory. Evaluation scratch space uses the configured run filesystem. FB-6834770d399775ca.
+- Validate the expanded Slurm torchrun command before upload and admission. Report reserved environment keys without printing their values. FB-00bd27d5b0588289.
+- On an uncertain execution or reconciliation response, check the original submission, attempt and ledger revision. Never replay execution. Stop the batch if the outcome cannot be confirmed and retain the submission ID and HTTP diagnostics. FB-683d36a4ab749d97, FB-efe9b5ab55483417, FB-10216d92a637fce8.
+
 ## 0.41.14 (2026-12-18)
 
 - Fix read-side behavior and input checks in transport with regression coverage. FB-031aeb1f27622a13, FB-9a24f2782ae83ece.

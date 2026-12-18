@@ -2776,6 +2776,7 @@ async fn attach_eval_exec_delivers_only_owned_code_and_mounts_the_requested_atte
         f.profile.run_root
     );
     assert_eq!(payload["mounted_runs"], json!({"created":state}));
+    assert_eq!(payload["eval_root"], f.profile.run_root);
     assert_eq!(payload["script"], script);
     assert_eq!(payload["env"]["SOURCE_DIR"], work);
     assert_eq!(payload["env"]["ML_EXP_SLURM_EVAL_SOURCE"], "1");
