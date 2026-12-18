@@ -479,7 +479,7 @@ pub fn definition(
     {
         return Err(Error("frozen delivery"));
     }
-    slurm::managed::plan_with_inputs(
+    slurm::managed::document_package(
         &Scope {
             project: binding.project.clone(),
             run_id: binding.run_id.clone(),
@@ -487,10 +487,10 @@ pub fn definition(
         },
         &spec,
         &worker,
-        attempt.get("native_checkpoint"),
+        attempt,
         &datasets,
     )
-    .map_err(|_| Error("managed worker runtime or environment"))?;
+    .map_err(Error)?;
     let gpu = slurm::parse_gres(&spec.backend.gres).map_err(|_| Error("GPU request"))?;
     let seconds = slurm::walltime_seconds(&spec.backend.time).map_err(|_| Error("walltime"))?;
     if spec.storage.run_dir

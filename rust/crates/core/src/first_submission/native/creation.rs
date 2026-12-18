@@ -1001,7 +1001,16 @@ mod tests {
         check_delivery(slurm::Launcher::HtRun, true);
     }
 
+    #[test]
+    fn host_torchrun_admits_a_relative_script_and_stages_one_wrapper() {
+        check_delivery_command(slurm::Launcher::HtRun, false, true);
+    }
+
     fn check_delivery(launcher: slurm::Launcher, with_data: bool) {
+        check_delivery_command(launcher, with_data, false);
+    }
+
+    fn check_delivery_command(launcher: slurm::Launcher, with_data: bool, torchrun: bool) {
         let digest = format!("sha256:{}", "a".repeat(64));
         let target = slurm::helper::Target {
             backend_id: "slurm-test".into(),
@@ -1085,6 +1094,21 @@ mod tests {
         if with_data {
             value["data"] = json!([{"name":"train","asset_id":receipts[0].asset_id}]);
         }
+        if torchrun {
+            value["resources"]["gpus"] = json!(8);
+            value["command"] = json!(["src/train.py"]);
+            let direct: Request = serde_json::from_value(value.clone()).unwrap();
+            let rejected = plan(
+                "demo",
+                &direct,
+                &profile,
+                &runtime,
+                authority(Some(offer)),
+                "2026-10-29T00:00:00Z",
+            );
+            assert!(matches!(rejected, Err(Error(reason)) if reason.contains("executable")));
+            value["torchrun"] = json!(true);
+        }
         let with_code: Request = serde_json::from_value(value).unwrap();
         let documents = plan(
             "demo",
@@ -1159,6 +1183,15 @@ mod tests {
         assert_eq!(package.manifest.workdir, workdir);
         assert_eq!(package.manifest.environment["SOURCE_DIR"], workdir);
         assert_eq!(package.manifest.environment["PYTHONDONTWRITEBYTECODE"], "1");
+        if torchrun {
+            assert_eq!(documents.attempt["command"], json!(["src/train.py"]));
+            assert_eq!(
+                package.manifest.argv,
+                crate::cloud::run::wrap_torchrun(&with_code.command, 8)
+            );
+            assert_eq!(package.manifest.environment["PYTHONUNBUFFERED"], "1");
+            crate::managed::execution_environment(&package.config, &package.manifest).unwrap();
+        }
 
         if launcher == slurm::Launcher::HtRun {
             assert!(script.contains("srun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run "));
