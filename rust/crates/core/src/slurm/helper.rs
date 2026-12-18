@@ -144,6 +144,8 @@ enum Operation {
     },
     ObserveWorker {
         job_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_inodes: bool,
     },
     ReadMetricHistory {
         job_id: String,
@@ -208,10 +210,28 @@ impl Request {
         let request = Self {
             version: PROTOCOL_VERSION,
             intent,
-            operation: Operation::ObserveWorker { job_id },
+            operation: Operation::ObserveWorker {
+                job_id,
+                include_inodes: false,
+            },
         };
         request.validate()?;
         Ok(request)
+    }
+    pub fn with_inodes(mut self) -> Self {
+        if let Operation::ObserveWorker { include_inodes, .. } = &mut self.operation {
+            *include_inodes = true;
+        }
+        self
+    }
+    pub fn wants_inodes(&self) -> bool {
+        matches!(
+            &self.operation,
+            Operation::ObserveWorker {
+                include_inodes: true,
+                ..
+            }
+        )
     }
     pub fn metric_history(
         intent: FrozenIntent,
@@ -272,7 +292,7 @@ impl Request {
     pub fn requested_job_id(&self) -> Option<&str> {
         match &self.operation {
             Operation::ObserveJob { job_id }
-            | Operation::ObserveWorker { job_id }
+            | Operation::ObserveWorker { job_id, .. }
             | Operation::ReadMetricHistory { job_id, .. }
             | Operation::ObserveCheckpoint { job_id }
             | Operation::Artifacts { job_id, .. }
@@ -432,6 +452,11 @@ pub enum ReplyOutcome {
     JobObserved {
         observation: Box<super::StatusObservation>,
     },
+    WorkerObservedWithStorage {
+        evidence: Box<crate::managed::remote::Evidence>,
+        fs_avail_inodes: u64,
+        fs_total_inodes: u64,
+    },
     WorkerObserved {
         evidence: Box<crate::managed::remote::Evidence>,
     },
@@ -481,7 +506,20 @@ impl Reply {
             }
             page.validate(request.history_cursor())?;
         }
-        if let ReplyOutcome::WorkerObserved { evidence } = &self.outcome {
+        if let ReplyOutcome::WorkerObservedWithStorage {
+            fs_avail_inodes,
+            fs_total_inodes,
+            ..
+        } = &self.outcome
+        {
+            if !request.wants_inodes() || *fs_total_inodes == 0 || fs_avail_inodes > fs_total_inodes
+            {
+                return Err(Error::Metadata);
+            }
+        }
+        if let ReplyOutcome::WorkerObserved { evidence }
+        | ReplyOutcome::WorkerObservedWithStorage { evidence, .. } = &self.outcome
+        {
             evidence.validate_scope(
                 &request.intent.scope,
                 request.requested_job_id().ok_or(Error::Identity)?,
@@ -521,6 +559,7 @@ impl Reply {
         }
         match &self.outcome {
             ReplyOutcome::WorkerObserved { .. }
+            | ReplyOutcome::WorkerObservedWithStorage { .. }
                 if self.identity.operation != OperationTag::ObserveWorker =>
             {
                 return Err(Error::Metadata);
@@ -792,6 +831,29 @@ mod tests {
         };
         (intent, manifest, script)
     }
+    #[test]
+    fn inode_telemetry_requires_explicit_read_request() {
+        let (intent, _, _) = fixture();
+        let legacy = Request::observe_worker(intent, "123".into()).unwrap();
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            wire["operation"],
+            serde_json::json!({"type":"observe_worker","job_id":"123"})
+        );
+        assert!(
+            !decode_request(&encode_request(&legacy).unwrap())
+                .unwrap()
+                .wants_inodes()
+        );
+        let extended = legacy.clone().with_inodes();
+        assert!(
+            decode_request(&encode_request(&extended).unwrap())
+                .unwrap()
+                .wants_inodes()
+        );
+        assert_ne!(legacy.identity().unwrap(), extended.identity().unwrap());
+    }
+
     #[test]
     fn strict_frames_bind_every_operation_and_frozen_byte() {
         let (intent, manifest, script) = fixture();

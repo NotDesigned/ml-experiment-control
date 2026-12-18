@@ -336,6 +336,10 @@ impl Held {
         Ok(values)
     }
     fn observe(&mut self, config: &Config) -> Result<Observation> {
+        self.observe_with_storage(config).map(|(worker, _)| worker)
+    }
+
+    fn observe_with_storage(&mut self, config: &Config) -> Result<StorageObservation> {
         let record = self.state()?;
         self.runtime(config)?;
         let bytes = private_bytes(&self.root, OsStr::new(MANIFEST), launch::MAX_BYTES as u64)?;
@@ -369,46 +373,54 @@ impl Held {
         } else {
             None
         };
-        let (state_bytes, state_files, fs_avail_bytes, fs_total_bytes) =
-            if record.phase == Phase::Prepared {
-                (None, None, None, None)
-            } else {
-                let state_dir = config
-                    .attempt_root
-                    .parent()
-                    .map(|p| p.join("state"))
-                    .filter(|p| p.is_dir())
-                    .unwrap_or_else(|| config.attempt_root.join("state"));
-                let (sb, sf) = match measure_state_usage(&state_dir) {
-                    Some((bytes, files)) => (Some(bytes), Some(files)),
-                    None => (None, None),
-                };
-                let (fa, ft) = measure_fs_capacity(&state_dir)
-                    .or_else(|| measure_fs_capacity(&config.attempt_root))
-                    .map_or((None, None), |(a, t)| (Some(a), Some(t)));
-                (sb, sf, fa, ft)
+        let (state_bytes, state_files, capacity) = if record.phase == Phase::Prepared {
+            (None, None, None)
+        } else {
+            let state_dir = config
+                .attempt_root
+                .parent()
+                .map(|p| p.join("state"))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| config.attempt_root.join("state"));
+            let (sb, sf) = match measure_state_usage(&state_dir) {
+                Some((bytes, files)) => (Some(bytes), Some(files)),
+                None => (None, None),
             };
-        Ok(Observation {
-            contract: CONTRACT.into(),
-            identity: target.identity,
-            manifest_sha256: target.sha256,
-            phase: record.phase,
-            safe_to_retry: false,
-            receipt,
-            runtime_environment_sha256: record.runtime_environment_sha256,
-            state_bytes,
-            state_files,
-            fs_avail_bytes,
-            fs_total_bytes,
-        })
+            let capacity = measure_fs_capacity(&state_dir)
+                .or_else(|| measure_fs_capacity(&config.attempt_root));
+            (sb, sf, capacity)
+        };
+        Ok((
+            Observation {
+                contract: CONTRACT.into(),
+                identity: target.identity,
+                manifest_sha256: target.sha256,
+                phase: record.phase,
+                safe_to_retry: false,
+                receipt,
+                runtime_environment_sha256: record.runtime_environment_sha256,
+                state_bytes,
+                state_files,
+                fs_avail_bytes: capacity.map(|s| s.available),
+                fs_total_bytes: capacity.map(|s| s.total),
+            },
+            capacity.and_then(|s| s.inodes),
+        ))
     }
+}
+
+#[derive(Clone, Copy)]
+struct FsSample {
+    available: u64,
+    total: u64,
+    inodes: Option<(u64, u64)>,
 }
 
 /// Fast O(1) `statvfs` sample of available and total bytes on the backing filesystem
 /// (e.g. CPFS `/mnt/workspace`), reported to the control plane so `ml-exp backend`
 /// can display live CPFS free space and low-water warnings.
 #[allow(clippy::unnecessary_cast)]
-fn measure_fs_capacity(path: &Path) -> Option<(u64, u64)> {
+fn measure_fs_capacity(path: &Path) -> Option<FsSample> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -424,7 +436,12 @@ fn measure_fs_capacity(path: &Path) -> Option<(u64, u64)> {
     };
     let avail = (stat.f_bavail as u64).saturating_mul(unit);
     let total = (stat.f_blocks as u64).saturating_mul(unit);
-    (total > 0).then_some((avail, total))
+    (total > 0 && avail <= total).then_some(FsSample {
+        available: avail,
+        total,
+        inodes: (stat.f_files > 0 && stat.f_favail <= stat.f_files)
+            .then_some((stat.f_favail as u64, stat.f_files as u64)),
+    })
 }
 
 /// Fast, bounded recursive walk of `state/` (<= 100ms, <= 200k entries, never follows symlinks)
@@ -558,6 +575,12 @@ pub fn inspect(config: &Config) -> Result<Observation> {
 /// The descriptor is read-only and no lock/phase is mutated. STARTED proves
 /// possible execution only; torn or changing records yield uncertainty.
 pub fn sample(config: &Config) -> Result<Observation> {
+    sample_with_storage(config).map(|(worker, _)| worker)
+}
+
+pub(crate) type StorageObservation = (Observation, Option<(u64, u64)>);
+
+pub(crate) fn sample_with_storage(config: &Config) -> Result<StorageObservation> {
     config.validate()?;
     let root =
         Directory::open(&config.attempt_root, false).map_err(crate::managed::storage_failure!())?;
@@ -571,7 +594,7 @@ pub fn sample(config: &Config) -> Result<Observation> {
         binding: config.digest()?,
     };
     let before = held.state()?;
-    let value = held.observe(config)?;
+    let value = held.observe_with_storage(config)?;
     if held.state()? != before {
         return Err(Error::Uncertain);
     }

@@ -1855,10 +1855,7 @@ pub fn run_list_with_options(value: &Value, hide_unsubmitted: bool, wide: bool) 
             }
         }
         cells.push(format_duration_short(get(row, "elapsed_seconds").as_u64()));
-        cells.push(truncate_cell(
-            &text(get(row, "queue_reason"), "-"),
-            if wide { 0 } else { 32 },
-        ));
+        cells.push(run_note(row, if wide { 0 } else { 32 }));
         table.push(cells);
     }
     header.push('\n');
@@ -1928,10 +1925,7 @@ pub fn active_runs_with_options(value: &Value, wide: bool) -> String {
         };
         let metric_col = format_progress_metric_cell(row, if wide { 120 } else { 32 });
         let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
-        let note = truncate_cell(
-            &text(get(row, "queue_reason"), "-"),
-            if wide { 0 } else { 26 },
-        );
+        let note = run_note(row, if wide { 0 } else { 26 });
         let mut cells = vec![proj, run_id];
         if show_group_col {
             cells.push(truncate_cell(
@@ -2730,9 +2724,52 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+fn progress_warning(progress: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(minutes) = progress["no_progress_minutes"].as_u64().filter(|m| *m > 0) {
+        parts.push(format!("no progress for {minutes} min"));
+    }
+    if progress["traceback_seen"] == true {
+        parts.push("Traceback seen".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+fn run_note(row: &Value, limit: usize) -> String {
+    let note = truncate_cell(&text(get(row, "queue_reason"), "-"), limit);
+    if row["state"] == "RUNNING" {
+        if let Some(warning) = progress_warning(&row["metric_progress"]) {
+            return format!("{warning} · {note}");
+        }
+    }
+    note
+}
+
+#[test]
+fn running_diagnostics_visible_in_both_views() {
+    let progress = serde_json::json!({"no_progress_minutes":60,"traceback_seen":true});
+    let mut status =
+        serde_json::json!({"scheduler":{"state":"RUNNING"},"metrics":{"progress":progress}});
+    let row = serde_json::json!({"state":"RUNNING","metric_progress":progress});
+    for rendered in [metric_health_lines(&status).join(" "), run_note(&row, 26)] {
+        assert!(rendered.contains("no progress for 60 min"));
+        assert!(rendered.contains("Traceback"));
+    }
+    status["scheduler"]["state"] = Value::String("FAILED".into());
+    assert!(
+        !metric_health_lines(&status)
+            .join(" ")
+            .contains("no progress")
+    );
+}
+
 fn metric_health_lines(value: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let metrics = &value["metrics"];
+    if value["scheduler"]["state"] == "RUNNING" {
+        if let Some(warning) = progress_warning(&metrics["progress"]) {
+            lines.push(format!("WARNING: {warning} (observed metrics and logs)"));
+        }
+    }
     if let Some(count) = metrics["records"].as_u64() {
         let invalid = metrics["invalid"].as_u64().unwrap_or(0);
         let mut line = format!("Metrics: {count} records · {invalid} invalid");
@@ -2801,6 +2838,31 @@ fn metric_health_lines(value: &Value) -> Vec<String> {
         }
     }
     lines
+}
+
+fn shared_storage_label(doc: &Value) -> Option<String> {
+    let storage = &doc["shared_storage"];
+    let gib = storage["fs_avail_bytes"].as_u64()? as f64 / 1073741824.0;
+    let inodes = storage["fs_avail_inodes"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    let age = storage["age_seconds"].as_u64()?;
+    Some(format!(
+        "Shared free: {gib:.1} GiB · {inodes} inodes ({age}s ago)"
+    ))
+}
+
+#[test]
+fn shared_storage_visible_in_catalogue_and_capacity() {
+    let doc = serde_json::json!({"executor_id":"cluster","status":"OK","data":{},"shared_storage":{"fs_avail_bytes":3221225472_u64,"fs_avail_inodes":7,"age_seconds":9}});
+    for rendered in [
+        backend_summary(&serde_json::json!({"executors":[doc]})),
+        backend_summary(&doc),
+        backend_multi_table(&[doc]),
+    ] {
+        assert!(rendered.contains("3.0 GiB"));
+        assert!(rendered.contains("7 inodes"));
+    }
 }
 
 fn capacity_is_offline(doc: &Value) -> bool {
@@ -2949,6 +3011,10 @@ pub fn backend_summary(value: &Value) -> String {
                     }
                 })
                 .unwrap_or_else(|| "-".into());
+            let allocs = match shared_storage_label(ex) {
+                Some(storage) => format!("{allocs} · {storage}"),
+                None => allocs,
+            };
             rows.push(vec![id, status_cell, kind, gpus, cpus, mem, allocs]);
         }
         return fmt_table(&headers, &rows);
@@ -2977,6 +3043,11 @@ pub fn backend_summary(value: &Value) -> String {
         .map(|p| format!(" · partition {p}"))
         .unwrap_or_default();
     let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
+    if !offline {
+        if let Some(storage) = shared_storage_label(value) {
+            lines.push(storage);
+        }
+    }
     if offline {
         if get(data, "agent").is_object() || get(data, "kind").as_str() == Some("agent") {
             let queued = data
@@ -3688,7 +3759,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
                 "-".into(),
                 "-".into(),
                 "-".into(),
-                "-".into(),
+                shared_storage_label(doc).unwrap_or_else(|| "-".into()),
                 diag,
             ]);
             continue;
@@ -3775,7 +3846,9 @@ pub fn backend_multi_table(results: &[Value]) -> String {
             .or_else(|| get(data, "pending_queue_entries").as_u64())
             .map(|n| n.to_string())
             .unwrap_or_else(|| "-".into());
-        let cpfs_cell = if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
+        let cpfs_cell = if let Some(label) = shared_storage_label(doc) {
+            label
+        } else if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
             const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
             const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
             if (avail as f64) >= TIB {
