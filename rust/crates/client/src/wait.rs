@@ -233,6 +233,37 @@ fn transient_poll_backoff(consecutive_errors: u32) -> Duration {
     }
 }
 
+fn refresh_submission(
+    cache: &mut Option<Option<String>>,
+    target: &WaitTarget,
+    get: impl FnOnce(&str) -> Result<Value, Error>,
+) -> Option<String> {
+    if let Some(cached) = cache {
+        return cached.clone();
+    }
+    let path = format!("/api/runs/{}/{}/submission", target.project, target.run_id);
+    let found = match get(&path) {
+        // Leave the lookup pending for the next normal poll. Never replay a submission.
+        Err(err) if crate::transport::is_transient_poll_error(&err) => return None,
+        Ok(value)
+            if value["project"] == target.project
+                && value["run_id"] == target.run_id
+                && target
+                    .attempt
+                    .as_deref()
+                    .is_none_or(|id| value["attempt_id"] == id) =>
+        {
+            value["submission_id"]
+                .as_str()
+                .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+                .map(str::to_owned)
+        }
+        _ => None,
+    };
+    *cache = Some(found.clone());
+    found
+}
+
 pub fn run(
     client: &Client,
     health: &Value,
@@ -263,19 +294,9 @@ pub fn run(
         if !can_refresh {
             return false;
         }
-        let sub_id = match &submission_ids[idx] {
-            Some(cached) => cached.clone(),
-            None => {
-                let path = format!("/api/runs/{}/{}/submission", target.project, target.run_id);
-                let found = client
-                    .get(&path)
-                    .ok()
-                    .and_then(|v| v["submission_id"].as_str().map(str::to_owned));
-                submission_ids[idx] = Some(found.clone());
-                found
-            }
-        };
-        let Some(id) = sub_id else {
+        let Some(id) =
+            refresh_submission(&mut submission_ids[idx], target, |path| client.get(path))
+        else {
             return false;
         };
         let Ok(plan) = submissions::plan(submissions::Command::Refresh { submission: &id }) else {
@@ -458,6 +479,52 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_lookup_allows_scheduler_refresh_on_next_poll() {
+        let target = WaitTarget {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt: None,
+        };
+        let mut cache = None;
+        let busy = ml_exp_core::diagnostic::HttpFailure::from_response(
+            503,
+            Some("SUBMISSION_BUSY"),
+            None,
+            b"",
+            "",
+            0,
+        );
+        assert_eq!(
+            refresh_submission(&mut cache, &target, |_| Err(Error::Http(Box::new(busy)))),
+            None
+        );
+        assert!(cache.is_none());
+
+        let id = "action-0123456789abcdef";
+        let response = json!({
+            "project":"sample", "run_id":"trial", "attempt_id":"attempt-001", "submission_id":id
+        });
+        let recovered = refresh_submission(&mut cache, &target, |path| {
+            assert_eq!(path, "/api/runs/sample/trial/submission");
+            Ok(response.clone())
+        });
+        assert_eq!(recovered.as_deref(), Some(id));
+        assert_eq!(
+            refresh_submission(&mut cache, &target, |_| panic!("unexpected lookup")),
+            recovered
+        );
+
+        let exact = WaitTarget {
+            attempt: Some("attempt-002".into()),
+            ..target
+        };
+        assert_eq!(
+            refresh_submission(&mut None, &exact, |_| Ok(response)),
+            None
+        );
+    }
 
     #[test]
     fn parses_until_conditions() {
