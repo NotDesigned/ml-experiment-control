@@ -147,6 +147,9 @@ impl Plan {
     pub(crate) fn body(&self) -> Option<&[u8]> {
         self.body.as_deref()
     }
+    pub(crate) fn is_ledger_read(&self) -> bool {
+        self.body.is_none() && matches!(self.expected, Expected::Submission(_))
+    }
     pub fn is_mutation(&self) -> bool {
         self.body.is_some()
     }
@@ -843,7 +846,55 @@ fn observe_with(
     current: &Value,
     send: impl FnMut(&Plan) -> Result<Value, Error>,
 ) -> Result<Value, Error> {
-    observe_polling(command, current, send, std::thread::sleep)
+    observe_reported(command, current, send, std::thread::sleep, |message| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    })
+}
+
+// Only uncertain operations issue ledger reads here. Count logical lookups,
+// excluding transport retries, and report only validated, allowlisted states.
+fn observe_reported(
+    command: Command<'_>,
+    current: &Value,
+    mut send: impl FnMut(&Plan) -> Result<Value, Error>,
+    wait: impl FnMut(std::time::Duration),
+    report: impl FnOnce(String),
+) -> Result<Value, Error> {
+    let operation = match &command {
+        Command::Execute { .. } => "execute",
+        Command::Reconcile { .. } => "reconcile",
+        _ => return Err(invalid()),
+    };
+    let mut reads = 0;
+    let mut read_failed = false;
+    let result = observe_polling(
+        command,
+        current,
+        |plan| {
+            let response = send(plan);
+            if plan.is_ledger_read() {
+                reads += 1;
+                read_failed = response.is_err();
+            }
+            response
+        },
+        wait,
+    );
+    if reads > 0 {
+        let outcome = match &result {
+            Ok(value) if value["status"] == "VERIFIED" => "VERIFIED",
+            Ok(value) if value["status"] == "EXECUTING" => "EXECUTING (pending reconciliation)",
+            Ok(value) if value["status"] == "RECONCILE_REQUIRED" => "RECONCILE_REQUIRED",
+            Err(_) if read_failed => "UNCONFIRMED (ledger read failed)",
+            _ => "UNCONFIRMED",
+        };
+        report(format!(
+            "HTTP 500 SUBMISSION_OPERATION_UNCERTAIN ({operation}): ledger reads={reads}, delayed={}, outcome={outcome}",
+            reads - 1
+        ));
+    }
+    result
 }
 
 fn observe_polling(
@@ -908,14 +959,24 @@ fn observe_polling(
             Some(value) => value,
             None => match send(&plan(Command::Show { submission })?) {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
                 Err(error) => {
-                    return Err(failed(
-                        "ledger read failed",
-                        recovery_error.unwrap_or(error),
-                    ));
+                    // Share the pending-state budget and keep the last validated revision.
+                    if executing && crate::transport::is_retryable_read_error(&error) {
+                        // Stop if the next scheduled lookup would precede Retry-After.
+                        let minimum = error.http().and_then(|failure| failure.retry_after);
+                        if let Some(seconds) = delays.next().filter(|&seconds| {
+                            minimum.is_none_or(|limit| u64::from(limit) <= seconds)
+                        }) {
+                            wait(std::time::Duration::from_secs(seconds));
+                            continue;
+                        }
+                    }
+                    let source = if error.http().is_some() {
+                        error
+                    } else {
+                        recovery_error.unwrap_or(error)
+                    };
+                    return Err(failed("ledger read failed", source));
                 }
             },
         };
@@ -1087,7 +1148,8 @@ mod recovery_tests {
                     }
                     response(
                         request,
-                        read.take().unwrap_or_else(|| Ok(again.clone().unwrap()))?,
+                        read.take()
+                            .unwrap_or_else(|| again.clone().ok_or(Error::Transport))?,
                     )
                 },
                 |_| {},
@@ -1182,6 +1244,173 @@ mod recovery_tests {
                 poll(vec![pending.clone(), stale], &[3]),
                 Err(Error::SubmissionUnconfirmed { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn uncertain_execute_retries_transient_reads_within_the_pending_budget() {
+        let poll = |reads: Vec<Result<Value, Error>>, expected: &[u64]| {
+            let mut reads = reads.into_iter();
+            let mut delays = Vec::new();
+            let mut writes = 0;
+            let result = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    if request.is_mutation() {
+                        writes += 1;
+                        return Err(uncertain());
+                    }
+                    assert_eq!(writes, 1);
+                    assert_eq!(
+                        request.path(),
+                        plan(Command::Show { submission: ID }).unwrap().path()
+                    );
+                    response(request, reads.next().unwrap()?)
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(delays, expected);
+            assert!(reads.next().is_none());
+            result
+        };
+        let verified = snapshot("VERIFIED", 4);
+        assert_eq!(
+            poll(vec![Err(Error::Transport), Ok(verified.clone())], &[3]).unwrap(),
+            verified
+        );
+        let unavailable = |retry_after: &str| {
+            Error::Http(Box::new(
+                ml_exp_core::diagnostic::HttpFailure::from_response(
+                    503,
+                    Some("SERVICE_UNAVAILABLE"),
+                    Some(retry_after),
+                    b"{}",
+                    "",
+                    0,
+                ),
+            ))
+        };
+        assert_eq!(
+            poll(vec![Err(unavailable("3")), Ok(verified.clone())], &[3],).unwrap(),
+            verified
+        );
+        let limited = poll(vec![Err(unavailable("20"))], &[]).unwrap_err();
+        assert!(matches!(limited, Error::SubmissionUnconfirmed { .. }));
+        assert_eq!(limited.http().unwrap().retry_after, Some(20));
+        let exhausted = poll(
+            vec![
+                Err(Error::Transport),
+                Ok(snapshot("EXECUTING", 2)),
+                Err(Error::Transport),
+                Err(Error::Transport),
+            ],
+            &[3, 6, 9],
+        )
+        .unwrap_err();
+        assert!(matches!(exhausted, Error::SubmissionUnconfirmed { .. }));
+        assert_eq!(exhausted.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        let stale = poll(
+            vec![
+                Ok(snapshot("EXECUTING", 3)),
+                Err(Error::Transport),
+                Ok(snapshot("VERIFIED", 2)),
+            ],
+            &[3, 6],
+        )
+        .unwrap_err();
+        assert!(stale.to_string().contains("revision conflict"));
+        assert!(matches!(
+            poll(vec![Err(Error::Response)], &[]),
+            Err(Error::SubmissionUnconfirmed { .. })
+        ));
+    }
+
+    #[test]
+    fn uncertain_readback_reports_only_checked_outcomes_locally() {
+        for (verified, transient, expected) in [
+            (true, false, "ledger reads=2, delayed=1, outcome=VERIFIED"),
+            (true, true, "ledger reads=2, delayed=1, outcome=VERIFIED"),
+            (
+                false,
+                false,
+                "ledger reads=4, delayed=3, outcome=UNCONFIRMED",
+            ),
+            (
+                false,
+                true,
+                "ledger reads=4, delayed=3, outcome=UNCONFIRMED (ledger read failed)",
+            ),
+        ] {
+            let mut writes = 0;
+            let mut reads = 0;
+            let mut message = String::new();
+            let result = observe_reported(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    if request.is_mutation() {
+                        writes += 1;
+                        return Err(uncertain());
+                    }
+                    reads += 1;
+                    if transient && (!verified || reads == 1) {
+                        return Err(Error::Transport);
+                    }
+                    let value = if verified && reads == 2 {
+                        snapshot("VERIFIED", 3)
+                    } else {
+                        snapshot("PREPARED", 1)
+                    };
+                    response(request, value)
+                },
+                |_| {},
+                |line| message = line,
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(result.is_ok(), verified);
+            assert_eq!(
+                message,
+                format!("HTTP 500 SUBMISSION_OPERATION_UNCERTAIN (execute): {expected}")
+            );
+        }
+
+        for failed in [true, false] {
+            let mut message = String::new();
+            let result = observe_reported(
+                Command::Reconcile { submission: ID },
+                &snapshot("EXECUTING", 2),
+                |request| {
+                    if request.is_mutation() {
+                        return Err(uncertain());
+                    }
+                    if failed {
+                        return Err(Error::Transport);
+                    }
+                    let mut other = snapshot("VERIFIED", 3);
+                    other["attempt_id"] = json!("attempt-002");
+                    response(request, other)
+                },
+                |_| panic!("unexpected reconciliation delay"),
+                |line| message = line,
+            );
+            assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+            let suffix = if failed { " (ledger read failed)" } else { "" };
+            assert_eq!(
+                message,
+                format!(
+                    "HTTP 500 SUBMISSION_OPERATION_UNCERTAIN (reconcile): ledger reads=1, delayed=0, outcome=UNCONFIRMED{suffix}"
+                )
+            );
         }
     }
 

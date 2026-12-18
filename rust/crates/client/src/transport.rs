@@ -37,7 +37,58 @@ fn open_archive_with_retry<T>(
     open()
 }
 
-fn is_retryable_read_error(err: &Error) -> bool {
+#[derive(Clone, Copy)]
+enum GetPolicy {
+    Standard(Option<Duration>),
+    Submission,
+}
+
+impl GetPolicy {
+    fn for_submission(plan: &crate::submissions::Plan) -> Self {
+        if plan.is_ledger_read() {
+            Self::Submission
+        } else {
+            Self::Standard(Some(Duration::from_secs(150)))
+        }
+    }
+
+    fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::Standard(timeout) => timeout,
+            Self::Submission => Some(Duration::from_secs(150)),
+        }
+    }
+
+    fn get_with_retry<T>(
+        self,
+        mut get: impl FnMut() -> Result<T, Error>,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<T, Error> {
+        if self.timeout().is_some_and(|t| t <= Duration::from_secs(5)) {
+            return get();
+        }
+        for attempt in 0..READ_GET_RETRIES {
+            match get() {
+                Err(err) if is_retryable_read_error(&err) => {
+                    // Let the ledger poller enforce Retry-After within its own budget.
+                    // Another GET here could hide the header behind a different error.
+                    if matches!(self, Self::Submission)
+                        && err
+                            .http()
+                            .is_some_and(|failure| failure.retry_after.is_some())
+                    {
+                        return Err(err);
+                    }
+                    sleep(read_retry_backoff(attempt));
+                }
+                outcome => return outcome,
+            }
+        }
+        get()
+    }
+}
+
+pub(crate) fn is_retryable_read_error(err: &Error) -> bool {
     match err {
         Error::Transport => true,
         Error::Http(failure) => {
@@ -278,34 +329,26 @@ impl Client {
         endpoint: reqwest::Url,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, Error> {
-        let max_retries = if timeout.is_some_and(|t| t <= Duration::from_secs(5)) {
-            0
-        } else {
-            READ_GET_RETRIES
-        };
-        let mut last_err = Error::Transport;
-        for attempt in 0..=max_retries {
-            let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
-            if let Some(t) = timeout {
-                req = req.timeout(t);
-            }
-            let outcome = req
-                .send()
-                .map_err(|_| Error::Transport)
-                .and_then(|response| self.decode(response));
-            match outcome {
-                Ok(val) => return Ok(val),
-                Err(err) => {
-                    if attempt < max_retries && is_retryable_read_error(&err) {
-                        last_err = err;
-                        std::thread::sleep(read_retry_backoff(attempt));
-                        continue;
-                    }
-                    return Err(err);
+        self.get_with_policy(endpoint, GetPolicy::Standard(timeout))
+    }
+
+    fn get_with_policy(
+        &self,
+        endpoint: reqwest::Url,
+        policy: GetPolicy,
+    ) -> Result<serde_json::Value, Error> {
+        policy.get_with_retry(
+            || {
+                let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
+                if let Some(t) = policy.timeout() {
+                    req = req.timeout(t);
                 }
-            }
-        }
-        Err(last_err)
+                req.send()
+                    .map_err(|_| Error::Transport)
+                    .and_then(|response| self.decode(response))
+            },
+            std::thread::sleep,
+        )
     }
 
     pub fn get(&self, path: &str) -> Result<serde_json::Value, Error> {
@@ -406,7 +449,7 @@ impl Client {
                 .map_err(|_| Error::Transport)?;
             self.decode(response)
         } else {
-            self.get_with_retry(endpoint, Some(Duration::from_secs(150)))
+            self.get_with_policy(endpoint, GetPolicy::for_submission(plan))
         }
     }
 
@@ -607,6 +650,83 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn submission_get_returns_retry_after_before_another_attempt() {
+        use crate::submissions::{Command, plan};
+
+        let ledger = plan(Command::Show {
+            submission: "action-0123456789abcdef",
+        })
+        .unwrap();
+        let discovery = plan(Command::Existing {
+            project: "demo",
+            run: "train",
+        })
+        .unwrap();
+        assert!(matches!(
+            GetPolicy::for_submission(&discovery),
+            GetPolicy::Standard(Some(timeout)) if timeout == Duration::from_secs(150)
+        ));
+        for (status, code, seconds) in [
+            (429, "RATE_LIMITED", "20"),
+            (503, "SERVICE_UNAVAILABLE", "3"),
+        ] {
+            for first_transient in [false, true] {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert("retry-after", seconds.parse().unwrap());
+                headers.insert("x-ml-expd-error-code", code.parse().unwrap());
+                let mut calls = 0;
+                let mut delays = Vec::new();
+                let error = GetPolicy::for_submission(&ledger)
+                    .get_with_retry(
+                        || {
+                            calls += 1;
+                            if first_transient && calls == 1 {
+                                return Err(Error::Transport);
+                            }
+                            if calls == 1 + usize::from(first_transient) {
+                                return Err(http_error(status, &headers, b"{}", "", 0, None));
+                            }
+                            Ok(())
+                        },
+                        |delay| delays.push(delay.as_millis()),
+                    )
+                    .unwrap_err();
+                assert_eq!(calls, 1 + usize::from(first_transient));
+                assert_eq!(delays, if first_transient { vec![250] } else { vec![] });
+                let failure = error.http().unwrap();
+                assert_eq!(failure.status, status);
+                assert_eq!(failure.error_code, code);
+                assert_eq!(failure.retry_after, Some(seconds.parse::<u32>().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn submission_get_without_retry_after_keeps_short_backoffs() {
+        let mut responses = [
+            Err(http_error(
+                429,
+                &reqwest::header::HeaderMap::new(),
+                b"{}",
+                "",
+                0,
+                None,
+            )),
+            Err(Error::Transport),
+            Ok(()),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        GetPolicy::Submission
+            .get_with_retry(
+                || responses.next().unwrap(),
+                |delay| delays.push(delay.as_millis()),
+            )
+            .unwrap();
+        assert_eq!(delays, [250, 750]);
+    }
 
     fn archive_error(status: u16, code: &str) -> Error {
         Error::Http(Box::new(
