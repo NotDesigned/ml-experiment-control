@@ -666,7 +666,7 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
             ml_exp_core::checkpoints::restore_plan(document, None).map_err(|_| Error::Binding)?;
         let state_root = ml_exp_core::checkpoints::archive::resume_state_root(
             &plan,
-            &config.attempt_root,
+            config.checkpoint_attempt_root(),
             environment.get("RESUME_DIR").ok_or(Error::Binding)?,
         )
         .map_err(|_| Error::Binding)?;

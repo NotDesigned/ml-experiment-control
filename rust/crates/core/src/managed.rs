@@ -169,6 +169,20 @@ impl Config {
             _ => Err(Error),
         }
     }
+    /// Slurm keeps the worker ledger in an exclusive worker/ child. Its
+    /// state/ and outputs/ are siblings. Derive the root from the sealed layout,
+    /// never from a user-provided environment value or a filesystem probe.
+    pub fn checkpoint_attempt_root(&self) -> &Path {
+        self.attempt_root
+            .parent()
+            .filter(|root| {
+                self.local_binding.is_some()
+                    && self.attempt_root == root.join("worker")
+                    && self.manifest_path == root.join(crate::slurm::managed::MANIFEST_FILE)
+                    && self.output_directory.as_ref() == Some(&root.join("outputs"))
+            })
+            .unwrap_or(&self.attempt_root)
+    }
     pub fn output_path(&self) -> PathBuf {
         self.output_directory
             .clone()
@@ -333,7 +347,7 @@ pub fn execution_environment(
         // The original Attempt's generation, or this Attempt's own delivered copy of it.
         let state_root = crate::checkpoints::archive::resume_state_root(
             &plan,
-            &config.attempt_root,
+            config.checkpoint_attempt_root(),
             values.get("RESUME_DIR").ok_or(AdmissionError::Binding)?,
         )
         .map_err(|_| AdmissionError::Binding)?;

@@ -58,9 +58,11 @@ fn restored_id(plan: &domain::Plan) -> Result<Option<&str>> {
         return Ok(None);
     }
     let id = document["checkpoint_id"].as_str().ok_or(Error::Metadata)?;
-    let own =
-        ml_exp_core::checkpoints::archive::restore_root(&plan.managed.config.attempt_root, id)
-            .map_err(|_| Error::Metadata)?;
+    let own = ml_exp_core::checkpoints::archive::restore_root(
+        plan.managed.config.checkpoint_attempt_root(),
+        id,
+    )
+    .map_err(|_| Error::Metadata)?;
     if dir != &choice.resume_dir(own.to_str().ok_or(Error::Metadata)?) {
         return Err(Error::Metadata);
     }
