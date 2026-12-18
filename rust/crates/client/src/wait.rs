@@ -94,8 +94,7 @@ fn scheduler_state(val: &Value) -> String {
         ) || prep["abandoned"] == true
             || val["preparation_id"].is_string()
         {
-            let classified = ml_exp_core::preparation::classify_pending(prep, None);
-            if !classified.state.is_empty() {
+            if let Some(classified) = crate::observation::pending_status(val) {
                 return classified.state.to_owned();
             }
         }

@@ -44,6 +44,10 @@ enum Pending {
         reference: Box<Reference>,
         query: Query,
     },
+    Preparation {
+        reference: Box<Reference>,
+        missing: Box<ml_exp_core::diagnostic::HttpFailure>,
+    },
     Attempt {
         project: String,
         run: String,
@@ -140,6 +144,15 @@ fn attempt_read(reference: Reference, attempt: String, query: Query) -> Result<S
         },
     }))
 }
+fn preparing_logs(reference: &Reference, preparation: &Value) -> Option<Step> {
+    let state = observation::pending_image(reference, preparation)?;
+    Some(Step::Complete(json!({
+        "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
+        "state":state, "streams":{}, "availability":"NO_ATTEMPT",
+        "auto_submit":preparation["auto_submit"].as_bool()
+    })))
+}
+
 fn identified(step: observation::Step, view: View, saved: bool) -> Result<Step, Error> {
     match step {
         observation::Step::Read(read) => Ok(Step::Read(Read {
@@ -151,12 +164,21 @@ fn identified(step: observation::Step, view: View, saved: bool) -> Result<Step, 
             },
         })),
         observation::Step::Complete(reference) => {
+            let query = query(view)?;
             if saved && reference.attempt_id.is_none() {
+                if query.view == "logs" {
+                    if let Some(step) = reference
+                        .preparation
+                        .as_ref()
+                        .and_then(|prep| preparing_logs(&reference, prep))
+                    {
+                        return Ok(step);
+                    }
+                }
                 return Err(fail(
                     "saved state has no bound Attempt yet; use run status --state to inspect preparation",
                 ));
             }
-            let query = query(view)?;
             if let Some(attempt) = reference.attempt_id.clone() {
                 attempt_read(reference, attempt, query)
             } else {
@@ -194,13 +216,36 @@ impl Read {
     pub fn path(&self) -> &str {
         &self.path
     }
-    /// Consume this exact continuation. HTTP failures propagate unchanged;
+    /// Only a missing current Run for logs can trigger preparation discovery;
     /// response identities must match the original selected Run and Attempt.
     pub fn accept(self, response: Result<Value, Error>) -> Result<Step, Error> {
-        let value = response?;
         match self.pending {
-            Pending::Identity { read, view, saved } => identified(read.accept(value)?, view, saved),
+            Pending::Identity { read, view, saved } => {
+                identified(read.accept(response?)?, view, saved)
+            }
+            Pending::Preparation { reference, missing } => match response {
+                Ok(value) => preparing_logs(&reference, &value).ok_or(Error::Http(missing)),
+                Err(Error::Http(error)) if error.status == 404 => Err(Error::Http(missing)),
+                Err(error) => Err(error),
+            },
             Pending::Current { reference, query } => {
+                let value = match response {
+                    Err(Error::Http(missing))
+                        if query.view == "logs"
+                            && missing.status == 404
+                            && missing.error_code == "EXPERIMENT_NOT_FOUND" =>
+                    {
+                        return Ok(Step::Read(Read {
+                            path: format!(
+                                "/api/runs/{}/{}/preparation",
+                                observation::segment(&reference.project)?,
+                                observation::segment(&reference.run_id)?
+                            ),
+                            pending: Pending::Preparation { reference, missing },
+                        }));
+                    }
+                    other => other?,
+                };
                 observation::bound_response(
                     &value,
                     &[
@@ -242,6 +287,7 @@ impl Read {
                 run,
                 attempt,
             } => {
+                let value = response?;
                 observation::bound_response(
                     &value,
                     &[
@@ -256,7 +302,6 @@ impl Read {
         }
     }
 }
-
 /// The only effect shell in this module: bounded authenticated GETs, using the
 /// existing transport's no-redirect/no-retry policy. Metrics/logs stay intact.
 /// An explicit provider read for one Attempt; ordinary status and logs never do this.
@@ -310,6 +355,179 @@ pub fn observe(
                 let result = client.get(read.path());
                 step = read.accept(result)?;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use crate::{presentation, status};
+
+    fn missing() -> Error {
+        Error::Http(Box::new(ml_exp_core::diagnostic::HttpFailure {
+            status: 404,
+            error_code: "EXPERIMENT_NOT_FOUND".into(),
+            retryable: false,
+            retry_after: None,
+            details: None,
+            response_body: None,
+            body_truncated: false,
+        }))
+    }
+
+    fn selection() -> Selection<'static> {
+        Selection {
+            project: Some("demo"),
+            run: Some("image-test"),
+            attempt: None,
+        }
+    }
+
+    fn preparation() -> Value {
+        json!({
+            "project":"demo", "run_id":"image-test", "attempt_id":null,
+            "preparation_id":format!("preparation-{}", "a".repeat(32)),
+            "status":"PREPARING", "phase":"ENVIRONMENT_PREPARATION",
+            "submission":null, "auto_submit":true, "auto_submitted":false,
+            "runtime":{"status":"EXECUTING"}
+        })
+    }
+
+    fn logs() -> View {
+        View::Logs {
+            stream: "both".into(),
+            lines: 20,
+            head: false,
+        }
+    }
+
+    fn discover() -> Read {
+        let Step::Read(list) = begin("", None, selection(), logs()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(list.path(), "/api/runs/demo/image-test/attempts");
+        let Step::Read(read) = list.accept(Err(missing())).unwrap() else {
+            panic!()
+        };
+        assert_eq!(read.path(), "/api/runs/demo/image-test/preparation");
+        read
+    }
+
+    fn discovered_status(prep: &Value) -> Value {
+        let health = json!({"capabilities":["native-experiment-preparations.v1"]});
+        let status::Step::Read(run) = status::begin("", &health, None, selection(), false).unwrap()
+        else {
+            panic!()
+        };
+        let status::Step::Read(read) = run.accept(Err(missing())).unwrap() else {
+            panic!()
+        };
+        assert_eq!(read.path(), "/api/runs/demo/image-test/preparation");
+        let status::Step::Complete(value) = read.accept(Ok(prep.clone())).unwrap() else {
+            panic!()
+        };
+        value
+    }
+
+    #[test]
+    fn prepared_submission_is_no_longer_waiting_for_an_image() {
+        let mut prep = preparation();
+        prep["status"] = json!("READY");
+        prep["phase"] = json!("SUBMISSION_PREPARED");
+        prep["runtime"]["status"] = json!("READY");
+        prep["attempt_id"] = json!("attempt-001");
+        prep["submission"] = json!({"submission_id":format!("submission-{}", "b".repeat(32))});
+        prep["scheduler_submitted"] = json!(false);
+        let value = discovered_status(&prep);
+        assert_eq!(value["preparation"]["auto_submit"], true);
+        assert_eq!(value["preparation"]["auto_submitted"], false);
+        assert_eq!(value["preparation"]["pending_image"], false);
+        assert!(value["preparation"].get("submission").is_none());
+        assert_eq!(value["scheduler"]["state"], "NOT_SUBMITTED");
+        assert_ne!(value["run_state"], "PREPARING_IMAGE");
+        let concise = presentation::concise_status_for(&value, false).unwrap();
+        assert!(concise.contains("State: NOT_SUBMITTED"), "{concise}");
+        assert!(!concise.contains("PREPARING_IMAGE"));
+        assert!(!concise.contains("awaiting auto-submit"));
+        assert!(
+            matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "EXPERIMENT_NOT_FOUND")
+        );
+    }
+
+    #[test]
+    fn managed_build_and_armed_handoff_agree_across_views() {
+        for runtime in ["EXECUTING", "READY"] {
+            let mut prep = preparation();
+            prep["runtime"]["status"] = json!(runtime);
+            let value = discovered_status(&prep);
+            assert_eq!(value["scheduler"]["state"], "NOT_SUBMITTED");
+            assert_eq!(value["preparation"]["auto_submit"], true);
+            assert_eq!(value["run_state"], "PREPARING_IMAGE");
+            assert!(
+                presentation::status_summary_for(&value, false)
+                    .unwrap()
+                    .contains("State: PREPARING_IMAGE")
+            );
+            let concise = presentation::concise_status_for(&value, false).unwrap();
+            assert!(concise.contains(if runtime == "READY" {
+                "awaiting auto-submit"
+            } else {
+                "building image on DSW"
+            }));
+            let Step::Complete(doc) = discover().accept(Ok(prep)).unwrap() else {
+                panic!()
+            };
+            assert_eq!(doc["state"], value["run_state"]);
+            assert!(doc["attempt_id"].is_null());
+            assert_eq!(doc["streams"], json!({}));
+            let hint = presentation::empty_logs_hint(&doc, "both", None);
+            assert!(hint.contains("PREPARING_IMAGE"));
+            assert_eq!(
+                presentation::logs_summary_structured("image-test", None, &doc, None, &[])["summary"],
+                hint
+            );
+        }
+    }
+
+    #[test]
+    fn missing_logs_require_an_exact_active_preparation() {
+        for (key, value) in [
+            ("project", json!("other")),
+            ("run_id", json!("other")),
+            ("attempt_id", json!("attempt-001")),
+            ("submission", json!({})),
+            ("abandoned", json!(true)),
+            ("auto_submitted", json!(true)),
+            (
+                "runtime",
+                json!({"status":"RECONCILE_REQUIRED","build_error":{"code":"PAI_DSW_BUILD_FAILED"}}),
+            ),
+        ] {
+            let mut prep = preparation();
+            prep[key] = value;
+            assert!(
+                matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "EXPERIMENT_NOT_FOUND")
+            );
+        }
+        let exact = Selection {
+            attempt: Some("attempt-001"),
+            ..selection()
+        };
+        for (target, view) in [
+            (exact, logs()),
+            (
+                selection(),
+                View::Metrics {
+                    max_points: 10,
+                    names: None,
+                },
+            ),
+        ] {
+            let Step::Read(read) = begin("", None, target, view).unwrap() else {
+                panic!()
+            };
+            assert!(matches!(read.accept(Err(missing())), Err(Error::Http(_))));
         }
     }
 }

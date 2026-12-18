@@ -64,6 +64,45 @@ fn named_hex(value: &str, prefix: &str, len: usize) -> bool {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
+pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'static str> {
+    if reference.attempt_id.is_some()
+        || reference.submission.is_some()
+        || value["project"] != reference.project
+        || value["run_id"] != reference.run_id
+        || !value["preparation_id"]
+            .as_str()
+            .is_some_and(|id| named_hex(id, "preparation-", 32))
+        || value.get("submission") != Some(&Value::Null)
+        || !value["attempt_id"].is_null()
+        || value["scheduler_submitted"] == true
+        || value["auto_submitted"] == true
+        || !matches!(value["status"].as_str(), Some("PREPARED" | "PREPARING"))
+    {
+        return None;
+    }
+    let classified = ml_exp_core::preparation::classify_pending(value, None);
+    (classified.state == "PREPARING_IMAGE").then_some(classified.state)
+}
+
+/// Older status documents can lack the eligibility flag. Keep their phase details
+/// unless the document itself shows a bound Attempt or Submission.
+pub(crate) fn pending_status(value: &Value) -> Option<ml_exp_core::preparation::PendingStatus> {
+    let prep = &value["preparation"];
+    let classified = ml_exp_core::preparation::classify_pending(prep, None);
+    if classified.state != "PREPARING_IMAGE" {
+        return Some(classified);
+    }
+    let eligible = prep["pending_image"].as_bool().unwrap_or_else(|| {
+        value["attempt_id"].is_null()
+            && prep["attempt_id"].is_null()
+            && prep["submission"].is_null()
+            && prep["scheduler_submitted"] != true
+            && prep["auto_submitted"] != true
+            && prep["phase"] != "SUBMISSION_PREPARED"
+    });
+    eligible.then_some(classified)
+}
+
 fn attempt(value: Option<&Value>) -> Result<String, Error> {
     value
         .and_then(Value::as_str)

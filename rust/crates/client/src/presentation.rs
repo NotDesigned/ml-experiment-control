@@ -996,6 +996,9 @@ pub fn logs_with_options(value: &Value, stream: &str, fold_stderr: bool) -> Stri
 
 /// Diagnostic line shown by `ml-exp logs` when human text output would otherwise be blank.
 pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> String {
+    if value["availability"] == "NO_ATTEMPT" && value["state"] == "PREPARING_IMAGE" {
+        return "PREPARING_IMAGE: no training Attempt yet; training logs are unavailable.".into();
+    }
     if let Some(pat) = grep {
         return format!("(no log lines matched --grep {pat:?})");
     }
@@ -1053,6 +1056,11 @@ pub fn logs_summary_structured(
     metrics_val: Option<&Value>,
     preferred_metrics: &[String],
 ) -> Value {
+    if logs_val["availability"] == "NO_ATTEMPT" && logs_val["state"] == "PREPARING_IMAGE" {
+        let mut summary = logs_val.clone();
+        summary["summary"] = Value::String(empty_logs_hint(logs_val, "both", None));
+        return summary;
+    }
     let extract_stream = |doc: &Value, name: &str| -> Vec<String> {
         doc["streams"][name]["lines"]
             .as_array()
@@ -2316,6 +2324,12 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
 
     let raw_sched = value["run_state"]
         .as_str()
+        // Keep the preparation phase and elapsed time in the concise view.
+        .filter(|state| {
+            *state != "PREPARING_IMAGE"
+                || get(scheduler, "state") != "NOT_SUBMITTED"
+                || !get(preparation, "status").is_string()
+        })
         .or_else(|| get(scheduler, "state").as_str())
         .unwrap_or("");
     let prep_status = get(preparation, "status").as_str().unwrap_or("");
@@ -2361,8 +2375,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     } else if value["submission_status"] == "PREPARED" && raw_sched == "NOT_SUBMITTED" {
         // SSH delivery can still be underway before the durable execution claim.
         "SUBMISSION_PREPARED".to_owned()
-    } else if has_pending_prep {
-        let classified = ml_exp_core::preparation::classify_pending(preparation, None);
+    } else if let Some(classified) = has_pending_prep
+        .then(|| crate::observation::pending_status(value))
+        .flatten()
+    {
         if classified.state == "PREPARING_IMAGE" {
             if let Some(phase_label) = classified.phase_label {
                 let elapsed_suffix = get(rt_progress, "started_at")
