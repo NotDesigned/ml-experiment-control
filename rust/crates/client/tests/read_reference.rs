@@ -26,6 +26,7 @@ fn response(value: &Value) -> Result<Value, Error> {
             details: error.get("details").cloned(),
             response_body: None,
             body_truncated: false,
+            version_warning: None,
         })))
     } else {
         Ok(value.clone())

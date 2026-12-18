@@ -126,6 +126,8 @@ pub struct HttpFailure {
     pub details: Option<Value>,
     pub response_body: Option<Value>,
     pub body_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_warning: Option<String>,
 }
 impl HttpFailure {
     /// Only complete, bounded, valid JSON is retained. HTML, malformed JSON,
@@ -164,11 +166,15 @@ impl HttpFailure {
             details,
             response_body,
             body_truncated,
+            version_warning: None,
         }
     }
 }
 impl std::fmt::Display for HttpFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(warning) = &self.version_warning {
+            write!(f, "{warning} ")?;
+        }
         if self.error_code == "ARTIFACT_NOT_PUBLISHED" {
             return write!(
                 f,
