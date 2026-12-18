@@ -128,6 +128,11 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "SUBMISSION_NOT_FOUND",
                 "the original preparation is unavailable; no new identity was created",
             ),
+            E::DerivedRunNotEnded => (
+                409,
+                "DERIVED_RUN_NOT_ENDED",
+                "derived metrics need an Attempt whose Run has ended and drained its metrics; nothing was stored",
+            ),
             E::ObservationConflict => (
                 409,
                 "WORKER_OBSERVATION_CONFLICT",

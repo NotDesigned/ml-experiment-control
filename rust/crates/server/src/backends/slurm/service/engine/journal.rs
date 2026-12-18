@@ -1,22 +1,50 @@
 //! Canonical observation ingress stays independent from optional publication.
 use super::*;
 impl Service {
+    pub(super) fn ended_attempt(&self, facts: &Facts) -> Result<Prepared> {
+        let binding = &facts.binding;
+        let prepared = self
+            .saved_attempt(&binding.project, &binding.run_id, &binding.attempt_id)?
+            .ok_or(Error::Missing)?;
+        if prepared.binding != *binding {
+            return Err(Error::ObservationConflict);
+        }
+        if !matches!(
+            facts.scheduler_state.as_str(),
+            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
+        ) || !self
+            .recorded_lifecycle(&prepared)
+            .as_ref()
+            .is_some_and(ml_exp_core::records::ended)
+        {
+            return Err(Error::DerivedRunNotEnded);
+        }
+        Ok(prepared)
+    }
+
     pub(super) fn journal_terminal_recorded(&self, prepared: &Prepared) -> bool {
+        self.recorded_lifecycle(prepared)
+            .is_some_and(|value| value["phase"] == "METRICS_DRAINED")
+    }
+
+    fn recorded_lifecycle(&self, prepared: &Prepared) -> Option<Value> {
         let store = crate::records::Store::read_only(&self.settings.registry_root);
-        let Ok(guard) = store.guard(&prepared.binding.project, &prepared.binding.run_id) else {
-            return false;
-        };
-        let Ok(scope) = ml_exp_core::records::Scope::new(
+        let guard = store
+            .guard(&prepared.binding.project, &prepared.binding.run_id)
+            .ok()?;
+        let scope = ml_exp_core::records::Scope::new(
             &prepared.binding.project,
             &prepared.binding.run_id,
             &prepared.binding.attempt_id,
         )
-        .encoded() else {
-            return false;
-        };
-        store
-            .latest_lifecycle(&guard, &scope)
-            .is_ok_and(|value| value["phase"] == "METRICS_DRAINED")
+        .encoded()
+        .ok()?;
+        store.latest_lifecycle(&guard, &scope).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_lifecycle(&self, prepared: &Prepared, data: Value) {
+        self.journal_lifecycle(prepared, data).unwrap();
     }
     pub(super) fn journal_training_end(
         &self,
@@ -156,6 +184,9 @@ impl Service {
                 || facts.binding.attempt_sha256 != prepared.binding.attempt_sha256)
         {
             return Err(Error::Conflict);
+        }
+        if existing_only && facts.binding != prepared.binding {
+            return Err(Error::ObservationConflict);
         }
         if !existing_only
             && records
