@@ -2430,6 +2430,15 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     }
 
     let mut lines = vec![heading(value, named), state_line];
+    if let Ok(reason) = serde_json::from_value::<ml_exp_core::slurm::delivery::DeliveryFailure>(
+        value["delivery_failure"]["reason"].clone(),
+    ) {
+        lines.push(format!(
+            "Last submission delivery failed ({}): {}.",
+            reason.code(),
+            reason.detail()
+        ));
+    }
     if state == "UNKNOWN" {
         if let Some(id) = value["reconcile_submission"]
             .as_str()

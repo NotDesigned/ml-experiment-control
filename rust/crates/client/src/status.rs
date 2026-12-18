@@ -704,6 +704,7 @@ impl Flow {
             }
         }
         annotate_submission(&mut value, &self.run);
+        apply_delivery_failure(&self.run, &mut value);
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
         if self
@@ -719,6 +720,83 @@ impl Flow {
         }
         value
     }
+}
+
+fn apply_delivery_failure(run: &Value, value: &mut Value) {
+    let native = &run["native_submission"];
+    if native["status"] != "PREPARED"
+        || native["source"] != "native-action-commit"
+        || native["submission_id"]
+            .as_str()
+            .is_none_or(|id| ml_exp_core::operations::validate_action_id(id).is_err())
+        || run["project"] != value["project"]
+        || run["run_id"] != value["run_id"]
+        || !value["attempt_id"].is_string()
+        || run["current_attempt_id"] != value["attempt_id"]
+        || !matches!(
+            value["scheduler"]["state"].as_str(),
+            Some("NOT_SUBMITTED" | "UNKNOWN")
+        )
+    {
+        return;
+    }
+    if let Ok(reason) = serde_json::from_value::<ml_exp_core::slurm::delivery::DeliveryFailure>(
+        native["delivery_failure"].clone(),
+    ) {
+        value["delivery_failure"] =
+            json!({"code":reason.code(),"reason":reason,"detail":reason.detail()});
+    }
+}
+
+#[test]
+fn prepared_delivery_failure_survives_status_without_changing_scheduler_state() {
+    let run = json!({"project":"sample","run_id":"trial","current_attempt_id":"attempt-001",
+        "evidence":{"scheduler":{"state":"NOT_SUBMITTED"}}});
+    let mut submission = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+        "submission_id":"action-0123456789abcdef","operation":"SUBMIT_RUN",
+        "status":"PREPARED","execution":{"status":"PREPARED"},"delivery_failure":"CONNECTION_FAILED"});
+    let projected =
+        ml_exp_core::first_submission::native::project_run(run.clone(), &submission).unwrap();
+    let original = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+        "scheduler":{"state":"NOT_SUBMITTED"}});
+    let mut status = original.clone();
+    apply_delivery_failure(&projected, &mut status);
+    assert_eq!(status["scheduler"], original["scheduler"]);
+    assert_eq!(
+        crate::presentation::compact_status_json(&status)["delivery_failure"]["code"],
+        "SLURM_DELIVERY_UNCONFIRMED"
+    );
+    let rendered = crate::presentation::concise_status_for(&status, true).unwrap();
+    assert!(rendered.contains("SSH connection to the Slurm gateway failed"));
+    for (attempt, state) in [("attempt-002", "NOT_SUBMITTED"), ("attempt-001", "RUNNING")] {
+        let mut other = original.clone();
+        other["attempt_id"] = json!(attempt);
+        other["scheduler"]["state"] = json!(state);
+        apply_delivery_failure(&projected, &mut other);
+        assert!(other.get("delivery_failure").is_none());
+    }
+    let mut invalid = projected;
+    invalid["native_submission"]["submission_id"] = json!("invalid");
+    let mut other = original.clone();
+    apply_delivery_failure(&invalid, &mut other);
+    assert!(other.get("delivery_failure").is_none());
+
+    submission["delivery_failure"] = json!("UNCONFIRMED");
+    let generic =
+        ml_exp_core::first_submission::native::project_run(run.clone(), &submission).unwrap();
+    apply_delivery_failure(&generic, &mut other);
+    let rendered = crate::presentation::concise_status_for(&other, true).unwrap();
+    assert!(rendered.contains("SLURM_DELIVERY_UNCONFIRMED"));
+    assert!(!rendered.contains("SSH connection"));
+    assert_eq!(other["scheduler"], original["scheduler"]);
+
+    submission["delivery_failure"] = json!("untrusted text");
+    let rejected = ml_exp_core::first_submission::native::project_run(run, &submission).unwrap();
+    assert!(
+        rejected["native_submission"]
+            .get("delivery_failure")
+            .is_none()
+    );
 }
 
 // Use only a server-confirmed binding. The last submission for a run can be

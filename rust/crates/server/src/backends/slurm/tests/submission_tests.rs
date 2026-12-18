@@ -2869,6 +2869,44 @@ fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them(
     assert!(d.deliveries().is_empty());
     d.f.tools(&prepared);
     d.observed(&prepared, "24827");
+    // The synthetic gateway must append its delivery log before it can reply.
+    // Block that write for one request, then retry the same prepared Action.
+    let log = d.f.root.path().join("deliveries");
+    fs::create_dir(&log).unwrap();
+    assert!(matches!(
+        service.execute(
+            &id,
+            &format!("EXECUTE {id}"),
+            "",
+            at("00000000000000000000000000000010"),
+            &AtomicBool::new(false),
+        ),
+        Err(ServiceError::DeliveryUnavailable)
+    ));
+    let failed = service.get(&id, NOW).unwrap();
+    assert_eq!(failed["status"], "PREPARED");
+    assert_eq!(failed["delivery_failure"], "UNCONFIRMED");
+    assert!(!failed.to_string().contains(log.to_str().unwrap()));
+    let run_view = || {
+        let submission = service.for_run("demo", "first", NOW).unwrap();
+        native::project_run(
+            json!({"project":"demo","run_id":"first","current_attempt_id":"attempt-001",
+                "evidence":{"scheduler":{"state":"NOT_SUBMITTED"}}}),
+            &submission,
+        )
+        .unwrap()
+    };
+    let pending = run_view();
+    assert_eq!(pending["native_submission"]["submission_id"], id);
+    assert_eq!(pending["native_submission"]["status"], "PREPARED");
+    assert_eq!(
+        pending["native_submission"]["delivery_failure"],
+        "UNCONFIRMED"
+    );
+    assert_eq!(pending["evidence"]["scheduler"]["state"], "NOT_SUBMITTED");
+    assert_eq!(d.sbatch_calls(), 0);
+    fs::remove_dir(&log).unwrap();
+
     let done = service
         .execute(
             &id,
@@ -2879,6 +2917,17 @@ fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them(
         )
         .unwrap();
     assert_eq!(done["status"], "VERIFIED");
+    let recovered = service.get(&id, NOW).unwrap();
+    assert_eq!(recovered["status"], "VERIFIED");
+    assert!(recovered.get("delivery_failure").is_none());
+    let running = run_view();
+    assert_eq!(running["native_submission"]["status"], "VERIFIED");
+    assert!(
+        running["native_submission"]
+            .get("delivery_failure")
+            .is_none()
+    );
+    assert_eq!(running["evidence"]["scheduler"]["state"], "RUNNING");
     // The worker went once, under its hash, and the gateway's helper is now that worker:
     // nothing is uploaded by hand.
     assert_eq!(fs::read(&worker).unwrap(), d.bytes);

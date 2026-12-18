@@ -84,6 +84,8 @@ pub enum Error {
         "the worker or code this Run froze is not confirmed on the cluster's shared storage; no scheduler operation was issued"
     )]
     DeliveryUnavailable,
+    #[error("Slurm gateway delivery failed: {0:?}")]
+    DeliveryGateway(ml_exp_core::slurm::delivery::DeliveryFailure),
     #[error(
         "a delivered worker or code on the cluster's shared storage differs from its frozen identity; it is never overwritten, and no scheduler operation was issued"
     )]
@@ -450,6 +452,11 @@ impl Service {
         let prepared = self.load(action)?;
         let snapshot = self.actions.observe(action)?;
         let mut result = self.public(snapshot, now)?;
+        if result["status"] == "PREPARED" {
+            if let Some(reason) = self.delivery_failure(&prepared) {
+                result["delivery_failure"] = json!(reason);
+            }
+        }
         if let Some(state) = self.cancellation_state(&prepared)? {
             result["cancellation"] = json!(state);
         }
@@ -498,7 +505,16 @@ impl Service {
             let lock = self.delivery_lock(&backend.profile.target.backend_id);
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
-                self.deliver(backend, &prepared, cancelled)?;
+                let delivery = self.deliver(backend, &prepared, cancelled);
+                if let Err(cause) = self.note_delivery(&prepared, &delivery) {
+                    crate::why::record_static(
+                        file!(),
+                        line!(),
+                        "could not save Slurm delivery diagnostic",
+                        &cause,
+                    );
+                }
+                delivery?;
             }
         }
         // Held through the provider call and durable finish. A later explicit
