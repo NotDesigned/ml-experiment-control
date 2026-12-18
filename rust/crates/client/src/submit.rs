@@ -1774,10 +1774,50 @@ fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
                 std::thread::sleep(std::time::Duration::from_secs((attempt + 1) * 3));
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return recover_execute(
+                    error,
+                    &current,
+                    || show(client, id, health),
+                    |snapshot| observe(client, id, snapshot, health),
+                );
+            }
         }
     }
     show(client, id, health)
+}
+
+// An execute deadline can expire before the claim. Never send again or
+// infer that a still-prepared Action is safe to repeat from this read.
+fn recover_execute(
+    error: Error,
+    prepared: &Value,
+    read: impl FnOnce() -> Result<Value, Error>,
+    reconcile: impl FnOnce(Value) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    if !matches!(&error, Error::Http(failure)
+        if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN")
+    {
+        return Err(error);
+    }
+    // Both responses pass submissions::response. Also bind them to the
+    // Project, Run and Attempt seen immediately before execution.
+    let same = |record: &Value| {
+        ["submission_id", "project", "run_id", "attempt_id"]
+            .iter()
+            .all(|&key| prepared[key].is_string() && prepared[key] == record[key])
+    };
+    let Some(snapshot) = read().ok().filter(same) else {
+        return Err(error);
+    };
+    match snapshot["status"].as_str() {
+        Some("VERIFIED") => Ok(snapshot),
+        Some("EXECUTING" | "RECONCILE_REQUIRED") => reconcile(snapshot)
+            .ok()
+            .filter(|record| same(record) && record["status"] == "VERIFIED")
+            .ok_or(error),
+        _ => Err(error),
+    }
 }
 
 /// A reply was lost after the claim: find out what happened to the original job.
@@ -5222,6 +5262,102 @@ mod tests {
         assert_eq!(describe(&slurm).unwrap(), "[job] RUNNING");
         assert!(describe(&json!({})).is_none());
     }
+    #[test]
+    fn uncertain_execute_accepts_only_the_original_verified_attempt() {
+        let http = |status, code| {
+            Error::Http(Box::new(
+                ml_exp_core::diagnostic::HttpFailure::from_response(
+                    status,
+                    Some(code),
+                    None,
+                    b"{}",
+                    "",
+                    0,
+                ),
+            ))
+        };
+        let code = "SUBMISSION_OPERATION_UNCERTAIN";
+        let record = |status: &str| {
+            json!({
+                "submission_id":"action-a", "project":"demo", "run_id":"run-a",
+                "attempt_id":"attempt-1", "status":status
+            })
+        };
+        let prepared = record("PREPARED");
+        let verified = record("VERIFIED");
+        let result = recover_execute(
+            http(500, code),
+            &prepared,
+            || Ok(verified.clone()),
+            |_| panic!("already verified"),
+        );
+        assert_eq!(result.unwrap(), verified);
+        for state in ["EXECUTING", "RECONCILE_REQUIRED"] {
+            let result = recover_execute(
+                http(500, code),
+                &prepared,
+                || Ok(record(state)),
+                |snapshot| {
+                    assert_eq!(snapshot, record(state));
+                    Ok(verified.clone())
+                },
+            );
+            assert_eq!(result.unwrap(), verified);
+        }
+        for key in ["submission_id", "project", "run_id", "attempt_id"] {
+            let mut other = record("EXECUTING");
+            other[key] = json!("other");
+            assert!(
+                recover_execute(
+                    http(500, code),
+                    &prepared,
+                    || Ok(other.clone()),
+                    |_| panic!("wrong owner")
+                )
+                .is_err()
+            );
+            other["status"] = json!("VERIFIED");
+            assert!(
+                recover_execute(
+                    http(500, code),
+                    &prepared,
+                    || Ok(record("EXECUTING")),
+                    |_| Ok(other)
+                )
+                .is_err()
+            );
+        }
+        for read in [
+            Ok(prepared.clone()),
+            Ok(record("BLOCKED")),
+            Err(Error::Transport),
+        ] {
+            let result = recover_execute(
+                http(500, code),
+                &prepared,
+                || read,
+                |_| panic!("no claim confirmed"),
+            );
+            assert!(
+                matches!(result, Err(Error::Http(f)) if f.status == 500 && f.error_code == code)
+            );
+        }
+        for error in [
+            http(409, "SUBMISSION_STATE_CONFLICT"),
+            http(500, "OTHER_ERROR"),
+        ] {
+            assert!(
+                recover_execute(
+                    error,
+                    &prepared,
+                    || panic!("unexpected read"),
+                    |_| panic!("unexpected reconciliation")
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn only_a_prepared_submission_can_be_sent_and_only_a_sent_one_may_have_a_job() {
         assert!(unsent(&json!("PREPARED")));
