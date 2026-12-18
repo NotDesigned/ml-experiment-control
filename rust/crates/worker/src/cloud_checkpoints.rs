@@ -928,8 +928,16 @@ pub fn receive_slurm(reader: impl Read) -> Result<()> {
     {
         return Err(Error::Binding);
     }
+    // Rename the writable wrapper across parents. The kernel must update
+    // its ".." entry, while the checkpoint tree inside stays sealed.
+    let hash = transfer
+        .receipt
+        .checkpoint_id
+        .strip_prefix("checkpoint.")
+        .ok_or(Error::Binding)?;
     let target = attempts
         .child(OsStr::new(&incoming), true)
+        .and_then(|wrapper| wrapper.child(OsStr::new(hash), true))
         .map_err(crate::managed::storage_failure!())?;
     target
         .source_mode(false)

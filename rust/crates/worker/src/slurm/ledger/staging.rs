@@ -103,13 +103,16 @@ impl Helper {
             let state = attempt.create_new_child(OsStr::new("state"))?;
             if let Some(id) = restored_id(plan)? {
                 let incoming = domain::incoming_name(&plan.scope.attempt_id, id)?;
-                let parent = state.create_new_child(OsStr::new(
-                    ml_exp_core::checkpoints::archive::RESTORE_DIRECTORY,
-                ))?;
-                let hash = id.strip_prefix("checkpoint.").ok_or(Error::Metadata)?;
-                attempts
-                    .child(OsStr::new(&incoming), false)?
-                    .publish_directory(&parent, OsStr::new(hash))?;
+                let wrapper = attempts.child(OsStr::new(&incoming), false)?;
+                let hash = OsStr::new(id.strip_prefix("checkpoint.").ok_or(Error::Metadata)?);
+                if wrapper.entry_names_limited(1)? != [hash] {
+                    return Err(Error::Bootstrap);
+                }
+                wrapper.child(hash, false)?;
+                wrapper.publish_directory(
+                    &state,
+                    OsStr::new(ml_exp_core::checkpoints::archive::RESTORE_DIRECTORY),
+                )?;
             }
             attempt
         } else {

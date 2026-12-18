@@ -500,6 +500,10 @@ impl Service {
         if !self.enabled {
             return Err(Error::Disabled);
         }
+        // Keep the transfer reservation until the execution claim has settled.
+        // A second request cannot reopen the incoming copy while it is moved.
+        let restore_lock;
+        let _restore_guard;
         // Idempotent preparation, before acquiring the global submission lock or reaching
         // the scheduler: the worker and code this Attempt froze, placed and proven on shared
         // storage. Serialized per backend so slow SSH transfers on one cluster never cause
@@ -522,17 +526,15 @@ impl Service {
                 .ok_or(Error::Authority)?;
             self.check(&prepared)?;
             // A large restore must not hold up code delivery for unrelated jobs.
-            let restore_lock =
-                self.delivery_lock(&format!("restore/{}", backend.profile.target.backend_id));
-            let _restore_guard = if facts
+            if facts
                 .attempt
                 .get(ml_exp_core::slurm::staging::ARCHIVE)
                 .is_some()
             {
-                Some(restore_lock.try_lock().map_err(|_| Error::Busy)?)
-            } else {
-                None
-            };
+                restore_lock =
+                    self.delivery_lock(&format!("restore/{}", backend.profile.target.backend_id));
+                _restore_guard = restore_lock.try_lock().map_err(|_| Error::Busy)?;
+            }
             let lock = self.delivery_lock(&backend.profile.target.backend_id);
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {

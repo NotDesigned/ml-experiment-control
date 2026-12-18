@@ -4661,6 +4661,48 @@ fn prepared(
                 Ok(view) => {
                     lost_replies = 0;
                     if let Some(submission) = view["submission"]["submission_id"].as_str() {
+                        // The automatic worker already owns delivery. Poll its ledger
+                        // instead of starting a competing long-running execute request.
+                        if auto_submit_armed
+                            && view["auto_submit"] == true
+                            && view["auto_submitted"] != true
+                            && view["submission"]["oss_checkpoint_restore"] == true
+                        {
+                            (hooks.progress)(
+                                "Restoring the verified OSS checkpoint on the Slurm gateway before scheduling",
+                            );
+                            loop {
+                                let current = show(client, submission, health)?;
+                                if current["project"] != spec.project
+                                    || current["run_id"] != plan.run_id
+                                {
+                                    return Err(Error::Response);
+                                }
+                                if !unsent(&current["status"])
+                                    || current["next_action"] == "REPREPARE"
+                                {
+                                    break;
+                                }
+                                if let Ok(reason) = serde_json::from_value::<
+                                    ml_exp_core::slurm::delivery::DeliveryFailure,
+                                >(
+                                    current["delivery_failure"].clone()
+                                ) {
+                                    return Err(Error::Submit(format!(
+                                        "{}: {}. Check ml-exp status before retrying",
+                                        reason.code(),
+                                        reason.detail()
+                                    )));
+                                }
+                                if started.elapsed() >= hooks.deadline {
+                                    return Err(Error::Submit(format!(
+                                        "Slurm checkpoint delivery still pending for {}/{}. Check ml-exp status before retrying",
+                                        spec.project, plan.run_id
+                                    )));
+                                }
+                                std::thread::sleep(hooks.poll.max(Duration::from_secs(3)));
+                            }
+                        }
                         return Ok(submission.to_owned());
                     }
                     if std::mem::take(&mut first_view) && may_build_again(&view) {

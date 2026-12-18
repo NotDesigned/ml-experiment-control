@@ -171,6 +171,13 @@ impl Service {
             &prepared.request,
         )?;
         let mut view = self.public(snapshot, context.now)?;
+        if facts
+            .attempt
+            .get(ml_exp_core::slurm::staging::ARCHIVE)
+            .is_some()
+        {
+            view["oss_checkpoint_restore"] = json!(true);
+        }
         view["reused"] = json!(reused);
         Ok(view)
     }

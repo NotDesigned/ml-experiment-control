@@ -214,6 +214,8 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 (422, "CODE_DELIVERY_UNSUPPORTED", cause.0)
             }
             E::Admission(cause) => (422, "SUBMISSION_ADMISSION_REJECTED", cause.0),
+            E::DeliveryGateway(reason @ ml_exp_core::slurm::delivery::DeliveryFailure::CheckpointRestore) =>
+                (409, reason.code(), reason.detail()),
             E::DeliveryGateway(reason) => (503, reason.code(), reason.detail()),
             E::DeliveryUnavailable => (
                 503,
