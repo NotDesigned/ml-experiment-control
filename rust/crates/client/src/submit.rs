@@ -1774,10 +1774,67 @@ fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
                 std::thread::sleep(std::time::Duration::from_secs((attempt + 1) * 3));
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return recover_execute(
+                    error,
+                    &current,
+                    || show(client, id, health),
+                    |view| observe(client, id, view, health),
+                    std::thread::sleep,
+                );
+            }
         }
     }
     show(client, id, health)
+}
+
+// A timed-out executor can still be delivering files before the claim. Only
+// poll the original record while it is PREPARED. Never re-enter dispatch.
+fn recover_execute(
+    error: Error,
+    original: &Value,
+    mut read: impl FnMut() -> Result<Value, Error>,
+    reconcile: impl FnOnce(Value) -> Result<Value, Error>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Value, Error> {
+    if !matches!(&error, Error::Http(failure)
+        if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN")
+    {
+        return Err(error);
+    }
+    let same = |view: &Value| {
+        ["project", "run_id", "attempt_id", "submission_id"]
+            .iter()
+            .all(|&key| original[key].is_string() && original[key] == view[key])
+    };
+    const LAST_POLL: u64 = 3;
+    for poll in 0..=LAST_POLL {
+        if poll > 0 {
+            wait(Duration::from_secs(3 * poll));
+        }
+        let Ok(view) = read() else {
+            break;
+        };
+        if !same(&view) {
+            break;
+        }
+        match view["status"].as_str() {
+            Some("PREPARED") => continue,
+            Some("EXECUTING") if poll < LAST_POLL => continue,
+            Some("VERIFIED" | "BLOCKED") => return Ok(view),
+            Some("EXECUTING" | "RECONCILE_REQUIRED") => {
+                let Ok(done) = reconcile(view) else {
+                    break;
+                };
+                if same(&done) && matches!(done["status"].as_str(), Some("VERIFIED" | "BLOCKED")) {
+                    return Ok(done);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Err(error)
 }
 
 /// A reply was lost after the claim: find out what happened to the original job.
@@ -4520,6 +4577,109 @@ fn prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execute_failure(code: &str) -> Error {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                500,
+                Some(code),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    fn execute_record(status: &str) -> Value {
+        json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+            "submission_id":"action-aaaaaaaaaaaaaaaa","status":status})
+    }
+
+    #[test]
+    fn uncertain_execute_follows_the_original_claim_and_reconciles_once() {
+        let mut states = ["PREPARED", "EXECUTING", "RECONCILE_REQUIRED"].into_iter();
+        let mut waits = Vec::new();
+        let result = recover_execute(
+            execute_failure("SUBMISSION_OPERATION_UNCERTAIN"),
+            &execute_record("PREPARED"),
+            || Ok(execute_record(states.next().unwrap())),
+            |view| {
+                assert_eq!(view, execute_record("RECONCILE_REQUIRED"));
+                Ok(execute_record("VERIFIED"))
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap();
+        assert_eq!(result, execute_record("VERIFIED"));
+        assert_eq!(waits.len(), 2);
+    }
+
+    #[test]
+    fn uncertain_execute_accepts_committed_evidence_without_reconciliation() {
+        let result = recover_execute(
+            execute_failure("SUBMISSION_OPERATION_UNCERTAIN"),
+            &execute_record("PREPARED"),
+            || Ok(execute_record("VERIFIED")),
+            |_| panic!("already verified"),
+            |_| panic!("already settled"),
+        )
+        .unwrap();
+        assert_eq!(result, execute_record("VERIFIED"));
+    }
+
+    #[test]
+    fn uncertain_execute_preserves_the_failure_without_matching_evidence() {
+        let code = "SUBMISSION_OPERATION_UNCERTAIN";
+        let original = execute_record("PREPARED");
+        let mut reads = 0;
+        let result = recover_execute(
+            execute_failure(code),
+            &original,
+            || {
+                reads += 1;
+                Ok(original.clone())
+            },
+            |_| panic!("no claim"),
+            |_| {},
+        );
+        assert_eq!(reads, 4);
+        assert!(matches!(result, Err(Error::Http(e)) if e.error_code == code));
+
+        for field in ["project", "run_id", "attempt_id", "submission_id"] {
+            let mut other = execute_record("RECONCILE_REQUIRED");
+            other[field] = json!("different");
+            let result = recover_execute(
+                execute_failure(code),
+                &original,
+                || Ok(other.clone()),
+                |_| panic!("wrong owner"),
+                |_| panic!("wrong owner"),
+            );
+            assert!(matches!(result, Err(Error::Http(e)) if e.error_code == code));
+        }
+        let result = recover_execute(
+            execute_failure(code),
+            &original,
+            || Ok(execute_record("RECONCILE_REQUIRED")),
+            |_| {
+                let mut other = execute_record("VERIFIED");
+                other["attempt_id"] = json!("attempt-002");
+                Ok(other)
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(Error::Http(e)) if e.error_code == code));
+        let result = recover_execute(
+            execute_failure("OTHER_ERROR"),
+            &original,
+            || panic!("unrelated error"),
+            |_| panic!("unrelated error"),
+            |_| panic!("unrelated error"),
+        );
+        assert!(matches!(result, Err(Error::Http(e)) if e.error_code == "OTHER_ERROR"));
+    }
+
     const PINNED: &str = "docker.io/library/python@sha256:0000000000000000000000000000000000000000000000000000000000000000";
     fn spec() -> Spec {
         Spec {
