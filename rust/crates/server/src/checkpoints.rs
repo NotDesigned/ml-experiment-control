@@ -329,6 +329,36 @@ impl Store {
         Ok(Some((document, receipt)))
     }
     /// Every registered document of this Attempt with its verified copy, if any.
+    /// Count sealed archive receipts without repairing publications on a GET.
+    /// Withdrawal precedes deletion, so a withdrawn copy has unknown occupancy.
+    pub(crate) fn verified_archive_bytes(&self, context: &Context) -> Result<Option<u64>> {
+        let _guard = self.lock()?;
+        let Some(directory) = self.attempt_directory(context, false)? else {
+            return Ok(Some(0));
+        };
+        let mut total = 0u64;
+        for name in directory.entry_names_limited(checkpoints::MAX_FILES)? {
+            let filename = name.to_str().ok_or(Error::Document)?;
+            let Some(suffix) = filename.strip_prefix("archive.") else {
+                continue;
+            };
+            let id = suffix.strip_suffix(".json").ok_or(Error::Document)?;
+            checkpoints::validate_checkpoint_id(id).map_err(why!(Error::Document))?;
+            if directory.entry_exists(OsStr::new(&format!("withdrawn.{suffix}")))? {
+                return Ok(None);
+            }
+            let document = Self::read_value(&directory, OsStr::new(suffix))?;
+            checkpoints::validate_document(&document, Some(context), Some(id))
+                .map_err(why!(Error::Document))?;
+            let receipt: checkpoints::archive::Receipt =
+                serde_json::from_value(Self::read_value(&directory, &name)?)
+                    .map_err(why!(Error::Document))?;
+            receipt.validate(&document).map_err(why!(Error::Document))?;
+            total = total.checked_add(receipt.bytes).ok_or(Error::Document)?;
+        }
+        Ok(Some(total))
+    }
+
     pub fn list_archived(
         &self,
         context: &Context,
@@ -581,7 +611,13 @@ mod tests {
         let path = temp.path().join(format!(
             "persistent-checkpoints/demo/trial/attempt-001/archive.{id}.json"
         ));
+        assert_eq!(store.verified_archive_bytes(&context).unwrap(), Some(7));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.verified_archive_bytes(&context).is_err());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(
             store.archived(&context, id).unwrap().unwrap().1,
             Some(receipt)
@@ -590,6 +626,35 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o400
         );
+    }
+
+    #[test]
+    fn archive_usage_is_unknown_after_withdrawal_before_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let context = context();
+        let now = "2026-10-28T00:00:00Z";
+        for step in 1..=3 {
+            let doc = store
+                .register(&context, &ready(step, &format!("step-{step}"), step), now)
+                .unwrap();
+            if step == 3 {
+                break;
+            }
+            let receipt = checkpoints::archive::Receipt::new(&doc, now, vec![step]).unwrap();
+            store.record_archive(&context, &receipt).unwrap();
+        }
+        assert_eq!(store.verified_archive_bytes(&context).unwrap(), Some(3));
+        let docs = store.list_archived(&context).unwrap();
+        let receipt = docs
+            .iter()
+            .find_map(|(_, receipt)| receipt.as_ref())
+            .unwrap();
+        store
+            .withdraw(&context, &receipt.checkpoint_id, &"a".repeat(64))
+            .unwrap();
+        assert_eq!(store.verified_archive_bytes(&context).unwrap(), None);
     }
 
     #[test]

@@ -354,13 +354,18 @@ impl Fixture {
     fn run_directory(&self, run: &str) -> std::path::PathBuf {
         self.temp.path().join("runs").join(run)
     }
-    /// A Run with a prepared first Action, ready to spend. The provider row
-    /// is bound to this Run's job, though no provider request has been sent.
-    fn ready(&self, service: &Service, run: &str) -> (String, Execution) {
+    fn run_request(&self, run: &str) -> CreateRun {
         let request: CreateRun = serde_json::from_value(json!({"run_id":run,
             "runtime_id":self.runtime.runtime_id,"executor":self.executor,"command":["python","train.py"],
             "resources":{"gpus":1,"cpus":8,"memory_gb":64},"walltime_seconds":300,"seed":42}))
         .unwrap();
+        assert!(!request.keep_state);
+        request
+    }
+    /// A Run with a prepared first Action, ready to spend. The provider row
+    /// is bound to this Run's job, though no provider request has been sent.
+    fn ready(&self, service: &Service, run: &str) -> (String, Execution) {
+        let request = self.run_request(run);
         service.create_run("demo", request, T_CREATE).unwrap();
         let prepared = self.prepare(service, run);
         assert_eq!(prepared["status"], "PREPARED");
@@ -3896,6 +3901,53 @@ fn discard_purge_reclaims_unsynced_dead_run_without_blocking_on_sync_required() 
             .unwrap()
             .starts_with("maintenance-")
     }));
+}
+
+#[test]
+fn usage_excludes_a_misplaced_slot_but_its_pin_still_consumes_quota() {
+    let mut f = Fixture::new(Kind::Pai);
+    let mut config: Value = serde_json::from_slice(&f.config).unwrap();
+    config["checkpoint_archive"] = json!({"policy":{
+        "enforce":true, "max_keep_state_per_project":1
+    }});
+    f.config = serde_json::to_vec(&config).unwrap();
+    let service = f.open();
+    let (_, execution) = f.ready(&service, "sample");
+    let context = execution.package().unwrap().checkpoint_context.unwrap();
+    let store = ml_exp_server::checkpoints::Store::open(&f.settings.registry_root).unwrap();
+    let doc = store.register(&context, &json!({
+        "step":1, "files":[{"path":"checkpoints/step-0001/state.bin","bytes":17,"sha256":"d".repeat(64)}]
+    }), T_CREATE).unwrap();
+    let receipt =
+        ml_exp_core::checkpoints::archive::Receipt::new(&doc, T_CREATE, vec![17]).unwrap();
+    store.record_archive(&context, &receipt).unwrap();
+
+    let slots = f.settings.registry_root.join("cloud-submissions/slots");
+    let original = native::attempt_slot("demo", "sample", "attempt-001").unwrap();
+    let misplaced = native::attempt_slot("demo", "other", "attempt-001").unwrap();
+    fs::copy(
+        slots.join(format!("{original}.json")),
+        slots.join(format!("{misplaced}.json")),
+    )
+    .unwrap();
+    private(
+        &slots.join(format!("{misplaced}.json.keep-state.json")),
+        &json!({"keep_state":true}),
+    );
+
+    let inventory = service.storage_inventory(Some("demo"), true).unwrap();
+    let rows = inventory["attempts"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["run_id"], "sample");
+    assert_eq!(rows[0]["verified_archive_bytes"], 17);
+    assert_eq!(rows[0]["keep_state"], false);
+
+    let mut request = f.run_request("next");
+    request.keep_state = true;
+    request.checkpoint_glob = Some("checkpoints/*.bin".into());
+    let error = service.create_run("demo", request, T_CREATE).unwrap_err();
+    assert_eq!(error.code, "KEEP_STATE_QUOTA_EXCEEDED");
+    assert_eq!(f.provider.creates(), 0);
 }
 
 #[test]
