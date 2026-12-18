@@ -217,6 +217,20 @@ pub struct AgentJobRecord {
 }
 
 impl AgentJobRecord {
+    fn queued_for(&self, executor: &str) -> bool {
+        self.executor == executor
+            && self.provider_state == "QueuedForAgent"
+            && !self.cancel_requested
+    }
+
+    fn queue_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .priority
+            .cmp(&self.priority)
+            .then_with(|| self.enqueued_at.cmp(&other.enqueued_at))
+            .then_with(|| self.job_id.cmp(&other.job_id))
+    }
+
     fn is_terminal(&self) -> bool {
         matches!(
             self.provider_state.as_str(),
@@ -1494,19 +1508,10 @@ impl AgentBroker {
         let mut candidates: Vec<AgentJobRecord> = guard
             .jobs
             .values()
-            .filter(|j| {
-                j.executor == executor_id
-                    && j.provider_state == "QueuedForAgent"
-                    && !j.cancel_requested
-            })
+            .filter(|j| j.queued_for(&executor_id))
             .cloned()
             .collect();
-        candidates.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
-                .then_with(|| a.job_id.cmp(&b.job_id))
-        });
+        candidates.sort_by(AgentJobRecord::queue_order);
 
         for cand in candidates {
             if cand.gpus as usize > req.free_gpu_indices.len() {
@@ -2421,10 +2426,12 @@ impl AgentBroker {
             "reason": job.reason,
         });
         if job.provider_state == "QueuedForAgent" {
-            let online = state
+            let mut connected = state
                 .sessions
                 .values()
-                .any(|s| s.executor_id == job.executor && !s.force_disconnect);
+                .filter(|s| s.executor_id == job.executor && !s.force_disconnect)
+                .peekable();
+            let online = connected.peek().is_some();
             let draining = state
                 .executors
                 .get(&job.executor)
@@ -2442,6 +2449,11 @@ impl AgentBroker {
                     "AGENT_DRAINING",
                     format!("agent executor '{}' is draining", job.executor),
                 )
+            } else if connected.all(|s| s.draining) {
+                (
+                    "AGENT_DRAINING",
+                    format!("all connected sessions for '{}' are draining", job.executor),
+                )
             } else {
                 (
                     "AGENT_BUSY",
@@ -2451,20 +2463,14 @@ impl AgentBroker {
                     ),
                 )
             };
-            let pos = state
+            let pos = 1 + state
                 .jobs
                 .values()
-                .filter(|other| {
-                    other.executor == job.executor
-                        && other.provider_state == "QueuedForAgent"
-                        && (other.priority > job.priority
-                            || (other.priority == job.priority
-                                && other.enqueued_at <= job.enqueued_at))
-                })
-                .count() as u64;
+                .filter(|other| other.queued_for(&job.executor) && other.queue_order(job).is_lt())
+                .count();
             row["queue_code"] = json!(code);
             row["queue_reason"] = json!(reason);
-            row["queue_position"] = json!(pos.max(1));
+            row["queue_position"] = json!(pos);
         }
         row
     }
@@ -2816,6 +2822,63 @@ impl Service {
             .ok_or_else(|| agent_err(404, "AGENT_WORKER_BINARY_UNAVAILABLE"))?;
         let content = self.stored_worker(&builds.worker_sha256)?;
         Ok((builds.worker_sha256.clone(), content))
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn queue_diagnostics_follow_claim_order_and_session_drain() {
+        let mut state = BrokerState::default();
+        let stamp = "2026-01-01T00:00:00Z";
+        let job: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":"b","executor":"pool","project":"demo","run_id":"train",
+            "attempt_id":"attempt-001","submission_token":"fixture",
+            "gpus":1,"cpus":1,"memory_gb":1,"max_time_seconds":60,"priority":1,
+            "provider_state":"QueuedForAgent","enqueued_at":stamp,"updated_at":stamp,"updated_unix":0
+        })).unwrap();
+        for id in ["a", "b", "c", "high", "early", "cancelled", "foreign"] {
+            let mut other = job.clone();
+            other.job_id = id.into();
+            match id {
+                "high" => other.priority = 2,
+                "early" => other.enqueued_at = "2025-12-31T23:59:59Z".into(),
+                "cancelled" => {
+                    other.priority = 2;
+                    other.cancel_requested = true;
+                }
+                "foreign" => {
+                    other.priority = 2;
+                    other.executor = "another".into();
+                }
+                _ => {}
+            }
+            state.jobs.insert(id.into(), other);
+        }
+        for (id, position) in [("high", 1), ("early", 2), ("a", 3), ("b", 4), ("c", 5)] {
+            let row = AgentBroker::job_row_locked(&state, &state.jobs[id]);
+            assert_eq!(row["queue_position"], position);
+            assert_eq!(row["queue_code"], "AGENT_OFFLINE");
+        }
+        for (id, draining, expected) in [
+            ("one", true, "AGENT_DRAINING"),
+            ("two", false, "AGENT_BUSY"),
+        ] {
+            let session: LiveSession = serde_json::from_value(json!({
+                "session_id":id,"executor_id":"pool","token_id":"fixture","hostname":"host",
+                "agent_version":"0.41.0","worker_sha256":"worker","work_root":"work",
+                "registered_at":stamp,"last_heartbeat_at":stamp,"last_heartbeat_unix":0,
+                "draining":draining
+            }))
+            .unwrap();
+            state.sessions.insert(id.into(), session);
+            assert_eq!(
+                AgentBroker::job_row_locked(&state, &job)["queue_code"],
+                expected
+            );
+        }
     }
 }
 
