@@ -125,6 +125,9 @@ impl Service {
             return Err(Error::Authority);
         }
 
+        if req.mount_runs.len() > 16 {
+            return Err(Error::Authority);
+        }
         let evaluation = req.env.contains_key("ML_EXP_ATTACH_EVAL_ARGV_JSON");
         if evaluation && (req.mount_runs.len() != 1 || req.env.contains_key("MOUNTED_RUNS_JSON")) {
             return Err(Error::Authority);
@@ -162,7 +165,8 @@ impl Service {
                 self.validate_workspace(&proj, &run_id)?;
                 self.saved(&proj, &run_id)?.ok_or(Error::Missing)?
             };
-            let attempt_id = &prepared.request.intent().scope.attempt_id;
+            self.check_mount(backend, &prepared)?;
+            let attempt_id = &prepared.binding.attempt_id;
             let state_path = format!(
                 "{}/{proj}/{run_id}/attempts/{attempt_id}/state",
                 backend.profile.run_root.trim_end_matches('/')
@@ -172,14 +176,12 @@ impl Service {
             } else {
                 raw_alias.trim().to_owned()
             };
-            if alias == "."
-                || alias == ".."
-                || alias.contains('/')
-                || mounted_runs.contains_key(&alias)
-            {
+            ml_exp_core::identity::validate_id(&alias).map_err(why!(Error::Authority))?;
+            let key = sanitize_env_alias(&alias);
+            if env_aliases.values().any(|existing| existing == &key) {
                 return Err(Error::Authority);
             }
-            env_aliases.insert(alias.clone(), sanitize_env_alias(&alias));
+            env_aliases.insert(alias.clone(), key);
             mounted_runs.insert(alias, state_path);
         }
 
@@ -194,6 +196,7 @@ impl Service {
         env.remove("ML_EXP_SLURM_EVAL_SOURCE");
         if let Some(code) = req.code_source_id.as_deref() {
             let project = req.project.as_deref().ok_or(Error::Authority)?;
+            ml_exp_core::identity::validate_id(project).map_err(why!(Error::Authority))?;
             self.require_active(project)?;
             let source = self.exec_source(backend, project, code, cancelled)?;
             if evaluation {
@@ -208,6 +211,7 @@ impl Service {
                 env.insert("PYTHONPATH".into(), python_path);
             }
             env.insert("SOURCE_DIR".into(), source);
+            env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
         }
         let payload = serde_json::to_vec(&json!({
             "exec_id": exec_id,

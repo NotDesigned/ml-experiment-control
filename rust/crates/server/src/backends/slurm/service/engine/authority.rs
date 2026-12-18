@@ -44,6 +44,19 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         self.require_active(project)
     }
+    pub(super) fn check_mount(&self, backend: &Backend, prepared: &Prepared) -> Result<()> {
+        let binding = &prepared.binding;
+        let intent = prepared.request.intent();
+        if intent.scope.project != binding.project
+            || intent.scope.run_id != binding.run_id
+            || intent.scope.attempt_id != binding.attempt_id
+            || intent.target.storage_scope != backend.profile.target.storage_scope
+        {
+            return Err(Error::Authority);
+        }
+        self.require_live(&binding.project, &binding.run_id)
+    }
+
     pub(super) fn resolve(&self, project: &str, run: &str) -> Result<RunRef> {
         let approved = self
             .settings
