@@ -700,6 +700,7 @@ impl Flow {
         }
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
+        annotate_publication(&mut value, &self.collection);
         if self
             .run
             .get("eval_metrics")
@@ -783,6 +784,64 @@ fn apply_run_state(v: &mut Value, verdict: &Value) {
     v["run_state"] = state;
 }
 
+fn annotate_publication(v: &mut Value, collection: &Value) {
+    if v["run_state"] != "SUCCEEDED"
+        || v["publication"]["diagnostic"] != "ARTIFACT_PUBLICATION_NOT_OBSERVED"
+        || collection["status"] != "NOT_OBSERVED"
+        || collection["verification"] != "PENDING"
+        || collection["download_available"] != false
+        || ["project", "run_id", "attempt_id"]
+            .iter()
+            .any(|&key| collection[key] != v[key])
+    {
+        return;
+    }
+    let (Some(project), Some(run), Some(attempt)) = (
+        v["project"].as_str(),
+        v["run_id"].as_str(),
+        v["attempt_id"].as_str(),
+    ) else {
+        return;
+    };
+    if ml_exp_core::identity::validate_id(project).is_err()
+        || ml_exp_core::identity::validate_id(run).is_err()
+        || validate_attempt(attempt).is_err()
+    {
+        return;
+    }
+    let (state, reason) = match collection["background_collection"].as_str() {
+        Some("RETRIES_EXHAUSTED") => (
+            "RETRIES_EXHAUSTED",
+            "automatic collection retries exhausted",
+        ),
+        Some("LAST_BUSY") => (
+            "LAST_BUSY",
+            "last automatic collection was busy, queue status unknown",
+        ),
+        Some("LAST_FAILED") => (
+            "LAST_FAILED",
+            "last automatic collection failed, queue status unknown",
+        ),
+        Some("LAST_SUCCEEDED") => (
+            "LAST_SUCCEEDED",
+            "last collection reported success but publication is still unverified",
+        ),
+        Some("NO_SAMPLE") => (
+            "NO_SAMPLE",
+            "no automatic collection recorded, queue status unknown",
+        ),
+        _ if v["scheduler"]["native_state"] == "COMPLETED" => {
+            ("UNCONFIRMED", "collection queue status unknown")
+        }
+        _ => return,
+    };
+    let recovery = format!(
+        "Publication not observed ({reason}). To collect and list this attempt, use `ml-exp results {project}/{run} --attempt {attempt} --collect --list`."
+    );
+    v["publication"]["background_collection"] = json!(state);
+    v["publication"]["recovery"] = json!(recovery);
+}
+
 fn annotate_training(v: &mut Value) {
     if v["scheduler"]["state"] == "SUCCEEDED"
         && v["worker"]["state"] != "FINISHED"
@@ -851,6 +910,82 @@ fn slurm_success_waits_for_exact_receipt_independently_of_publication() {
     v["training"] = json!({"status":"FAILED","exit_code":1});
     apply_run_state(&mut v, &json!("FAILED"));
     assert_eq!(v["run_state"], "FAILED");
+}
+
+#[test]
+fn completed_slurm_attempt_keeps_publication_recovery_separate() {
+    let finish = |collection: Value| {
+        Flow {
+            reference: Reference {
+                server: String::new(),
+                project: "demo".into(),
+                run_id: "trial".into(),
+                attempt_id: Some("attempt-002".into()),
+                saved: Value::Null,
+                preparation: None,
+                submission: None,
+            },
+            attempt: Some("attempt-002".into()),
+            evidence: Map::new(),
+            preparation: json!({}),
+            run: json!({"evidence":{
+                "scheduler":{"attempt_id":"attempt-002","state":"SUCCEEDED",
+                    "detail":{"raw_state":"COMPLETED","run_state":"SUCCEEDED"}},
+                "worker":{"attempt_id":"attempt-002","state":"FINISHED"}
+            }}),
+            listing: json!({}),
+            materialized: true,
+            progress: json!({}),
+            collection,
+            collection_error: None,
+            progress_enabled: false,
+            preparations_enabled: false,
+            details: false,
+            saved: false,
+        }
+        .finish()
+    };
+    let mut collection = json!({"project":"demo","run_id":"trial","attempt_id":"attempt-002",
+        "training":{"status":"COMPLETED","exit_code":0},
+        "status":"NOT_OBSERVED","phase":"NOT_OBSERVED","verification":"PENDING",
+        "download_available":false,"diagnostic":"ARTIFACT_PUBLICATION_NOT_OBSERVED",
+        "background_collection":"RETRIES_EXHAUSTED"});
+    let v = finish(collection.clone());
+    assert_eq!(v["run_state"], "SUCCEEDED");
+    assert_eq!(v["publication"]["download_available"], false);
+    assert_eq!(
+        crate::presentation::compact_status_json(&v)["publication"]["background_collection"],
+        "RETRIES_EXHAUSTED"
+    );
+    for rendered in [
+        crate::presentation::concise_status_for(&v, false).unwrap(),
+        crate::presentation::status_summary(&v).unwrap(),
+    ] {
+        assert!(
+            rendered.contains("automatic collection retries exhausted"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("ml-exp results demo/trial --attempt attempt-002 --collect --list")
+        );
+    }
+    collection["background_collection"] = json!("NO_SAMPLE");
+    assert!(
+        finish(collection.clone())["publication"]["recovery"]
+            .as_str()
+            .unwrap()
+            .contains("queue status unknown")
+    );
+    collection["attempt_id"] = json!("attempt-001");
+    assert!(finish(collection.clone())["publication"]["recovery"].is_null());
+    collection["attempt_id"] = json!("attempt-002");
+    collection["status"] = json!("AVAILABLE");
+    collection["verification"] = json!("SHA256_VERIFIED");
+    collection["download_available"] = json!(true);
+    collection["diagnostic"] = Value::Null;
+    let ready = finish(collection);
+    assert!(ready["publication"]["recovery"].is_null());
+    assert_eq!(ready["publication"]["download_available"], true);
 }
 
 #[test]
