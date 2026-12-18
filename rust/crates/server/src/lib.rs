@@ -272,6 +272,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
                 "native-experiment-preparations.v1",
                 "native-preparation-auto-submit.v1",
                 "native-cloud-submissions.v1",
+                "execution-progress.v1",
                 "native-submissions.v1",
                 "native-cancellation.v1",
                 "native-scheduler-observation.v1",

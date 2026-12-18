@@ -272,6 +272,14 @@ impl Flow {
             ],
             "progress identity differs from the saved exact Submission",
         )?;
+        // Older progress responses may omit the project. Startup reports are attempt-bound.
+        if value.get("project").is_some() || value["startup_failure"].is_object() {
+            observation::bound_response(
+                &value,
+                &[("project", json!(self.reference.project))],
+                "progress project differs from the selected Run",
+            )?;
+        }
         self.progress = value.clone();
         self.evidence.insert("progress".into(), value);
         Ok(())
