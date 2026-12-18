@@ -2290,7 +2290,7 @@ fn a_dataset_no_run_could_mount_is_refused_at_begin_on_every_backend() {
     }
     assert!(matches!(
         transfer(3),
-        Err(slurm_service::Error::DatasetUnavailable)
+        Err(slurm_service::Error::DatasetUnsupported)
     ));
 }
 
