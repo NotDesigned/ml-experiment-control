@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.21 (2026-12-18)
+
+- Slurm can now stage verified OSS checkpoints on GPFS clusters such as Polaris. The helper reserves a new private destination before moving the sealed files, so an unsupported no-replace rename no longer stops the submission before sbatch.
+
 ## 0.41.20 (2026-12-18)
 
 - Slurm executors with worker delivery and object storage now accept `--resume-from RUN:CHECKPOINT` for a verified OSS archive in the same Project. The gateway downloads and verifies the checkpoint before scheduler submission. Training reads its own copy through `RESUME_DIR`. Upgrade the CLI to use the new preflight check. FB-800a95ff2cddc174.

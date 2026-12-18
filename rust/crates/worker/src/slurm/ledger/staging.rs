@@ -109,7 +109,9 @@ impl Helper {
                     return Err(Error::Bootstrap);
                 }
                 wrapper.child(hash, false)?;
-                wrapper.publish_directory(
+                // Both Attempt and state were exclusively created above. No
+                // consumer can start until the staging marker is committed.
+                wrapper.move_into_fresh_tree(
                     &state,
                     OsStr::new(ml_exp_core::checkpoints::archive::RESTORE_DIRECTORY),
                 )?;

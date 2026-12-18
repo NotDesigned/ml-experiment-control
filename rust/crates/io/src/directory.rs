@@ -3,7 +3,8 @@
 //!
 //! Newly created directory entries and files are fsynced before success. Regular
 //! files can use atomic hard-link publication on filesystems without no-replace
-//! rename. Directory moves require native no-replace rename.
+//! rename. Public directory moves require native no-replace rename.
+//! An unpublished private tree with a single writer can reserve a fresh slot.
 #![forbid(unsafe_code)]
 
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
@@ -447,6 +448,36 @@ impl Directory {
         ))
     }
 
+    /// Move a staged directory into an exclusively owned, unpublished tree.
+    /// For filesystems such as GPFS without RENAME_NOREPLACE, reserve the
+    /// destination with mkdirat and replace only that empty reservation.
+    /// The caller must exclude other writers until its final commit marker.
+    /// Never use this for shared publication or to adopt pre-existing paths.
+    pub fn move_into_fresh_tree(&self, target: &Directory, name: &OsStr) -> io::Result<()> {
+        let parent = self
+            .inner
+            .parent
+            .as_ref()
+            .ok_or_else(|| invalid("cannot move filesystem root"))?;
+        target.require_private()?;
+        let slot = target.create_new_child(name)?;
+        if !self.still_at_staged_name()? || !slot.still_at_staged_name()? {
+            return Err(invalid("staging directory changed before move"));
+        }
+        rfs::renameat(
+            &parent.inner.file,
+            &self.inner.name,
+            &target.inner.file,
+            name,
+        )?;
+        parent.sync()?;
+        target.sync()?;
+        if target.child(name, false)?.identity()? != self.identity()? {
+            return Err(invalid("staging directory changed during move"));
+        }
+        Ok(())
+    }
+
     /// Atomically publish this retained child under another retained parent.
     /// Existing destinations are never replaced. Any error after rename can
     /// mean publication happened; callers must not delete either destination.
@@ -854,6 +885,37 @@ fn rename_between_new(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_move_reserves_a_fresh_slot_and_preserves_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open(temp.path(), false).unwrap();
+        let staged = root.create_new_child(OsStr::new("incoming")).unwrap();
+        let sealed = staged.create_new_child(OsStr::new("sealed")).unwrap();
+        sealed.source_mode(true).unwrap();
+        let state = root.create_new_child(OsStr::new("state")).unwrap();
+        let taken = OsStr::new("taken");
+        let prior = state.create_new_child(taken).unwrap();
+        assert_eq!(
+            staged
+                .move_into_fresh_tree(&state, taken)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(prior.still_at_staged_name().unwrap());
+        assert!(staged.still_at_staged_name().unwrap());
+        let name = OsStr::new(".restore");
+        staged.move_into_fresh_tree(&state, name).unwrap();
+        assert!(!staged.still_at_staged_name().unwrap());
+        let moved = state
+            .child(name, false)
+            .unwrap()
+            .child(OsStr::new("sealed"), false)
+            .unwrap();
+        assert_eq!(moved.identity().unwrap(), sealed.identity().unwrap());
+        assert_eq!(moved.mode().unwrap() & 0o222, 0);
+    }
+
     #[test]
     fn unsupported_inode_pool_differs_from_known_exhaustion_and_keeps_byte_guard() {
         // The real shared CephFS reports f_files=f_favail=0 with ample bytes.
