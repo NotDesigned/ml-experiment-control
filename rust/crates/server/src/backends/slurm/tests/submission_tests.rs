@@ -256,6 +256,75 @@ fn approval() -> Approval {
 }
 
 #[test]
+fn slurm_derived_metrics_wait_for_drain_and_reuse_the_accepted_batch() {
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::new();
+    let service = f.service("ledger", true);
+    service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let prepared = f.prepared();
+    let scope = ml_exp_core::records::Scope::new("demo", "train", "attempt-001")
+        .encoded()
+        .unwrap();
+    let snapshot = || {
+        let store = crate::records::Store::read_only(&f.settings.registry_root);
+        let guard = store.guard("demo", "train").unwrap();
+        (
+            store.scope_status(&guard, &scope).unwrap().unwrap(),
+            store.derived_batches(&guard, &scope).unwrap().len(),
+        )
+    };
+    let bytes = br#"{"name":"eval/accuracy","value":0.75,"unit":"accuracy","step":1}"#;
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let service = Arc::new(service);
+    let api = crate::read_api::Api::open(f.settings.clone())
+        .unwrap()
+        .with_sources(f.source.clone())
+        .unwrap()
+        .with_submissions(service.clone())
+        .unwrap();
+    let append =
+        |now: &str| api.append_derived("demo", "train", "attempt-001", &digest, bytes, now);
+    service.seed_lifecycle(&prepared, json!({"phase":"TRAINING","state":"RUNNING"}));
+    let initial = snapshot();
+    assert_eq!(initial.1, 0);
+    let run = f.root.path().join("project/runs/train");
+    for state in ["RUNNING", "SUCCEEDED"] {
+        let status =
+            json!({"project":"demo","run_id":"train","attempt_id":"attempt-001","state":state});
+        write(&run.join("status.json"), &status);
+        write(&run.join("attempts/attempt-001/status.json"), &status);
+        let refusal = append(NOW).unwrap_err();
+        assert_eq!(
+            (refusal.status, refusal.code),
+            (409, "DERIVED_RUN_NOT_ENDED")
+        );
+        assert_eq!(snapshot(), initial);
+    }
+
+    service.seed_lifecycle(
+        &prepared,
+        json!({"phase":"METRICS_DRAINED","state":"SUCCEEDED"}),
+    );
+    let first = append(NOW).unwrap();
+    let accepted = snapshot();
+    assert_eq!(accepted.1, 1);
+    let repeated = append("2026-10-28T00:01:00Z").unwrap();
+    assert_eq!(repeated["batch"], first["batch"]);
+    assert_eq!(snapshot(), accepted);
+
+    edit_project_file(&f);
+    let conflict = append(NOW).unwrap_err();
+    assert_eq!(
+        (conflict.status, conflict.code),
+        (409, "WORKER_OBSERVATION_CONFLICT")
+    );
+    assert_eq!(snapshot(), accepted);
+}
+
+#[test]
 fn first_preparation_reuses_original_private_intent_across_service_restart() {
     let f = Fixture::new();
     let service = f.service("ledger", true);
@@ -2570,6 +2639,120 @@ fn native_continue_freezes_an_earlier_checkpoint_and_the_current_parent_separate
         .unwrap();
     assert_eq!(repeated["run_id"], child);
     assert_eq!(repeated["reused"], true);
+}
+
+fn foreign_eval_source(f: &Fixture) -> Value {
+    // Same registry, different approved project and distinct source contents.
+    let project = f.root.path().join("other");
+    fs::create_dir_all(project.join("runs")).unwrap();
+    write(
+        &project.join("project.json"),
+        &json!({
+            "schema_version":1,"project":"other","title":"Other","run_roots":["runs"]
+        }),
+    );
+    let settings = read_config::Settings::from_json(
+        &serde_json::to_vec(&json!({
+            "schema_version":1,"registry_root":f.settings.registry_root,
+            "projects":[{"project":"other","project_file":project.join("project.json"),
+                         "run_roots":[project.join("runs")]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sources = sources::Service::open(&settings, None).unwrap();
+    let tree = project.join("snapshot");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("other.py"), "# Other snapshot").unwrap();
+    let mut archive = ml_exp_client::sources::pack_directory(&tree).unwrap();
+    let receipt = sources
+        .publish("other", &mut archive.file, &archive.sha256, NOW)
+        .unwrap();
+    receipt["source_id"].clone()
+}
+
+#[tokio::test]
+async fn attach_eval_exec_delivers_only_owned_code_and_mounts_the_requested_attempt() {
+    let d = Delivering::new();
+    let f = &d.f;
+    let root = f.root.path();
+    let service = d.service();
+    let mut creation = creation_request(f);
+    creation.code_source_id = Some(f.runtime.source_id.clone());
+    service.create_run("demo", creation, NOW).unwrap();
+    service
+        .prepare("demo", "created", approval(), context(1))
+        .unwrap();
+    let run = root.join("project/runs/created");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let status =
+        json!({"project":"demo","run_id":"created","attempt_id":"attempt-001","state":"SUCCEEDED"});
+    write(&run.join("status.json"), &status);
+    write(&run.join("attempts/attempt-001/status.json"), &status);
+    service.seed_lifecycle(
+        &d.slot("created"),
+        json!({"phase":"METRICS_DRAINED","state":"SUCCEEDED"}),
+    );
+    let app = http_app_with_service(f, Arc::new(service));
+    fs::write(root.join("mode"), "capture-exec").unwrap();
+    let script = ml_exp_client::attach_eval::build_attach_eval_python_wrapper();
+    let mut body = json!({
+        "executor":f.profile.target.backend_id, "project":"demo",
+        "mount_runs":["demo/created"], "command":[], "script":script,
+        "env":{"ML_EXP_ATTACH_EVAL_RUN":"created","ML_EXP_ATTACH_EVAL_ATTEMPT":"attempt-001",
+               "ML_EXP_ATTACH_EVAL_ARGV_JSON":"[\"$SOURCE_DIR\"]","PYTHONPATH":"existing"},
+        "code_source_id":manifest["code_source_id"]
+    });
+    let capture =
+        || -> Value { serde_json::from_slice(&fs::read(root.join("exec.json")).unwrap()).unwrap() };
+    let work = format!("{}/code/{}/code", d.root, f.runtime.source_id);
+    assert!(!Path::new(&work).exists());
+    let (status, reply) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 200, "{reply}");
+    let payload = capture();
+    let state = format!(
+        "{}/demo/created/attempts/attempt-001/state",
+        f.profile.run_root
+    );
+    assert_eq!(payload["mounted_runs"], json!({"created":state}));
+    assert_eq!(payload["script"], script);
+    assert_eq!(payload["env"]["SOURCE_DIR"], work);
+    assert_eq!(payload["env"]["ML_EXP_SLURM_EVAL_SOURCE"], "1");
+    // The wrapper prepends the snapshot only for the evaluation child.
+    assert_eq!(payload["env"]["PYTHONPATH"], "existing");
+    assert_eq!(
+        fs::read(Path::new(&work).join("train.py")).unwrap(),
+        fs::read(root.join("code/train.py")).unwrap()
+    );
+    let delivered = d.deliveries();
+    assert!(!delivered.is_empty());
+
+    body["code_source_id"] = Value::Null;
+    let (status, reply) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 200, "{reply}");
+    let bare = capture();
+    assert_eq!(bare["mounted_runs"], payload["mounted_runs"]);
+    assert_eq!(bare["env"], body["env"]);
+    assert_eq!(calls(root), 2);
+
+    body["env"]["MOUNTED_RUNS_JSON"] = json!("{}");
+    let (status, _) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 409);
+    body["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("MOUNTED_RUNS_JSON");
+    body["code_source_id"] = foreign_eval_source(f);
+    let (status, _) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 409);
+    body["code_source_id"] = manifest["code_source_id"].clone();
+    body["env"]["ML_EXP_ATTACH_EVAL_ATTEMPT"] = json!("attempt-002");
+    let (status, _) = http_request(app, "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 409);
+    assert_eq!(calls(root), 2);
+    assert_eq!(d.deliveries(), delivered);
+    assert_eq!(d.sbatch_calls(), 0);
 }
 
 #[test]

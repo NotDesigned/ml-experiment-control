@@ -25,6 +25,103 @@ class Tests(unittest.TestCase):
         self.path = Path(temp.name, "metrics.jsonl")
         self.addCleanup(ml_exp.finish)
 
+    def test_attach_eval_collects_only_fresh_outputs(self):
+        import io
+        import runpy
+        from contextlib import redirect_stdout
+        from unittest.mock import Mock
+
+        root = self.path.parent.resolve()
+        source = root / "snapshot"
+        (source / "scripts").mkdir(parents=True)
+        (source / "scripts" / "fixture").write_text("ready")
+        (source / "outputs").mkdir()
+        stale = source / "outputs" / "eval_results.json"
+        stale.write_text('{"stale_score": 900}')
+        (source / "outputs" / "metrics.jsonl").write_text('{"stale_metric": 800}')
+        (source / "scripts" / "config.json").write_text('{"private_config": 700}')
+        (source / "summary.json").write_text('{"old_summary": 600}')
+
+        client = Path(__file__).resolve().parents[1] / "crates/client/src/attach_eval.rs"
+        wrapper = client.read_text().split("pub fn build_attach_eval_python_wrapper()", 1)[1]
+        script = root / "wrapper.py"
+        script.write_text(wrapper.split('r#"', 1)[1].split('"#', 1)[0])
+
+        state = root / "demo" / "created" / "attempts" / "attempt-001" / "state"
+        state.mkdir(parents=True)
+        os.environ.update(MOUNTED_RUNS_JSON=json.dumps({"created": str(state)}),
+                          ML_EXP_ATTACH_EVAL_RUN="created",
+                          ML_EXP_ATTACH_EVAL_ATTEMPT="attempt-001")
+
+        def evaluate(argv, *, cwd, env, **kwargs):
+            self.assertEqual(env["STATE_DIR"], str(state))
+            self.assertEqual(env["MOUNT_STATE_DIR"], str(state))
+            self.assertNotIn("ML_EXP_SLURM_EVAL_SOURCE", env)
+            self.assertEqual(env["PYTHONPATH"], expected_path)
+            self.assertEqual(Path(cwd), source)
+            self.assertEqual((Path(cwd) / "scripts" / "fixture").read_text(), "ready")
+            self.assertEqual(argv, [str(source)])
+            self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[0], str(source))
+            output = Path(env["OUTPUT_DIR"])
+            self.assertFalse(output.is_relative_to(source))
+            self.assertEqual(list(output.iterdir()), [])
+            (output / "linked.json").symlink_to(stale)
+            Path(env["EVAL_RESULTS_PATH"]).write_text('{"fresh": 3}')
+            Path(env["ML_EXP_METRICS_FILE"]).write_text('{"current": 2}')
+            return Mock(stdout=['ML_EXP_METRIC {"inline": 1}\n'], wait=Mock(return_value=0))
+
+        os.environ.update(SOURCE_DIR=str(source),
+                          ML_EXP_ATTACH_EVAL_ARGV_JSON=json.dumps(["$SOURCE_DIR"]))
+        for initial in (source, root):
+            if initial == source:
+                os.environ["PYTHONPATH"] = str(source)
+            else:
+                os.environ["ML_EXP_SLURM_EVAL_SOURCE"] = "1"
+                os.environ["PYTHONPATH"] = "existing"
+            expected_path = str(source) if initial == source else str(source) + os.pathsep + "existing"
+            captured = io.StringIO()
+            with patch.object(Path, "cwd", return_value=initial), redirect_stdout(captured), \
+                    patch.object(subprocess, "Popen", side_effect=evaluate) as launch:
+                runpy.run_path(str(script))
+            launch.assert_called_once()
+            logs = captured.getvalue()
+            self.assertNotRegex(logs, "private_config|old_summary|stale_")
+            payload = logs.split("ML_EXPD_ATTACH_EVAL_JSON=", 1)[1]
+            self.assertEqual(json.loads(payload), [{"current": 2}, {"fresh": 3}, {"inline": 1}])
+
+        # A successful child with no new metrics must not reuse a previous result.
+        def stale_only(argv, *, cwd, env, **kwargs):
+            self.assertEqual(Path(cwd), source)
+            output = Path(env["OUTPUT_DIR"])
+            self.assertEqual(list(output.iterdir()), [])
+            (output / "history").symlink_to(source / "outputs", target_is_directory=True)
+            Path(env["ML_EXP_METRICS_FILE"]).symlink_to(source / "outputs" / "metrics.jsonl")
+            return Mock(stdout=[], wait=Mock(return_value=0))
+
+        captured = io.StringIO()
+        with patch.object(Path, "cwd", return_value=root), redirect_stdout(captured), \
+                patch.object(subprocess, "Popen", side_effect=stale_only) as launch:
+            runpy.run_path(str(script))
+        launch.assert_called_once()
+        logs = captured.getvalue()
+        self.assertNotRegex(logs, "private_config|old_summary|stale_")
+        self.assertEqual(json.loads(logs.split("ML_EXPD_ATTACH_EVAL_JSON=", 1)[1]), [])
+        self.assertEqual(stale.read_text(), '{"stale_score": 900}')
+
+        # No code requested: keep the gateway workspace and original import path.
+        del os.environ["SOURCE_DIR"]
+        del os.environ["ML_EXP_SLURM_EVAL_SOURCE"]
+        with patch.object(Path, "cwd", return_value=root), redirect_stdout(io.StringIO()), \
+                patch.object(subprocess, "Popen", return_value=Mock(
+                    stdout=[], wait=Mock(return_value=0))) as launch:
+            runpy.run_path(str(script))
+        launch.assert_called_once()
+        options = launch.call_args.kwargs
+        self.assertEqual(options["cwd"], str(root))
+        self.assertNotIn("SOURCE_DIR", options["env"])
+        self.assertEqual(options["env"]["PYTHONPATH"], "existing")
+        self.assertEqual(options["env"]["STATE_DIR"], str(state))
+
     def test_history(self):
         with ml_exp.init(path=self.path, units={"loss": "nats/token"}, config={"lr": 0.01}) as run:
             ml_exp.log({"loss": Scalar(), "lr": 0.01}, step=28001)

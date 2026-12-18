@@ -192,6 +192,16 @@ fn fake_ssh_child() {
     }
     let mut frame = Vec::new();
     std::io::stdin().read_to_end(&mut frame).unwrap();
+    if mode == "capture-exec" {
+        // Capture the launcher's stdin without executing the supplied script.
+        let payload: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert!(payload["script"].is_string());
+        fs::write(root.join("exec.json"), frame).unwrap();
+        fs::write(root.join("response.bin"), b"").unwrap();
+        fs::write(root.join("diagnostic.bin"), b"").unwrap();
+        fs::write(root.join("exit"), b"0").unwrap();
+        return;
+    }
     let request = helper::decode_request(&frame).unwrap();
     fs::write(root.join("stdin.bin"), &frame).unwrap();
     let reply = if mode.starts_with("ledger") {
