@@ -665,6 +665,28 @@ impl Api {
                 "elapsed_seconds": elapsed_seconds,
                 "queue_reason": row_meta.note,
             });
+            if row_meta.state == "RUNNING" {
+                let progress = || -> Option<Value> {
+                    let attempt = row_meta.attempt_id.as_deref()?;
+                    let records = crate::records::Store::read_only(&self.registry_root);
+                    let guard = records.guard(project, &snapshot.run_id).ok()?;
+                    if records.workspace_id(&guard).ok()? != self.workspace_id {
+                        return None;
+                    }
+                    let binding = records.binding(&guard).ok()??;
+                    if !journal_binding_matches(&snapshot, Some(&binding)) {
+                        return None;
+                    }
+                    records
+                        .cached_progress(&guard, attempt, now_unix as i64)
+                        .ok()
+                };
+                if let Some(value) =
+                    progress().filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                {
+                    row_obj["metric_progress"] = value;
+                }
+            }
             if expired(&row_meta) {
                 row_obj["unconfirmed_expired"] = serde_json::json!(true);
             }
