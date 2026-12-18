@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.13 (2026-12-18)
+
+- Fix read-side behavior and input checks in capacity with regression coverage. FB-4d458d0c9e4c2bed.
+
 ## 0.41.12 (2026-12-18)
 
 - Fix read-side behavior and input checks in listing with regression coverage. FB-b846840a701a5e0c.
