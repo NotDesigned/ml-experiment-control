@@ -2093,10 +2093,13 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             .ok_or(ml_exp_client::Error::Observation(
                                 "this Run has no submission to reconcile yet",
                             ))?;
-                    let plan = submissions::plan(submissions::Command::Reconcile {
-                        submission: &submission,
-                    })?;
-                    let val = submissions::execute(&client, &plan, &health)?;
+                    let val = submissions::reconcile_run(
+                        &client,
+                        &submission,
+                        &latest.project,
+                        &latest.run_id,
+                        &health,
+                    )?;
                     if args.json {
                         Output::Json(val)
                     } else {
@@ -3409,10 +3412,13 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                 .ok_or(ml_exp_client::Error::Observation(
                                     "this Run has no submission to reconcile yet",
                                 ))?;
-                        let plan = submissions::plan(submissions::Command::Reconcile {
-                            submission: &submission,
-                        })?;
-                        let val = submissions::execute(&client, &plan, &health)?;
+                        let val = submissions::reconcile_run(
+                            &client,
+                            &submission,
+                            &latest.project,
+                            &latest.run_id,
+                            &health,
+                        )?;
                         if args.json {
                             Output::Json(val)
                         } else {

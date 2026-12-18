@@ -410,9 +410,8 @@ pub(crate) fn handle(
             let mut rows_json = Vec::with_capacity(specs.len());
             let mut rows_text = Vec::with_capacity(specs.len());
             let mut had_error = false;
-            for spec in &specs {
-                let rname = spec.run_id.as_deref().unwrap_or("-");
-                let outcome = if preflight {
+            for (spec, outcome) in ml_exp_client::submit::batch_outcomes(&specs, |spec| {
+                if preflight {
                     ml_exp_client::submit::preflight(client, spec)
                 } else {
                     ml_exp_client::submit::run(
@@ -421,7 +420,9 @@ pub(crate) fn handle(
                         &state_dir,
                         hooks(&mut |_| Ok(true), &mut printed, wait),
                     )
-                };
+                }
+            }) {
+                let rname = spec.run_id.as_deref().unwrap_or("-");
                 match outcome {
                     Ok(val) => {
                         let st = if preflight {
@@ -449,20 +450,37 @@ pub(crate) fn handle(
                     }
                     Err(err) => {
                         had_error = true;
+                        let mut row = serde_json::json!({
+                            "run_id": rname,
+                            "executor": spec.executor,
+                            "gpus": spec.gpus,
+                            "error": err.to_string(),
+                        });
+                        let status = if let ml_exp_client::Error::SubmissionUnconfirmed {
+                            submission,
+                            ..
+                        } = &err
+                        {
+                            row["submission_id"] = submission.clone().into();
+                            let diagnostic = ml_exp_client::error_document(&err);
+                            for key in ["code", "http_code", "http_status", "retry_after_seconds"] {
+                                if let Some(value) = diagnostic["error"].get(key) {
+                                    row[key] = value.clone();
+                                }
+                            }
+                            "UNCONFIRMED"
+                        } else {
+                            "ERROR"
+                        };
+                        row["status"] = status.into();
                         rows_text.push((
                             rname.to_owned(),
-                            "ERROR".into(),
+                            status.into(),
                             spec.executor.clone(),
                             format!("{}g", spec.gpus),
                             err.to_string(),
                         ));
-                        rows_json.push(serde_json::json!({
-                            "run_id": rname,
-                            "executor": spec.executor,
-                            "gpus": spec.gpus,
-                            "status": "ERROR",
-                            "error": err.to_string(),
-                        }));
+                        rows_json.push(row);
                     }
                 }
             }

@@ -86,6 +86,15 @@ pub enum Error {
     )]
     SubmissionOutcomeUnknown(Box<Error>),
     #[error(
+        "Submission {submission} is unconfirmed: {detail}. Wait for scheduler access and check this same submission before any new action. Do not resubmit."
+    )]
+    SubmissionUnconfirmed {
+        submission: String,
+        detail: String,
+        #[source]
+        source: Option<Box<Error>>,
+    },
+    #[error(
         "archive saved and verified locally; acknowledgement or release is unconfirmed; repeat the same download command without redownloading: {0}"
     )]
     ArtifactAcknowledgementUnconfirmed(Box<Error>),
@@ -116,6 +125,12 @@ impl Error {
             Self::ProjectOutcomeUnknown(_) => "PROJECT_OUTCOME_UNKNOWN",
             Self::SourceOutcomeUnknown(_) => "SOURCE_OUTCOME_UNKNOWN",
             Self::SubmissionOutcomeUnknown(_) => "SUBMISSION_OUTCOME_UNKNOWN",
+            Self::SubmissionUnconfirmed { .. } => {
+                if let Some(failure) = self.http() {
+                    return failure.error_code.clone();
+                }
+                "SUBMISSION_OPERATION_UNCERTAIN"
+            }
             Self::ArtifactAcknowledgementUnconfirmed(_) => "ARTIFACT_ACKNOWLEDGEMENT_UNCONFIRMED",
             Self::RunCreationOutcomeUnknown(_) => "RUN_CREATION_OUTCOME_UNKNOWN",
             Self::Observation(_) | Self::Submit(_) => "CLIENT_ERROR",
@@ -126,7 +141,11 @@ impl Error {
     pub fn http(&self) -> Option<&ml_exp_core::diagnostic::HttpFailure> {
         match self {
             Self::Http(failure) => Some(failure),
-            Self::DatasetOutcomeUnknown { source, .. } => source.http(),
+            Self::DatasetOutcomeUnknown { source, .. }
+            | Self::SubmissionUnconfirmed {
+                source: Some(source),
+                ..
+            } => source.http(),
             Self::ProjectOutcomeUnknown(inner)
             | Self::SourceOutcomeUnknown(inner)
             | Self::SubmissionOutcomeUnknown(inner)
@@ -143,6 +162,10 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         serde_json::json!({"code":"CLIENT_ERROR","http_status":null,"message":error.to_string()});
     if let Some(error) = error.downcast_ref::<Error>() {
         document["code"] = error.code().into();
+        if let Error::SubmissionUnconfirmed { submission, .. } = error {
+            document["submission_id"] = submission.clone().into();
+            document["status"] = "UNCONFIRMED".into();
+        }
         if let Some(failure) = error.http() {
             document["http_status"] = failure.status.into();
             if let Some(seconds) = failure.retry_after {
