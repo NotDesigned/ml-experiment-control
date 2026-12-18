@@ -2464,7 +2464,7 @@ pub fn run(
     state_directory: &Path,
     hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
-    let health = client.health()?;
+    let health = client.submission_health()?;
     let resolved = resolve_dynamic_spec(client, spec)?;
     let prebuilt = match client.get("/api/executors") {
         Ok(executors) => match executors["executors"]
@@ -2956,7 +2956,7 @@ pub fn preflight_with_seeds(
     base_spec: &Spec,
     seeds: &[i64],
 ) -> Result<Value, Error> {
-    let _health = client.health()?;
+    let _health = client.submission_health()?;
     let spec = resolve_dynamic_spec(client, base_spec)?;
     let executors = client.get("/api/executors")?;
     let rows = executors["executors"].as_array().ok_or(Error::Response)?;
@@ -3170,7 +3170,7 @@ pub fn run_seeds(
     if seeds.is_empty() || seeds.len() > 64 {
         return Err(Error::Submit("--seeds requires 1..=64 seeds".into()));
     }
-    let health = client.health()?;
+    let health = client.submission_health()?;
     let resolved_base = resolve_dynamic_spec(client, base_spec)?;
     let prebuilt = match client.get("/api/executors") {
         Ok(executors) => match executors["executors"]

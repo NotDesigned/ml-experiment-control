@@ -23,6 +23,7 @@ const IMAGE: &str = "docker.io/library/python@sha256:111111111111111111111111111
 
 /// What the fake server knows. `None` as a reply closes the socket without answering.
 struct World {
+    client_versions: Option<Value>,
     prepared: bool,
     continues: u32,
     continues_until_ready: u32,
@@ -69,6 +70,7 @@ struct World {
 impl World {
     fn new() -> Self {
         Self {
+            client_versions: None,
             prepared: false,
             continues: 0,
             continues_until_ready: 1,
@@ -182,7 +184,11 @@ impl World {
                     caps.push("project-lifecycle.v1");
                     caps.push("project-creation.v1");
                 }
-                (200, json!({"capabilities":caps,"scheduler_mutations":true}))
+                let mut health = json!({"capabilities":caps,"scheduler_mutations":true});
+                if let Some(range) = &self.client_versions {
+                    health["client_versions"] = range.clone();
+                }
+                (200, health)
             }
             ("GET", "/api/projects") => (
                 200,
@@ -558,6 +564,30 @@ impl Files {
                 follow_poll: Duration::from_millis(1),
             },
         )
+    }
+}
+
+#[test]
+fn submit_rejects_an_older_client_before_any_write() {
+    let files = Files::new();
+    let mut world = World::new();
+    world.client_versions = Some(json!({"min":"999.0.0","max":"999.0.0"}));
+    let fake = Fake::start(world);
+    let mut asked = Vec::new();
+    for attempt in 1..=2 {
+        let error = files.run(&fake, true, &mut asked).unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("Client "));
+        assert!(message.contains("outside server range 999.0.0..=999.0.0"));
+        assert!(message.contains("ml-exp update --version 999.0.0"));
+        let doc = ml_exp_client::error_document(&error);
+        assert_eq!(doc["error"]["code"], "INCOMPATIBLE_CLIENT_VERSION");
+        assert_eq!(doc["error"]["message"], message);
+        assert!(doc["error"]["http_status"].is_null());
+        assert!(asked.is_empty());
+        assert_eq!(fake.count("GET", "/api/health"), attempt);
+        assert_eq!(fake.mutations(), 0);
+        assert_eq!(fake.requests.lock().unwrap().len(), attempt);
     }
 }
 

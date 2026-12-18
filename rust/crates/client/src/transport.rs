@@ -195,6 +195,29 @@ impl Client {
         Ok(health)
     }
 
+    pub(crate) fn submission_health(&self) -> Result<serde_json::Value, Error> {
+        let health = self.health()?;
+        if let (Some(version), Some(min), Some(max)) = (
+            crate::update::current_version(),
+            health
+                .pointer("/client_versions/min")
+                .and_then(|v| v.as_str()),
+            health
+                .pointer("/client_versions/max")
+                .and_then(|v| v.as_str()),
+        ) {
+            if let Some(message) = incompatible_version(version, min, max) {
+                let message = if !self.token.is_empty() && message.contains(&self.token) {
+                    "Client outside server range. Update ml-exp before submitting.".to_owned()
+                } else {
+                    message
+                };
+                return Err(Error::IncompatibleClient(message));
+            }
+        }
+        Ok(health)
+    }
+
     pub fn base_url(&self) -> &str {
         &self.base
     }
@@ -464,22 +487,15 @@ impl Client {
         Ok(response)
     }
 
-    fn decode(&self, response: reqwest::blocking::Response) -> Result<serde_json::Value, Error> {
+    fn decode(
+        &self,
+        mut response: reqwest::blocking::Response,
+    ) -> Result<serde_json::Value, Error> {
         self.signals.headers(&response);
         if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let code = response
-                .headers()
-                .get("X-ML-Expd-Error-Code")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let retry = response
-                .headers()
-                .get("Retry-After")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
             let mut body = Vec::new();
             if response
+                .by_ref()
                 .take(ml_exp_core::diagnostic::ERROR_BODY_BYTES as u64 + 1)
                 .read_to_end(&mut body)
                 .is_err()
@@ -491,16 +507,14 @@ impl Client {
                 .ok()
                 .and_then(|value| value.as_secs().try_into().ok())
                 .unwrap_or(0);
-            return Err(Error::Http(Box::new(
-                ml_exp_core::diagnostic::HttpFailure::from_response(
-                    status,
-                    code.as_deref(),
-                    retry.as_deref(),
-                    &body,
-                    &self.token,
-                    now,
-                ),
-            )));
+            return Err(http_error(
+                response.status().as_u16(),
+                response.headers(),
+                &body,
+                &self.token,
+                now,
+                crate::update::current_version(),
+            ));
         }
         let mut bytes = Vec::new();
         response
@@ -516,11 +530,102 @@ impl Client {
     }
 }
 
+fn http_error(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+    token: &str,
+    now: i64,
+    version: Option<&str>,
+) -> Error {
+    let get = |key: &str| headers.get(key).and_then(|value| value.to_str().ok());
+    let mut failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        status,
+        get("X-ML-Expd-Error-Code"),
+        get("Retry-After"),
+        body,
+        token,
+        now,
+    );
+    // The guard attaches compatibility metadata independently of the HTTP cause.
+    failure.version_warning = version.and_then(|v| version_warning(headers, v, token));
+    Error::Http(Box::new(failure))
+}
+
+fn version_warning(
+    headers: &reqwest::header::HeaderMap,
+    version: &str,
+    token: &str,
+) -> Option<String> {
+    let single = |key: &str| {
+        let mut values = headers.get_all(key).into_iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    let min = single("x-ml-exp-client-min")?;
+    let max = single("x-ml-exp-client-max")?;
+    let warning = incompatible_version(version, min, max)?;
+    (token.is_empty() || !warning.contains(token)).then_some(warning)
+}
+
+fn incompatible_version(version: &str, min: &str, max: &str) -> Option<String> {
+    use crate::update::parse_semver;
+    let low = parse_semver(min)?;
+    let high = parse_semver(max)?;
+    if low > high || (low..=high).contains(&parse_semver(version)?) {
+        return None;
+    }
+    Some(format!(
+        "Client {version} outside server range {min}..={max}. Run ml-exp update --version {max} before continuing."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn submit_failure_keeps_compatibility_advice_on_each_response() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ml-exp-client-min", "0.39.0".parse().unwrap());
+        headers.insert("x-ml-exp-client-max", "0.39.0".parse().unwrap());
+        for _ in 0..2 {
+            let error = http_error(503, &headers, b"", "", 0, Some("0.38.0"));
+            let message = error.to_string();
+            assert!(message.contains("Client 0.38.0 outside server range 0.39.0..=0.39.0"));
+            assert!(message.contains("ml-exp update --version 0.39.0"));
+            assert!(message.contains("HTTP 503 API_ERROR"));
+            let doc = crate::error_document(&error);
+            assert_eq!(doc["error"]["message"], message);
+            assert_eq!(doc["error"]["http_status"], 503);
+            assert_eq!(doc["error"]["code"], "API_ERROR");
+            let wrapped = Error::SubmissionOutcomeUnknown(Box::new(error));
+            let doc = crate::error_document(&wrapped);
+            assert_eq!(doc["error"]["http_code"], "API_ERROR");
+            assert!(wrapped.to_string().contains(&message));
+        }
+    }
+
+    #[test]
+    fn range_requires_unique_valid_bounds_and_hides_credentials() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ml-exp-client-min", "1.0.0".parse().unwrap());
+        assert!(version_warning(&headers, "3.0.0", "").is_none());
+        for invalid in ["0.9.0", "2.0.0 extra"] {
+            headers.insert("x-ml-exp-client-max", invalid.parse().unwrap());
+            assert!(version_warning(&headers, "3.0.0", "").is_none());
+        }
+        headers.insert("x-ml-exp-client-max", "2.0.0".parse().unwrap());
+        for version in ["1.0.0", "2.0.0"] {
+            assert!(version_warning(&headers, version, "").is_none());
+        }
+        assert!(version_warning(&headers, "3.0.0", "2.0.0").is_none());
+        assert!(version_warning(&headers, "3.0.0", "").is_some());
+        headers.append("x-ml-exp-client-max", "2.0.0".parse().unwrap());
+        assert!(version_warning(&headers, "3.0.0", "").is_none());
+    }
 
     #[test]
     fn a_part_is_checked_against_the_crc_its_ticket_names() {
