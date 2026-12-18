@@ -201,8 +201,8 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
             }
         ));
         lines.push(format!(
-            "{:<22} {:<38} {:<11} {:<14} {:>10} {:<16} {}",
-            "PROJECT", "RUN", "ATTEMPT", "STORAGE", "SIZE", "PIN/DEP", "CKPT_GLOB"
+            "{:<22} {:<38} {:<11} {:<14} {:>10} {:>14} {:<16} {}",
+            "PROJECT", "RUN", "ATTEMPT", "STORAGE", "SIZE", "VERIFIED_OSS", "PIN/DEP", "CKPT_GLOB"
         ));
         for a in &attempts {
             let proj = a["project"].as_str().unwrap_or("-");
@@ -237,9 +237,13 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
                 "-".into()
             };
             let glob = a["checkpoint_glob"].as_str().unwrap_or("-");
+            let archive = a["verified_archive_bytes"]
+                .as_u64()
+                .map(format_bytes)
+                .unwrap_or_else(|| "unknown".into());
             lines.push(format!(
-                "{:<22} {:<38} {:<11} {:<14} {:>10} {:<16} {}",
-                proj, run, att, st_label, size, pin, glob
+                "{:<22} {:<38} {:<11} {:<14} {:>10} {:>14} {:<16} {}",
+                proj, run, att, st_label, size, archive, pin, glob
             ));
         }
     }
@@ -254,4 +258,35 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
         ));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_distinguishes_verified_copies_from_workspace_and_missing_evidence() {
+        let output = render_storage(
+            &json!({"attempts":[
+                {"run_id":"sample","state_bytes":13,"verified_archive_bytes":2048},
+                {"run_id":"empty","verified_archive_bytes":0},
+                {"run_id":"legacy"}
+            ]}),
+            false,
+        );
+        assert!(output.contains("VERIFIED_OSS"));
+        assert!(output.lines().any(|line| line.contains("sample")
+            && line.contains("13 B")
+            && line.contains("2.0 KiB")));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("empty") && line.contains("0 B"))
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("legacy") && line.contains("unknown"))
+        );
+    }
 }

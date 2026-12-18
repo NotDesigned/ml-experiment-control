@@ -1527,6 +1527,7 @@ impl Service {
             pinned: u64,
             known_state_bytes: u64,
         }
+        let registry = crate::checkpoints::Store::open_existing(&self.settings.registry_root).ok();
         let mut by_project: BTreeMap<String, ProjStats> = BTreeMap::new();
         let mut attempts: Vec<Value> = Vec::new();
         for name in self.slots.entry_names().map_err(io)? {
@@ -1540,6 +1541,14 @@ impl Service {
                 continue;
             };
             if project_filter.is_some_and(|filter| meta.project != filter) {
+                continue;
+            }
+            // Keep inventory ownership checks separate from pinned-state admission.
+            if Self::attempt_slot(&meta.project, &meta.run_id, &meta.attempt_id)
+                .ok()
+                .as_deref()
+                != Some(slot_name)
+            {
                 continue;
             }
             let (state_storage, purge_attempts, purged_at, purge_submitted_at, purge_waiting_since) =
@@ -1660,8 +1669,22 @@ impl Service {
             } else {
                 self.active_mount_consumers_for(slot_name, &meta.project)
             };
+            let verified_archive_bytes = registry.as_ref().and_then(|store| {
+                let prepared = self
+                    .saved_attempt(&meta.project, &meta.run_id, &meta.attempt_id)
+                    .ok()??;
+                let context = self.checkpoint_context(&prepared).ok()?;
+                if context.project != meta.project
+                    || context.run_id != meta.run_id
+                    || context.attempt_id != meta.attempt_id
+                {
+                    return None;
+                }
+                store.verified_archive_bytes(&context).ok().flatten()
+            });
             attempts.push(json!({
                 "project": meta.project,
+                "verified_archive_bytes": verified_archive_bytes,
                 "run_id": meta.run_id,
                 "attempt_id": meta.attempt_id,
                 "executor": meta.executor,
