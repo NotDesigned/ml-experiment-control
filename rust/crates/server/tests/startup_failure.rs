@@ -176,12 +176,13 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("server startup");
     let client = ml_exp_client::Client::new(&format!("http://{address}"), token.into()).unwrap();
-    // A cloud-only server does not offer progress, which a server with Slurm does.
-    let mut health = client.health().unwrap();
-    health["capabilities"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("execution-progress.v1"));
+    let health = client.health().unwrap();
+    assert!(
+        health["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("execution-progress.v1"))
+    );
     let http = reqwest::blocking::Client::new();
     let post = |credential: Option<&str>, path: &str, body: Vec<u8>| {
         let request = http
@@ -345,6 +346,18 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
         .unwrap();
     assert_eq!(progress["availability"], "AVAILABLE");
     assert_eq!(progress["startup_failure"]["message"], restore);
+    let run_status = || {
+        let mut current = selection();
+        current.attempt = None;
+        ml_exp_client::status::observe(&client, &health, None, current, false).unwrap()
+    };
+    let restored = run_status();
+    assert_eq!(restored["attempt_id"], "attempt-001");
+    assert_eq!(restored["startup_failure"]["message"], restore);
+    assert_eq!(
+        ml_exp_client::presentation::compact_status_json(&restored)["startup_failure"]["message"],
+        restore
+    );
 
     // A real start suppresses any prior report and rejects later ones.
     packet.previous_sha256 = Some(packet.sha256().unwrap());
@@ -367,5 +380,6 @@ fn a_worker_that_cannot_start_says_why_until_it_first_reports() {
         .unwrap();
     assert_eq!(progress["availability"], "AVAILABLE");
     assert!(progress.get("startup_failure").is_none(), "{progress}");
+    assert!(run_status().get("startup_failure").is_none());
     drop(server);
 }
