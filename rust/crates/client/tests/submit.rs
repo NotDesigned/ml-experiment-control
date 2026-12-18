@@ -104,12 +104,18 @@ impl World {
     }
     fn submission(&self) -> Value {
         let (state, own) = self.job_states[0];
+        let revision = match self.status {
+            "EXECUTING" => 2,
+            "RECONCILE_REQUIRED" => 3,
+            "VERIFIED" => 4,
+            _ => 1,
+        };
         let mut value = json!({"submission_id":self.action,"project":self.project,"run_id":self.run_id,
             "attempt_id":self.attempt,
             "operation":"SUBMIT_RUN","status":self.status,"next_action":self.next_action,
             "confirmation":format!("EXECUTE {}",self.action),
             "preflight_summary":{"resources":{"gpus":1},"max_gpu_hours":0.5},
-            "execution":{"status":self.status,"revision":0,
+            "execution":{"status":self.status,"revision":revision,
                 "result":{"submission":{"backend_job_id":"123"}}}});
         if self.status == "VERIFIED" {
             if self.cloud {

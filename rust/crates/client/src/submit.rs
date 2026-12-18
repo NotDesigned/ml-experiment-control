@@ -1756,13 +1756,14 @@ fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
             .as_str()
             .ok_or(Error::Response)?
             .to_owned();
-        match submissions::execute(
+        match submissions::observe_operation(
             client,
-            &submissions::plan(submissions::Command::Execute {
+            submissions::Command::Execute {
                 submission: id,
                 confirmation: &confirmation,
                 reason: REASON,
-            })?,
+            },
+            &current,
             health,
         ) {
             Ok(done) => return Ok(done),
@@ -1786,14 +1787,30 @@ fn observe(client: &Client, id: &str, current: Value, health: &Value) -> Result<
         current["status"].as_str(),
         Some("EXECUTING" | "RECONCILE_REQUIRED")
     ) {
-        submissions::execute(
+        submissions::observe_operation(
             client,
-            &submissions::plan(submissions::Command::Reconcile { submission: id })?,
+            submissions::Command::Reconcile { submission: id },
+            &current,
             health,
         )
     } else {
         Ok(current)
     }
+}
+
+/// Stop before dispatching another Run when the previous submission cannot be confirmed.
+pub fn batch_outcomes<T>(
+    items: &[T],
+    mut dispatch: impl FnMut(&T) -> Result<Value, Error>,
+) -> impl Iterator<Item = (&T, Result<Value, Error>)> {
+    items.iter().scan(false, move |stopped, item| {
+        if *stopped {
+            return None;
+        }
+        let outcome = dispatch(item);
+        *stopped = matches!(outcome, Err(Error::SubmissionUnconfirmed { .. }));
+        Some((item, outcome))
+    })
 }
 
 /// Send once and say truthfully what is known afterwards. A lost reply says nothing about

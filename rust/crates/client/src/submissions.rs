@@ -1,4 +1,4 @@
-//! Pure request and response planning; one explicit transport call per command.
+//! Request and response planning with bounded ledger reads after uncertain operations.
 //! Mutation response loss retains uncertainty and never triggers a second POST.
 use crate::{Client, Error, session};
 use ml_exp_core::{identity, operations::validate_action_id};
@@ -828,6 +828,101 @@ pub fn response(plan: &Plan, value: Value) -> Result<Value, Error> {
     }
     Ok(value)
 }
+/// Bind both the operation response and any recovery read to the original Attempt.
+pub(crate) fn observe_operation(
+    client: &Client,
+    command: Command<'_>,
+    current: &Value,
+    health: &Value,
+) -> Result<Value, Error> {
+    observe_with(command, current, |request| execute(client, request, health))
+}
+
+fn observe_with(
+    command: Command<'_>,
+    current: &Value,
+    mut send: impl FnMut(&Plan) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let (submission, executing) = match &command {
+        Command::Execute { submission, .. } => (*submission, true),
+        Command::Reconcile { submission } => (*submission, false),
+        _ => return Err(invalid()),
+    };
+    if current["submission_id"] != submission {
+        return Err(Error::Response);
+    }
+    let with_source = |detail, source| Error::SubmissionUnconfirmed {
+        submission: submission.to_owned(),
+        detail,
+        source,
+    };
+    let unconfirmed = |detail| with_source(detail, None);
+    let failed = |context: &str, error: Error| {
+        with_source(format!("{context} ({error})"), Some(Box::new(error)))
+    };
+    let (snapshot, recovered) = match send(&plan(command)?) {
+        Ok(value) => (value, false),
+        Err(Error::Http(failure))
+            if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
+        {
+            let read = plan(Command::Show { submission })?;
+            let value = send(&read).map_err(|error| failed("ledger read failed", error))?;
+            (value, true)
+        }
+        Err(error)
+            if !executing
+                && matches!(
+                    current["status"].as_str(),
+                    Some("EXECUTING" | "RECONCILE_REQUIRED")
+                ) =>
+        {
+            return Err(failed(
+                &format!("ledger status {}, reconciliation failed", current["status"]),
+                error,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if ["submission_id", "project", "run_id", "attempt_id"]
+        .iter()
+        .any(|key| snapshot[*key] != current[*key])
+    {
+        return Err(unconfirmed("ledger identity mismatch".into()));
+    }
+    let revision = |value: &Value| {
+        value["execution"]["revision"]
+            .as_u64()
+            .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
+    };
+    let previous = revision(current)?;
+    let observed = revision(&snapshot)?;
+    if observed < previous || (observed == previous && snapshot["status"] != current["status"]) {
+        return Err(unconfirmed("ledger revision conflict".into()));
+    }
+    let status = snapshot["status"].as_str().ok_or(Error::Response)?;
+    let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
+    if (recovered && status != "VERIFIED" && !pending) || (!executing && pending) {
+        return Err(unconfirmed(format!(
+            "ledger status {status}, scheduler outcome unavailable"
+        )));
+    }
+    Ok(snapshot)
+}
+
+pub fn reconcile_run(
+    client: &Client,
+    submission: &str,
+    project: &str,
+    run: &str,
+    health: &Value,
+) -> Result<Value, Error> {
+    let current = execute(client, &plan(Command::Show { submission })?, health)?;
+    if current["project"] != project || current["run_id"] != run {
+        return Err(Error::Response);
+    }
+    observe_operation(client, Command::Reconcile { submission }, &current, health)
+}
+
 pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Error> {
     session::validate_health(health)?;
     let creates = matches!(plan.expected, Expected::Creation { .. });
@@ -898,4 +993,166 @@ pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Er
                 error
             }
         })
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    const ID: &str = "action-0123456789abcdef";
+
+    fn snapshot(status: &str, revision: i64) -> Value {
+        json!({
+            "submission_id": ID, "project": "demo", "run_id": "train",
+            "attempt_id": "attempt-001", "operation": "SUBMIT_RUN",
+            "confirmation": format!("EXECUTE {ID}"), "status": status,
+            "execution": {"status": status, "revision": revision}
+        })
+    }
+
+    fn uncertain() -> Error {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                500,
+                Some("SUBMISSION_OPERATION_UNCERTAIN"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    #[test]
+    fn uncertain_execute_and_reconcile_stop_the_batch_on_untrusted_ledger_reads() {
+        for (field, replacement, revision, reason) in [
+            ("project", "other", 4, "identity mismatch"),
+            ("run_id", "other", 4, "identity mismatch"),
+            ("attempt_id", "attempt-002", 4, "identity mismatch"),
+            ("", "", 4, "ledger read failed"),
+            ("revision", "", 2, "revision conflict"),
+            ("revision", "", 3, "revision conflict"),
+            ("status", "RECONCILE_REQUIRED", 3, "RECONCILE_REQUIRED"),
+        ] {
+            let mut requests = Vec::new();
+            let outcomes: Vec<_> = crate::submit::batch_outcomes(&[1, 2], |_| {
+                let mut send = |request: &Plan| {
+                    requests.push(request.path().rsplit('/').next().unwrap().to_owned());
+                    if request.is_mutation() {
+                        return Err(uncertain());
+                    }
+                    if requests.len() == 2 || field == "status" {
+                        return response(request, snapshot("RECONCILE_REQUIRED", 3));
+                    }
+                    if field.is_empty() {
+                        return Err(Error::Transport);
+                    }
+                    let mut observed = snapshot("VERIFIED", revision);
+                    if field != "revision" {
+                        observed[field] = json!(replacement);
+                    }
+                    response(request, observed)
+                };
+                let pending = observe_with(
+                    Command::Execute {
+                        submission: ID,
+                        confirmation: &format!("EXECUTE {ID}"),
+                        reason: "test",
+                    },
+                    &snapshot("PREPARED", 1),
+                    &mut send,
+                )?;
+                observe_with(Command::Reconcile { submission: ID }, &pending, send)
+            })
+            .collect();
+            assert_eq!(requests, ["execute", ID, "reconcile", ID]);
+            assert_eq!(outcomes.len(), 1);
+            let error = outcomes[0].1.as_ref().unwrap_err();
+            let document = crate::error_document(error);
+            assert_eq!(document["error"]["submission_id"], ID);
+            assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            assert!(error.to_string().contains(reason));
+        }
+    }
+
+    #[test]
+    fn pending_reconciliation_preserves_http_diagnostics_and_stops_dispatch() {
+        for (pending, status, code, retry, read_back) in [
+            ("EXECUTING", 403, "FORBIDDEN", None, false),
+            (
+                "RECONCILE_REQUIRED",
+                503,
+                "SERVICE_BUSY",
+                Some(17_u32),
+                false,
+            ),
+            ("RECONCILE_REQUIRED", 429, "RATE_LIMITED", Some(9), false),
+            ("RECONCILE_REQUIRED", 503, "LEDGER_BUSY", Some(23), true),
+        ] {
+            let mut requests = Vec::new();
+            let outcomes: Vec<_> = crate::submit::batch_outcomes(&[1, 2], |_| {
+                observe_with(
+                    Command::Reconcile { submission: ID },
+                    &snapshot(pending, 3),
+                    |request| {
+                        requests.push(request.is_mutation());
+                        if read_back && request.is_mutation() {
+                            return Err(uncertain());
+                        }
+                        let header = retry.map(|seconds| seconds.to_string());
+                        Err(Error::Http(Box::new(
+                            ml_exp_core::diagnostic::HttpFailure::from_response(
+                                status,
+                                Some(code),
+                                header.as_deref(),
+                                b"{}",
+                                "",
+                                0,
+                            ),
+                        )))
+                    },
+                )
+            })
+            .collect();
+            assert_eq!(outcomes.len(), 1);
+            if read_back {
+                assert_eq!(requests, [true, false]);
+            } else {
+                assert_eq!(requests, [true]);
+            }
+            let error = outcomes[0].1.as_ref().unwrap_err();
+            let failure = error.http().unwrap();
+            assert_eq!(failure.status, status);
+            assert_eq!(failure.error_code, code);
+            assert_eq!(failure.retry_after, retry);
+            let document = crate::error_document(error);
+            let diagnostic = &document["error"];
+            assert_eq!(diagnostic["submission_id"], ID);
+            assert_eq!(diagnostic["status"], "UNCONFIRMED");
+            assert_eq!(diagnostic["code"], code);
+            assert_eq!(diagnostic["http_code"], code);
+            assert_eq!(diagnostic["http_status"], status);
+            assert_eq!(diagnostic["retry_after_seconds"], json!(retry));
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_accepts_a_verified_original_attempt() {
+        let mut writes = 0;
+        let result = observe_with(
+            Command::Reconcile { submission: ID },
+            &snapshot("RECONCILE_REQUIRED", 3),
+            |request| {
+                if request.is_mutation() {
+                    writes += 1;
+                    Err(uncertain())
+                } else {
+                    response(request, snapshot("VERIFIED", 4))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(result, snapshot("VERIFIED", 4));
+    }
 }
