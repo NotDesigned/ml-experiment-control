@@ -18,6 +18,7 @@ pub struct SlurmExecRequest {
     pub script: Option<String>,
     pub max_time_seconds: u64,
     pub env: BTreeMap<String, String>,
+    pub code_source_id: Option<String>,
 }
 
 fn sanitize_env_alias(alias: &str) -> String {
@@ -124,6 +125,10 @@ impl Service {
             return Err(Error::Authority);
         }
 
+        let evaluation = req.env.contains_key("ML_EXP_ATTACH_EVAL_ARGV_JSON");
+        if evaluation && (req.mount_runs.len() != 1 || req.env.contains_key("MOUNTED_RUNS_JSON")) {
+            return Err(Error::Authority);
+        }
         let mut mounted_runs = BTreeMap::new();
         let mut env_aliases = BTreeMap::new();
         for (raw_alias, run_ref) in &req.mount_runs {
@@ -134,7 +139,29 @@ impl Service {
                     run_ref.clone(),
                 ),
             };
-            let prepared = self.saved(&proj, &run_id)?.ok_or(Error::Missing)?;
+            let prepared = if evaluation {
+                if req.project.as_deref() != Some(proj.as_str())
+                    || req.env.get("ML_EXP_ATTACH_EVAL_RUN") != Some(&run_id)
+                {
+                    return Err(Error::Authority);
+                }
+                let attempt = req
+                    .env
+                    .get("ML_EXP_ATTACH_EVAL_ATTEMPT")
+                    .map(String::as_str);
+                let facts = self.facts_for(&proj, &run_id, attempt)?;
+                let prepared = self.ended_attempt(&facts)?;
+                if self.backends[&facts.backend].profile.run_root != backend.profile.run_root
+                    || self.backends[&facts.backend].profile.mount_root
+                        != backend.profile.mount_root
+                {
+                    return Err(Error::Authority);
+                }
+                prepared
+            } else {
+                self.validate_workspace(&proj, &run_id)?;
+                self.saved(&proj, &run_id)?.ok_or(Error::Missing)?
+            };
             let attempt_id = &prepared.request.intent().scope.attempt_id;
             let state_path = format!(
                 "{}/{proj}/{run_id}/attempts/{attempt_id}/state",
@@ -145,6 +172,13 @@ impl Service {
             } else {
                 raw_alias.trim().to_owned()
             };
+            if alias == "."
+                || alias == ".."
+                || alias.contains('/')
+                || mounted_runs.contains_key(&alias)
+            {
+                return Err(Error::Authority);
+            }
             env_aliases.insert(alias.clone(), sanitize_env_alias(&alias));
             mounted_runs.insert(alias, state_path);
         }
@@ -156,11 +190,30 @@ impl Service {
                 .map_err(why!(Error::Authority))?[..32]
                 .to_owned();
 
+        let mut env = req.env;
+        env.remove("ML_EXP_SLURM_EVAL_SOURCE");
+        if let Some(code) = req.code_source_id.as_deref() {
+            let project = req.project.as_deref().ok_or(Error::Authority)?;
+            self.require_active(project)?;
+            let source = self.exec_source(backend, project, code, cancelled)?;
+            if evaluation {
+                // Only the evaluation child should import modules from the snapshot.
+                env.insert("ML_EXP_SLURM_EVAL_SOURCE".into(), "1".into());
+            } else {
+                let mut python_path = source.clone();
+                if let Some(previous) = env.get("PYTHONPATH").filter(|path| !path.is_empty()) {
+                    python_path.push(':');
+                    python_path.push_str(previous);
+                }
+                env.insert("PYTHONPATH".into(), python_path);
+            }
+            env.insert("SOURCE_DIR".into(), source);
+        }
         let payload = serde_json::to_vec(&json!({
             "exec_id": exec_id,
             "mounted_runs": mounted_runs,
             "env_aliases": env_aliases,
-            "env": req.env,
+            "env": env,
             "command": req.command,
             "script": req.script,
         }))

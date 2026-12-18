@@ -157,6 +157,7 @@ async fn start_exec(
                 script: req.script,
                 max_time_seconds: req.max_time_seconds,
                 env: req.env,
+                code_source_id: req.code_source_id,
             };
             return slurm
                 .run_ephemeral_exec(sreq, &cancelled)
