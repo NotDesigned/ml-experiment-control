@@ -2810,6 +2810,12 @@ pub fn backend_summary(value: &Value) -> String {
                 .or_else(|| {
                     if get(ex, "kind").as_str() == Some("agent") {
                         let mut parts = Vec::new();
+                        if let Some(reason) = ex
+                            .pointer("/capabilities/agent/claim_blocker")
+                            .filter(|v| v.is_string())
+                        {
+                            parts.push(text(reason, "-"));
+                        }
                         if let Some(sess) = ex.pointer("/health/sessions").and_then(Value::as_u64) {
                             let max_s = ex
                                 .pointer("/capabilities/agent/max_sessions")
@@ -2988,6 +2994,9 @@ pub fn backend_summary(value: &Value) -> String {
             lines.push(format!(
                 "Agent Pool: {sess_cnt}/{max_sess} session(s) online{pool_suffix}"
             ));
+            if let Some(reason) = agent_obj.get("claim_blocker").filter(|v| v.is_string()) {
+                lines.push(format!("Training blocked: {}", text(reason, "-")));
+            }
             if let Some(prov) = agent_obj.get("provisioner").and_then(Value::as_object) {
                 let provider = prov
                     .get("provider")
@@ -4912,6 +4921,33 @@ mod tests {
             command(&json!(["run", "训练 😀"])).unwrap(),
             "run '训练 😀'"
         );
+    }
+
+    #[test]
+    fn draining_pool_and_waiting_job_show_the_server_claim_requirement() {
+        let reason =
+            "agent executor is draining; training claims require ml-exp-worker-rs >= 0.39.0";
+        let detail = backend_summary(&json!({
+            "executor_id":"pool","status":"DRAINING","availability":"available",
+            "data":{"kind":"agent","agent":{"online":true,"draining":true,
+                "session_count":1,"free_gpus":2,"total_gpus":2,"running_jobs":0,
+                "queued_jobs":1,"claim_blocker":reason}}
+        }));
+        assert!(
+            detail.contains(&format!("Training blocked: {reason}")),
+            "{detail}"
+        );
+        let catalogue = backend_summary(&json!({"executors":[{
+            "executor_id":"pool","kind":"agent","health":{"status":"DRAINING"},
+            "capabilities":{"agent":{"claim_blocker":reason}}
+        }]}));
+        assert!(catalogue.contains(reason), "{catalogue}");
+        let status = status_summary(&json!({
+            "project":"demo","run_id":"trial","scheduler":{"state":"QUEUED"},
+            "queue":{"code":"AGENT_DRAINING","reason":reason,"position":1}
+        }))
+        .unwrap();
+        assert!(status.contains(&format!("Waiting: {reason}")), "{status}");
     }
 
     #[test]
