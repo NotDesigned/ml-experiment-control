@@ -190,6 +190,7 @@ impl Service {
             .clone()
             .ok_or(Error::DatasetUnavailable)?;
         ssh.budget.timeout = Duration::from_secs(match request.command {
+            Command::Part { bytes, .. } => datasets::part_gateway_seconds(bytes),
             Command::Complete { .. } => 1200,
             Command::Status { .. } => 15,
             _ => 90,

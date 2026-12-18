@@ -283,7 +283,7 @@ pub fn import_oss(
             format!("/api/projects/{project}/datasets/{executor}/import-oss"),
             reqwest::Method::POST,
             serde_json::to_vec(&source).map_err(|_| Error::Response)?,
-            false,
+            120,
         )?;
         if value["contract"] != "oss-import.v2" {
             return Err(Error::Response);
@@ -329,13 +329,13 @@ fn send(
     path: String,
     method: reqwest::Method,
     body: Vec<u8>,
-    complete: bool,
+    timeout_seconds: u64,
 ) -> Result<Value, Error> {
     client.send_dataset(&Plan {
         path,
         method,
         body,
-        timeout: Duration::from_secs(if complete { 1230 } else { 120 }),
+        timeout: Duration::from_secs(timeout_seconds),
     })
 }
 pub fn show(
@@ -444,7 +444,7 @@ pub fn upload_with(
             base.clone(),
             reqwest::Method::POST,
             serde_json::to_vec(&definition).map_err(|_| Error::Response)?,
-            false,
+            datasets::CONTROL_REQUEST_SECONDS,
         )?;
         let mut current = state(value, project, executor, &asset)?;
         if current.definition != definition {
@@ -506,7 +506,7 @@ pub fn upload_with(
                         format!("{base}/{asset}/parts/{number}/{sha256}"),
                         reqwest::Method::PUT,
                         part.into_vec(),
-                        false,
+                        datasets::part_request_seconds(count),
                     )?,
                 };
                 let next = state(value, project, executor, &asset)?;
@@ -526,7 +526,7 @@ pub fn upload_with(
             format!("{base}/{asset}/complete"),
             reqwest::Method::POST,
             Vec::new(),
-            true,
+            datasets::CONTROL_REQUEST_SECONDS,
         )?;
         let archived = value["archive_verified"] == true;
         let ready = state(value.clone(), project, executor, &asset)?;

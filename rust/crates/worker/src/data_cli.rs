@@ -46,7 +46,8 @@ fn run(args: Args) -> io::Result<()> {
         signal_hook::consts::SIGHUP,
         Arc::new(AtomicBool::new(false)),
     )?;
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(90);
     let input = io::stdin();
     let frame = framing::read_prefix(&input, datasets::MAX_METADATA, deadline, &flag)?;
     let request = datasets::decode_request(&frame)
@@ -55,6 +56,7 @@ fn run(args: Args) -> io::Result<()> {
         datasets::Command::Part { bytes, .. } => bytes as usize,
         _ => 0,
     };
+    let deadline = started + Duration::from_secs(datasets::part_input_seconds(count as u64));
     let mut payload = vec![0u8; count];
     let mut read = 0;
     while read < count {

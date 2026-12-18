@@ -186,7 +186,7 @@ async fn transfer(
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
-        Duration::from_secs(1230),
+        Duration::from_secs(datasets::TRANSFER_SECONDS),
         move |api, _| {
             let _permit = permit;
             if let Some(cloud) = api.cloud().filter(|c| c.accepts(&executor)) {

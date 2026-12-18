@@ -12,6 +12,25 @@ pub const CONTRACT: &str = "native-dataset.v1";
 pub mod import;
 pub mod oss;
 pub const MAX_METADATA: usize = 8 * 1024 * 1024;
+
+/// Input deadline for a single immutable part on a slow gateway. A 16 MiB
+/// part at 64 KiB/s needs 256 s. Bound even an untrusted declared size.
+pub fn part_input_seconds(bytes: u64) -> u64 {
+    90.max(30 + bytes.min(PART_BYTES).div_ceil(64 * 1024))
+}
+/// Allow SSH connection setup and the final durable acknowledgment.
+pub fn part_gateway_seconds(bytes: u64) -> u64 {
+    part_input_seconds(bytes) + 45
+}
+/// The API receives the body (90 s) before opening SSH. A lost part reply
+/// permits a single 15 s read-back, then the result must reach the client.
+pub fn part_request_seconds(bytes: u64) -> u64 {
+    90 + part_gateway_seconds(bytes) + 15 + 30
+}
+/// Begin can deploy the current worker before the first metadata exchange.
+/// Complete verifies the whole archive. Both run under the same API ceiling.
+pub const TRANSFER_SECONDS: u64 = 1230;
+pub const CONTROL_REQUEST_SECONDS: u64 = TRANSFER_SECONDS + 120;
 /// Operator-registered read-only shared dataset pre-staged on an executor's
 /// shared filesystem (e.g. CPFS or `/datapool`), advertised in `/api/executors`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -651,6 +670,18 @@ pub(crate) fn oversized_receipt(project: &str, target: &Target, data_root: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_slow_part_fits_each_layer_including_read_back() {
+        let full = 16 * 1024 * 1024;
+        assert_eq!(part_input_seconds(1024), 90);
+        assert!(part_input_seconds(full) > full / (64 * 1024));
+        assert_eq!(part_input_seconds(u64::MAX), part_input_seconds(PART_BYTES));
+        for bytes in [1, 1024, PART_BYTES] {
+            assert!(part_gateway_seconds(bytes) > part_input_seconds(bytes));
+            assert!(part_request_seconds(bytes) > 90 + part_gateway_seconds(bytes) + 15);
+            assert!(part_gateway_seconds(bytes) + 15 < TRANSFER_SECONDS);
+        }
+    }
     fn definition() -> Definition {
         Definition {
             sha256: "1".repeat(64),
