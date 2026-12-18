@@ -154,6 +154,7 @@ impl Service {
                         "cpu_collection": false,
                         "capacity_query": true,
                         "agent": {
+                            "claim_blocker": snap.claim_blocker,
                             "sdk_ready": if snap.online && !snap.draining { Some(snap.sessions_view.iter().any(|s|s["sdk_ready"]==true)) }else{None},
                             "ephemeral": p.ephemeral,
                             "max_sessions": p.max_sessions,
@@ -333,6 +334,7 @@ impl Service {
                     "ephemeral": p.ephemeral,
                     "max_sessions": p.max_sessions,
                     "session_count": snap.session_count,
+                    "claim_blocker": snap.claim_blocker,
                     "require_gpu_model": p.require_gpu_model,
                     "gpu_models": snap.gpu_models,
                     "free_gpus": snap.free_gpus,
