@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.11 (2026-12-18)
+
+- Fix read-side behavior and input checks in wait with regression coverage. FB-283d4870bdf02e25.
+
 ## 0.41.10 (2026-12-18)
 
 - Give Slurm dataset uploads enough time to deliver the worker on first use and stream a full 16 MiB part over a slow gateway. Align worker, SSH and CLI deadlines without changing asset IDs or replaying writes. FB-1f5971357cae23e0, FB-a5c9b5d674170386.
