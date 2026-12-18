@@ -3,6 +3,15 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.17 (2026-12-18)
+
+- Give each Slurm training attempt its own mounted_runs directory when using shared source. Validate mount identity and storage scope, and keep exec and attach-eval source delivery isolated. FB-e832488fa8092a1d, FB-b5221a1ffdc33076.
+- Distinguish preparation, unconfirmed execution and reconciliation in status. Show confirmed Slurm delivery failure categories without printing gateway output. FB-694aa40285fd5e23, FB-1ac2713812a31949.
+- Include unconfirmed Slurm submissions in active views without counting requested GPUs as allocated. Report confirmation wait separately and flag missing preparation records when an exact claim can be identified. FB-9fa62773982a537c.
+- Explain why logs are unavailable while a run is preparing its image and has no attempt. FB-39ef9dcda8cda55b.
+- Report the last recorded collector state while results remain unpublished. Accept unfinished cloud outputs only after verifying terminal job, synchronization and checkpoint evidence. Training success still requires its own receipt. FB-4b0ecae34fd9d76e.
+- Show the last automatic Slurm collection outcome and a targeted recovery command for verified training with unpublished results. FB-95b7ac70b86b02b4.
+
 ## 0.41.16 (2026-12-18)
 
 - Look up exec projects in the project catalog and propagate catalog failures. Check the supported client version before submission and show actionable upgrade guidance. FB-9e496d116c634ce1, FB-1ada760edd495ff1.
