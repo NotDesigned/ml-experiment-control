@@ -8,6 +8,18 @@ impl Api {
         query: &ProjectRunsQuery,
         now_unix: f64,
     ) -> Result<Value, Error> {
+        self.project_runs_with_reader(project, query, now_unix, |snapshot, attempt, mode| {
+            self.journal_metrics(snapshot, attempt, mode).ok()
+        })
+    }
+
+    fn project_runs_with_reader(
+        &self,
+        project: &str,
+        query: &ProjectRunsQuery,
+        now_unix: f64,
+        mut read: impl FnMut(&Snapshot, Option<&str>, MetricRead) -> Option<Vec<Value>>,
+    ) -> Result<Value, Error> {
         let limit = query.limit;
         let states = query.states.as_ref();
         let metric_columns = &query.metrics;
@@ -524,11 +536,10 @@ impl Api {
                     (end >= start).then_some((end - start) as u64)
                 })
             });
-            let latest_obs = self
-                .latest_live_metric(&snapshot, row_meta.attempt_id.as_deref())
-                .ok()
-                .and_then(|mut v| v.pop())
-                .unwrap_or(Value::Null);
+            let (latest_obs, records) =
+                list_metrics(is_active, !metric_columns.is_empty(), |mode| {
+                    read(&snapshot, row_meta.attempt_id.as_deref(), mode)
+                });
             let mut step = latest_obs.get("step").cloned().unwrap_or(Value::Null);
             let latest_metric = if latest_obs.is_object() && latest_obs["name"].is_string() {
                 serde_json::json!({
@@ -561,40 +572,31 @@ impl Api {
             let mut selected_metrics = serde_json::Map::new();
             let mut tok_per_sec: Option<f64> = None;
             let total_steps = extract_total_steps(&snapshot.run.metadata);
-            if !metric_columns.is_empty() || is_active {
-                let mode = if metric_columns.is_empty() {
-                    MetricRead::Recent
-                } else {
-                    MetricRead::History
-                };
-                if let Ok(records) =
-                    self.journal_metrics(&snapshot, row_meta.attempt_id.as_deref(), mode)
-                {
-                    for record in records.iter().rev() {
-                        if step.is_null() {
-                            if let Some(s) = record.get("step").filter(|v| !v.is_null()) {
-                                step = s.clone();
-                            }
+            if let Some(records) = records {
+                for record in records.iter().rev() {
+                    if step.is_null() {
+                        if let Some(s) = record.get("step").filter(|v| !v.is_null()) {
+                            step = s.clone();
                         }
-                        if let Some(name) = record.get("name").and_then(Value::as_str) {
-                            if tok_per_sec.is_none() && is_throughput_metric(name) {
-                                tok_per_sec = record.get("value").and_then(Value::as_f64);
-                            }
-                            if !metric_columns.is_empty()
-                                && metric_columns.iter().any(|wanted| wanted == name)
-                                && !selected_metrics.contains_key(name)
-                            {
-                                selected_metrics.insert(
-                                    name.to_owned(),
-                                    record.get("value").cloned().unwrap_or(Value::Null),
-                                );
-                            }
+                    }
+                    if let Some(name) = record.get("name").and_then(Value::as_str) {
+                        if tok_per_sec.is_none() && is_throughput_metric(name) {
+                            tok_per_sec = record.get("value").and_then(Value::as_f64);
                         }
-                        if selected_metrics.len() == metric_columns.len()
-                            && (!is_active || tok_per_sec.is_some())
+                        if !metric_columns.is_empty()
+                            && metric_columns.iter().any(|wanted| wanted == name)
+                            && !selected_metrics.contains_key(name)
                         {
-                            break;
+                            selected_metrics.insert(
+                                name.to_owned(),
+                                record.get("value").cloned().unwrap_or(Value::Null),
+                            );
                         }
+                    }
+                    if selected_metrics.len() == metric_columns.len()
+                        && (!is_active || tok_per_sec.is_some())
+                    {
+                        break;
                     }
                 }
             }
@@ -773,6 +775,34 @@ impl Api {
     }
 }
 
+fn list_metrics(
+    active: bool,
+    explicit_columns: bool,
+    mut read: impl FnMut(MetricRead) -> Option<Vec<Value>>,
+) -> (Value, Option<Vec<Value>>) {
+    // Recent is in journal order. An empty window can mean the newest
+    // batch exceeded the window budget, so keep the independent lookup.
+    let recent = if active && !explicit_columns {
+        read(MetricRead::Recent)
+    } else {
+        None
+    };
+    let latest = recent
+        .as_ref()
+        .and_then(|rows| rows.last())
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| read(MetricRead::Latest).and_then(|mut rows| rows.pop()))
+        .unwrap_or(Value::Null);
+    // History can include derived events that are not live observations.
+    let records = if explicit_columns {
+        read(MetricRead::History)
+    } else {
+        recent
+    };
+    (latest, records)
+}
+
 fn is_throughput_metric(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -826,4 +856,223 @@ fn extract_total_steps(metadata: &serde_json::Map<String, Value>) -> Option<u64>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod list_metric_tests {
+    use super::{MetricRead, list_metrics};
+    use serde_json::json;
+
+    fn synthetic_list_api(root: &std::path::Path) -> super::Api {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let mkdir = |path: &std::path::Path| {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let write = |path: std::path::PathBuf, value: &serde_json::Value| {
+            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let registry = root.join("list-registry");
+        crate::read_config::initialize(&registry).unwrap();
+        let project = root.join("demo");
+        mkdir(&project);
+        let runs = project.join("runs");
+        mkdir(&runs);
+        write(
+            project.join("project.json"),
+            &json!({
+                "schema_version":1,"project":"demo","title":"Synthetic list"
+            }),
+        );
+        let mut bindings = Vec::new();
+        for id in ["alpha", "beta", "gamma"] {
+            let run = runs.join(id);
+            mkdir(&run);
+            mkdir(&run.join("attempts"));
+            let attempt = run.join("attempts").join("attempt-001");
+            mkdir(&attempt);
+            let mut manifest = json!({
+                "schema_version":1,"project":"demo","run_id":id,
+                "source_id":"source.fixture","image_id":"sha256:fixture",
+                "config_path":"config.json","seed":42,"campaign":"fixture",
+                "created_at":"2026-10-27T00:00:00Z",
+                "evaluation":{"protocol_id":"synthetic-protocol-v1"},
+                "parameters":{"lr":0.001},"resources":{"gpus":1},
+                "container":{"runtime_id":"runtime.fixture"},"backend":{"kind":"slurm"},"inputs":[]
+            });
+            write(run.join("manifest.json"), &manifest);
+            manifest["attempt_id"] = json!("attempt-001");
+            write(attempt.join("attempt.json"), &manifest);
+            let status = json!({"project":"demo","run_id":id,"attempt_id":"attempt-001",
+                "state":"RUNNING","updated_at":"2026-10-27T00:03:00Z"});
+            write(run.join("status.json"), &status);
+            write(attempt.join("status.json"), &status);
+            bindings.push(json!({"run_id":id,"root_index":0,"relative_components":[id]}));
+        }
+        let settings = crate::read_config::Settings::from_json(
+            &serde_json::to_vec(&json!({"schema_version":1,"registry_root":registry,
+                "projects":[{"project":"demo","project_file":project.join("project.json"),
+                    "run_roots":[runs],"runs":bindings}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        super::Api::open(settings).unwrap()
+    }
+
+    #[tokio::test]
+    async fn active_project_list_avoids_duplicate_read_timeout_but_keeps_deadline() {
+        use crate::http_effect::{OnTimeout, execute_timeout, tests::state};
+        use serde_json::Value;
+        use std::{
+            sync::{Arc, mpsc},
+            time::Duration,
+        };
+
+        let (temp, mut app) = state();
+        Arc::get_mut(&mut app).unwrap().api = Some(Arc::new(synthetic_list_api(temp.path())));
+        let slots = app.effect_slots.available_permits();
+        let deadline = Duration::from_secs(1);
+        let mut expected = None;
+        for (legacy, cost_ms, times_out) in
+            [(true, 200, true), (false, 200, false), (false, 400, true)]
+        {
+            let (release, gate) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            let response =
+                execute_timeout(app.clone(), OnTimeout::NoEffect, deadline, move |api, _| {
+                    let query = super::project_runs_query(Some("limit=3&state=running"))?;
+                    let mut elapsed = Duration::ZERO;
+                    let mut blocked = false;
+                    // Charge virtual I/O time. Only the first read beyond the budget
+                    // blocks, until the real HTTP timeout releases the test driver.
+                    let mut slow_read = |mode: MetricRead, step: usize| {
+                        elapsed += Duration::from_millis(cost_ms);
+                        if elapsed > deadline && !blocked {
+                            blocked = true;
+                            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        let latest = json!({"name":"loss","value":1,"step":step});
+                        match mode {
+                            MetricRead::Latest => vec![latest],
+                            MetricRead::Recent => vec![json!({"name":"tps","value":12}), latest],
+                            MetricRead::History => panic!("unexpected history read"),
+                        }
+                    };
+                    let page = api.project_runs_with_reader(
+                        "demo",
+                        &query,
+                        1_793_059_440.0,
+                        |snapshot, attempt, mode| {
+                            assert_eq!(snapshot.project, "demo");
+                            assert_eq!(attempt, Some("attempt-001"));
+                            let step = match snapshot.run_id.as_str() {
+                                "alpha" => 1,
+                                "beta" => 2,
+                                "gamma" => 3,
+                                _ => panic!("unexpected run"),
+                            };
+                            if legacy && matches!(mode, MetricRead::Recent) {
+                                // The old active row fetched Latest before Recent.
+                                let latest = slow_read(MetricRead::Latest, step);
+                                let recent = slow_read(mode, step);
+                                assert_eq!(latest.last(), recent.last());
+                                return Some(recent);
+                            }
+                            Some(slow_read(mode, step))
+                        },
+                    )?;
+                    done.send((page.clone(), elapsed, blocked)).unwrap();
+                    Ok(page)
+                })
+                .await;
+            let status = response.status().as_u16();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if times_out {
+                assert_eq!(status, 504);
+                assert_eq!(body["code"], "READ_TIMEOUT");
+                assert_eq!(app.effect_slots.available_permits(), slots - 1);
+                release.send(()).unwrap();
+            } else {
+                assert_eq!(status, 200);
+                assert_eq!(body["total_matched"], 3);
+                let rows = body["runs"].as_array().unwrap();
+                assert_eq!(rows.len(), 3);
+                for (id, step) in [("alpha", 1), ("beta", 2), ("gamma", 3)] {
+                    let row = rows.iter().find(|row| row["run_id"] == id).unwrap();
+                    assert_eq!(row["attempt_id"], "attempt-001");
+                    assert_eq!(row["state"], "RUNNING");
+                    assert_eq!(row["step"], step);
+                    assert_eq!(row["latest_metric"], json!({"name":"loss","value":1}));
+                    assert_eq!(row["tok_per_sec"], 12.0);
+                }
+            }
+            let (page, elapsed, blocked) = result.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(blocked, times_out);
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(if legacy { 6 } else { 3 } * cost_ms)
+            );
+            if !times_out {
+                assert_eq!(body, page);
+            }
+            assert_eq!(expected.get_or_insert_with(|| page.clone()), &page);
+            let permits =
+                tokio::time::timeout(deadline, app.effect_slots.acquire_many(slots as u32))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            drop(permits);
+        }
+    }
+
+    #[test]
+    fn active_list_reuses_one_recent_read_per_row_in_arrival_order() {
+        let mut reads = 0;
+        let (latest, records) = list_metrics(true, false, |mode| {
+            assert!(matches!(mode, MetricRead::Recent));
+            reads += 1;
+            Some(vec![
+                json!({"name":"tps","step":90,"value":12}),
+                json!({"name":"loss","step":2,"value":1}),
+            ])
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(latest["step"], 2);
+        let records = records.unwrap();
+        assert_eq!(records[0]["name"], "tps");
+        assert_eq!(records[1], latest);
+    }
+
+    #[test]
+    fn missing_window_preserves_latest_and_history_never_supplies_live_state() {
+        for window in [None, Some(vec![])] {
+            let (latest, records) = list_metrics(true, false, |mode| match mode {
+                MetricRead::Recent => window.clone(),
+                MetricRead::Latest => Some(vec![json!({"step":7})]),
+                MetricRead::History => panic!("unexpected history read"),
+            });
+            assert_eq!(latest["step"], 7);
+            assert_eq!(records, window);
+        }
+        for active in [true, false] {
+            let (latest, records) = list_metrics(active, true, |mode| match mode {
+                MetricRead::History => Some(vec![json!({"step":99})]),
+                MetricRead::Latest => Some(vec![json!({"step":7})]),
+                MetricRead::Recent => panic!("unexpected recent read"),
+            });
+            assert_eq!(latest["step"], 7);
+            assert_eq!(records.unwrap()[0]["step"], 99);
+        }
+        let (_, records) = list_metrics(false, false, |mode| {
+            assert!(matches!(mode, MetricRead::Latest));
+            None
+        });
+        assert!(records.is_none());
+    }
 }
