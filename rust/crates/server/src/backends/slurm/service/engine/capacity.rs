@@ -145,18 +145,22 @@ impl Service {
     pub fn capacity(&self, executor: &str, refresh: bool, now: &str) -> Result<Value> {
         let backend = self.backends.get(executor).ok_or(Error::Configuration)?;
         let name = format!("capacity-{executor}.json");
-        let _effect = if refresh {
-            Some(
-                self.slots
-                    .lock(
-                        OsStr::new(&format!("capacity-{executor}.lock")),
-                        LockOptions {
-                            create: true,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(why_lock!(Error::Authority))?,
-            )
+        let effect = if refresh {
+            match self
+                .slots
+                .lock(
+                    OsStr::new(&format!("capacity-{executor}.lock")),
+                    LockOptions {
+                        create: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(why_lock!(Error::Busy, Error::Authority))
+            {
+                Ok(lock) => Some(lock),
+                Err(Error::Busy) => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -178,8 +182,20 @@ impl Service {
         if old.executor_id != executor {
             return Err(Error::Authority);
         }
-        if !refresh {
-            let mut out = json!(capacity::view(old, now).map_err(why!(Error::Authority))?);
+        if effect.is_none() {
+            let mut view = capacity::view(old, now).map_err(why!(Error::Authority))?;
+            if refresh {
+                // Another refresh owns the probe. Keep both original timestamps.
+                view.status = if view.data.is_some() {
+                    "STALE"
+                } else {
+                    "UNKNOWN"
+                }
+                .into();
+                view.diagnostic = Some("CAPACITY_REFRESH_IN_PROGRESS".into());
+                view.admission_guaranteed = false;
+            }
+            let mut out = json!(view);
             let gw_health = self.backend_health(backend);
             out["gateway_health"] = json!(gw_health);
             if gw_health.is_offline() {

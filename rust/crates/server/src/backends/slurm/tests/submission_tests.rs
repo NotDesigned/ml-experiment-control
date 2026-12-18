@@ -256,6 +256,66 @@ fn approval() -> Approval {
 }
 
 #[test]
+fn concurrent_capacity_refresh_only_reads_the_matching_snapshot() {
+    use ml_exp_core::capacity;
+    use ml_exp_io::directory::{Directory, LockOptions};
+    use std::ffi::OsStr;
+
+    let fixture = Fixture::new();
+    let service = fixture.service("ledger", true);
+    let executor = service.executors().into_keys().next().unwrap();
+    let slots = Directory::open(fixture.slot().parent().unwrap(), false).unwrap();
+    let name = format!("capacity-{executor}.json");
+    let name = OsStr::new(&name);
+    let _owner = slots
+        .lock(
+            OsStr::new(&format!("capacity-{executor}.lock")),
+            LockOptions {
+                create: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let empty = service.capacity(&executor, true, NOW).unwrap();
+    assert_eq!(empty["status"], "UNKNOWN");
+    assert_eq!(empty["diagnostic"], "CAPACITY_REFRESH_IN_PROGRESS");
+    assert!(empty["checked_at"].is_null());
+    assert!(!slots.entry_exists(name).unwrap());
+
+    let observed = capacity::refresh(
+        capacity::unknown(&executor).unwrap(),
+        Ok(json!({"gpus": 2})),
+        NOW,
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&observed).unwrap();
+    slots.replace_regular(name, &bytes).unwrap();
+    let later = "2026-10-28T00:00:05Z";
+    let cached = service.capacity(&executor, true, later).unwrap();
+    assert_eq!(cached["status"], "STALE");
+    assert_eq!(cached["diagnostic"], "CAPACITY_REFRESH_IN_PROGRESS");
+    assert_eq!(cached["data"]["gpus"], 2);
+    assert_eq!(cached["observed_at"], NOW);
+    assert_eq!(cached["checked_at"], NOW);
+    assert_eq!(cached["admission_guaranteed"], false);
+    assert_eq!(slots.read_whole(name).unwrap(), bytes);
+    assert_eq!(
+        service.capacity(&executor, false, later).unwrap()["status"],
+        "OBSERVED"
+    );
+
+    let other = capacity::unknown("other-executor").unwrap();
+    slots
+        .replace_regular(name, &serde_json::to_vec(&other).unwrap())
+        .unwrap();
+    assert!(matches!(
+        service.capacity(&executor, true, later),
+        Err(ServiceError::Authority)
+    ));
+}
+
+#[test]
 fn first_preparation_reuses_original_private_intent_across_service_restart() {
     let f = Fixture::new();
     let service = f.service("ledger", true);
