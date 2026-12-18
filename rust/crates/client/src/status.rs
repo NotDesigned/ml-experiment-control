@@ -587,10 +587,53 @@ impl Flow {
         }
         json!({})
     }
-    fn finish(self) -> Value {
+    // The final exchange can land between the Run and Collection GETs.
+    // Take the receipt layers together only when the same cloud job now has
+    // a terminal verdict and matching worker and training evidence.
+    fn receipt_layers(&self) -> (Value, Value, Value) {
         let scheduler = self.layer("scheduler");
-        let process = self.layer("process");
-        let worker = self.layer("worker");
+        let old = &scheduler["detail"];
+        let evidence = &self.collection["evidence"];
+        let current = &evidence["scheduler"];
+        let detail = &current["detail"];
+        let training = &self.collection["training"];
+        let confirmed = match (detail["run_state"].as_str(), training["status"].as_str()) {
+            (Some("SUCCEEDED"), Some("COMPLETED")) => training["exit_code"] == 0,
+            (Some("FAILED"), Some("FAILED"))
+            | (Some("TIMEOUT"), Some("TIMED_OUT"))
+            | (Some("CANCELLED"), Some("CANCELLED")) => true,
+            _ => false,
+        };
+        if confirmed
+            && scheduler["state"] == "SUCCEEDED"
+            && old["run_state"] == "UNVERIFIED"
+            && current["state"] == "SUCCEEDED"
+            && self.collection["run_state"] == detail["run_state"]
+            && [old, detail].iter().all(|d| {
+                matches!(
+                    d["raw_state"].as_str(),
+                    Some("Succeeded" | "SucceededReserving")
+                )
+            })
+            && ["backend", "backend_job_id"].iter().all(|&key| {
+                old[key].as_str().is_some_and(|id| !id.is_empty()) && old[key] == detail[key]
+            })
+            && ["scheduler", "worker", "process"]
+                .iter()
+                .all(|&name| evidence[name]["attempt_id"] == scheduler["attempt_id"])
+            && evidence["worker"]["state"] == "FINISHED"
+            && evidence["process"]["state"] == training["status"]
+        {
+            return (
+                current.clone(),
+                evidence["process"].clone(),
+                evidence["worker"].clone(),
+            );
+        }
+        (scheduler, self.layer("process"), self.layer("worker"))
+    }
+    fn finish(self) -> Value {
+        let (scheduler, process, worker) = self.receipt_layers();
         let model = self.layer("model");
         let scheduler_detail = mapping(&scheduler["detail"]);
         let scheduler_unknown = json!(if self.materialized {
@@ -1086,6 +1129,81 @@ fn slurm_success_waits_for_exact_receipt_independently_of_publication() {
     v["training"] = json!({"status":"FAILED","exit_code":1});
     apply_run_state(&mut v, &json!("FAILED"));
     assert_eq!(v["run_state"], "FAILED");
+}
+
+#[test]
+fn cloud_collection_reconciles_a_late_receipt_before_wait_decides() {
+    let scheduler = json!({"attempt_id":"attempt-002","state":"SUCCEEDED",
+        "detail":{"backend":"pai-test","backend_job_id":"job-2",
+            "raw_state":"Succeeded","run_state":"UNVERIFIED"}});
+    let observe = |collection: Value| {
+        let flow = Flow {
+            reference: Reference {
+                server: String::new(),
+                project: "demo".into(),
+                run_id: "trial".into(),
+                attempt_id: Some("attempt-002".into()),
+                saved: Value::Null,
+                preparation: None,
+                submission: None,
+            },
+            attempt: Some("attempt-002".into()),
+            evidence: Map::new(),
+            preparation: json!({}),
+            run: json!({"evidence":{"scheduler":scheduler,
+                "worker":{"attempt_id":"attempt-002","state":"STARTED"},
+                "model":{"attempt_id":"attempt-002","detail":{"step":256}}}}),
+            listing: json!({}),
+            materialized: true,
+            progress: json!({}),
+            collection: Value::Null,
+            collection_error: None,
+            progress_enabled: false,
+            preparations_enabled: false,
+            details: false,
+            saved: false,
+        };
+        let Step::Read(read) = flow.collection().unwrap() else {
+            panic!("expected collection")
+        };
+        let Step::Complete(value) = read.accept(Ok(collection)).unwrap() else {
+            panic!("expected status")
+        };
+        value
+    };
+    let mut collection = json!({"project":"demo","run_id":"trial","attempt_id":"attempt-002",
+        "status":"NOT_OBSERVED","verification":"PENDING","download_available":false,
+        "run_state":"SUCCEEDED","training":{"status":"COMPLETED","exit_code":0},
+        "evidence":{"scheduler":scheduler,
+            "worker":{"attempt_id":"attempt-002","state":"FINISHED"},
+            "process":{"attempt_id":"attempt-002","state":"COMPLETED"}}});
+    collection["evidence"]["scheduler"]["detail"]["run_state"] = json!("SUCCEEDED");
+    let status = observe(collection.clone());
+    assert_eq!(status["run_state"], "SUCCEEDED");
+    assert_eq!(status["worker"]["state"], "FINISHED");
+    assert_eq!(status["training"]["process_state"], "COMPLETED");
+    assert_eq!(
+        crate::wait::evaluate_run(&status, crate::wait::WaitUntil::Succeeded),
+        crate::wait::RunOutcome::Satisfied
+    );
+    assert_eq!(status["publication"]["download_available"], false);
+    assert!(status["training"]["diagnostic"].is_null());
+    for (path, replacement) in [
+        ("/evidence/worker/attempt_id", json!("attempt-001")),
+        ("/evidence/scheduler/detail/backend_job_id", json!("job-1")),
+        ("/training/exit_code", json!(1)),
+        ("/evidence/worker/state", json!("STARTED")),
+        ("/evidence/scheduler/detail/run_state", json!("UNVERIFIED")),
+    ] {
+        let mut incomplete = collection.clone();
+        *incomplete.pointer_mut(path).unwrap() = replacement;
+        assert_eq!(observe(incomplete)["run_state"], "UNVERIFIED");
+    }
+    collection["run_state"] = json!("FAILED");
+    collection["evidence"]["scheduler"]["detail"]["run_state"] = json!("FAILED");
+    collection["evidence"]["process"]["state"] = json!("FAILED");
+    collection["training"] = json!({"status":"FAILED","exit_code":1});
+    assert_eq!(observe(collection)["run_state"], "FAILED");
 }
 
 #[test]
