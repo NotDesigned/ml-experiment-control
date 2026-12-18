@@ -117,6 +117,7 @@ pub fn exact_identity(identity: &str) -> Result<(String, String), Error> {
 
 pub struct ProjectRunsQuery {
     pub limit: usize,
+    pub include_expired: bool,
     pub states: Option<BTreeSet<String>>,
     pub metrics: Vec<String>,
     pub prefix: Option<String>,
@@ -127,6 +128,7 @@ pub struct ProjectRunsQuery {
 
 pub struct ActiveRunsQuery {
     pub limit: usize,
+    pub include_expired: bool,
     pub states: Option<BTreeSet<String>>,
     pub all_states: bool,
     pub group: Option<String>,
@@ -137,6 +139,7 @@ pub struct ActiveRunsQuery {
 pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> {
     let mut limit: usize = 30;
     let mut states: Option<BTreeSet<String>> = None;
+    let mut include_expired = None;
     let mut metrics: Vec<String> = Vec::new();
     let mut prefix: Option<String> = None;
     let mut group: Option<String> = None;
@@ -153,6 +156,13 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
                 if !(1..=500).contains(&limit) {
                     return Err(invalid_query());
                 }
+            }
+            "include_expired" => {
+                include_expired = Some(match value.as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(invalid_query()),
+                });
             }
             "state" => {
                 let mut parsed = BTreeSet::new();
@@ -207,6 +217,8 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
     }
     Ok(ProjectRunsQuery {
         limit,
+        include_expired: include_expired
+            .unwrap_or_else(|| states.as_ref().is_some_and(|s| s.contains("unconfirmed"))),
         states,
         metrics,
         prefix,
@@ -219,6 +231,7 @@ pub fn project_runs_query(raw: Option<&str>) -> Result<ProjectRunsQuery, Error> 
 pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
     let mut limit: usize = 50;
     let mut states: Option<BTreeSet<String>> = None;
+    let mut include_expired = None;
     let mut all_states = false;
     let mut group: Option<String> = None;
     let mut executor: Option<String> = None;
@@ -234,6 +247,13 @@ pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
                 if !(1..=500).contains(&limit) {
                     return Err(invalid_query());
                 }
+            }
+            "include_expired" => {
+                include_expired = Some(match value.as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(invalid_query()),
+                });
             }
             "state" => {
                 if value.eq_ignore_ascii_case("all") {
@@ -272,6 +292,9 @@ pub fn active_runs_query(raw: Option<&str>) -> Result<ActiveRunsQuery, Error> {
     }
     Ok(ActiveRunsQuery {
         limit,
+        include_expired: include_expired.unwrap_or_else(|| {
+            all_states || states.as_ref().is_some_and(|s| s.contains("unconfirmed"))
+        }),
         states,
         all_states,
         group,

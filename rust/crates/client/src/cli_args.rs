@@ -89,6 +89,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         #[arg(long)]
         executor: Option<String>,
         /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
+        /// Unconfirmed submissions are hidden after 24 hours. Use --state unconfirmed or --all to include them.
         #[arg(long)]
         state: Option<String>,
         /// Include terminal Runs across all Projects as well (up to `--limit`).
@@ -123,6 +124,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         #[arg(long, short = 'n', default_value_t = 20)]
         limit: usize,
         /// Comma-separated state filter, e.g. `running,queued,failed`.
+        /// Unconfirmed submissions are hidden after 24 hours. Use --state unconfirmed or --all to include them.
         #[arg(long)]
         state: Option<String>,
         /// Show only active Runs (`running,starting,queued,building,preparing_image,finalizing,unconfirmed`).

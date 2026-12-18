@@ -45,6 +45,7 @@ pub struct LocatedRun {
     pub raw_sha256: String,
     /// Reuse the decoded manifest for list sorting before loading any attempts.
     pub created_at: Option<String>,
+    pub kind: ml_exp_core::records::RunKind,
 }
 pub struct Discovery {
     pub runs: Vec<LocatedRun>,
@@ -177,6 +178,7 @@ pub(super) fn scan(
                     relative_components: components,
                 },
                 raw_sha256: manifest.raw_sha256.clone(),
+                kind: ml_exp_core::records::RunKind::of(&manifest.metadata),
                 created_at: manifest
                     .metadata
                     .get("created_at")

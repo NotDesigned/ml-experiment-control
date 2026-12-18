@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.18 (2026-12-18)
+
+- Hide unconfirmed submissions from default lists after 24 hours from the original execution claim. Use `ml-exp ps --state unconfirmed`, `--all` or the individual run status to investigate. Expiration changes visibility only and never permits another submission.
+- When Slurm accounting omits Comment, the helper can verify a terminal job from the exact sbatch invocation in the same accounting row. This read-only fallback requires an existing submission receipt and cannot authorize cancellation.
+
 ## 0.41.17 (2026-12-18)
 
 - Give each Slurm training attempt its own mounted_runs directory when using shared source. Validate mount identity and storage scope, and keep exec and attach-eval source delivery isolated. FB-e832488fa8092a1d, FB-b5221a1ffdc33076.

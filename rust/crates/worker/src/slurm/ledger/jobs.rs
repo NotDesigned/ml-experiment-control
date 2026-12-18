@@ -355,6 +355,47 @@ impl Helper {
                 }
             }
         }
+        // Only a read-only observation can use the terminal fallback. Never
+        // supplement conflicting evidence or use SubmitLine to authorize scancel.
+        if request.operation() == OperationTag::ObserveJob
+            && first.diagnostic == Some(Diagnostic::OwnershipNotRecorded)
+            && observation.status.observation_source.is_none()
+            && matches!(
+                observation.diagnostic,
+                Some(
+                    Diagnostic::OwnershipNotRecorded
+                        | Diagnostic::QueryUnavailable
+                        | Diagnostic::NoEvidence
+                )
+            )
+        {
+            if let Some(text) = self.scheduler_command(
+                request,
+                lock,
+                &[
+                    tools.sacct_program.display().to_string(),
+                    "-j".into(),
+                    scope.job_id.as_str().into(),
+                    "-X".into(),
+                    "-n".into(),
+                    "-P".into(),
+                    "-o".into(),
+                    "JobIDRaw,JobName%128,Comment%256,Partition%128,State%64,Elapsed,ExitCode,SubmitLine%4096".into(),
+                ],
+                deadline,
+                cancelled,
+            )? {
+                let at = utc_now()?;
+                if let Ok(status) = ml_exp_core::slurm::parse_owned_terminal_accounting(
+                    &text, &scope, &request.intent().submission_token,
+                    &self.config.sbatch_program.display().to_string(), &at,
+                ) {
+                    observation = StatusObservation {
+                        status, checked_at: Some(at), diagnostic: None, retained_previous: false,
+                    };
+                }
+            }
+        }
         if observation.status.observation_source.is_none() {
             return Ok(ReplyOutcome::Unknown {
                 reason: match observation.diagnostic {

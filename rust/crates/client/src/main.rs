@@ -3657,6 +3657,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         limit,
                         state.as_deref(),
                         all,
+                        all,
                         project.as_deref(),
                         group.as_deref(),
                         executor.as_deref(),
@@ -3707,6 +3708,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             limit,
                             state.as_deref(),
                             !active && state.is_none(),
+                            all,
                             project.as_deref(),
                             effective_group.as_deref(),
                             executor.as_deref(),
@@ -3734,6 +3736,11 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             "/api/runs/{}?limit={limit}",
                             observation::segment(&project)?
                         );
+                        if all {
+                            path.push_str("&include_expired=true");
+                        } else if active {
+                            path.push_str("&include_expired=false");
+                        }
                         let effective_state = if active {
                             Some(
                                 "running,starting,queued,building,preparing_image,finalizing,unconfirmed",
@@ -5516,6 +5523,7 @@ fn fetch_active_runs(
     limit: usize,
     state: Option<&str>,
     all_states: bool,
+    include_expired: bool,
     project: Option<&str>,
     group: Option<&str>,
     executor: Option<&str>,
@@ -5555,8 +5563,14 @@ fn fetch_active_runs(
         let mut path = format!("/api/active-runs?limit={limit}");
         if all_states && cleaned_state.is_none() {
             path.push_str("&state=all");
+            if !include_expired {
+                path.push_str("&include_expired=false");
+            }
         } else if let Some(ref st) = cleaned_state {
             path.push_str(&format!("&state={st}"));
+        }
+        if include_expired && !all_states && cleaned_state.is_none() {
+            path.push_str("&include_expired=true");
         }
         if let Some(p) = project {
             path.push_str(&format!("&project={}", observation::segment(p)?));

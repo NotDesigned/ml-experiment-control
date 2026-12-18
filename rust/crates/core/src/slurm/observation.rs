@@ -445,6 +445,34 @@ fn accounting_omits_ownership(text: &str, scope: &JobScope) -> bool {
         .is_ok_and(|value| value.is_some())
 }
 
+/// Some Slurm installations discard Comment but retain the full sbatch
+/// invocation. Accept only the exact command emitted by our helper, together
+/// with a terminal status in that same accounting row. Never expose SubmitLine.
+pub fn parse_owned_terminal_accounting(
+    output: &str,
+    scope: &JobScope,
+    token: &str,
+    sbatch: &str,
+    observed_at: &str,
+) -> Result<JobStatus, Error> {
+    if output.len() > MAX_OUTPUT || output.lines().count() != 1 {
+        return Err(Error::Ambiguous);
+    }
+    let row = fields(output.lines().next().ok_or(Error::Ambiguous)?, 8)?;
+    let marker = submission_marker(token).map_err(|_| Error::Ownership)?;
+    let expected = format!(
+        "{sbatch} --parsable --job-name={} --comment={marker}",
+        scope.scheduler_name
+    );
+    if !row[2].is_empty() || row[7] != expected {
+        return Err(Error::Ownership);
+    }
+    let projected = [row[0], row[1], row[3], row[4], row[5], row[6]].join("|");
+    parse_job_status(&projected, scope, StatusSource::Sacct, Some(observed_at))?
+        .filter(|status| status.state.is_terminal())
+        .ok_or(Error::Evidence("terminal accounting status"))
+}
+
 /// Controller observations are useful when accounting does not retain Comment,
 /// including just-ended jobs no longer visible in squeue. Every required field
 /// comes from one exact controller row; a separate identity lookup is forbidden.

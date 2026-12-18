@@ -525,7 +525,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
     let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
         .unwrap()
         .unix_timestamp() as f64;
-    for seconds in [60, 960] {
+    for seconds in [60, 960, 86401] {
         let page = api
             .project_runs("demo", &query, start + f64::from(seconds))
             .unwrap();
@@ -534,6 +534,34 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         assert_eq!(row["attempt_id"], "attempt-001");
         assert_eq!(row["state"], "UNCONFIRMED");
         assert_eq!(row["elapsed_seconds"], seconds);
+    }
+    for raw in [
+        None,
+        Some("active_first=true"),
+        Some("state=running,unconfirmed&include_expired=false"),
+    ] {
+        let view = crate::read_api::project_runs_query(raw).unwrap();
+        let recent = api.project_runs("demo", &view, start + 86_399.0).unwrap();
+        assert_eq!(recent["runs"][0]["state"], "UNCONFIRMED");
+        let expired = api.project_runs("demo", &view, start + 86_400.0).unwrap();
+        assert_eq!(expired["total_matched"], 0);
+        assert_eq!(expired["runs"], json!([]));
+    }
+    for raw in ["state=unconfirmed", "include_expired=true"] {
+        let view = crate::read_api::project_runs_query(Some(raw)).unwrap();
+        let page = api.project_runs("demo", &view, start + 86_400.0).unwrap();
+        assert_eq!(page["runs"][0]["unconfirmed_expired"], true);
+    }
+    for (raw, count) in [
+        (None, 0),
+        (Some("state=unconfirmed"), 1),
+        (Some("state=all"), 1),
+        (Some("state=all&include_expired=false"), 0),
+    ] {
+        let view = crate::read_api::active_runs_query(raw).unwrap();
+        let page = api.active_runs(&view, start + 86_400.0).unwrap();
+        assert_eq!(page["total_matched"], count, "{raw:?}");
+        assert_eq!(page["summary"]["total_gpus"], 0);
     }
     drop(api);
     let frozen_slot = fs::read(f.slot()).unwrap();
@@ -1120,7 +1148,7 @@ fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
     let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
         .unwrap()
         .unix_timestamp() as f64;
-    for seconds in [60, 960] {
+    for seconds in [60, 960, 86401] {
         let now = start + f64::from(seconds);
         let page = api.project_runs("demo", &query, now).unwrap();
         let row = &page["runs"][0];

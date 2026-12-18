@@ -1,6 +1,24 @@
 //! Project and cross-project Run listing and aggregation (`project_runs`, `active_runs`).
 use super::*;
 
+// Visibility only. An old claim never authorizes a retry, cancellation or deletion.
+// Use the claim time, not the Run creation time or the last reconciliation read.
+const UNCONFIRMED_TTL_SECONDS: i64 = 24 * 60 * 60;
+
+fn expired_unconfirmed(state: &str, started: Option<i64>, now: i64) -> bool {
+    state == "UNCONFIRMED"
+        && started.is_some_and(|at| now.saturating_sub(at) >= UNCONFIRMED_TTL_SECONDS)
+}
+
+#[test]
+fn expiration_requires_an_old_unconfirmed_claim() {
+    assert!(!expired_unconfirmed("UNCONFIRMED", None, 100_000));
+    assert!(!expired_unconfirmed("UNCONFIRMED", Some(100_001), 100_000));
+    assert!(!expired_unconfirmed("RUNNING", Some(0), 100_000));
+    assert!(!expired_unconfirmed("PREPARING_IMAGE", Some(0), 100_000));
+    assert!(expired_unconfirmed("UNCONFIRMED", Some(0), 100_000));
+}
+
 impl Api {
     pub fn project_runs(
         &self,
@@ -43,18 +61,24 @@ impl Api {
         } else {
             None
         };
-        let references: Vec<(&RunRef, Option<&str>)> = match &discovery {
+        let references: Vec<(&RunRef, Option<&str>, bool)> = match &discovery {
             Some(found) => found
                 .runs
                 .iter()
                 .filter(|r| prefix.is_none_or(|p| r.reference.run_id.starts_with(p)))
-                .map(|r| (&r.reference, r.created_at.as_deref()))
+                .map(|r| {
+                    (
+                        &r.reference,
+                        r.created_at.as_deref(),
+                        r.kind != RunKind::Cloud,
+                    )
+                })
                 .collect(),
             None => self
                 .runs
                 .values()
                 .filter(|r| r.project == project && prefix.is_none_or(|p| r.run_id.starts_with(p)))
-                .map(|r| (r, None))
+                .map(|r| (r, None, true))
                 .collect(),
         };
         let parse_ts = |s: Option<&str>| -> Option<i64> {
@@ -312,8 +336,10 @@ impl Api {
             }
         }
 
-        let materialized_run_ids: std::collections::HashSet<&str> =
-            references.iter().map(|(r, _)| r.run_id.as_str()).collect();
+        let materialized_run_ids: std::collections::HashSet<&str> = references
+            .iter()
+            .map(|(r, _, _)| r.run_id.as_str())
+            .collect();
         let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(references.len());
         if let Some(cloud) = &self.cloud {
             if let Ok(preps) = cloud.pending_preparations(project) {
@@ -380,7 +406,17 @@ impl Api {
                 }
             }
         }
+        let expired = |row: &CachedRunListRow| {
+            expired_unconfirmed(
+                &row.state,
+                parse_ts(row.started_at.as_deref()),
+                now_unix as i64,
+            )
+        };
         let matches_filters = |row: &CachedRunListRow| -> bool {
+            if !query.include_expired && expired(row) {
+                return false;
+            }
             if states.is_some_and(|wanted| !wanted.contains(&row.state.to_ascii_lowercase())) {
                 return false;
             }
@@ -392,7 +428,7 @@ impl Api {
             }
             true
         };
-        for (reference, discovered_at) in references {
+        for (reference, discovered_at, may_have_claim) in references {
             let (fp, fallback_ts) = self.store.run_list_fingerprint(reference).unwrap_or((0, 0));
             let cached = self
                 .run_list_cache
@@ -410,7 +446,11 @@ impl Api {
                 candidates.push(Candidate::Cached(Box::new((row, None)), reference));
                 continue;
             }
-            if !has_post_filter {
+            // Filter unconfirmed attempts before counting or truncating the page.
+            // Cloud manifests can still defer expensive hydration to the selected page.
+            let check_expiry =
+                !query.include_expired && may_have_claim && self.submissions.is_some();
+            if !has_post_filter && !check_expiry {
                 // Discovery already read the authoritative manifest. Reopen only
                 // explicitly bound runs and hydrate only the selected page.
                 let created_unix = if discovery.is_some() {
@@ -625,6 +665,9 @@ impl Api {
                 "elapsed_seconds": elapsed_seconds,
                 "queue_reason": row_meta.note,
             });
+            if expired(&row_meta) {
+                row_obj["unconfirmed_expired"] = serde_json::json!(true);
+            }
             if let Some(ts) = total_steps {
                 row_obj["total_steps"] = serde_json::json!(ts);
             }
@@ -701,6 +744,7 @@ impl Api {
         let per_project_query = ProjectRunsQuery {
             limit: query.limit.min(200),
             states: effective_states,
+            include_expired: query.include_expired,
             metrics: Vec::new(),
             prefix: None,
             group: query.group.clone(),
