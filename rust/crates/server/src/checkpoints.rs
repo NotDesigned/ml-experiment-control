@@ -328,7 +328,6 @@ impl Store {
         let receipt = self.archived_locked(context, &document)?;
         Ok(Some((document, receipt)))
     }
-    /// Every registered document of this Attempt with its verified copy, if any.
     /// Count sealed archive receipts without repairing publications on a GET.
     /// Withdrawal precedes deletion, so a withdrawn copy has unknown occupancy.
     pub(crate) fn verified_archive_bytes(&self, context: &Context) -> Result<Option<u64>> {
@@ -359,6 +358,7 @@ impl Store {
         Ok(Some(total))
     }
 
+    /// Every registered document of this Attempt with its verified copy, if any.
     pub fn list_archived(
         &self,
         context: &Context,

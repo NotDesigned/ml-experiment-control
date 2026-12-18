@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.16 (2026-12-18)
+
+- Look up exec projects in the project catalog and propagate catalog failures. Check the supported client version before submission and show actionable upgrade guidance. FB-9e496d116c634ce1, FB-1ada760edd495ff1.
+- Show why an agent cannot claim work, align the displayed queue with claim order and surface startup failure details. FB-a8a6221a87bf7691, FB-1d7b18d58dea0be1.
+- Reject unsupported checkpoint globs on Slurm before submission. Register checkpoints explicitly. Existing submitted jobs remain accessible. FB-7056d8e96cc6f1d7.
+- Report verified archive receipt bytes per attempt in storage and mark uncertain totals as unknown. FB-948b988366b8a858.
+- When execution returns SUBMISSION_OPERATION_UNCERTAIN, allow up to three delayed reads of the original submission while delivery or execution is pending. Check identity and revision on every read and never replay the execute request. FB-60d0f509a7132721.
+
 ## 0.41.15 (2026-12-18)
 
 - Slurm attach-eval now delivers the authorized source snapshot, mounts the selected completed attempt, and collects fresh results from an isolated output directory. Evaluation scratch space uses the configured run filesystem. FB-6834770d399775ca.
