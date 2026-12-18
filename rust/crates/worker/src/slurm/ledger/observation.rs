@@ -74,11 +74,12 @@ impl Helper {
             });
         }
         self.verify_issued(request.intent())?;
-        let read = || -> Result<Evidence> {
+        let read = || -> Result<ReplyOutcome> {
             let (plan, directories) =
                 self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let package = &plan.managed;
-            let worker = crate::managed::sample(&package.config).map_err(|_| Error::Metadata)?;
+            let (worker, inodes) = crate::managed::sample_with_storage(&package.config)
+                .map_err(|_| Error::Metadata)?;
             let outputs = directories[3].child(OsStr::new("outputs"), false);
             let (mut stdout, mut stderr, metrics) = match outputs {
                 Ok(outputs) => (
@@ -124,12 +125,20 @@ impl Helper {
             };
             value.validate_config(&package.config)?;
             value.validate_scope(&request.intent().scope, &receipt.job_id)?;
-            Ok(value)
+            let evidence = Box::new(value);
+            if let Some((fs_avail_inodes, fs_total_inodes)) =
+                inodes.filter(|_| request.wants_inodes())
+            {
+                return Ok(ReplyOutcome::WorkerObservedWithStorage {
+                    evidence,
+                    fs_avail_inodes,
+                    fs_total_inodes,
+                });
+            }
+            Ok(ReplyOutcome::WorkerObserved { evidence })
         };
         let outcome = match read() {
-            Ok(evidence) => ReplyOutcome::WorkerObserved {
-                evidence: Box::new(evidence),
-            },
+            Ok(observed) => observed,
             Err(_) => ReplyOutcome::Unknown {
                 reason: UnknownReason::StorageUnavailable,
             },

@@ -1420,6 +1420,51 @@ fn derived_batches_stay_apart_from_training_records_and_repeat_as_the_same_batch
 }
 
 #[test]
+fn normalized_fractional_steps_survive_health_cache_for_status_and_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "fractional", enabled(), json!({}));
+    let guard = store.guard("demo", "fractional").unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    for (id, step, minutes) in [
+        ("first", 1.0, 0),
+        ("repeat", 1.0, 60),
+        ("advance", 1.5, 0),
+        ("repeat-half", 1.5, 2),
+        ("resume", 1.75, 0),
+    ] {
+        if minutes > 0 {
+            let sql = "UPDATE metric_health SET body=json_set(body,'$.last_advance_at','1970-01-01T00:00:00Z') WHERE json_extract(body,'$.last_advance_at') IS NOT NULL";
+            assert_eq!(db.execute(sql, []).unwrap(), 1);
+        }
+        let record =
+            json!({"name":"custom/loss","unit":"nats/token","value":minutes+1,"step":step});
+        let payload = normalized_metric(&record, &json!({})).unwrap();
+        assert_eq!(payload["observations"][0]["step"], step);
+        store.append(&guard, &scope, &[event(id, payload)]).unwrap();
+        let mut now = minutes * 60;
+        let expected = if minutes > 0 {
+            json!({"no_progress_minutes":minutes})
+        } else {
+            let scopes = store.tracking_scopes(&guard).unwrap();
+            let metrics = &scopes[0]["metrics"];
+            assert_eq!(metrics["highest_step"], step);
+            assert_eq!(metrics["last_advance_at"], metrics["last_received_at"]);
+            let at = metrics["last_received_at"].as_str().unwrap();
+            let format = time::format_description::well_known::Rfc3339;
+            now = time::OffsetDateTime::parse(at, &format)
+                .unwrap()
+                .unix_timestamp();
+            json!({})
+        };
+        let scopes = store.tracking_scopes_at(&guard, now).unwrap();
+        assert_eq!(scopes[0]["metrics"]["progress"], expected);
+        let cached = store.cached_progress(&guard, "attempt-001", now).unwrap();
+        assert_eq!(cached, expected);
+    }
+}
+
+#[test]
 fn sdk_rollup_counts_only_new_observations_and_explains_rejections() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();
