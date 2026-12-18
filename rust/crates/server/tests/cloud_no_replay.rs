@@ -365,8 +365,25 @@ impl Fixture {
     /// A Run with a prepared first Action, ready to spend. The provider row
     /// is bound to this Run's job, though no provider request has been sent.
     fn ready(&self, service: &Service, run: &str) -> (String, Execution) {
+        self.ready_with_archive(service, run, false)
+    }
+    fn ready_with_archive(
+        &self,
+        service: &Service,
+        run: &str,
+        archive: bool,
+    ) -> (String, Execution) {
         let request = self.run_request(run);
         service.create_run("demo", request, T_CREATE).unwrap();
+        if archive {
+            // Model a Run authored with checkpoint copying frozen before preparation.
+            for name in ["manifest.json", "attempts/attempt-001/attempt.json"] {
+                let path = self.run_directory(run).join(name);
+                let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                doc["native_cloud"]["checkpoint_archive"] = json!(true);
+                fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+        }
         let prepared = self.prepare(service, run);
         assert_eq!(prepared["status"], "PREPARED");
         let action = prepared["submission_id"].as_str().unwrap().to_owned();
@@ -4191,11 +4208,14 @@ struct MetricGap {
 }
 impl MetricGap {
     fn new() -> Self {
+        Self::with_archive(false)
+    }
+    fn with_archive(archive: bool) -> Self {
         let f = Fixture::new(Kind::Pai);
         let oss = Arc::new(FakeOss::default());
         let origin = oss.start();
         let service = Self::open_with(&f, &origin);
-        let (action, execution) = f.ready(&service, "train");
+        let (action, execution) = f.ready_with_archive(&service, "train", archive);
         f.execute(&service, &action).unwrap();
         let package = execution.package().unwrap();
         assert!(package.result_upload);
@@ -4354,6 +4374,9 @@ impl MetricGap {
     /// to the object store with its ticket, and complete. `archived` is the
     /// `metrics.jsonl` that `OUTPUT_DIR` held by then.
     fn publish(&self, archived: &[u8]) {
+        self.try_publish(archived).unwrap();
+    }
+    fn try_publish(&self, archived: &[u8]) -> cloud::Result<()> {
         use ml_exp_core::{
             artifacts::{ArchiveReceipt, publication::Bundle},
             cloud::exchange::{ArtifactOperation, ArtifactRequest},
@@ -4412,8 +4435,7 @@ impl MetricGap {
         };
         send(ArtifactOperation::Prepare {
             bundle: Box::new(bundle),
-        })
-        .unwrap();
+        })?;
         let ticket = send(ArtifactOperation::Ticket { part: 0 }).unwrap();
         let status = reqwest::blocking::Client::new()
             .put(ticket["url"].as_str().unwrap())
@@ -4429,6 +4451,7 @@ impl MetricGap {
         })
         .unwrap();
         assert_eq!(published["published"], true);
+        Ok(())
     }
     fn journal(&self) -> Vec<Value> {
         let registry = &self.f.settings.registry_root;
@@ -4491,6 +4514,61 @@ impl MetricGap {
                 native::attempt_slot("demo", "train", "attempt-001").unwrap()
             ))
     }
+}
+
+#[test]
+fn unfinished_publication_rechecks_registered_copies_after_sync() {
+    use ml_exp_core::checkpoints::archive;
+    let g = MetricGap::with_archive(true);
+    assert!(g.package.checkpoint_archive);
+    let context = g.package.checkpoint_context.as_ref().unwrap();
+    let store = ml_exp_server::checkpoints::Store::open(&g.f.settings.registry_root).unwrap();
+    g.receive(&g.packet(1, None, (0, PAGE, PAGE + 9000), false));
+    let synced = || {
+        g.service
+            .receive_checkpoint_archive(
+                &context.project,
+                &context.run_id,
+                &context.attempt_id,
+                &g.package.channel.token,
+                archive::Request {
+                    package_sha256: helper::sha256_bytes(&serde_json::to_vec(&g.package).unwrap()),
+                    operation: archive::Operation::Synced,
+                },
+                T_RECONCILE,
+            )
+            .unwrap()["recorded"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!synced());
+    g.f.provider.world().terminal = true;
+    g.service
+        .refresh(&g.action, T_RECONCILE, &AtomicBool::new(false))
+        .unwrap();
+    assert!(g.try_publish(&g.metrics).is_err());
+    assert!(synced());
+
+    // A late registration invalidates the previously sufficient set of copies.
+    let ready = json!({"step":4,"files":[{
+        "path":"checkpoints/step-0004/state.bin","bytes":7,"sha256":"d".repeat(64)
+    }]});
+    let document = store.register(context, &ready, T_RECONCILE).unwrap();
+    assert!(!synced());
+    assert!(g.try_publish(&g.metrics).is_err());
+    assert_eq!(
+        g.service.artifacts(&g.action).unwrap_err().code,
+        "ARTIFACT_NOT_PUBLISHED"
+    );
+
+    let receipt = archive::Receipt::new(&document, T_RECONCILE, vec![7]).unwrap();
+    store.record_archive(context, &receipt).unwrap();
+    assert!(synced());
+    g.publish(&g.metrics);
+    let view = g.service.artifacts(&g.action).unwrap();
+    assert_eq!(view["verification"], "SERVER_VERIFIED");
+    assert_eq!(view["download_available"], true);
+    assert_eq!(g.f.provider.creates(), 1);
 }
 
 /// The live stream delivered three pages of a file ten pages long. Once the archive is
