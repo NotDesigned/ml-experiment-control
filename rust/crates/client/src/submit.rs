@@ -2483,15 +2483,14 @@ pub fn run(
 ) -> Result<Value, Error> {
     let health = client.submission_health()?;
     let resolved = resolve_dynamic_spec(client, spec)?;
-    let prebuilt = match client.get("/api/executors") {
-        Ok(executors) => match executors["executors"]
-            .as_array()
-            .and_then(|rows| choose(&resolved, rows).ok())
-        {
-            Some(chosen) => select_prebuilt_runtime(&resolved, chosen)?,
-            None => None,
-        },
-        Err(_) => None,
+    let catalog = client.get("/api/executors").ok();
+    let rows = catalog
+        .as_ref()
+        .and_then(|v| v["executors"].as_array())
+        .map(Vec::as_slice);
+    let prebuilt = match rows.and_then(|rows| choose(&resolved, rows).ok()) {
+        Some(chosen) => select_prebuilt_runtime(&resolved, chosen)?,
+        None => None,
     };
     let resolved = apply_path_prepend(&resolved, prebuilt.is_some());
     let dockerfile = if prebuilt.is_some() {
@@ -2508,6 +2507,7 @@ pub fn run(
         &resolved,
         dockerfile,
         prebuilt,
+        rows,
         archive,
         &health,
         state_directory,
@@ -2699,6 +2699,33 @@ fn validate_environment(spec: &Spec) -> Result<(), Error> {
     }
     Ok(())
 }
+fn validate_glob_executor(spec: &Spec, executor_id: &str, executor: &Value) -> Result<(), Error> {
+    // Slurm verifies explicit ready manifests and has no automatic glob scanner.
+    if executor["kind"] == "slurm" && spec.extra.contains_key("checkpoint_glob") {
+        return Err(Error::Submit(format!(
+            "{executor_id} (Slurm) does not support --checkpoint-glob. Matching files will not be registered or archived automatically. Remove the glob or choose an executor with checkpoint scanning."
+        )));
+    }
+    Ok(())
+}
+
+// Only consult the already fetched catalog for a frozen, unsent preparation.
+// A family prefix may now resolve to a different executor.
+fn validate_saved_glob(spec: &Spec, id: &str, catalog: Option<&[Value]>) -> Result<(), Error> {
+    if !spec.extra.contains_key("checkpoint_glob") {
+        return Ok(());
+    }
+    let executor = catalog
+        .and_then(|rows| rows.iter().find(|row| row["executor_id"] == id))
+        .filter(|row| row["kind"].as_str().is_some_and(|kind| !kind.is_empty()))
+        .ok_or_else(|| {
+            Error::Submit(format!(
+                "cannot verify --checkpoint-glob support for saved executor {id}; nothing was sent"
+            ))
+        })?;
+    validate_glob_executor(spec, id, executor)
+}
+
 fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) -> Result<(), Error> {
     validate_environment(spec)?;
     if executor.pointer("/capabilities/agent/sdk_ready") == Some(&Value::Bool(false)) {
@@ -2729,6 +2756,7 @@ fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) ->
             "{executor_id} uses ht-run, which cannot bind --shared-data read-only. Use --data on an executor with managed dataset support"
         )));
     }
+    validate_glob_executor(spec, executor_id, executor)?;
     if spec.shared_datasets.is_empty() {
         return Ok(());
     }
@@ -3200,15 +3228,14 @@ pub fn run_seeds(
     }
     let health = client.submission_health()?;
     let resolved_base = resolve_dynamic_spec(client, base_spec)?;
-    let prebuilt = match client.get("/api/executors") {
-        Ok(executors) => match executors["executors"]
-            .as_array()
-            .and_then(|rows| choose(&resolved_base, rows).ok())
-        {
-            Some(chosen) => select_prebuilt_runtime(&resolved_base, chosen)?,
-            None => None,
-        },
-        Err(_) => None,
+    let catalog = client.get("/api/executors").ok();
+    let rows = catalog
+        .as_ref()
+        .and_then(|v| v["executors"].as_array())
+        .map(Vec::as_slice);
+    let prebuilt = match rows.and_then(|rows| choose(&resolved_base, rows).ok()) {
+        Some(chosen) => select_prebuilt_runtime(&resolved_base, chosen)?,
+        None => None,
     };
     let resolved_base = apply_path_prepend(&resolved_base, prebuilt.is_some());
     let dockerfile = if prebuilt.is_some() {
@@ -3251,6 +3278,7 @@ pub fn run_seeds(
             &s,
             dockerfile.clone(),
             prebuilt.clone(),
+            rows,
             archive,
             &health,
             state_directory,
@@ -3276,6 +3304,7 @@ fn run_with_archive(
     spec: &Spec,
     dockerfile: Option<String>,
     prebuilt: Option<(String, String)>,
+    catalog: Option<&[Value]>,
     archive: sources::PreparedArchive,
     health: &Value,
     state_directory: &Path,
@@ -3433,13 +3462,17 @@ fn run_with_archive(
         }
     }
     let (plan, delivery) = match &saved {
-        Some(view) => (
-            frozen(identity, view)?,
-            Delivery {
-                environment: None,
-                line: saved_environment(view, archive.paths.len()),
-            },
-        ),
+        Some(view) => {
+            let plan = frozen(identity, view)?;
+            validate_saved_glob(spec, &plan.executor, catalog)?;
+            (
+                plan,
+                Delivery {
+                    environment: None,
+                    line: saved_environment(view, archive.paths.len()),
+                },
+            )
+        }
         None => {
             let executors = client.get("/api/executors")?;
             let rows = executors["executors"]
@@ -4947,6 +4980,36 @@ mod tests {
             assert!(error.contains(key) && !error.contains("private-value"));
             s.env.clear();
         }
+    }
+
+    #[test]
+    fn checkpoint_glob_requires_scanning_even_without_shared_datasets() {
+        let mut s = spec();
+        let slurm = row("compute", "slurm");
+        assert!(s.shared_datasets.is_empty());
+        validate_executor_inputs(&s, "compute", &slurm).unwrap();
+
+        let glob = "work/model/checkpoints/step_*.pt";
+        ml_exp_core::checkpoints::validate_glob(glob).unwrap();
+        s.extra.insert("checkpoint_glob".into(), json!(glob));
+        validate_executor_inputs(&s, "compute", &row("compute", "pai-dlc")).unwrap();
+        let err = validate_executor_inputs(&s, "compute", &slurm)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Slurm") && err.contains("--checkpoint-glob"));
+        assert!(!err.contains(glob));
+    }
+
+    #[test]
+    fn saved_glob_uses_only_the_frozen_executor_in_the_existing_catalog() {
+        let mut s = spec();
+        validate_saved_glob(&s, "missing", None).unwrap();
+        s.extra.insert("checkpoint_glob".into(), json!("step_*.pt"));
+        let rows = [row("pool-small", "pai-dlc"), row("pool-large", "slurm")];
+        validate_saved_glob(&s, "pool-small", Some(&rows)).unwrap();
+        assert!(validate_saved_glob(&s, "pool-large", Some(&rows)).is_err());
+        assert!(validate_saved_glob(&s, "pool", Some(&rows)).is_err());
+        assert!(validate_saved_glob(&s, "pool-small", None).is_err());
     }
 
     #[test]

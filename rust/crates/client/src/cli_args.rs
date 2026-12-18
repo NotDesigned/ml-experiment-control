@@ -2455,6 +2455,7 @@ pub(crate) struct SubmitArgs {
     )]
     pub(crate) auto_purge_state_on_success: bool,
     /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
+    /// Slurm requires explicit checkpoint registration and does not scan globs.
     #[arg(long)]
     pub(crate) checkpoint_glob: Option<String>,
     /// Object-store checkpoint upload policy (`all`, `final`, or `off`; set `off` or `final` on local agents to save uplink bandwidth).

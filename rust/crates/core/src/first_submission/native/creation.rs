@@ -413,6 +413,11 @@ pub fn plan(
     now: &str,
 ) -> Result<Documents> {
     request.validate(project)?;
+    if profile.kind.is_slurm() && request.checkpoint_glob.is_some() {
+        return Err(Error(
+            "Slurm does not scan checkpoint_glob; register checkpoints explicitly",
+        ));
+    }
     if request.scheduling.is_some() {
         return Err(Error("cloud scheduling requires a cloud executor"));
     }
@@ -963,6 +968,25 @@ mod tests {
             prebuilt: false,
             name: None,
         };
+        let mut glob: Request = serde_json::from_value(request()).unwrap();
+        glob.checkpoint_glob = Some("step_*.pt".into());
+        let result = plan(
+            "demo",
+            &glob,
+            &profile,
+            &runtime,
+            Authority {
+                project_sha256: &digest,
+                source_receipt_sha256: &digest,
+                backend_config_sha256: &digest,
+                checkpoint: None,
+                datasets: &[],
+                tracking_route: None,
+                delivery: None,
+            },
+            "2026-10-29T00:00:00Z",
+        );
+        assert!(matches!(result, Err(Error(reason)) if reason.contains("checkpoint_glob")));
         let mut value = request();
         value["code_source_id"] = json!(format!("source.{}", "3".repeat(64)));
         let request: Request = serde_json::from_value(value).unwrap();
