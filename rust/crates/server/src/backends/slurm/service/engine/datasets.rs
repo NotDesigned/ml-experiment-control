@@ -60,7 +60,7 @@ impl Service {
         self.backends
             .get(executor)
             .filter(|b| b.data_helper_config.is_some())
-            .ok_or(Error::DatasetUnavailable)
+            .ok_or(Error::DatasetUnsupported)
     }
     fn data_name(project: &str, executor: &str, asset: &str) -> Result<String> {
         let digest = canonical::protocol_identity(&json!([project, executor, asset]))

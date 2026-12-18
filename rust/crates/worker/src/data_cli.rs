@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[derive(Parser)]
-#[command(name="ml-exp-worker-rs data-helper",group(ArgGroup::new("mode").required(true).args(["stdio","initialize"]).multiple(false)))]
+#[command(name="ml-exp-worker-rs data-helper",group(ArgGroup::new("mode").required(true).args(["stdio","initialize","claim_existing"]).multiple(false)))]
 struct Args {
     #[arg(long)]
     config: std::path::PathBuf,
@@ -19,6 +19,9 @@ struct Args {
     stdio: bool,
     #[arg(long)]
     initialize: bool,
+    /// Explicitly mark an existing trusted data root without replacing its contents.
+    #[arg(long)]
+    claim_existing: bool,
 }
 fn run(args: Args) -> io::Result<()> {
     let bytes = ml_exp_io::read_private(&args.config, 128 * 1024, true)?;
@@ -28,6 +31,9 @@ fn run(args: Args) -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid private dataset configuration"))?;
     if args.initialize {
         return Store::initialize(config);
+    }
+    if args.claim_existing {
+        return Store::claim(config).map(drop);
     }
     let flag = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {

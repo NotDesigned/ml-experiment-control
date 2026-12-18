@@ -274,6 +274,21 @@ fn ready_tree_is_never_replaced_when_files_or_permissions_change() {
 }
 
 #[test]
+fn explicit_claim_preserves_unmanaged_data_and_refuses_another_target() {
+    let f = Fixture::new();
+    fs::remove_file(f.config.root.join(MARKER)).unwrap();
+    let file = f.config.root.join("legacy");
+    fs::write(&file, b"original").unwrap();
+    assert!(Store::initialize(f.config.clone()).is_err());
+    Store::claim(f.config.clone()).unwrap();
+    Store::open(f.config.clone()).unwrap();
+    let mut foreign = f.config.clone();
+    foreign.target.backend_id = "foreign".into();
+    assert!(Store::claim(foreign).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"original");
+}
+
+#[test]
 fn explicit_initialization_and_root_marker_do_not_reinterpret_existing_storage() {
     let f = Fixture::new();
     assert!(Store::initialize(f.config.clone()).is_err());

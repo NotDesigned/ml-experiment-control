@@ -52,6 +52,7 @@ impl Fixture {
             output_directory: None,
             runtime_environment: Vec::new(),
             checkpoint_restore: None,
+            verify_dataset_contents: false,
             datasets: Vec::new(),
             shared_datasets: BTreeMap::new(),
             data_preparation: None,

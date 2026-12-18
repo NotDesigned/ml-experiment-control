@@ -538,9 +538,12 @@ pub fn upload_with(
         }
         Ok(value)
     })();
-    transfer.map_err(|source| Error::DatasetOutcomeUnknown {
-        asset,
-        source: Box::new(source),
+    transfer.map_err(|source| match &source {
+        Error::Http(f) if f.status == 422 && f.error_code == "DATASET_UPLOAD_UNSUPPORTED" => source,
+        _ => Error::DatasetOutcomeUnknown {
+            asset,
+            source: Box::new(source),
+        },
     })
 }
 /// Immutable object parts go directly to the client. Verify the archive and

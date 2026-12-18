@@ -254,7 +254,11 @@ impl Service {
                 return Ok(view);
             }
         }
-        Ok(Self::data_view(dataset.ok_or_else(missing)?))
+        Ok(Self::data_view(dataset.ok_or_else(|| cloud::Error {
+            code: "DATASET_NOT_FOUND".into(),
+            http_status: Some(404),
+            uncertain: false,
+        })?))
     }
     pub fn dataset_download(
         &self,

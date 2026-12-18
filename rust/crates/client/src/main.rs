@@ -4761,6 +4761,13 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             let directory = dir_pos.or(directory).ok_or("specify directory to upload")?;
                             let project = match project { Some(p) => p, None => default_p()? };
                             let executor = match executor { Some(e) => e, None => default_e()? };
+                            let catalogue = client.get("/api/executors")?;
+                            if catalogue["executors"].as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| row["executor_id"] == executor
+                                    && row["capabilities"]["dataset_upload"] == false)
+                            }) {
+                                return Err(format!("{executor} does not support dataset upload. Check --executor before packing this directory").into());
+                            }
                             let mut value = datasets::upload(
                                 &client,
                                 &project,

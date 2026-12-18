@@ -241,10 +241,10 @@ impl Service {
             .ok_or(Error::Authority)?;
         if !backend.profile.kind.is_baremetal()
             && !backend.profile.launcher.is_apptainer()
-            && (!request.data.is_empty() || !request.shared_data.is_empty())
+            && !request.shared_data.is_empty()
         {
             return Err(Error::Admission(native::Error(
-                "ht-run cannot enforce read-only data or shared_data mounts; choose another executor",
+                "ht-run cannot enforce read-only shared_data mounts; choose another executor",
             )));
         }
         let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;

@@ -988,15 +988,20 @@ mod tests {
     }
     #[test]
     fn a_slurm_run_with_delivery_freezes_its_worker_and_works_in_its_delivered_code() {
-        check_delivery(slurm::Launcher::Apptainer);
+        check_delivery(slurm::Launcher::Apptainer, false);
     }
 
     #[test]
     fn host_steps_use_delivered_code_and_preserve_device_and_scratch_policy() {
-        check_delivery(slurm::Launcher::HtRun);
+        check_delivery(slurm::Launcher::HtRun, false);
     }
 
-    fn check_delivery(launcher: slurm::Launcher) {
+    #[test]
+    fn host_steps_verify_the_frozen_dataset_and_expose_its_path_without_binds() {
+        check_delivery(slurm::Launcher::HtRun, true);
+    }
+
+    fn check_delivery(launcher: slurm::Launcher, with_data: bool) {
         let digest = format!("sha256:{}", "a".repeat(64));
         let target = slurm::helper::Target {
             backend_id: "slurm-test".into(),
@@ -1053,12 +1058,21 @@ mod tests {
         let hex = "9".repeat(64);
         let worker = format!("sha256:{hex}");
         let code = format!("source.{}", "3".repeat(64));
+        let mut receipts = Vec::new();
+        if with_data {
+            let mut receipt =
+                crate::datasets::oversized_receipt("demo", &profile.target, &profile.data_root);
+            receipt.definition.files.truncate(1);
+            receipt.asset_id = receipt.definition.asset_id();
+            receipt.root = format!("{}/demo/{}/tree", profile.data_root, receipt.asset_id);
+            receipts.push(receipt);
+        }
         let authority = |delivery| Authority {
             project_sha256: &digest,
             source_receipt_sha256: &digest,
             backend_config_sha256: &digest,
             checkpoint: None,
-            datasets: &[],
+            datasets: &receipts,
             tracking_route: None,
             delivery,
         };
@@ -1068,6 +1082,9 @@ mod tests {
         };
         let mut value = request();
         value["code_source_id"] = json!(code);
+        if with_data {
+            value["data"] = json!([{"name":"train","asset_id":receipts[0].asset_id}]);
+        }
         let with_code: Request = serde_json::from_value(value).unwrap();
         let documents = plan(
             "demo",
@@ -1126,6 +1143,14 @@ mod tests {
         assert_eq!(intent.staging.worker.program, path);
         let staged = slurm::staging::admit(intent, manifest.as_bytes()).unwrap();
         let package = staged.managed;
+        assert_eq!(package.config.verify_dataset_contents, with_data);
+        if with_data {
+            assert_eq!(package.config.datasets[0].receipt, receipts[0]);
+            let paths: Value =
+                serde_json::from_str(&package.manifest.environment["DATASETS_JSON"]).unwrap();
+            assert_eq!(paths["train"], receipts[0].root);
+            assert!(!script.contains("--bind"));
+        }
         assert_eq!(
             package.config.code_source_id.as_deref(),
             Some(code.as_str())

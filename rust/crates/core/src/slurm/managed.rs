@@ -115,7 +115,6 @@ pub fn plan_with_inputs(
             .runtime_environment
             .iter()
             .any(|key| key == "CUDA_VISIBLE_DEVICES")
-            || !datasets.is_empty()
         {
             return Err(helper::Error::Metadata);
         }
@@ -176,6 +175,8 @@ pub fn plan_with_inputs(
             })
             .transpose()?,
         datasets: datasets.to_vec(),
+        verify_dataset_contents: spec.backend.launcher == super::Launcher::HtRun
+            && !datasets.is_empty(),
         shared_datasets: BTreeMap::new(),
         data_preparation: None,
         code_source_id: None,

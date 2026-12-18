@@ -437,6 +437,7 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
             "LD_LIBRARY_PATH".into(),
         ],
         checkpoint_restore: None,
+        verify_dataset_contents: false,
         datasets: Vec::new(),
         shared_datasets: BTreeMap::new(),
         data_preparation: None,

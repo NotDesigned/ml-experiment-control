@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.9 (2026-12-18)
+
+- Enable managed uploads and `--data` on ht-run executors with a configured data helper. Update the CLI and read the named path from `DATASETS_JSON`. The worker verifies sealed files and content hashes before launch. Host file permissions do not isolate same-user processes like a container bind. Arbitrary `--shared-data` paths remain unsupported. FB-1f5971357cae23e0.
+- Check upload support before packing. Distinguish disabled uploads and missing assets from uncertain transfers. Reconcile lost Slurm begin and part replies against the exact remote asset without replaying writes. FB-a5c9b5d674170386, FB-d84cb9be0d1261e1.
+
 ## 0.41.8 (2026-12-18)
 
 - Hide idle offline agent pools in default backend and agent listings. Online agents, autoscaling standby pools and offline pools with outstanding jobs stay visible. Use --all for the full inventory. Operators can also hide specific executors from these lists without disabling them.

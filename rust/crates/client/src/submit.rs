@@ -2693,10 +2693,12 @@ fn validate_executor_inputs(spec: &Spec, executor_id: &str, executor: &Value) ->
         .pointer("/capabilities/launcher")
         .and_then(Value::as_str)
         == Some("ht-run")
-        && (!spec.data.is_empty() || !spec.shared_datasets.is_empty())
+        && (!spec.shared_datasets.is_empty()
+            || (!spec.data.is_empty()
+                && executor["capabilities"]["dataset_access"] != "sealed-files"))
     {
         return Err(Error::Submit(format!(
-            "{executor_id} uses ht-run, which cannot enforce read-only mounts for --data or --shared-data. Remove these options or choose an executor supporting read-only mounts"
+            "{executor_id} uses ht-run, which cannot bind --shared-data read-only. Use --data on an executor with managed dataset support"
         )));
     }
     if spec.shared_datasets.is_empty() {
@@ -4926,6 +4928,14 @@ mod tests {
                 .to_string()
                 .contains("read-only")
         );
+        ex["capabilities"]["dataset_access"] = json!("sealed-files");
+        assert!(validate_executor_inputs(&s, "a", &ex).is_err());
+        s.shared_datasets.clear();
+        s.data.push(("train".into(), "asset.abc".into()));
+        validate_executor_inputs(&s, "a", &ex).unwrap();
+        ex["capabilities"]["dataset_access"] = Value::Null;
+        assert!(validate_executor_inputs(&s, "a", &ex).is_err());
+        s.shared_datasets.push("ds".into());
         ex["capabilities"]["launcher"] = json!("apptainer");
         validate_executor_inputs(&s, "a", &ex).unwrap();
     }

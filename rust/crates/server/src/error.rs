@@ -161,7 +161,12 @@ impl From<crate::backends::slurm::service::Error> for Error {
             E::DatasetMissing => (
                 404,
                 "DATASET_NOT_FOUND",
-                "the exact asset is not registered for this Project and backend",
+                "dataset not found for this project and executor. Check --project and --executor",
+            ),
+            E::DatasetUnsupported => (
+                422,
+                "DATASET_UPLOAD_UNSUPPORTED",
+                "this executor has no configured dataset helper. Check --executor or ask the operator to enable dataset uploads",
             ),
             E::DatasetUnavailable => (
                 503,
@@ -255,6 +260,11 @@ impl From<crate::backends::cloud::Error> for Error {
             )
         } else {
             match (error.code.as_str(), error.http_status) {
+                ("DATASET_NOT_FOUND", _) => (
+                    404,
+                    "DATASET_NOT_FOUND",
+                    "dataset not found for this project and executor. Check --project and --executor",
+                ),
                 ("OSS_DATASET_SCOPE_DENIED", _) => (
                     422,
                     "OSS_DATASET_SCOPE_DENIED",
@@ -549,10 +559,19 @@ mod tests {
     use super::*;
     use crate::backends::cloud;
     #[test]
+    fn disabled_dataset_transfer_is_not_an_unknown_write() {
+        use crate::backends::slurm::service::Error as E;
+        let disabled = Error::from(E::DatasetUnsupported);
+        assert_eq!(disabled.status, 422);
+        assert_eq!(disabled.code, "DATASET_UPLOAD_UNSUPPORTED");
+        assert_eq!(Error::from(E::DatasetUnavailable).status, 503);
+    }
+    #[test]
     fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
         for (code, status) in [
             ("INPUT_NOT_READY", 409),
             ("LAUNCH_METADATA_TOO_LARGE", 422),
+            ("DATASET_NOT_FOUND", 404),
             ("DATASET_MANIFESTS_TOO_LARGE", 422),
             ("CODE_SOURCE_TOO_LARGE", 422),
             ("CODE_DELIVERY_UNSUPPORTED", 422),

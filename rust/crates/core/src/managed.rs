@@ -36,6 +36,9 @@ pub struct Config {
     pub checkpoint_restore: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<crate::datasets::Mount>,
+    /// Host jobs lack container read-only binds. Recheck content, even for sealed files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_dataset_contents: bool,
     /// Operator/Agent-registered pre-staged shared dataset directories (`name -> absolute_path`)
     /// merged into `DATASETS_JSON` and linked at `./data/<name>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

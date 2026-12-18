@@ -170,7 +170,9 @@ pub(crate) fn render_checked_job(
     let step = match backend.launcher {
         Launcher::Apptainer => apptainer_step(spec, datasets, shared_datasets)?,
         Launcher::HtRun => {
-            if !datasets.is_empty() || !shared_datasets.is_empty() {
+            // Managed assets have frozen receipts and are verified by the worker.
+            // Arbitrary shared directories still require a read-only bind.
+            if !shared_datasets.is_empty() {
                 return Err(Error::Configuration(
                     "host launcher cannot enforce read-only binds",
                 ));

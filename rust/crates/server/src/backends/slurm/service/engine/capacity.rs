@@ -28,6 +28,9 @@ impl Service {
                 value["capabilities"]["launcher"] = json!(b.profile.launcher);
                 if !b.profile.launcher.is_apptainer() {
                     value["capabilities"]["prebuilt_only"] = json!(true);
+                    if b.data_helper_config.is_some() {
+                        value["capabilities"]["dataset_access"] = json!("sealed-files");
+                    }
                 }
             }
             if let Some(platform) = &b.platform {

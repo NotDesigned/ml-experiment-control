@@ -62,6 +62,8 @@ pub enum Error {
         "dataset transfer is unconfirmed; resume the same asset identity; no scheduler operation was issued"
     )]
     DatasetUnavailable,
+    #[error("dataset uploads are not configured for this executor")]
+    DatasetUnsupported,
     #[error("the exact dataset is not registered for this Project and backend")]
     DatasetMissing,
     #[error("approved Run, first Attempt, source or runtime evidence is unavailable or changed")]
@@ -173,7 +175,6 @@ impl Backend {
                 || self.script_preparation
                 || self.runtimes.is_empty()
                 || !self.shared_datasets.is_empty()
-                || self.data_helper_config.is_some()
                 || self.runtimes.values().any(|rt| !rt.is_host_runtime()))
         {
             return Err(Error::Configuration);
