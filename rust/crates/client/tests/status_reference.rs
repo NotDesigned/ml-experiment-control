@@ -46,6 +46,7 @@ fn drive(case: &Value) -> (Result<Value, Error>, Vec<String>) {
                         details: error.get("details").cloned(),
                         response_body: None,
                         body_truncated: false,
+                        version_warning: None,
                     })))
                 } else {
                     Ok(value.clone())
@@ -86,6 +87,7 @@ fn saved_status_survives_optional_progress_errors_but_preserves_auth_failures() 
                             details: None,
                             response_body: None,
                             body_truncated: false,
+                            version_warning: None,
                         })))
                     } else {
                         Ok(responses[read.path()].clone())
