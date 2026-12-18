@@ -365,15 +365,16 @@ mod pending_tests {
     use crate::{presentation, status};
 
     fn missing() -> Error {
-        Error::Http(Box::new(ml_exp_core::diagnostic::HttpFailure {
-            status: 404,
-            error_code: "EXPERIMENT_NOT_FOUND".into(),
-            retryable: false,
-            retry_after: None,
-            details: None,
-            response_body: None,
-            body_truncated: false,
-        }))
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                404,
+                Some("EXPERIMENT_NOT_FOUND"),
+                None,
+                b"",
+                "",
+                0,
+            ),
+        ))
     }
 
     fn selection() -> Selection<'static> {
