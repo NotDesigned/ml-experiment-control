@@ -2959,12 +2959,14 @@ fn evaluate_preflight_resume(
         == Some("PURGED");
     let cross_executor = source_executor.is_some_and(|src| src != target_executor);
     let target_kind = target_exec_doc["kind"].as_str().unwrap_or("cloud");
-    let target_has_oss =
-        target_exec_doc.pointer("/capabilities/result_objects") == Some(&json!(true));
+    let slurm_restore =
+        target_kind == "slurm" && target_exec_doc["capabilities"]["oss_checkpoint_restore"] == true;
+    let target_has_oss = slurm_restore
+        || target_exec_doc.pointer("/capabilities/result_objects") == Some(&json!(true));
 
     if cross_executor {
         let src = source_executor.unwrap_or("unknown");
-        if matches!(target_kind, "slurm" | "baremetal") {
+        if target_kind == "baremetal" || target_kind == "slurm" && !slurm_restore {
             return Err(Error::Submit(format!(
                 "cross-executor --resume-from ({src} -> {target_executor}) is not supported on `{target_kind}` executors; target a cloud or agent executor with OSS checkpoint restore"
             )));
@@ -3045,16 +3047,6 @@ fn preflight_resume_check(
                 other => other,
             })?;
         let source_executor = run_executor_from_doc(&run_doc);
-        if let Some(src) = source_executor.filter(|s| *s != target_executor) {
-            if matches!(
-                target_exec_doc["kind"].as_str(),
-                Some("slurm" | "baremetal")
-            ) {
-                return Err(Error::Submit(format!(
-                    "cross-executor --resume-from ({src} -> {target_executor}) is not supported on Slurm or baremetal; use a cloud or agent executor with OSS checkpoint restore"
-                )));
-            }
-        }
         let resolved_attempt = match rf
             .get("attempt_id")
             .and_then(Value::as_str)
@@ -5972,7 +5964,7 @@ mod tests {
         .to_string();
         assert!(err_no_oss.contains("OSS artifacts"), "{err_no_oss}");
 
-        // 4. Cross-executor into Slurm fails fast with explicit kind message.
+        // Slurm must explicitly advertise the restore channel.
         let err_slurm = evaluate_preflight_resume(
             "demo",
             "src-run",
@@ -5991,6 +5983,25 @@ mod tests {
             err_slurm.contains("not supported on `slurm`"),
             "{err_slurm}"
         );
+        let mut enabled = slurm_exec;
+        enabled["capabilities"]["oss_checkpoint_restore"] = json!(true);
+        for (doc, ok) in [(&archived_ckpts, true), (&unarchived_ckpts, false)] {
+            let result = evaluate_preflight_resume(
+                "demo",
+                "src-run",
+                "attempt-001",
+                &cid,
+                Some("pai-h200"),
+                "wyd-h200",
+                &enabled,
+                doc,
+                &mut warnings,
+            );
+            assert_eq!(result.is_ok(), ok);
+            if ok {
+                assert_eq!(result.unwrap()["delivery"], "oss_archive");
+            }
+        }
     }
 
     #[test]

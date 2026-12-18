@@ -536,3 +536,77 @@ fn managed_environment_admission_and_large_sealed_configuration_are_checked_befo
     );
     assert_eq!(calls(root.path()), 1);
 }
+
+#[test]
+fn archived_restore_is_private_and_staged_before_spend() {
+    use ml_exp_core::{
+        checkpoints::{self, archive},
+        slurm::staging,
+    };
+    for leaf in [
+        "work/train/checkpoints/step_9537.pt",
+        "checkpoints/s1/model.pt",
+    ] {
+        let (root, helper, request) = staged_fixture();
+        let mut intent = request.intent().clone();
+        let (raw, script) = request.prepared_content().unwrap();
+        let mut doc: Value = serde_json::from_str(raw).unwrap();
+        let source = checkpoints::Context {
+            project: "demo".into(),
+            run_id: "cloud".into(),
+            attempt_id: "attempt-002".into(),
+            state_root: "/foreign/does-not-exist/state".into(),
+            storage_scope: helper::sha256_bytes(b"foreign"),
+            source_id: format!("source.{}", "c".repeat(64)),
+            image_id: helper::sha256_bytes(b"image"),
+        };
+        let now = "2026-12-18T00:00:00Z";
+        let ready = json!({"step":9537,"files":[{"path":leaf,"bytes":0,"sha256":&helper::sha256_bytes(b"")[7..]}]});
+        let document =
+            checkpoints::register(&checkpoints::document(&source, &ready).unwrap(), now).unwrap();
+        let receipt = archive::Receipt::new(&document, now, vec![]).unwrap();
+        doc["resume_from"] = json!({"run_id":"cloud","attempt_id":"attempt-002","checkpoint_id":receipt.checkpoint_id});
+        doc["native_checkpoint"] = document.clone();
+        let without = serde_json::to_vec(&doc).unwrap();
+        intent.manifest_sha256 = helper::sha256_bytes(&without);
+        assert!(staging::admit(&intent, &without).is_err());
+        doc[staging::ARCHIVE] = json!(receipt);
+        let manifest = serde_json::to_string(&doc).unwrap();
+        intent.manifest_sha256 = helper::sha256_bytes(manifest.as_bytes());
+        let plan = staging::admit(&intent, manifest.as_bytes()).unwrap();
+        let transfer = staging::Transfer {
+            runs_root: intent.staging.runs_root.clone(),
+            scope: intent.scope.clone(),
+            document,
+            receipt,
+            urls: vec![],
+        };
+        let input = serde_json::to_vec(&transfer).unwrap();
+        crate::cloud_checkpoints::receive_slurm(input.as_slice()).unwrap();
+        crate::cloud_checkpoints::receive_slurm(input.as_slice()).unwrap();
+        let path = attempt(root.path());
+        assert!(!path.exists());
+        let req = Request::prepare(intent.clone(), manifest, script.into()).unwrap();
+        assert_eq!(handle(&helper, &req).outcome, ReplyOutcome::Prepared);
+        let own = archive::restore_root(&path, &transfer.receipt.checkpoint_id).unwrap();
+        assert!(own.join(leaf).is_file());
+        let expected = if leaf.starts_with("work") {
+            own
+        } else {
+            own.join("checkpoints/s1")
+        };
+        assert_eq!(
+            plan.managed.manifest.environment["RESUME_DIR"],
+            expected.to_str().unwrap()
+        );
+        assert_eq!(plan.managed.manifest.environment["RESUME_STEP"], "9537");
+        assert_eq!(calls(root.path()), 0);
+        assert_eq!(
+            handle(&helper, &Request::submit(intent).unwrap()).outcome,
+            ReplyOutcome::Submitted {
+                job_id: "12345".into()
+            }
+        );
+        assert_eq!(calls(root.path()), 1);
+    }
+}

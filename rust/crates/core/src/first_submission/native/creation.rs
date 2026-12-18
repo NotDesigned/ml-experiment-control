@@ -412,6 +412,27 @@ pub fn plan(
     authority: Authority<'_>,
     now: &str,
 ) -> Result<Documents> {
+    plan_with_archive(project, request, profile, runtime, authority, now, None)
+}
+pub fn plan_with_archive(
+    project: &str,
+    request: &Request,
+    profile: &Profile,
+    runtime: &Runtime,
+    authority: Authority<'_>,
+    now: &str,
+    archive: Option<&crate::checkpoints::archive::Receipt>,
+) -> Result<Documents> {
+    if archive.is_some()
+        && (!profile.kind.is_slurm()
+            || authority.delivery.is_none()
+            || authority.checkpoint.is_none())
+    {
+        return Err(Error(
+            "archived restore requires a Slurm delivery worker and a registered checkpoint",
+        ));
+    }
+    let archive = archive.map(|receipt| json!(receipt));
     request.validate(project)?;
     if profile.kind.is_slurm() && request.checkpoint_glob.is_some() {
         return Err(Error(
@@ -544,12 +565,13 @@ pub fn plan(
     }
     match (&request.resume_from, authority.checkpoint) {
         (Some(reference), Some(value)) => {
-            crate::checkpoints::selected(
+            slurm::staging::select_checkpoint(
                 reference,
                 value,
                 project,
                 &profile.target.storage_scope,
                 &profile.run_root,
+                archive.as_ref(),
             )
             .map_err(|_| Error("checkpoint scope or identity"))?;
             protocol["resume_from"] = json!(reference);
@@ -578,6 +600,9 @@ pub fn plan(
     if let Some(checkpoint) = authority.checkpoint {
         run["resume_from"] = json!(request.resume_from);
         run["native_checkpoint"] = checkpoint.clone();
+        if let Some(receipt) = archive {
+            run[slurm::staging::ARCHIVE] = receipt;
+        }
     }
     if let Some(policy) = &request.artifacts {
         run["artifacts"] = json!(policy);
@@ -1134,6 +1159,64 @@ mod tests {
             value["torchrun"] = json!(true);
         }
         let with_code: Request = serde_json::from_value(value).unwrap();
+        // A foreign cloud path is never usable as a shared filesystem path.
+        // Only verified delivery gives the job an Attempt-local RESUME_DIR.
+        {
+            use crate::checkpoints::{self, archive};
+            let now = "2026-10-29T00:00:00Z";
+            let source = checkpoints::Context {
+                project: "demo".into(),
+                run_id: "cloud".into(),
+                attempt_id: "attempt-001".into(),
+                source_id: code.clone(),
+                image_id: digest.clone(),
+                storage_scope: "cloud-oss".into(),
+                state_root: "/cloud/runs/demo/cloud/state".into(),
+            };
+            let ready = json!({"step":9537,"files":[{"path":"work/train/step_9537.pt","bytes":7,"sha256":"a".repeat(64)}]});
+            let doc = checkpoints::register(&checkpoints::document(&source, &ready).unwrap(), now)
+                .unwrap();
+            let mut receipt = archive::Receipt::new(&doc, now, vec![123]).unwrap();
+            let mut restored = with_code.clone();
+            restored.resume_from = Some(checkpoints::Reference {
+                run_id: source.run_id,
+                attempt_id: source.attempt_id,
+                checkpoint_id: receipt.checkpoint_id.clone(),
+            });
+            let plan_restore = |archive| {
+                plan_with_archive(
+                    "demo",
+                    &restored,
+                    &profile,
+                    &runtime,
+                    Authority {
+                        checkpoint: Some(&doc),
+                        ..authority(Some(offer))
+                    },
+                    now,
+                    archive,
+                )
+            };
+            assert!(plan_restore(None).is_err());
+            let planned = plan_restore(Some(&receipt)).unwrap();
+            assert_eq!(planned.attempt[slurm::staging::ARCHIVE], json!(receipt));
+            receipt.bytes += 1;
+            assert!(
+                plan_with_archive(
+                    "demo",
+                    &restored,
+                    &profile,
+                    &runtime,
+                    Authority {
+                        checkpoint: Some(&doc),
+                        ..authority(Some(offer))
+                    },
+                    now,
+                    Some(&receipt)
+                )
+                .is_err()
+            );
+        }
         let documents = plan(
             "demo",
             &with_code,

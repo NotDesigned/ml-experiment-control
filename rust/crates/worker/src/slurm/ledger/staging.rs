@@ -41,6 +41,46 @@ pub(super) fn binding(directory: Option<&Directory>) -> Result<Option<StorageBin
 struct Sealed {
     plan: domain::Plan,
 }
+/// Only a frozen, delivered checkpoint permits a nonempty initial state.
+fn restored_id(plan: &domain::Plan) -> Result<Option<&str>> {
+    let Some(document) = &plan.managed.config.checkpoint_restore else {
+        return Ok(None);
+    };
+    let choice =
+        ml_exp_core::checkpoints::restore_plan(document, None).map_err(|_| Error::Metadata)?;
+    let dir = plan
+        .managed
+        .manifest
+        .environment
+        .get("RESUME_DIR")
+        .ok_or(Error::Metadata)?;
+    if dir == &choice.resume_dir(&choice.state_root) {
+        return Ok(None);
+    }
+    let id = document["checkpoint_id"].as_str().ok_or(Error::Metadata)?;
+    let own =
+        ml_exp_core::checkpoints::archive::restore_root(&plan.managed.config.attempt_root, id)
+            .map_err(|_| Error::Metadata)?;
+    if dir != &choice.resume_dir(own.to_str().ok_or(Error::Metadata)?) {
+        return Err(Error::Metadata);
+    }
+    Ok(Some(id))
+}
+
+fn initial_state(plan: &domain::Plan, state: &Directory) -> Result<bool> {
+    let names = state.entry_names_limited(1)?;
+    let Some(id) = restored_id(plan)? else {
+        return Ok(names.is_empty());
+    };
+    let subdir = OsStr::new(ml_exp_core::checkpoints::archive::RESTORE_DIRECTORY);
+    let hash = OsStr::new(id.strip_prefix("checkpoint.").ok_or(Error::Metadata)?);
+    if names != [subdir] {
+        return Ok(false);
+    }
+    let copies = state.child(subdir, false)?;
+    Ok(copies.entry_names_limited(1)? == [hash] && copies.child(hash, false).is_ok())
+}
+
 impl Helper {
     fn shared_plan(&self, intent: &FrozenIntent, manifest: &[u8]) -> Result<domain::Plan> {
         let plan = domain::admit(intent, manifest)?;
@@ -58,7 +98,17 @@ impl Helper {
         // A missing marker/manifest is never permission to adopt an old path.
         let attempt = if create {
             let attempt = attempts.create_new_child(OsStr::new(&plan.scope.attempt_id))?;
-            attempt.create_new_child(OsStr::new("state"))?;
+            let state = attempt.create_new_child(OsStr::new("state"))?;
+            if let Some(id) = restored_id(plan)? {
+                let incoming = domain::incoming_name(&plan.scope.attempt_id, id)?;
+                let parent = state.create_new_child(OsStr::new(
+                    ml_exp_core::checkpoints::archive::RESTORE_DIRECTORY,
+                ))?;
+                let hash = id.strip_prefix("checkpoint.").ok_or(Error::Metadata)?;
+                attempts
+                    .child(OsStr::new(&incoming), false)?
+                    .publish_directory(&parent, OsStr::new(hash))?;
+            }
             attempt
         } else {
             attempts.child(OsStr::new(&plan.scope.attempt_id), false)?
@@ -226,10 +276,7 @@ impl Helper {
             || fresh
                 && (attempt.entry_exists(OsStr::new("worker"))?
                     || attempt.entry_exists(OsStr::new("outputs"))?
-                    || !attempt
-                        .child(OsStr::new("state"), false)?
-                        .entry_names_limited(1)?
-                        .is_empty())
+                    || !initial_state(&plan, &attempt.child(OsStr::new("state"), false)?)?)
         {
             return Err(Error::Bootstrap);
         }

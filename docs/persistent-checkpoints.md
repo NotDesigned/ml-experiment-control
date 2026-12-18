@@ -91,10 +91,34 @@ actual generation before training and exposes it through RESUME_DIR. On PAI DLC,
 in a Run that copies checkpoints, RESUME_DIR is the new Attempt's own copy below its
 `STATE_DIR/.restore/`; see below. Your code
 restores all scientific state. Missing/corrupt files block training without a
-latest/older fallback. References must belong to the same project/storage scope;
-GPU profiles may differ when storage is shared, but Slurm and DLC
-are different scopes. DLC scope also binds the approved user and storage
-endpoint. Cross-backend use requires explicit state export/data asset delivery.
+latest/older fallback. References stay within one Project. In-place restores require the same storage
+scope. DLC scope also binds the approved user and storage endpoint.
+
+### Restore a cloud checkpoint on Slurm
+
+With client and server 0.41.20 or later, a Slurm executor advertising
+`capabilities.oss_checkpoint_restore` can restore a cloud Run's registered
+checkpoint with a verified archive. For example, from an evaluation project
+with the runtime and resources configured, check the reference first.
+
+```bash
+ml-exp submit eval-oss --executor polaris-slurm-h200 --resume-from training:checkpoint.ACTUAL_64_HEX_HASH --preflight -- python eval.py
+```
+
+Remove `--preflight` to submit. Use a fresh Run name for a previously failed
+preparation. Omit `--checkpoint-glob` on Slurm, which requires explicit registration
+of new checkpoints. Only the selected files are delivered, not the entire source
+state directory.
+
+The gateway needs HTTPS access to the object store and sufficient space under
+the shared runs root. Immediately before submission, the service verifies the
+source Attempt and archive receipt again and sends temporary read URLs through
+SSH stdin. The gateway checks each part's CRC64 and each file's SHA256 before
+the scheduler is contacted. The worker verifies the sealed copy at launch.
+`RESUME_DIR` points into the new Attempt's `STATE_DIR/.restore/`. For flexible
+manifests keep the original paths relative to that directory. Legacy manifests
+point directly at the restored generation. The source can have its state purged
+as long as its archive and registration still exist.
 
 The initial `resume_from` is frozen in the Run. A retry can explicitly select a
 checkpoint the Run registered before it stopped:

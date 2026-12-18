@@ -855,6 +855,56 @@ impl Service {
 }
 
 impl crate::backends::slurm::service::RuntimeBuilder for Service {
+    fn supports_archive_restore(&self) -> bool {
+        self.has_artifacts()
+    }
+
+    fn archived_checkpoint(
+        &self,
+        project: &str,
+        executor: &str,
+        reference: &ml_exp_core::checkpoints::Reference,
+    ) -> std::result::Result<
+        (Value, ml_exp_core::checkpoints::archive::Receipt),
+        crate::backends::slurm::service::Error,
+    > {
+        use crate::backends::slurm::service::Error as E;
+        let (document,scope) = self.restore_reference_with_scope(project, executor, reference)
+            .map_err(|e| match e.code.as_str() {
+                "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED" => E::Admission(ml_exp_core::first_submission::native::Error(
+                    "cross-executor restore requires a verified OSS archive of the selected checkpoint")),
+                _ => E::CheckpointConflict,
+            })?;
+        if scope.is_none() {
+            return Err(E::CheckpointConflict);
+        }
+        let (context, _) = ml_exp_core::checkpoints::validate_document(
+            &document,
+            None,
+            Some(&reference.checkpoint_id),
+        )
+        .map_err(|_| E::CheckpointConflict)?;
+        crate::checkpoints::Store::open_existing(&self.settings.registry_root)
+            .and_then(|store| store.archived(&context, &reference.checkpoint_id))
+            .map_err(|_| E::CheckpointConflict)?
+            .and_then(|(record, receipt)| {
+                receipt.filter(|_| record == document).map(|r| (record, r))
+            })
+            .ok_or(E::CheckpointUnavailable)
+    }
+
+    fn checkpoint_urls(
+        &self,
+        document: &Value,
+        receipt: &ml_exp_core::checkpoints::archive::Receipt,
+    ) -> std::result::Result<Vec<String>, crate::backends::slurm::service::Error> {
+        self.objects
+            .as_ref()
+            .ok_or(crate::backends::slurm::service::Error::CheckpointUnavailable)?
+            .slurm_checkpoint_urls(document, receipt)
+            .map_err(|_| crate::backends::slurm::service::Error::CheckpointUnavailable)
+    }
+
     fn slurm_runtime(
         &self,
         project: &str,

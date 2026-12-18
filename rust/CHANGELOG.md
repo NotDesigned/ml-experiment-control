@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.20 (2026-12-18)
+
+- Slurm executors with worker delivery and object storage now accept `--resume-from RUN:CHECKPOINT` for a verified OSS archive in the same Project. The gateway downloads and verifies the checkpoint before scheduler submission. Training reads its own copy through `RESUME_DIR`. Upgrade the CLI to use the new preflight check. FB-800a95ff2cddc174.
+
 ## 0.41.19 (2026-12-18)
 
 - Stop automatic submission when Run creation rejects the configuration before any Run exists. Status, wait and logs now distinguish a failed preparation from an image build and preserve the refusal reason. This includes unsupported cloud checkpoint restores on Slurm. FB-819e93a6438f3cc2, FB-800a95ff2cddc174.

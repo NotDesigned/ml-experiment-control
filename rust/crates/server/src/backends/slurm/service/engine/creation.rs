@@ -267,24 +267,40 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         let source_sha = canonical::protocol_identity(&source).map_err(why!(Error::Authority))?;
         let backend_sha = backend.fingerprint()?;
-        let checkpoint = request
-            .resume_from
-            .as_ref()
-            .map(|reference| {
-                if let Ok(src)=self.resolve(project,&reference.run_id) {
-                    let snapshot=self.evidence.snapshot_metadata(&src).map_err(why!(Error::Authority))?;
-                    if ml_exp_core::records::RunKind::of(&snapshot.run.metadata)==ml_exp_core::records::RunKind::Cloud {
-                        return Err(Error::Admission(native::Error("cross-executor restore from cloud to Slurm is not supported; use a cloud or agent executor with OSS restore")));
-                    }
+        let (checkpoint, archive) = if let Some(reference) = &request.resume_from {
+            let src = self.resolve(project, &reference.run_id)?;
+            let snapshot = self
+                .evidence
+                .snapshot_metadata(&src)
+                .map_err(why!(Error::Authority))?;
+            if ml_exp_core::records::RunKind::of(&snapshot.run.metadata)
+                == ml_exp_core::records::RunKind::Cloud
+            {
+                if !self.supports_archive_restore(backend) {
+                    return Err(Error::Admission(native::Error(
+                        "Slurm checkpoint restore requires OSS and a configured delivery worker",
+                    )));
                 }
-                self.checkpoints(
-                    project,
-                    &reference.run_id,
-                    &reference.attempt_id,
-                    Some(&reference.checkpoint_id),
+                let (doc, receipt) = self
+                    .runtime_builder
+                    .as_ref()
+                    .ok_or(Error::Configuration)?
+                    .archived_checkpoint(project, &request.executor, reference)?;
+                (Some(doc), Some(receipt))
+            } else {
+                (
+                    Some(self.checkpoints(
+                        project,
+                        &reference.run_id,
+                        &reference.attempt_id,
+                        Some(&reference.checkpoint_id),
+                    )?),
+                    None,
                 )
-            })
-            .transpose()?;
+            }
+        } else {
+            (None, None)
+        };
         let discovery = self
             .evidence
             .discover(project)
@@ -362,7 +378,7 @@ impl Service {
                 }
             })?;
         }
-        let mut documents = creation::plan(
+        let mut documents = creation::plan_with_archive(
             project,
             &request,
             &backend.profile,
@@ -388,6 +404,7 @@ impl Service {
                 }),
             },
             now,
+            archive.as_ref(),
         )?;
         if let Some(pc) = project_cache {
             documents.run["native_creation"]["project_cache"] = pc.clone();

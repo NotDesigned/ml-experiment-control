@@ -77,6 +77,17 @@ fn main() -> ExitCode {
             .as_deref()
             .and_then(std::ffi::OsStr::to_str)
         {
+            Some(ml_exp_core::slurm::staging::RECEIVE) => {
+                if arguments.next().is_none()
+                    && ml_exp_worker::cloud_checkpoints::receive_slurm(std::io::stdin().lock())
+                        .is_ok()
+                {
+                    println!("{}", ml_exp_core::slurm::staging::RESTORED);
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("Slurm checkpoint download or verification failed");
+                return ExitCode::FAILURE;
+            }
             Some("agent") => {
                 return agent_cli::main_from(std::iter::once(binary).chain(arguments));
             }

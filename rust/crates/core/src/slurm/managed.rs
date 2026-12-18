@@ -85,6 +85,7 @@ pub fn plan_with_inputs(
         spec,
         runtime,
         restore,
+        false,
         datasets,
         spec.command.clone(),
     )
@@ -178,6 +179,7 @@ pub(crate) fn document_package(
         spec,
         runtime,
         document.get("native_checkpoint"),
+        document.get(super::staging::ARCHIVE).is_some(),
         datasets,
         argv,
     )
@@ -189,6 +191,7 @@ fn plan_package(
     spec: &JobSpec,
     runtime: &Runtime,
     restore: Option<&serde_json::Value>,
+    archived: bool,
     datasets: &[crate::datasets::Mount],
     argv: Vec<String>,
 ) -> helper::Result<Package> {
@@ -243,8 +246,17 @@ fn plan_package(
     if let Some(value) = restore {
         let plan =
             crate::checkpoints::restore_plan(value, None).map_err(|_| helper::Error::Metadata)?;
+        let state_root = if archived {
+            crate::checkpoints::archive::restore_root(Path::new(&root), &plan.checkpoint_id)
+                .map_err(|_| helper::Error::Metadata)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| helper::Error::Metadata)?
+        } else {
+            plan.state_root.clone()
+        };
         manifest.environment.extend([
-            ("RESUME_DIR".into(), plan.resume_dir(&plan.state_root)),
+            ("RESUME_DIR".into(), plan.resume_dir(&state_root)),
             ("RESUME_CHECKPOINT_ID".into(), plan.checkpoint_id),
             ("RESUME_STEP".into(), plan.step.to_string()),
         ]);

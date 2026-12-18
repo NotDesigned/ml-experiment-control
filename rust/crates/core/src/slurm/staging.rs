@@ -4,6 +4,57 @@ use super::{ExecutionConfig, JobSpec, Resources, SlurmConfig, Storage, absolute_
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Only the server can supply this receipt, never the creation request.
+/// Its presence switches the launch to a private restored copy. The source
+/// state_root stays in the signed checkpoint identity and is never opened.
+pub const ARCHIVE: &str = "native_checkpoint_archive";
+pub const RECEIVE: &str = "slurm-restore";
+pub const RESTORED: &str = "ML_EXPD_SLURM_RESTORE=VERIFIED";
+pub const TRANSFER_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Ephemeral SSH stdin only. Contains presigned URLs, never log or persist it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub runs_root: String,
+    pub scope: helper::Scope,
+    pub document: Value,
+    pub receipt: crate::checkpoints::archive::Receipt,
+    pub urls: Vec<String>,
+}
+
+pub fn incoming_name(attempt: &str, checkpoint_id: &str) -> helper::Result<String> {
+    crate::identity::validate_attempt(attempt).map_err(|_| helper::Error::Identity)?;
+    crate::checkpoints::validate_checkpoint_id(checkpoint_id)
+        .map_err(|_| helper::Error::Identity)?;
+    Ok(format!(".restore-{attempt}-{checkpoint_id}"))
+}
+
+pub fn select_checkpoint(
+    reference: &crate::checkpoints::Reference,
+    value: &Value,
+    project: &str,
+    storage_scope: &str,
+    runs_root: &str,
+    archive: Option<&Value>,
+) -> crate::checkpoints::Result<crate::checkpoints::RestorePlan> {
+    use crate::checkpoints;
+    let Some(archive) = archive else {
+        return checkpoints::selected(reference, value, project, storage_scope, runs_root);
+    };
+    let receipt: checkpoints::archive::Receipt =
+        serde_json::from_value(archive.clone()).map_err(|_| checkpoints::Error::Document)?;
+    receipt.validate(value)?;
+    let (source, _) = checkpoints::validate_document(value, None, Some(&reference.checkpoint_id))?;
+    checkpoints::selected_at(
+        reference,
+        value,
+        project,
+        &source.storage_scope,
+        &source.state_root,
+    )
+}
+
 pub const CONTRACT: &str = "slurm-shared-attempt.v1";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,12 +144,13 @@ pub fn admit(intent: &helper::FrozenIntent, manifest: &[u8]) -> helper::Result<P
     ) {
         (Some(reference), Some(value)) => {
             let reference: crate::checkpoints::Reference = decode(reference)?;
-            crate::checkpoints::selected(
+            select_checkpoint(
                 &reference,
                 value,
                 &intent.scope.project,
                 &intent.target.storage_scope,
                 &requirement.runs_root,
+                doc.get(ARCHIVE),
             )
             .map_err(|_| helper::Error::Identity)?;
             if reference.run_id == intent.scope.run_id {
@@ -112,7 +164,7 @@ pub fn admit(intent: &helper::FrozenIntent, manifest: &[u8]) -> helper::Result<P
                 }
             }
         }
-        (None, None) => {}
+        (None, None) if doc.get(ARCHIVE).is_none() => {}
         _ => return Err(helper::Error::Identity),
     }
     Ok(Plan {

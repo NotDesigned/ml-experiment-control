@@ -204,7 +204,8 @@ pub fn validate_attempt(run: &Value, attempt: &Value, binding: &Binding) -> Resu
     let receipt: Receipt = serde_json::from_value(attempt["native_retry"].clone())
         .map_err(|_| Error("retry receipt"))?;
     receipt.validate(run, &binding.attempt_id)?;
-    if receipt.parent_binding.run_sha256 != binding.run_sha256
+    if attempt.get(slurm::staging::ARCHIVE).is_some()
+        || receipt.parent_binding.run_sha256 != binding.run_sha256
         || receipt.parent_binding.project_sha256 != binding.project_sha256
         || receipt.parent_binding.source_receipt_sha256 != binding.source_receipt_sha256
         || receipt.parent_binding.backend_config_sha256 != binding.backend_config_sha256
@@ -221,6 +222,7 @@ pub fn validate_attempt(run: &Value, attempt: &Value, binding: &Binding) -> Resu
             "native_retry",
             "resume_from",
             "native_checkpoint",
+            slurm::staging::ARCHIVE,
         ] {
             value.remove(key);
         }
@@ -299,6 +301,10 @@ pub fn plan_with_resources(
         return Err(Error("restart checkpoint"));
     }
     let mut attempt = run.clone();
+    attempt
+        .as_object_mut()
+        .ok_or(Error("retry manifest"))?
+        .remove(slurm::staging::ARCHIVE);
     if let Some(fb) = &fallback_resources {
         let gpu =
             slurm::parse_gres(field(&run["backend"], "gres")?).map_err(|_| Error("GPU request"))?;

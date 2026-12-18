@@ -148,6 +148,25 @@ pub struct Service {
 /// built for it, and the workers those builds keep. This is all Slurm asks of
 /// whoever keeps the builds.
 pub trait RuntimeBuilder: Send + Sync {
+    fn supports_archive_restore(&self) -> bool {
+        false
+    }
+    fn archived_checkpoint(
+        &self,
+        _project: &str,
+        _executor: &str,
+        _reference: &ml_exp_core::checkpoints::Reference,
+    ) -> Result<(Value, ml_exp_core::checkpoints::archive::Receipt)> {
+        Err(Error::CheckpointUnavailable)
+    }
+    /// Ephemeral GET grants. Never serialized into a Run, Action or diagnostic.
+    fn checkpoint_urls(
+        &self,
+        _document: &Value,
+        _receipt: &ml_exp_core::checkpoints::archive::Receipt,
+    ) -> Result<Vec<String>> {
+        Err(Error::CheckpointUnavailable)
+    }
     fn slurm_runtime(&self, project: &str, executor: &str, id: &str) -> Result<Runtime>;
     /// The worker a new Run freezes, when every release's worker is kept to deliver.
     /// None keeps Slurm jobs on the worker in their image.
@@ -502,10 +521,26 @@ impl Service {
                 .find(|b| b.profile.target == prepared.request.intent().target)
                 .ok_or(Error::Authority)?;
             self.check(&prepared)?;
+            // A large restore must not hold up code delivery for unrelated jobs.
+            let restore_lock =
+                self.delivery_lock(&format!("restore/{}", backend.profile.target.backend_id));
+            let _restore_guard = if facts
+                .attempt
+                .get(ml_exp_core::slurm::staging::ARCHIVE)
+                .is_some()
+            {
+                Some(restore_lock.try_lock().map_err(|_| Error::Busy)?)
+            } else {
+                None
+            };
             let lock = self.delivery_lock(&backend.profile.target.backend_id);
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
                 let delivery = self.deliver(backend, &prepared, cancelled);
+                drop(_delivery_guard);
+                let delivery = delivery.and_then(|_| {
+                    self.deliver_restore(backend, &prepared, &facts.attempt, cancelled)
+                });
                 if let Err(cause) = self.note_delivery(&prepared, &delivery) {
                     crate::why::record_static(
                         file!(),

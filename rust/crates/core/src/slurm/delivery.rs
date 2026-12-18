@@ -21,11 +21,13 @@ pub enum DeliveryFailure {
     HostKeyRejected,
     Refused,
     WorkerUnavailable,
+    CheckpointRestore,
 }
 
 impl DeliveryFailure {
     pub fn code(self) -> &'static str {
         match self {
+            Self::CheckpointRestore => "SLURM_CHECKPOINT_RESTORE_FAILED",
             Self::Refused => "SLURM_DELIVERY_REFUSED",
             Self::WorkerUnavailable => "WORKER_BINARY_UNAVAILABLE",
             _ => "SLURM_DELIVERY_UNCONFIRMED",
@@ -43,6 +45,9 @@ impl DeliveryFailure {
             }
             Self::HostKeyRejected => {
                 "SSH host key verification failed for the Slurm gateway during delivery; no scheduler operation was issued"
+            }
+            Self::CheckpointRestore => {
+                "gateway could not download or verify the archived checkpoint; no scheduler operation was issued"
             }
             Self::Refused => "the worker or code copy differs from its frozen identity",
             Self::WorkerUnavailable => "the frozen worker binary is unavailable on the server",

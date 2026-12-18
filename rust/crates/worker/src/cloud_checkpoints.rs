@@ -690,10 +690,15 @@ pub fn beside_training(
     }
 }
 
+enum ReadTickets<'a> {
+    Cloud(&'a Package),
+    Slurm(&'a ml_exp_core::slurm::staging::Transfer),
+}
+
 /// Write one file of the restored generation from its verified object-store copy.
 fn download(
     http: &reqwest::blocking::Client,
-    package: &Package,
+    source: ReadTickets<'_>,
     directory: &Directory,
     name: &str,
     record: &FileRecord,
@@ -712,14 +717,25 @@ fn download(
             return Err(Error::Cancelled);
         }
         // No verified copy, or none that can be read now: the start stops here.
-        let reply = send(
-            http,
-            package,
-            Operation::Download {
-                start: parts[index].index,
-            },
-        )
-        .map_err(|_| restore_failed("ARCHIVE_UNAVAILABLE"))?;
+        let reply = match source {
+            ReadTickets::Cloud(package) => send(
+                http,
+                package,
+                Operation::Download {
+                    start: parts[index].index,
+                },
+            )
+            .map_err(|_| restore_failed("ARCHIVE_UNAVAILABLE"))?,
+            ReadTickets::Slurm(transfer) => {
+                let part = parts[index];
+                let i = part.index as usize;
+                serde_json::json!({"tickets":[{
+                    "index": part.index, "file":record.path, "offset":part.offset, "bytes":part.bytes,
+                    "url":transfer.urls.get(i).ok_or(Error::Binding)?,
+                    "crc64":transfer.receipt.part_crc64.get(i).ok_or(Error::Binding)?,
+                }]})
+            }
+        };
         let tickets = reply["tickets"].as_array().ok_or(Error::Binding)?;
         let before = index;
         for ticket in tickets {
@@ -861,6 +877,109 @@ fn seal_tree(directory: &Directory, depth: usize) -> Result<()> {
         .map_err(crate::managed::storage_failure!())
 }
 
+/// Runs on the Slurm gateway before any scheduler action. Never read the
+/// foreign state_root, even if the same pathname happens to exist here.
+pub fn receive_slurm(reader: impl Read) -> Result<()> {
+    use ml_exp_core::slurm::staging;
+    let mut bytes = Vec::new();
+    reader
+        .take(staging::TRANSFER_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Binding)?;
+    if bytes.len() as u64 > staging::TRANSFER_LIMIT {
+        return Err(Error::Binding);
+    }
+    let transfer: staging::Transfer = serde_json::from_slice(&bytes).map_err(|_| Error::Binding)?;
+    let scope = &transfer.scope;
+    scope.validate().map_err(|_| Error::Binding)?;
+    staging::validate_runs_root(&transfer.runs_root).map_err(|_| Error::Binding)?;
+    transfer
+        .receipt
+        .validate(&transfer.document)
+        .map_err(|_| Error::Binding)?;
+    let (source, manifest) = checkpoints::validate_document(&transfer.document, None, None)
+        .map_err(|_| Error::Binding)?;
+    if source.project != scope.project
+        || source.run_id == scope.run_id
+        || transfer.document["status"] != "REGISTERED"
+        || transfer.urls.len() as u64 != transfer.receipt.parts
+    {
+        return Err(Error::Binding);
+    }
+    let incoming = staging::incoming_name(&scope.attempt_id, &transfer.receipt.checkpoint_id)
+        .map_err(|_| Error::Binding)?;
+    let attempts = Directory::open(Path::new(&transfer.runs_root), false)
+        .and_then(|root| root.child(OsStr::new(&scope.project), true))
+        .and_then(|project| project.child(OsStr::new(&scope.run_id), true))
+        .and_then(|run| run.child(OsStr::new("attempts"), true))
+        .map_err(crate::managed::storage_failure!())?;
+    let _guard = attempts
+        .lock(
+            OsStr::new(&format!("{incoming}.lock")),
+            ml_exp_io::directory::LockOptions {
+                create: true,
+                ..Default::default()
+            },
+        )
+        .map_err(crate::managed::storage_failure!())?;
+    if attempts
+        .entry_exists(OsStr::new(&scope.attempt_id))
+        .map_err(crate::managed::storage_failure!())?
+    {
+        return Err(Error::Binding);
+    }
+    let target = attempts
+        .child(OsStr::new(&incoming), true)
+        .map_err(crate::managed::storage_failure!())?;
+    target
+        .source_mode(false)
+        .map_err(crate::managed::storage_failure!())?;
+    let parts = archive::parts(&manifest.files).map_err(|_| Error::Binding)?;
+    let http = client()?;
+    let cancelled = AtomicBool::new(false);
+    let mut start = 0;
+    for (i, record) in manifest.files.iter().enumerate() {
+        let (directory, name) = parent(&target, &record.path, true)?;
+        let end = start + parts[start..].partition_point(|p| p.file == i);
+        let own = &parts[start..end];
+        start = end;
+        if directory
+            .entry_exists(OsStr::new(&name))
+            .map_err(crate::managed::storage_failure!())?
+        {
+            let mut file = directory
+                .open_regular_read(OsStr::new(&name))
+                .map_err(crate::managed::storage_failure!())?;
+            ml_exp_io::directory::require_sealed(&file).map_err(|_| Error::Binding)?;
+            if !holds(&mut file, record)? {
+                return Err(Error::Binding);
+            }
+            continue;
+        }
+        let partial = format!("{name}{PARTIAL_SUFFIX}");
+        if directory
+            .entry_exists(OsStr::new(&partial))
+            .map_err(crate::managed::storage_failure!())?
+        {
+            directory
+                .remove_staged_regular(OsStr::new(&partial))
+                .map_err(crate::managed::storage_failure!())?;
+        }
+        download(
+            &http,
+            ReadTickets::Slurm(&transfer),
+            &directory,
+            &name,
+            record,
+            own,
+            &cancelled,
+        )?;
+    }
+    seal_tree(&target, 0)?;
+    ml_exp_io::checkpoints::verify_sealed(&target, &manifest).map_err(|_| Error::Binding)?;
+    Ok(())
+}
+
 /// Give a restoring Attempt its own copy of the generation it resumes from, before
 /// training. Nothing here starts training; a copy that cannot be proven stops the start.
 pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
@@ -979,7 +1098,15 @@ pub fn restore(package: &Package, cancelled: &AtomicBool) -> Result<()> {
         }
         let http = http.as_ref().ok_or(Error::Configuration)?;
         let own: Vec<_> = parts.iter().copied().filter(|p| p.file == index).collect();
-        download(http, package, &directory, &name, record, &own, cancelled)?;
+        download(
+            http,
+            ReadTickets::Cloud(package),
+            &directory,
+            &name,
+            record,
+            &own,
+            cancelled,
+        )?;
         downloaded += 1;
     }
     if legacy {

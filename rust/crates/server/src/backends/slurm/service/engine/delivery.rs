@@ -56,6 +56,71 @@ struct Answer {
     stdout: String,
 }
 impl Service {
+    pub(super) fn supports_archive_restore(&self, backend: &Backend) -> bool {
+        backend.profile.kind.is_slurm()
+            && self.delivery_offer(backend).is_some()
+            && self
+                .runtime_builder
+                .as_ref()
+                .is_some_and(|b| b.supports_archive_restore())
+    }
+
+    /// Recheck archive custody just before granting access. Nothing in the
+    /// submission or the scheduler command contains credentials or URLs.
+    pub(super) fn deliver_restore(
+        &self,
+        backend: &Backend,
+        prepared: &Prepared,
+        attempt: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        use ml_exp_core::slurm::staging;
+        let Some(frozen_receipt) = attempt.get(staging::ARCHIVE) else {
+            return Ok(());
+        };
+        let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
+        let intent = prepared.request.intent();
+        let reference = serde_json::from_value(attempt["resume_from"].clone())
+            .map_err(|_| Error::CheckpointConflict)?;
+        let (document, receipt) = builder.archived_checkpoint(
+            &intent.scope.project,
+            &intent.target.backend_id,
+            &reference,
+        )?;
+        if document != attempt["native_checkpoint"]
+            || json!(receipt) != *frozen_receipt
+            || intent.staging.runs_root != backend.profile.run_root
+        {
+            return Err(Error::CheckpointConflict);
+        }
+        let frozen = Frozen::from_document(attempt)
+            .map_err(|_| Error::Authority)?
+            .ok_or(Error::Configuration)?;
+        let urls = builder.checkpoint_urls(&document, &receipt)?;
+        let transfer = staging::Transfer {
+            runs_root: backend.profile.run_root.clone(),
+            scope: intent.scope.clone(),
+            document,
+            receipt,
+            urls,
+        };
+        let bytes = serde_json::to_vec(&transfer).map_err(|_| Error::CheckpointConflict)?;
+        if bytes.len() as u64 > staging::TRANSFER_LIMIT {
+            return Err(Error::DeliveryRefused);
+        }
+        let answer = self.gateway(
+            backend,
+            vec![frozen.worker_path(), staging::RECEIVE.into()],
+            Input::Bytes(&bytes),
+            TRANSFER,
+            cancelled,
+        )?;
+        if !answer.succeeded || answer.stdout.trim() != staging::RESTORED {
+            return Err(Error::DeliveryGateway(DeliveryFailure::CheckpointRestore));
+        }
+        Ok(())
+    }
+
     /// What a new Run on this backend freezes: its delivery root and this server's
     /// worker. None when either is missing, and then the Run works from its image.
     pub(super) fn delivery_offer(&self, backend: &Backend) -> Option<(Settings, String)> {

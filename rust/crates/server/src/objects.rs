@@ -222,7 +222,7 @@ impl Store {
     fn signed_url(&self, method: &str, key: &str, expires: i64) -> io::Result<String> {
         match self.settings.provider {
             ObjectProvider::Oss => self.signed_url_oss(method, key, expires, true),
-            ObjectProvider::S3 => self.signed_url_s3(method, key, expires),
+            ObjectProvider::S3 => self.signed_url_s3(method, key, expires, 300),
         }
     }
     fn signed_url_oss(
@@ -262,7 +262,7 @@ impl Store {
         url.query_pairs_mut().extend_pairs(query);
         Ok(url.into())
     }
-    fn signed_url_s3(&self, method: &str, key: &str, expires: i64) -> io::Result<String> {
+    fn signed_url_s3(&self, method: &str, key: &str, expires: i64, ttl: i64) -> io::Result<String> {
         fn sigv4_encode(input: &str, encode_slash: bool) -> String {
             use std::fmt::Write;
             let mut out = String::with_capacity(input.len() + 16);
@@ -284,8 +284,7 @@ impl Store {
             mac.update(data);
             Ok(mac.finalize().into_bytes().to_vec())
         }
-        const TTL_SECS: i64 = 300;
-        let sign_unix = expires.checked_sub(TTL_SECS).ok_or_else(invalid)?;
+        let sign_unix = expires.checked_sub(ttl).ok_or_else(invalid)?;
         let dt = time::OffsetDateTime::from_unix_timestamp(sign_unix).map_err(why!(invalid()))?;
         let date_stamp = format!("{:04}{:02}{:02}", dt.year(), u8::from(dt.month()), dt.day());
         let amz_date = format!(
@@ -313,7 +312,7 @@ impl Store {
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".into()),
             ("X-Amz-Credential", credential),
             ("X-Amz-Date", amz_date.clone()),
-            ("X-Amz-Expires", TTL_SECS.to_string()),
+            ("X-Amz-Expires", ttl.to_string()),
         ];
         if let Some(token) = &self.credentials.security_token {
             params.push(("X-Amz-Security-Token", token.clone()));
@@ -578,7 +577,7 @@ impl Store {
         );
         match self.settings.provider {
             ObjectProvider::Oss => self.signed_url_oss(method, &full_key, expires, false),
-            ObjectProvider::S3 => self.signed_url_s3(method, &full_key, expires),
+            ObjectProvider::S3 => self.signed_url_s3(method, &full_key, expires, 300),
         }
     }
     /// Best-effort DELETE of a temporary transfer staging object under the configured prefix.
@@ -727,6 +726,42 @@ impl Store {
 /// Registered checkpoints. The document decides every key, size and hash; a request
 /// only chooses which of its parts to name.
 impl Store {
+    /// One bounded batch, delivered only over the gateway SSH stdin. Tickets
+    /// must last through transfer, never through scheduler queue time.
+    pub(crate) fn slurm_checkpoint_urls(
+        &self,
+        document: &serde_json::Value,
+        receipt: &ml_exp_core::checkpoints::archive::Receipt,
+    ) -> io::Result<Vec<String>> {
+        use ml_exp_core::checkpoints::{archive, validate_document};
+        receipt.validate(document).map_err(|_| invalid())?;
+        let (source, manifest) = validate_document(document, None, None).map_err(|_| invalid())?;
+        let ttl = 1200;
+        let expires = time::OffsetDateTime::now_utc().unix_timestamp() + ttl;
+        let mut budget = ml_exp_core::slurm::staging::TRANSFER_LIMIT;
+        archive::parts(&manifest.files)
+            .map_err(|_| invalid())?
+            .iter()
+            .map(|part| {
+                let suffix = archive::object_suffix(
+                    &source.project,
+                    &source.run_id,
+                    &source.attempt_id,
+                    &receipt.checkpoint_id,
+                    &manifest.files[part.file],
+                    part.part,
+                )
+                .map_err(|_| invalid())?;
+                let key = format!("{}{suffix}", self.settings.prefix);
+                let url = match self.settings.provider {
+                    ObjectProvider::Oss => self.signed_url_oss("GET", &key, expires, false)?,
+                    ObjectProvider::S3 => self.signed_url_s3("GET", &key, expires, ttl)?,
+                };
+                budget = budget.checked_sub(url.len() as u64).ok_or_else(invalid)?;
+                Ok(url)
+            })
+            .collect()
+    }
     fn checkpoint_key(
         &self,
         document: &serde_json::Value,
@@ -1203,6 +1238,18 @@ mod tests {
         );
         assert_eq!(url.path(), key);
         let crc = ml_exp_core::checkpoints::archive::crc64(&model);
+        let receipt = ml_exp_core::checkpoints::archive::Receipt::new(
+            &document,
+            "2026-12-18T00:00:00Z",
+            vec![crc],
+        )
+        .unwrap();
+        let urls = store.slurm_checkpoint_urls(&document, &receipt).unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(url::Url::parse(&urls[0]).unwrap().path(), key);
+        let mut bad = receipt;
+        bad.bytes += 1;
+        assert!(store.slurm_checkpoint_urls(&document, &bad).is_err());
         // Missing: the object store has nothing under the key.
         assert!(!store.verify_checkpoint_parts(&document, &[crc]).unwrap());
         // The right size with other bytes: OSS's CRC differs from the worker's.

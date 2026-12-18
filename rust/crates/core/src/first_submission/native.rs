@@ -451,19 +451,20 @@ pub fn definition(
     ) {
         (Some(reference), Some(value)) => {
             let reference: crate::checkpoints::Reference = decode(reference)?;
-            crate::checkpoints::selected(
+            slurm::staging::select_checkpoint(
                 &reference,
                 value,
                 &binding.project,
                 &profile.target.storage_scope,
                 &profile.run_root,
+                attempt.get(slurm::staging::ARCHIVE),
             )
             .map_err(|_| Error("checkpoint scope or identity"))?;
             if reference.run_id == binding.run_id && !continuation {
                 return Err(Error("checkpoint restore"));
             }
         }
-        (None, None) => {}
+        (None, None) if attempt.get(slurm::staging::ARCHIVE).is_none() => {}
         _ => return Err(Error("checkpoint evidence")),
     }
     let spec = job(attempt, binding)?;

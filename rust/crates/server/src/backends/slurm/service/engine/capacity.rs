@@ -25,6 +25,7 @@ impl Service {
             let mut value = json!({"executor_id":id,"kind":b.profile.kind.as_str(),"enabled":self.enabled,"online":!gw_health.is_offline(),"health":gw_health,"run_creation":self.can_create_runs(),"limits":{"gpus":b.profile.max_gpus,"cpus":b.profile.max_cpus,"memory_gb":b.profile.max_memory_gb,"walltime_seconds":b.profile.max_walltime_seconds},"partition":b.profile.partition,
             "capabilities":{"oci_to_sif":!baremetal && b.profile.launcher.is_apptainer(),"persistent_checkpoints":true,"dataset_upload":b.data_helper_config.is_some(),"data_preparation":if b.script_preparation{serde_json::json!("before_job")}else{serde_json::Value::Null},"metrics":true,"backend_result_stream":true,"capacity_query":true},"live_availability_checked":gw_health.last_checked_at.is_some()});
             if !baremetal {
+                value["capabilities"]["oss_checkpoint_restore"] = json!(self.supports_archive_restore(b));
                 value["capabilities"]["launcher"] = json!(b.profile.launcher);
                 if !b.profile.launcher.is_apptainer() {
                     value["capabilities"]["prebuilt_only"] = json!(true);
