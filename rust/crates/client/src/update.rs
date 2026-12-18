@@ -55,7 +55,17 @@ fn emit_banner_once(latest: &str, source_label: &str) {
     if checks_disabled() || UPDATE_BANNER_SUPPRESSED.load(Ordering::Relaxed) {
         return;
     }
+    if let Some(current) = current_version() {
+        announce_update(latest, source_label, current);
+    }
+}
+
+pub(crate) fn current_version() -> Option<&'static str> {
     let current = env!("CARGO_PKG_VERSION");
+    distribution::version(current).then_some(current)
+}
+
+fn announce_update(latest: &str, source_label: &str, current: &str) {
     if !is_newer(latest, current) {
         return;
     }

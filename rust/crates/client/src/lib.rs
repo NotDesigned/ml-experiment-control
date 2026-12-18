@@ -73,6 +73,8 @@ pub enum Error {
     Response,
     #[error("daemon did not provide a valid health document")]
     Protocol,
+    #[error("{0}")]
+    IncompatibleClient(String),
     #[error(
         "project change outcome is not confirmed; query project list before retrying; no automatic replay was attempted: {0}"
     )]
@@ -122,6 +124,7 @@ impl Error {
             Self::Http(failure) => return failure.error_code.clone(),
             Self::Response => "INVALID_API_RESPONSE",
             Self::Protocol => "INVALID_HEALTH_DOCUMENT",
+            Self::IncompatibleClient(_) => "INCOMPATIBLE_CLIENT_VERSION",
             Self::ProjectOutcomeUnknown(_) => "PROJECT_OUTCOME_UNKNOWN",
             Self::SourceOutcomeUnknown(_) => "SOURCE_OUTCOME_UNKNOWN",
             Self::SubmissionOutcomeUnknown(_) => "SUBMISSION_OUTCOME_UNKNOWN",
