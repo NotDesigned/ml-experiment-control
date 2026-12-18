@@ -207,6 +207,7 @@ impl Service {
                     Ok(json!({
                         "executor_id": id,
                         "kind": "agent",
+                        "hidden_by_default": snap.idle_offline(),
                         "enabled": self.enabled,
                         "online": snap.online,
                         "health": health,

@@ -3,6 +3,27 @@
 use crate::presentation::fmt_table;
 use serde_json::Value;
 
+/// Filter only CLI listings. Explicit capacity lookups and API consumers keep
+/// access to the full set, including agents with no current session.
+pub fn filter_listing(
+    value: &mut Value,
+    key: &str,
+    all: bool,
+    include: impl Fn(&str) -> bool,
+) -> usize {
+    if all {
+        return 0;
+    }
+    let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let before = rows.len();
+    rows.retain(|row| {
+        row["hidden_by_default"] != true && row["executor_id"].as_str().is_none_or(&include)
+    });
+    before - rows.len()
+}
+
 pub fn format_agent_list(value: &Value) -> String {
     let items = value
         .get("agents")
@@ -291,6 +312,26 @@ fn format_hm(secs: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn list_filters_compose_and_all_preserves_the_full_inventory() {
+        for key in ["agents", "executors"] {
+            let full = json!({(key): [
+                {"executor_id":"active","hidden_by_default":false},
+                {"executor_id":"idle","hidden_by_default":true},
+                {"executor_id":"legacy"},
+                {"executor_id":"ignored"}
+            ]});
+            let mut view = full.clone();
+            assert_eq!(filter_listing(&mut view, key, true, |_| false), 0);
+            assert_eq!(view, full);
+            assert_eq!(
+                filter_listing(&mut view, key, false, |id| id != "ignored"),
+                2
+            );
+            assert_eq!(view[key], json!([full[key][0], full[key][2]]));
+        }
+    }
 
     #[test]
     fn formats_agent_and_token_tables_and_colab_snippet() {

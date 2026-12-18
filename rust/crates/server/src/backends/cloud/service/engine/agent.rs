@@ -398,6 +398,13 @@ pub struct ExecutorSnapshot {
     pub provisioner: Option<Value>,
 }
 
+impl ExecutorSnapshot {
+    /// A listing preference only. Leave demand and autoscalable pools visible.
+    pub(super) fn idle_offline(&self) -> bool {
+        !self.online && !self.autoscale_ready && self.queued_jobs == 0 && self.running_jobs == 0
+    }
+}
+
 pub struct AgentBroker {
     dir: Directory,
     slots_dir: Option<Directory>,
@@ -2245,6 +2252,7 @@ impl AgentBroker {
             let snap = self.executor_snapshot(ex);
             items.push(json!({
                 "executor_id": ex,
+                "hidden_by_default": snap.idle_offline(),
                 "online": snap.online,
                 "draining": snap.draining,
                 "ephemeral": saved.profile.ephemeral,
@@ -2814,6 +2822,22 @@ impl Service {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[test]
+    fn keep_demand_and_autoscaling_visible_without_a_session() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AgentBroker::open(root.path()).unwrap();
+        let mut snapshot = broker.executor_snapshot("pool");
+        assert!(snapshot.idle_offline());
+        snapshot.queued_jobs = 1;
+        assert!(!snapshot.idle_offline());
+        snapshot.queued_jobs = 0;
+        snapshot.running_jobs = 1;
+        assert!(!snapshot.idle_offline());
+        snapshot.running_jobs = 0;
+        snapshot.autoscale_ready = true;
+        assert!(!snapshot.idle_offline());
+    }
 
     #[test]
     fn publisher_shutdown_beyond_ttl_does_not_expire_sessions() {

@@ -120,6 +120,15 @@ configured executors; capacity GETs read the cache only. An explicit refresh
 queries the provider and retains the original time of the latest accepted data.
 UNKNOWN and STALE observations do not promise availability or a start time.
 
+By default, ml-exp backend and ml-exp agent ls hide disconnected agents once
+their last session expires, unless they have queued or running jobs or an active
+autoscaler. They reappear on reconnection. Operators can set the server environment
+variable ML_EXPD_HIDDEN_EXECUTORS to a comma-separated list of exact executor IDs
+to hide them even when online. Both text and JSON listings support --all.
+Explicit backend queries, submission, agent registration, and historical data are
+unaffected. The HTTP catalogue retains every row and exposes hidden_by_default
+as a display hint. This setting provides no access control.
+
 On Slurm clusters with QoS preemption, `backend EXECUTOR --refresh` reports
 `data.queue_summary.slurm_qos` when job and node GPU totals agree. Preemptible
 GPUs belong to jobs the configured QoS may cancel or requeue. Standard counts

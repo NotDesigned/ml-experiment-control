@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.8 (2026-12-18)
+
+- Hide idle offline agent pools in default backend and agent listings. Online agents, autoscaling standby pools and offline pools with outstanding jobs stay visible. Use --all for the full inventory. Operators can also hide specific executors from these lists without disabling them.
+
 ## 0.41.7 (2026-12-17)
 
 - Attach evaluation metrics to the exact ended Slurm attempt with `attach-eval --metrics-file`. Repeating a file reuses the accepted batch. FB-16a4468c4b71b332, FB-40ac662e9ccbd066.

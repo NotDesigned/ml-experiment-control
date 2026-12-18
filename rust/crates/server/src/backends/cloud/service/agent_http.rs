@@ -417,7 +417,11 @@ async fn worker_binary(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 async fn list_agents(State(state): State<Arc<AppState>>) -> Response {
     http_effect::execute(state, OnTimeout::NoEffect, |api, _| {
         let cloud = api.cloud_only()?;
-        Ok(cloud.agent_list())
+        let mut value = cloud.agent_list();
+        if let Some(rows) = value["agents"].as_array_mut() {
+            crate::capacity_http::apply_listing_preferences(rows);
+        }
+        Ok(value)
     })
     .await
 }

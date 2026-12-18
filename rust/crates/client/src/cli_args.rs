@@ -933,7 +933,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Per-backend query timeout (e.g. `3s`, `5s`; defaults to `backend_timeout` in `ml-exp.toml` or 30s for refresh and 5s for cached reads).
         #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
         timeout: Option<u64>,
-        /// Include executors hidden by `ignore_executors` / `active_executors` in `ml-exp.toml`.
+        /// Include idle offline agents and executors hidden by the operator or ml-exp.toml.
         #[arg(long)]
         all: bool,
     },
@@ -1282,9 +1282,13 @@ pub(crate) struct ProjectTarget {
 }
 #[derive(Subcommand)]
 pub(crate) enum AgentCmd {
-    /// List enrolled agent executors, live sessions, GPU models, and remaining deadlines.
+    /// List active agent executors, standby pools and pending work.
     #[command(visible_alias = "list")]
-    Ls,
+    Ls {
+        /// Include idle offline and operator-hidden executors.
+        #[arg(long)]
+        all: bool,
+    },
     /// Manage scoped `ml_exp_agt_...` agent authentication tokens.
     Token {
         #[command(subcommand)]

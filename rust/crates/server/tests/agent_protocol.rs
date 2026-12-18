@@ -748,6 +748,20 @@ async fn gpu_model_guard_and_cancellation_work() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
 
+async fn check_listing_hint(f: &Fixture, executor: &str, hidden: bool) {
+    for (path, key) in [("/api/agents", "agents"), ("/api/executors", "executors")] {
+        let (status, body) = call_json(&f.router, Method::GET, path, ADMIN_TOKEN, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let row = body[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["executor_id"] == executor)
+            .unwrap();
+        assert_eq!(row["hidden_by_default"], hidden);
+    }
+}
+
 #[tokio::test]
 async fn agent_ephemeral_exec_and_capacity_status_work_end_to_end() {
     let f = setup();
@@ -771,6 +785,7 @@ async fn agent_ephemeral_exec_and_capacity_status_work_end_to_end() {
     assert_eq!(st, StatusCode::OK);
     let agent_token = tok_resp["token"].as_str().unwrap().to_owned();
 
+    check_listing_hint(&f, "colab-l4", true).await;
     let (st, offline_err) = call_json(
         &f.router,
         Method::POST,
@@ -807,6 +822,8 @@ async fn agent_ephemeral_exec_and_capacity_status_work_end_to_end() {
         .unwrap();
     assert_eq!(cap["status"], "ONLINE");
     assert_eq!(cap["availability"], "available");
+
+    check_listing_hint(&f, "colab-l4", false).await;
 
     // 3. Submit an ephemeral exec via POST /api/exec (no Docker image required!).
     let (st, started) = call_json(
@@ -1008,6 +1025,7 @@ async fn provisioner_standby_heartbeat_and_tpu_auto_enrollment_work() {
         .capacity("colab-tpu-v5e1", false, "2026-12-08T18:45:00Z")
         .unwrap();
     assert_eq!(cap["status"], "STANDBY");
+    check_listing_hint(&f, "colab-tpu-v5e1", false).await;
     assert_eq!(cap["availability"], "available");
     assert_eq!(cap["data"]["agent"]["autoscale_ready"], true);
     assert_eq!(

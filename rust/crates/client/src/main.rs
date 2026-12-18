@@ -3841,10 +3841,18 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                     }
                 }
                 Command::Agent { command } => match command {
-                    AgentCmd::Ls => {
-                        let value = client.get("/api/agents")?;
+                    AgentCmd::Ls { all } => {
+                        let mut value = client.get("/api/agents")?;
+                        let hidden =
+                            ml_exp_client::agent::filter_listing(&mut value, "agents", all, |_| {
+                                true
+                            });
                         if args.json {
                             Output::Json(value)
+                        } else if hidden > 0
+                            && value["agents"].as_array().is_some_and(Vec::is_empty)
+                        {
+                            Output::Text("No active agents. Use ml-exp agent ls --all to see hidden executors.".into())
                         } else {
                             Output::Text(ml_exp_client::agent::format_agent_list(&value))
                         }
@@ -4355,30 +4363,19 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                     }
                     if targets.is_empty() {
                         let mut value = get_path(&client, "/api/executors")?;
-                        let mut hidden_count = 0usize;
-                        if !all
-                            && (!ambient_repo_cfg.ignore_executors.is_empty()
-                                || !ambient_repo_cfg.active_executors.is_empty())
-                        {
-                            if let Some(arr) =
-                                value.get_mut("executors").and_then(|v| v.as_array_mut())
-                            {
-                                let before = arr.len();
-                                arr.retain(|ex| {
-                                    ex.get("executor_id").and_then(|v| v.as_str()).is_none_or(
-                                        |id| ambient_repo_cfg.allows_executor_in_listing(id),
-                                    )
-                                });
-                                hidden_count = before.saturating_sub(arr.len());
-                            }
-                        }
+                        let hidden_count = ml_exp_client::agent::filter_listing(
+                            &mut value,
+                            "executors",
+                            all,
+                            |id| ambient_repo_cfg.allows_executor_in_listing(id),
+                        );
                         if args.json {
                             Output::Json(value)
                         } else {
                             let mut rendered = presentation::backend_summary(&value);
                             if hidden_count > 0 {
                                 rendered.push_str(&format!(
-                                    "\n({hidden_count} executor(s) hidden by ml-exp.toml; pass --all to include)"
+                                    "\n({hidden_count} executor(s) hidden. Use --all to include them.)"
                                 ));
                             }
                             Output::Text(rendered)

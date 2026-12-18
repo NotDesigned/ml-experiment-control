@@ -18,6 +18,23 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/backends/{executor}/capacity/refresh", post(refresh))
         .layer(DefaultBodyLimit::max(16))
 }
+/// Keep the complete catalogue available to submit, history and autoscaling.
+pub(crate) fn apply_listing_preferences(rows: &mut [serde_json::Value]) {
+    if let Ok(ids) = std::env::var("ML_EXPD_HIDDEN_EXECUTORS") {
+        mark_hidden(rows, &ids);
+    }
+}
+
+fn mark_hidden(rows: &mut [serde_json::Value], ids: &str) {
+    for row in rows {
+        if let Some(id) = row["executor_id"].as_str() {
+            if ids.split(',').any(|entry| entry.trim() == id) {
+                row["hidden_by_default"] = true.into();
+            }
+        }
+    }
+}
+
 async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
@@ -34,6 +51,7 @@ async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> 
         {
             return Err(invalid());
         }
+        apply_listing_preferences(&mut rows);
         Ok(serde_json::json!({"executors":rows}))
     })
     .await
@@ -98,4 +116,19 @@ async fn observe(
         },
     )
     .await
+}
+
+#[test]
+fn operator_preferences_use_exact_ids_and_keep_all_rows() {
+    use serde_json::json;
+    let mut rows = [
+        json!({"executor_id":"gpu"}),
+        json!({"executor_id":"gpu-b","online":true}),
+        json!({"executor_id":"idle","hidden_by_default":true}),
+    ];
+    mark_hidden(&mut rows, "other, gpu-b ");
+    assert!(rows[0].get("hidden_by_default").is_none());
+    assert_eq!(rows[1]["hidden_by_default"], true);
+    assert_eq!(rows[1]["online"], true);
+    assert_eq!(rows[2]["hidden_by_default"], true);
 }
