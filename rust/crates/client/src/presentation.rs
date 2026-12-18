@@ -628,6 +628,9 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
         lines.push(line);
     }
     lines.extend(result_lines(publication, verification));
+    if let Some(hint) = get(publication, "recovery").as_str() {
+        lines.push(hint.to_owned());
+    }
     for item in [
         get(progress, "diagnostic"),
         get(publication, "diagnostic"),
@@ -2698,6 +2701,8 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
                 "Results: ready (`ml-exp results {}`)",
                 show(get(value, "run_id"))
             ));
+        } else if let Some(hint) = get(publication, "recovery").as_str() {
+            lines.push(hint.to_owned());
         }
     }
 

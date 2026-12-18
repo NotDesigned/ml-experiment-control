@@ -738,6 +738,13 @@ impl Api {
                 "native scheduler receipt cannot be projected onto this exact Attempt",
             )
         }))?;
+        if view["contract"] == "result-collection-read.v1"
+            && view["status"] == "NOT_OBSERVED"
+            && submission["status"] == "VERIFIED"
+        {
+            view["background_collection"] =
+                submission["background_observation"]["collection"].clone();
+        }
         if view["evidence"]["scheduler"]["state"] == "SUCCEEDED" {
             let state = submission["run_state"].as_str().unwrap_or("UNVERIFIED");
             view["evidence"]["scheduler"]["detail"]["run_state"] = serde_json::json!(state);

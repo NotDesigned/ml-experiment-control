@@ -6,6 +6,8 @@ use ml_exp_core::polling::{Phase, Policy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+const COLLECT_TRIES: u32 = 5;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Samples {
@@ -237,7 +239,9 @@ impl Service {
         Ok(samples)
     }
     pub(super) fn polling_status(&self, prepared: &Prepared) -> Result<Value> {
-        Ok(json!({"phases":self.polling_samples(prepared)?.phases,"provider_mutations":false}))
+        let samples = self.polling_samples(prepared)?;
+        Ok(json!({"phases":samples.phases,"provider_mutations":false,
+            "collection":samples.collection_status()}))
     }
     pub fn background_status(&self) -> Result<Value> {
         let name = OsStr::new("observer.json");
@@ -380,7 +384,6 @@ impl Service {
             && !self.results_settled(&prepared)?)
     }
     fn results_settled(&self, prepared: &Prepared) -> Result<bool> {
-        const COLLECT_TRIES: u32 = 5;
         if self.artifact_saved(prepared)?.is_some() {
             return Ok(true);
         }
@@ -423,6 +426,16 @@ impl Service {
 impl Samples {
     const TERMINAL_POLL_TRIES: u32 = 5;
 
+    // A saved sample describes the last probe, never a live queue position.
+    fn collection_status(&self) -> &'static str {
+        match self.phases.get("Collection") {
+            None => "NO_SAMPLE",
+            Some(_) if self.exhausted("Collection", COLLECT_TRIES) => "RETRIES_EXHAUSTED",
+            Some(sample) if sample.error.as_deref() == Some("BUSY") => "LAST_BUSY",
+            Some(sample) if sample.error.is_some() => "LAST_FAILED",
+            Some(_) => "LAST_SUCCEEDED",
+        }
+    }
     fn exhausted(&self, phase: &str, limit: u32) -> bool {
         self.phases.get(phase).is_some_and(|s| s.failures >= limit)
     }
@@ -467,8 +480,12 @@ mod terminal_settle_tests {
         s.receipt_misses = 5;
         assert!(s.stop_without_receipt(true));
         assert!(!s.exhausted("Collection", 5));
+        assert_eq!(s.collection_status(), "NO_SAMPLE");
+        s.phases.insert("Collection".into(), sample(4));
+        assert_eq!(s.collection_status(), "LAST_FAILED");
         s.phases.insert("Collection".into(), sample(5));
         assert!(s.exhausted("Collection", 5));
+        assert_eq!(s.collection_status(), "RETRIES_EXHAUSTED");
         assert!(!s.exhausted("History", 8));
 
         let mut w = Samples::default();
