@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.1 (2026-12-19)
+
+- Fix read-side behavior and input checks in transport with regression coverage. FB-d9d7e6fc00471b90.
+
 ## 0.45.0 (2026-12-19)
 
 - New managed Slurm runs with a checkpoint glob and archive=all keep the latest two local generations. Reclaim older weights only after verifying OSS and checking local content. Use --keep-state to disable both cleanup stages.

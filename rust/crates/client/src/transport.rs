@@ -27,7 +27,11 @@ fn open_archive_with_retry<T>(
     for attempt in 0..READ_GET_RETRIES {
         match open() {
             Err(Error::Http(failure))
-                if failure.status == 503 && failure.error_code == "ARTIFACT_CONTROL_TIMEOUT" =>
+                if failure.status == 503
+                    && matches!(
+                        failure.error_code.as_str(),
+                        "ARTIFACT_CONTROL_TIMEOUT" | "ARTIFACT_CONTROL_INCOMPLETE"
+                    ) =>
             {
                 sleep(read_retry_backoff(attempt));
             }
@@ -637,6 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn archive_open_recovers_from_incomplete_control_replies() {
+        let mut responses = [
+            Err(archive_error(503, "ARTIFACT_CONTROL_INCOMPLETE")),
+            Err(archive_error(503, "ARTIFACT_CONTROL_INCOMPLETE")),
+            Ok(b"archive"),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let stream =
+            open_archive_with_retry(|| responses.next().unwrap(), |delay| delays.push(delay))
+                .unwrap();
+        assert_eq!(stream, b"archive");
+        assert_eq!(
+            delays,
+            [Duration::from_millis(250), Duration::from_millis(750)]
+        );
+    }
+
+    #[test]
     fn archive_open_limits_retries_and_preserves_the_failure() {
         let mut attempts = 0;
         let mut delays = Vec::new();
@@ -659,6 +682,7 @@ mod tests {
         for error in [
             archive_error(503, "ARTIFACT_STREAM_UNAVAILABLE"),
             archive_error(409, "ARTIFACT_CONTROL_TIMEOUT"),
+            archive_error(409, "ARTIFACT_CONTROL_INCOMPLETE"),
             Error::Response,
             Error::Transport,
         ] {
