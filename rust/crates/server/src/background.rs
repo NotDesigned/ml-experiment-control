@@ -32,6 +32,9 @@ pub enum Sample {
 /// What one backend's observer does. Errors stop at the adapter, which decides
 /// what to report; the loop only needs to know how to schedule the next sample.
 pub trait Polled: Send + 'static {
+    fn schedule(&self) -> Schedule {
+        Schedule::default()
+    }
     /// `None` means discovery failed and the known candidates stay.
     fn discover(&self) -> Option<BTreeSet<String>>;
     fn sample(&self, action: &str, phase: Phase, stop: &AtomicBool) -> Sample;
@@ -108,7 +111,7 @@ pub fn observe(
         let _leader = leader;
         let start = Instant::now();
         let clock = || start.elapsed().as_secs();
-        let mut cycle = Cycle::new(policy);
+        let mut cycle = Cycle::with_schedule(policy, polled.schedule());
         polled.started();
         while !stop.requested() {
             cycle.step(&polled, &clock, stop.flag());
@@ -132,9 +135,12 @@ pub struct Cycle {
 }
 impl Cycle {
     pub fn new(policy: Policy) -> Self {
+        Self::with_schedule(policy, Schedule::default())
+    }
+    fn with_schedule(policy: Policy, schedule: Schedule) -> Self {
         Self {
             policy,
-            schedule: Schedule::default(),
+            schedule,
             candidates: BTreeSet::new(),
             discover_at: 0,
             next_worker: None,

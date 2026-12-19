@@ -2,11 +2,74 @@
 //! Each tick performs at most one bounded RPC and releases the execution lock.
 use super::*;
 use crate::background::{Polled, Worker};
-use ml_exp_core::polling::{Phase, Policy};
+use ml_exp_core::{
+    managed::evidence::Phase as WorkerPhase,
+    polling::{Phase, Policy, Schedule},
+    state::RunState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const COLLECT_TRIES: u32 = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Work {
+    Probe,
+    Skip,
+    Collect,
+}
+
+// The observer interleaves actions on one thread. A saved scheduler observation
+// survives failed refreshes, so it cannot establish freshness on its own.
+#[derive(Default)]
+struct PendingRounds(std::cell::RefCell<BTreeSet<String>>);
+
+impl PendingRounds {
+    fn begin_phase(&self, action: &str, phase: Phase) -> bool {
+        match phase {
+            Phase::Scheduler => {
+                self.0.borrow_mut().remove(action);
+                false
+            }
+            Phase::Worker | Phase::History => self.0.borrow().contains(action),
+        }
+    }
+
+    fn record(&self, action: &str, phase: Phase, outcome: &Result<Value>) {
+        let (Phase::Scheduler, Ok(value)) = (phase, outcome) else {
+            return;
+        };
+        let status = &value["scheduler_observation"]["status"];
+        if status["state"] == "QUEUED" && status["raw_state"] == "PENDING" {
+            self.0.borrow_mut().insert(action.to_owned());
+        }
+    }
+}
+
+fn evidence_work(
+    phase: Phase,
+    state: RunState,
+    raw: &str,
+    worker: Option<WorkerPhase>,
+    confirmed_pending: bool,
+) -> Work {
+    // A requeue also normalizes to Queued. Keep probing if execution was observed.
+    if matches!(phase, Phase::Worker | Phase::History)
+        && state == RunState::Queued
+        && confirmed_pending
+        && raw == "PENDING"
+        && worker.is_none()
+    {
+        Work::Skip
+    } else if phase == Phase::History
+        && state.is_terminal()
+        && worker == Some(WorkerPhase::Finished)
+    {
+        Work::Collect
+    } else {
+        Work::Probe
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,13 +93,22 @@ struct Sample {
 /// service as a retry of the same phase and reports each result in `observer.json`.
 struct Polling {
     service: Arc<Service>,
+    pending: PendingRounds,
     _checkpoints: Worker,
     limit: std::time::Duration,
 }
 impl Polled for Polling {
+    fn schedule(&self) -> Schedule {
+        Schedule::slurm()
+    }
+
     fn discover(&self) -> Option<BTreeSet<String>> {
         match self.service.background_candidates() {
             Ok(found) => {
+                self.pending
+                    .0
+                    .borrow_mut()
+                    .retain(|action| found.contains(action));
                 if found.is_empty() {
                     let _ = self.service.background_report(None, None, Ok(()));
                 }
@@ -49,26 +121,28 @@ impl Polled for Polling {
         }
     }
     fn sample(&self, action: &str, phase: Phase, stop: &AtomicBool) -> crate::background::Sample {
+        let confirmed_pending = self.pending.begin_phase(action, phase);
         let Ok((now, _)) = crate::projects::transition_context() else {
             return crate::background::Sample::Failed;
         };
         // Keep the one-RPC budget. Give a terminal worker a separate collection
         // turn even if its metrics history could not be read.
         let mut label = format!("{phase:?}");
-        let outcome = if phase == Phase::History {
-            self.service.collection_due(action).and_then(|due| {
-                if due {
-                    label = "Collection".into();
-                    self.service.collect_artifacts(action, stop)
-                } else {
-                    self.service
-                        .background_sample(action, phase, &now, stop, self.limit)
-                }
-            })
-        } else {
-            self.service
-                .background_sample(action, phase, &now, stop, self.limit)
+        let outcome = match self
+            .service
+            .background_work(action, phase, confirmed_pending)
+        {
+            Ok(Work::Skip) => return crate::background::Sample::Skipped,
+            Ok(Work::Collect) => {
+                label = "Collection".into();
+                self.service.collect_artifacts(action, stop)
+            }
+            Ok(Work::Probe) => self
+                .service
+                .background_sample(action, phase, &now, stop, self.limit),
+            Err(error) => Err(error),
         };
+        self.pending.record(action, phase, &outcome);
         let _ = self.service.background_report(
             Some(action),
             Some(&label),
@@ -107,6 +181,7 @@ impl Service {
         let leader = self.background_leader()?;
         let limit = std::time::Duration::from_secs(policy.rpc_timeout_seconds);
         let polling = Polling {
+            pending: PendingRounds::default(),
             _checkpoints: self.start_checkpoint_sync()?,
             service: self,
             limit,
@@ -382,16 +457,37 @@ impl Service {
             Phase::History => self.ingest_history_with_limit(action, cancelled, Some(timeout)),
         }
     }
-    fn collection_due(&self, action: &str) -> Result<bool> {
+    fn background_work(&self, action: &str, phase: Phase, confirmed_pending: bool) -> Result<Work> {
+        if phase == Phase::Scheduler {
+            return Ok(Work::Probe);
+        }
         let prepared = self.load(action)?;
         Self::background_admitted(&prepared)?;
-        Ok(self
-            .scheduler_observation(&prepared)?
-            .is_some_and(|saved| saved.observation.status.state.is_terminal())
-            && self.observation(&prepared)?.is_some_and(|saved| {
-                saved.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
-            })
-            && !self.results_settled(&prepared)?)
+        let Some(saved) = self.scheduler_observation(&prepared)? else {
+            return Ok(Work::Probe);
+        };
+        let status = saved.observation.status;
+        let worker = if (confirmed_pending
+            && status.state == RunState::Queued
+            && status.raw_state == "PENDING")
+            || (phase == Phase::History && status.state.is_terminal())
+        {
+            self.observation(&prepared)?
+                .map(|saved| saved.evidence.worker.phase)
+        } else {
+            None
+        };
+        let work = evidence_work(
+            phase,
+            status.state,
+            &status.raw_state,
+            worker,
+            confirmed_pending,
+        );
+        if work == Work::Collect && self.results_settled(&prepared)? {
+            return Ok(Work::Probe);
+        }
+        Ok(work)
     }
     fn results_settled(&self, prepared: &Prepared) -> Result<bool> {
         if self.artifact_saved(prepared)?.is_some() {
@@ -468,6 +564,127 @@ impl Samples {
 #[cfg(test)]
 mod terminal_settle_tests {
     use super::*;
+
+    #[test]
+    fn pending_skips_both_reads_until_dispatch_or_direct_completion() {
+        let policy = Policy {
+            enabled: true,
+            interval_seconds: 10,
+            rpc_timeout_seconds: 5,
+        };
+        let actions = BTreeSet::from(["trial".to_owned()]);
+        let mut schedule = Schedule::slurm();
+        let mut samples = Samples::default();
+        let pending = PendingRounds::default();
+        for round in 0..5 {
+            for (offset, expected) in [Phase::Scheduler, Phase::Worker, Phase::History]
+                .into_iter()
+                .enumerate()
+            {
+                let now = round * 12 + offset as u64;
+                let (next, selected) = schedule.select(&actions, now, &policy);
+                let (action, phase) = selected.unwrap();
+                assert_eq!(phase, expected);
+                let confirmed = pending.begin_phase(&action, phase);
+                schedule = match evidence_work(phase, RunState::Queued, "PENDING", None, confirmed)
+                {
+                    Work::Skip => {
+                        assert_ne!(phase, Phase::Scheduler);
+                        next.skipped(&action, now, &policy)
+                    }
+                    Work::Probe => {
+                        assert_eq!(phase, Phase::Scheduler);
+                        pending.record(&action, phase, &pending_result());
+                        samples.phases.insert(format!("{phase:?}"), sample(0));
+                        next.outcome(&action, now, &policy, true, false)
+                    }
+                    Work::Collect => panic!("collection before dispatch"),
+                };
+            }
+        }
+        assert_eq!(samples.phases.len(), 1);
+        assert!(!samples.stop_without_receipt(false));
+        for phase in [Phase::Worker, Phase::History] {
+            for (state, raw) in [
+                (RunState::Running, "RUNNING"),
+                (RunState::Succeeded, "COMPLETED"),
+                (RunState::Failed, "FAILED"),
+                (RunState::Queued, "REQUEUED"),
+            ] {
+                assert_eq!(evidence_work(phase, state, raw, None, true), Work::Probe);
+            }
+            assert_eq!(
+                evidence_work(
+                    phase,
+                    RunState::Queued,
+                    "PENDING",
+                    Some(WorkerPhase::Started),
+                    true
+                ),
+                Work::Probe
+            );
+        }
+        assert_eq!(
+            evidence_work(
+                Phase::History,
+                RunState::Succeeded,
+                "COMPLETED",
+                Some(WorkerPhase::Finished),
+                false
+            ),
+            Work::Collect
+        );
+    }
+
+    fn pending_result() -> Result<Value> {
+        Ok(json!({"scheduler_observation":{"status":{"state":"QUEUED","raw_state":"PENDING"}}}))
+    }
+
+    #[test]
+    fn failed_scheduler_refresh_restores_probes_despite_saved_pending() {
+        let pending = PendingRounds::default();
+        let action = "trial";
+        let work = |phase, worker| {
+            evidence_work(
+                phase,
+                RunState::Queued,
+                "PENDING",
+                worker,
+                pending.begin_phase(action, phase),
+            )
+        };
+        for key in [action, "other"] {
+            pending.begin_phase(key, Phase::Scheduler);
+            pending.record(key, Phase::Scheduler, &pending_result());
+        }
+        assert_eq!(work(Phase::Worker, None), Work::Skip);
+        assert_eq!(work(Phase::History, None), Work::Skip);
+
+        let mut worker = None;
+        for observed in [WorkerPhase::Started, WorkerPhase::Finished] {
+            pending.begin_phase(action, Phase::Scheduler);
+            pending.record(
+                action,
+                Phase::Scheduler,
+                &Err(Error::ObservationUnavailable),
+            );
+            assert_eq!(work(Phase::Worker, worker), Work::Probe);
+            assert_eq!(work(Phase::History, worker), Work::Probe);
+            worker = Some(observed);
+            assert_eq!(work(Phase::History, worker), Work::Probe);
+            assert!(pending.begin_phase("other", Phase::Worker));
+        }
+        assert_eq!(
+            evidence_work(
+                Phase::History,
+                RunState::Succeeded,
+                "COMPLETED",
+                worker,
+                false
+            ),
+            Work::Collect
+        );
+    }
 
     fn sample(failures: u32) -> Sample {
         Sample {
