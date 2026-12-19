@@ -2909,7 +2909,7 @@ fn validate_glob_executor(spec: &Spec, executor_id: &str, executor: &Value) -> R
                 && executor["capabilities"]["oss_checkpoint_archive"] != true))
     {
         return Err(Error::Submit(format!(
-            "{executor_id} (Slurm) does not support --checkpoint-glob with the requested archive policy. Check executor capabilities or choose a scanning executor."
+            "{executor_id} (Slurm) does not support --checkpoint-glob with the requested archive policy. Choose a scanning executor or pass --checkpoint-glob '' to clear the project glob. If the Run writes no checkpoints, use --no-checkpoints."
         )));
     }
     Ok(())
@@ -5325,6 +5325,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Slurm") && err.contains("--checkpoint-glob"));
+        assert!(err.contains("--checkpoint-glob ''") && err.contains("--no-checkpoints"));
         let mut supported = slurm.clone();
         supported["capabilities"] = json!({"checkpoint_glob":true,"oss_checkpoint_archive":true});
         validate_executor_inputs(&s, "compute", &supported).unwrap();
