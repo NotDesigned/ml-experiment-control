@@ -50,6 +50,31 @@ const CHECK: Duration = Duration::from_secs(600);
 /// Up to 64 MiB of code, or a worker, through the gateway.
 const TRANSFER: Duration = Duration::from_secs(1200);
 
+// Only reconnect for idempotent file delivery. The restore, Action claim and
+// scheduler RPC are outside this loop and cannot be repeated by it.
+fn deliver_with_reconnect(
+    cancelled: &AtomicBool,
+    mut result: Result<()>,
+    mut deliver: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> Result<()> {
+    for seconds in [3, 6, 9] {
+        if !matches!(
+            &result,
+            Err(Error::DeliveryGateway(DeliveryFailure::ConnectionFailed))
+        ) || cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
+        wait(Duration::from_secs(seconds));
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        result = deliver();
+    }
+    result
+}
+
 /// What one gateway command did. A transport failure is never an answer.
 struct Answer {
     succeeded: bool,
@@ -476,6 +501,35 @@ impl Service {
         prepared: &Prepared,
         cancelled: &AtomicBool,
     ) -> Result<()> {
+        let initial = self.deliver_files(backend, prepared, cancelled);
+        deliver_with_reconnect(
+            cancelled,
+            initial,
+            || {
+                let action = prepared.plan["action_id"]
+                    .as_str()
+                    .ok_or(Error::Authority)?;
+                let facts = self.facts(&prepared.binding.project, &prepared.binding.run_id)?;
+                if facts.binding != prepared.binding
+                    || facts.scheduler_state != "NOT_SUBMITTED"
+                    || facts.submitted
+                    || self.actions.observe(action)?["execution"]["status"] != "PREPARED"
+                {
+                    return Err(Error::Authority);
+                }
+                self.check(prepared)?;
+                self.deliver_files(backend, prepared, cancelled)
+            },
+            std::thread::sleep,
+        )
+    }
+
+    fn deliver_files(
+        &self,
+        backend: &Backend,
+        prepared: &Prepared,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
         self.refresh_helper(backend, cancelled)?;
         let (manifest, _) = prepared
             .request
@@ -505,6 +559,68 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_only_until_frozen_files_are_ready() {
+        let disconnected = || Err(gateway_failure(b"Connection refused"));
+        for recovery in [Some(1), Some(3), None] {
+            let mut retries = 0;
+            let mut waits = Vec::new();
+            let result = deliver_with_reconnect(
+                &AtomicBool::new(false),
+                disconnected(),
+                || {
+                    retries += 1;
+                    if Some(retries) == recovery {
+                        Ok(())
+                    } else {
+                        disconnected()
+                    }
+                },
+                |delay| waits.push(delay.as_secs()),
+            );
+            assert_eq!(retries, recovery.unwrap_or(3));
+            assert_eq!(waits, [3, 6, 9][..retries]);
+            if recovery.is_some() {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    failure_of(&result.unwrap_err()),
+                    Some(DeliveryFailure::ConnectionFailed)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_or_non_connection_failure_stops_delivery() {
+        let cancelled = AtomicBool::new(false);
+        for error in [
+            Error::DeliveryUnavailable,
+            Error::DeliveryGateway(DeliveryFailure::AuthenticationFailed),
+            Error::DeliveryGateway(DeliveryFailure::HostKeyRejected),
+            Error::DeliveryRefused,
+        ] {
+            let expected = failure_of(&error);
+            let result = deliver_with_reconnect(
+                &cancelled,
+                Err(error),
+                || panic!("unexpected delivery"),
+                |_| panic!("unexpected delay"),
+            );
+            assert_eq!(failure_of(&result.unwrap_err()), expected);
+        }
+        let result = deliver_with_reconnect(
+            &cancelled,
+            Err(gateway_failure(b"Connection refused")),
+            || panic!("cancelled delivery"),
+            |_| cancelled.store(true, std::sync::atomic::Ordering::Relaxed),
+        );
+        assert_eq!(
+            failure_of(&result.unwrap_err()),
+            Some(DeliveryFailure::ConnectionFailed)
+        );
+    }
 
     #[test]
     fn gateway_failures_preserve_the_http_contract_and_only_fixed_reasons() {

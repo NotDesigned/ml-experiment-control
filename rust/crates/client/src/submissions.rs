@@ -872,7 +872,11 @@ fn observe_polling(
     let (mut initial, recovery_error) = match send(&plan(command)?) {
         Ok(value) => (Some(value), None),
         Err(Error::Http(failure))
-            if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
+            if (failure.status == 500
+                && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN")
+                || (executing
+                    && failure.status == 503
+                    && failure.error_code == "SLURM_DELIVERY_UNCONFIRMED") =>
         {
             (None, Some(Error::Http(failure)))
         }
@@ -895,6 +899,10 @@ fn observe_polling(
             .as_u64()
             .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
     };
+    let delivery_failed = recovery_error
+        .as_ref()
+        .and_then(Error::http)
+        .is_some_and(|failure| failure.error_code == "SLURM_DELIVERY_UNCONFIRMED");
     // File delivery can outlast the execute response. Only poll the original
     // ledger entry. A reconciliation error gets one lookup and no further write.
     let mut delays = [3, 6, 9].into_iter();
@@ -933,13 +941,43 @@ fn observe_polling(
         {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
-        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+        // Another authorized executor may complete the same Action. Only
+        // observe it here, even if delivery failed before the claim.
+        let keep_polling = !delivery_failed
+            || status == "EXECUTING"
+            || snapshot["delivery_failure"] == "CONNECTION_FAILED";
+        if keep_polling
+            && executing
+            && recovery_error.is_some()
+            && matches!(status, "PREPARED" | "EXECUTING")
+        {
             if let Some(seconds) = delays.next() {
                 previous = observed;
                 prior_status = status.to_owned();
                 wait(std::time::Duration::from_secs(seconds));
                 continue;
             }
+        }
+        if delivery_failed {
+            use ml_exp_core::slurm::delivery::DeliveryFailure;
+            if status == "VERIFIED"
+                && snapshot["execution"]["result"]["submission"]["backend_job_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                return Ok(snapshot);
+            }
+            let detail = if status == "PREPARED" {
+                let reason =
+                    serde_json::from_value::<DeliveryFailure>(snapshot["delivery_failure"].clone())
+                        .ok()
+                        .filter(|reason| reason.code() == "SLURM_DELIVERY_UNCONFIRMED")
+                        .unwrap_or(DeliveryFailure::Unconfirmed);
+                format!("ledger status PREPARED, {}", reason.detail())
+            } else {
+                format!("ledger status {status}, delivery was not confirmed")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
         if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
@@ -1182,6 +1220,116 @@ mod recovery_tests {
                 poll(vec![pending.clone(), stale], &[3]),
                 Err(Error::SubmissionUnconfirmed { .. })
             ));
+        }
+    }
+
+    fn delivery_error() -> Error {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                503,
+                Some("SLURM_DELIVERY_UNCONFIRMED"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    #[test]
+    fn gateway_recovery_confirms_only_the_original_bound_job_without_replay() {
+        for bound in [true, false] {
+            let mut prepared = snapshot("PREPARED", 1);
+            prepared["delivery_failure"] = json!("CONNECTION_FAILED");
+            let mut done = snapshot("VERIFIED", 3);
+            if bound {
+                done["execution"]["result"] = json!({"submission":{"backend_job_id":"12345"}});
+            }
+            let mut reads = [prepared, snapshot("EXECUTING", 2), done.clone()].into_iter();
+            let mut calls = Vec::new();
+            let mut delays = Vec::new();
+            let result = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    calls.push(request.is_mutation());
+                    if request.is_mutation() {
+                        assert!(request.path().ends_with(&format!("{ID}/execute")));
+                        return Err(delivery_error());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(request, reads.next().unwrap())
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(calls, [true, false, false, false]);
+            assert_eq!(delays, [3, 6]);
+            if bound {
+                assert_eq!(result.unwrap(), done);
+            } else {
+                assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_failure_reads_only_the_same_prepared_attempt_and_stops_dispatch() {
+        for (attempt, reason, expected) in [
+            ("attempt-001", "CONNECTION_FAILED", "SSH connection"),
+            ("attempt-001", "untrusted diagnostic", "not confirmed"),
+            ("attempt-002", "CONNECTION_FAILED", "identity mismatch"),
+        ] {
+            let mut requests = Vec::new();
+            let mut delays = Vec::new();
+            let outcomes: Vec<_> = crate::submit::batch_outcomes(&[1, 2], |_| {
+                observe_polling(
+                    Command::Execute {
+                        submission: ID,
+                        confirmation: &format!("EXECUTE {ID}"),
+                        reason: "test",
+                    },
+                    &snapshot("PREPARED", 1),
+                    |request| {
+                        requests.push(request.is_mutation());
+                        if request.is_mutation() {
+                            assert!(request.path().ends_with("/execute"));
+                            return Err(delivery_error());
+                        }
+                        assert!(request.path().ends_with(ID));
+                        let mut prepared = snapshot("PREPARED", 1);
+                        prepared["attempt_id"] = json!(attempt);
+                        prepared["delivery_failure"] = json!(reason);
+                        response(request, prepared)
+                    },
+                    |delay| delays.push(delay.as_secs()),
+                )
+            })
+            .collect();
+            if attempt == "attempt-001" && reason == "CONNECTION_FAILED" {
+                assert_eq!(delays, [3, 6, 9]);
+                assert_eq!(requests, [true, false, false, false, false]);
+            } else {
+                assert!(delays.is_empty());
+                assert_eq!(requests, [true, false]);
+            }
+            assert_eq!(outcomes.len(), 1);
+            let error = outcomes[0].1.as_ref().unwrap_err();
+            let document = crate::error_document(error);
+            assert_eq!(document["error"]["submission_id"], ID);
+            assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            assert!(error.to_string().contains(expected));
+            assert!(!error.to_string().contains("untrusted diagnostic"));
+            if attempt == "attempt-001" {
+                assert!(error.to_string().contains("PREPARED"));
+                assert_eq!(error.http().unwrap().status, 503);
+                assert_eq!(error.code(), "SLURM_DELIVERY_UNCONFIRMED");
+            } else {
+                assert!(!error.to_string().contains("SSH connection"));
+            }
         }
     }
 
