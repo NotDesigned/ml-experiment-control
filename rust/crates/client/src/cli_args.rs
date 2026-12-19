@@ -2478,7 +2478,7 @@ pub(crate) struct SubmitArgs {
     /// Explicitly start a fresh W&B Run instead of inheriting the parent Run's W&B curve on `--fork-state`.
     #[arg(long, conflicts_with = "wandb_resume_from")]
     pub(crate) new_wandb_run: bool,
-    /// Keep backend state/ from automatic purge until `ml-exp purge <run>`.
+    /// Keep backend state/ and disable automatic checkpoint pruning on managed Slurm.
     #[arg(long, conflicts_with = "auto_purge_state_on_success")]
     pub(crate) keep_state: bool,
     /// Immediately auto-purge backend `state/` once a `SUCCEEDED` Run's artifacts & checkpoints are verified (bypasses purge delay).
@@ -2489,7 +2489,7 @@ pub(crate) struct SubmitArgs {
     )]
     pub(crate) auto_purge_state_on_success: bool,
     /// `$STATE_DIR`-relative glob pattern (e.g. `work/train/checkpoints/step_*.pt`) watched by the worker sidecar to hash and archive checkpoints to OSS off the training thread.
-    /// Slurm requires explicit checkpoint registration and does not scan globs.
+    /// Managed Slurm with archive=all keeps two local generations and reclaims verified state 24h after success. Use --keep-state to opt out.
     #[arg(long)]
     pub(crate) checkpoint_glob: Option<String>,
     /// Object-store checkpoint upload policy (`all`, `final`, or `off`; set `off` or `final` on local agents to save uplink bandwidth).

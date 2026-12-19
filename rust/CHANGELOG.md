@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.0 (2026-12-19)
+
+- New managed Slurm runs with a checkpoint glob and archive=all keep the latest two local generations. Reclaim older weights only after verifying OSS and checking local content. Use --keep-state to disable both cleanup stages.
+- After successful training, collection and a 24-hour grace period, reclaim covered state. --auto-purge-state skips the delay. Inspect holds and removals with ml-exp run checkpoints and restore verified copies on a new run with --resume-from.
+
 ## 0.44.0 (2026-12-19)
 
 - Enable checkpoint scanning for managed Slurm gateways. Register stable files and verify OSS copies with the existing archive receipts. FB-7056d8e96cc6f1d7.

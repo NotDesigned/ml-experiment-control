@@ -29,6 +29,7 @@ pub const CHECKPOINT_SYNC: &str = "slurm-checkpoint-sync";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CheckpointSync {
+    Reclaim(Box<Reclaim>),
     Scan {
         state_root: String,
         pattern: String,
@@ -45,12 +46,35 @@ pub enum CheckpointSync {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SyncResult {
+    Reclaimed {
+        request_id: String,
+        removed_bytes: u64,
+    },
+    Protected,
     Idle,
     Ready(Value),
     Uploaded {
         part_crc64: Vec<u64>,
         file_sha256: Vec<String>,
     },
+}
+
+/// Only issued by the observer after fresh object-store verification. An
+/// empty prune list is never interpreted as permission to purge a workspace.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reclaim {
+    pub plan: crate::maintenance::Plan,
+    pub pattern: String,
+    pub archives: Vec<(Value, crate::checkpoints::archive::Receipt)>,
+    pub operation: ReclaimOperation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReclaimOperation {
+    Prune(std::collections::BTreeSet<String>),
+    PurgeState,
 }
 
 pub fn incoming_name(attempt: &str, checkpoint_id: &str) -> helper::Result<String> {

@@ -128,11 +128,34 @@ appear in `archives` with a verified receipt before treating it as backed up.
 A completed scan can have zero matches. Registration, scan completion and
 training success alone do not prove an OSS copy.
 
-Slurm does not automatically purge shared state. To reclaim space keep a
-recent working generation, check for active readers and verify a new Run can
-restore the exact checkpoint with `--resume-from`. In-place retry and
-`--mount-run` may still need shared files. Deleting an entire state directory
-also loses files outside the selected generations.
+### Managed Slurm retention
+
+Starting with 0.45, new managed Slurm Runs with a glob and archive mode
+`all` freeze a local retention policy at creation. Check `submit --preflight`
+for `state_retention`. Use `--keep-state` to opt out, including for readers
+outside ml-exp. Previous Runs, `off`, `final` and Runs without a glob keep
+their existing behavior. Disable trainer-side rotation to let ml-exp see
+each generation. Publish unique immutable step paths.
+
+- The observer keeps the two highest registered steps on local storage.
+  When uploads have drained it rechecks older objects against OSS, then
+  removes matching local weights by content. Live companion metadata stays.
+- After successful scheduler and worker receipts, metrics collection,
+  result publication and at least one verified checkpoint, a 24-hour
+  delay starts. `--auto-purge-state` sets the delay to zero. A final OSS
+  recheck and an inventory under the worker lock guard removal of this
+  Attempt's `state/` only. Reserve `state/cache/` for disposable files.
+  Unknown files or changed metadata outside the cache hold the workspace.
+  Outputs, worker evidence, source, registry and OSS copies remain available.
+- Local dependencies including mounts, forks and local retries hold cleanup
+  until their scheduler state is terminal. Missing reader evidence also
+  holds cleanup. After a purge, use `--resume-from` on a new Run with the
+  selected archive. In-place retry requires the local checkpoint.
+- Inspect `ml-exp run checkpoints PROJECT/RUN --json` without changing
+  anything. `state_purge` reports the policy, protected steps, candidates,
+  pruned IDs, pruning bytes, active readers, due time and status. A completed
+  checkpoint scan can still have pending cleanup. `UNARCHIVED_FILES` keeps
+  local state and `OSS_RECHECK_FAILED` retries verification.
 
 ### Restore a cloud checkpoint on Slurm
 

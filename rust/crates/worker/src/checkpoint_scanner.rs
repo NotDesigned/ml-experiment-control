@@ -488,6 +488,17 @@ enum HashOutcome {
     Changed,
 }
 
+pub(crate) fn matches_record(
+    root: &Directory,
+    path: &str,
+    expected: &checkpoints::FileRecord,
+) -> io::Result<bool> {
+    Ok(
+        matches!(hash_stable_file(root, path)?, HashOutcome::Stable { bytes, sha256 }
+        if bytes == expected.bytes && sha256 == expected.sha256),
+    )
+}
+
 fn hash_stable_file(root: &Directory, rel_path: &str) -> io::Result<HashOutcome> {
     let mut file = match open_relative(root, rel_path) {
         Ok(f) => f,

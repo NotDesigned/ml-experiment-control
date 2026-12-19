@@ -183,6 +183,7 @@ impl Service {
                     "status.json",
                     &retry_status(project, run, &next, now),
                 )?;
+                self.reserve_local_inputs(&attempt)?;
                 stage
                     .publish_directory(&attempts, OsStr::new(&next))
                     .map_err(why!(Error::Uncertain))?;

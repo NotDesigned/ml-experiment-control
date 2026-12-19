@@ -329,7 +329,7 @@ impl Service {
             .iter()
             .find(|run| run.reference.run_id == request.run_id);
         // A repeat keeps what the Run froze, even after an upgrade changed the worker.
-        let (route, offer, project_cache) = if let Some(existing) = existing {
+        let (route, offer, project_cache, retention) = if let Some(existing) = existing {
             if existing.reference.root_index != 0
                 || existing.reference.relative_components != [request.run_id.clone()]
             {
@@ -350,6 +350,7 @@ impl Service {
                     )
                 }),
                 manifest["native_creation"].get("project_cache").cloned(),
+                manifest["native_creation"].get("state_retention").cloned(),
             )
         } else {
             // Pin the requested attempt even if the source run has since advanced.
@@ -382,6 +383,7 @@ impl Service {
                 Some(resolved),
                 self.delivery_offer(backend),
                 Some(json!(true)),
+                super::retention::policy(&request),
             )
         };
         if let Some(code) = &request.code_source_id {
@@ -425,6 +427,10 @@ impl Service {
             now,
             archive.as_ref(),
         )?;
+        if let Some(policy) = retention {
+            documents.run["native_creation"]["state_retention"] = policy.clone();
+            documents.attempt["native_creation"]["state_retention"] = policy;
+        }
         if let Some(pc) = project_cache {
             documents.run["native_creation"]["project_cache"] = pc.clone();
             documents.attempt["native_creation"]["project_cache"] = pc;
@@ -516,6 +522,7 @@ impl Service {
             {
                 return Err(Error::Authority);
             }
+            self.reserve_local_inputs(&documents.attempt)?;
             let published = stage
                 .publish_directory(&root, OsStr::new(&request.run_id))
                 .map_err(why!(Error::Uncertain))?;

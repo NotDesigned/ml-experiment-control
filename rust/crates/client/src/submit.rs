@@ -3392,6 +3392,25 @@ pub fn preflight_with_seeds(
         "warnings": warnings,
         "backend": backend,
     });
+    if chosen["capabilities"]["checkpoint_retention"] == true
+        && spec.extra.contains_key("checkpoint_glob")
+        && spec.extra.get("keep_state") != Some(&Value::Bool(true))
+        && spec
+            .extra
+            .get("checkpoint_archive")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            == "all"
+    {
+        let seconds = if spec.extra.get("auto_purge_state_on_success") == Some(&Value::Bool(true)) {
+            0
+        } else {
+            86400
+        };
+        doc["state_retention"] = json!({"keep_latest":2,"delay_seconds":seconds});
+        warnings.push(format!("Managed Slurm keeps the latest two checkpoints locally after OSS verification. Eligible state is reclaimed {seconds}s after success and collection. Use --keep-state to retain it."));
+        doc["warnings"] = json!(warnings);
+    }
     doc["metrics_hint"] = if let Some(workspace) = spec.extra.get("workspace") {
         doc["workspace"] = workspace.clone();
         let filters = spec
