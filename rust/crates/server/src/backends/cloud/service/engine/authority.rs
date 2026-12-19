@@ -435,6 +435,13 @@ impl Service {
                 _ => None,
             },
         };
+        if request.periodic_eval.is_some() && archive.as_ref() != Some(&Value::Bool(true)) {
+            return Err(cloud::Error {
+                code: "PERIODIC_EVAL_REQUIRES_CHECKPOINT_ARCHIVE".into(),
+                http_status: Some(422),
+                uncertain: false,
+            });
+        }
         // A Run that reads a generation in place must not read one whose Attempt's
         // state/ the platform purges once copied, nor one from a different executor
         // whose local filesystem is unreachable; it must copy via OSS archive as well.

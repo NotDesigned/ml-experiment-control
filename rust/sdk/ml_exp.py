@@ -1,14 +1,15 @@
-"""ML-Exp scalar SDK. Standalone Python 3.8+, no network or dependencies."""
+"""ML-Exp scalar and table SDK. Standalone Python 3.8+, no network or dependencies."""
 import atexit
 import json
 import math
 import os
+import re
 import stat
 from pathlib import Path
 import threading
 import time
 
-__version__ = "0.41.23"
+__version__ = "0.42.0"
 _active = None
 _lock = threading.RLock()
 _context = {"epoch", "timestamp", "dataset_id", "variant_id", "checkpoint_id",
@@ -42,6 +43,32 @@ def _rank():
         if key in os.environ:
             return int(os.environ[key])
     return 0
+
+
+def _table(name, columns, rows, step, checkpoint_id=None):
+    if (not isinstance(name, str) or len(name) > 128 or
+            not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", name)):
+        raise ValueError("table name must be a relative slash-separated identifier")
+    if type(step) is not int or not 0 <= step < 2**63:
+        raise ValueError("table requires an absolute nonnegative step")
+    if isinstance(columns, str) or not isinstance(columns, (tuple, list)):
+        raise ValueError("expected column names")
+    columns = [_label(c) for c in columns]
+    if not 1 <= len(columns) <= 64 or len(set(columns)) != len(columns):
+        raise ValueError("expected 1-64 unique column names")
+    data = []
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) != len(columns) or len(data) >= 1024:
+            raise ValueError("invalid table width or more than 1024 rows")
+        if any(v is not None and type(v) not in (int, float, str, bool) for v in row):
+            raise ValueError("table cells must be JSON scalars")
+        data.append(list(row))
+    if not data:
+        raise ValueError("empty table")
+    result = dict(name=name, columns=columns, rows=data, step=step)
+    if checkpoint_id is not None:
+        result["checkpoint_id"] = _label(checkpoint_id)
+    return result
 
 
 class _Summary(dict):
@@ -125,6 +152,10 @@ class Run:
                 if not first or len(line) > 16384 or set(row) != {"ml_exp", "config"} or not isinstance(row["config"], dict):
                     raise ValueError("invalid or duplicate config header")
                 previous = row["config"]
+            elif "table" in row:
+                if set(row) != {"ml_exp", "table"} or not isinstance(row["table"], dict):
+                    raise ValueError("invalid table record")
+                _encode({"ml_exp": 1, "table": _table(**row["table"])})
             else:
                 name, step, value = _label(row.get("name")), row.get("step"), row.get("value")
                 units[name] = _label(row.get("unit"))
@@ -144,6 +175,17 @@ class Run:
         self.config = previous
         self.units = {**units, **self.units}
         stream.seek(0, os.SEEK_END)
+
+    def log_table(self, name, columns, rows, *, step, checkpoint_id=None):
+        """Send a bounded public result table without advancing the training step."""
+        with _lock:
+            if self._rank != 0 or self._pid != os.getpid():
+                return
+            if self._closed:
+                raise RuntimeError("run has already finished")
+            table = _table(name, columns, rows, step, checkpoint_id)
+            self._file.write(_encode({"ml_exp": 1, "table": table}))
+            self._file.flush()
 
     def log(self, data, *, step=None, units=None, summary=False, **context):
         with _lock:
@@ -215,6 +257,12 @@ def log(data, *, step=None, **options):
     if _active is None:
         raise RuntimeError("call ml_exp.init() before log()")
     _active.log(data, step=step, **options)
+
+
+def log_table(name, columns, rows, *, step, checkpoint_id=None):
+    if _active is None:
+        raise RuntimeError("call ml_exp.init() before log_table()")
+    _active.log_table(name, columns, rows, step=step, checkpoint_id=checkpoint_id)
 
 
 def finish():

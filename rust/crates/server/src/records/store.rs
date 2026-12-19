@@ -22,7 +22,7 @@ const PUBLISHED_TOTAL: &str = "MAX((SELECT COALESCE(MAX(seq),0) FROM events WHER
 const KEY: &str = "(SELECT scope_key FROM scope_keys WHERE scope=SCOPE)";
 const METRIC_ROWS: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
 const METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
-const DERIVED_METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),payload FROM derived_events WHERE scope_key=? ORDER BY seq";
+const DERIVED_METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),payload FROM derived_events WHERE scope_key=? AND json_extract(payload,'$.kind')!='metric_table' ORDER BY seq DESC";
 const LATEST_LIFECYCLE: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='lifecycle' ORDER BY seq DESC LIMIT 1";
 
 pub struct Store {
@@ -572,6 +572,28 @@ impl Store {
         Ok(result)
     }
 
+    pub(crate) fn metric_tables(
+        &self,
+        guard: &RecordGuard<'_>,
+        attempt: &str,
+    ) -> Result<Vec<Value>> {
+        self.require_guard(guard)?;
+        let scope = Scope::new(&guard.project, &guard.run, attempt).encoded()?;
+        self.database.read_only(|connection| -> Result<_> {
+            let keyed=ScopeRow::find(connection,&scope)?;
+            let mut q=connection.prepare("SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metric_table' ORDER BY seq LIMIT 129")?;
+            let mut rows=q.query([keyed.key])?;
+            let mut out=Vec::new();
+            let mut bytes=0usize;
+            while let Some(row)=rows.next()? {
+                let raw=keyed.text(row.get(1)?,row.get(0)?)?;
+                bytes=bytes.saturating_add(raw.len());
+                if bytes>2*1024*1024 || out.len()>=128 {return Err(Error::Invalid("evaluation tables exceed read budget"))}
+                out.push(serde_json::from_str::<Value>(&raw)?["table"].take());
+            }
+            Ok(out)
+        })
+    }
     /// Read post-hoc derived metric observations (`derived_events`, e.g. from
     /// `ml-exp attach-eval` or `append-derived`) for `attempt` within explicit
     /// HTTP-boundary budgets, while keeping `metric_records` strictly limited
@@ -583,6 +605,21 @@ impl Store {
         maximum_bytes: usize,
         maximum_records: usize,
     ) -> Result<Vec<Value>> {
+        let (items, complete) =
+            self.derived_window(guard, attempt, maximum_bytes, maximum_records)?;
+        if !complete {
+            return Err(Error::Invalid("metric history exceeds read budget"));
+        }
+        Ok(items)
+    }
+
+    pub(crate) fn derived_window(
+        &self,
+        guard: &RecordGuard<'_>,
+        attempt: &str,
+        maximum_bytes: usize,
+        maximum_records: usize,
+    ) -> Result<(Vec<Value>, bool)> {
         self.require_guard(guard)?;
         let scope = Scope::new(&guard.project, &guard.run, attempt).encoded()?;
         let result = self.database.read_only(|connection| -> Result<_> {
@@ -591,6 +628,7 @@ impl Store {
             let mut rows = statement.query([keyed.key])?;
             let mut bytes = 0usize;
             let mut items = Vec::new();
+            let mut complete = true;
             while let Some(row) = rows.next()? {
                 let size: i64 = row.get(0)?;
                 let size = usize::try_from(size)
@@ -599,7 +637,8 @@ impl Store {
                     .checked_add(size)
                     .is_none_or(|size| size > maximum_bytes)
                 {
-                    return Err(Error::Invalid("metric history exceeds read budget"));
+                    complete = false;
+                    break;
                 }
                 let raw: String = row.get(1)?;
                 bytes = bytes
@@ -615,11 +654,13 @@ impl Store {
                     .checked_add(observations.len())
                     .is_none_or(|size| size > maximum_records)
                 {
-                    return Err(Error::Invalid("metric history exceeds read budget"));
+                    complete = false;
+                    break;
                 }
-                items.extend(observations.iter().cloned());
+                items.extend(observations.iter().rev().cloned());
             }
-            Ok(items)
+            items.reverse();
+            Ok((items, complete))
         })?;
         self.require_guard(guard)?;
         Ok(result)

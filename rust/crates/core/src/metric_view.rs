@@ -1,0 +1,183 @@
+//! Presentation is independent of the validation schema and the scientific protocol.
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Rules = BTreeMap<String, Rule>;
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rule {
+    pub kind: Option<String>,
+    pub group: Option<String>,
+    pub goal: Option<String>,
+    pub visible: Option<bool>,
+    pub primary: Option<bool>,
+}
+pub fn validate(rules: &Rules) -> bool {
+    rules.len() <= 128
+        && rules.iter().all(|(name, r)| {
+            !name.is_empty()
+                && name.len() <= 128
+                && !name.trim_end_matches('*').contains('*')
+                && !name.ends_with("**")
+                && !name.chars().any(char::is_control)
+                && r.kind
+                    .as_deref()
+                    .is_none_or(|v| matches!(v, "curve" | "diagnostic" | "score" | "detail"))
+                && r.goal
+                    .as_deref()
+                    .is_none_or(|v| matches!(v, "minimize" | "maximize"))
+                && r.group.as_ref().is_none_or(|v| {
+                    !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control)
+                })
+        })
+}
+/// Exact keys override prefixes one property at a time. A primary result is
+/// still a history point, even when only one checkpoint has been evaluated.
+pub fn resolve(rules: &Rules, name: &str) -> Rule {
+    let group = name.split('/').next().unwrap_or(name);
+    let kind = match group {
+        "optim" | "perf" | "hc" => "diagnostic",
+        "eval" if name.ends_with("_mean") || name.ends_with("_avg") || name == "eval/val_loss" => {
+            "score"
+        }
+        "eval" => "detail",
+        _ => "curve",
+    };
+    let mut rule = Rule {
+        kind: Some(kind.into()),
+        group: Some(group.into()),
+        ..Rule::default()
+    };
+    let mut matches: Vec<_> = rules
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() == name || key.strip_suffix('*').is_some_and(|p| name.starts_with(p))
+        })
+        .collect();
+    matches.sort_by_key(|(k, _)| (!k.ends_with('*'), k.len()));
+    for (_, r) in matches {
+        if r.kind.is_some() {
+            rule.kind.clone_from(&r.kind);
+        }
+        if r.group.is_some() {
+            rule.group.clone_from(&r.group);
+        }
+        if r.goal.is_some() {
+            rule.goal.clone_from(&r.goal);
+        }
+        rule.primary = r.primary.or(rule.primary);
+        rule.visible = r.visible.or(rule.visible);
+    }
+    rule.visible.get_or_insert(
+        rule.primary == Some(true) || matches!(rule.kind.as_deref(), Some("curve" | "score")),
+    );
+    rule
+}
+
+/// Latest and best use measured steps, never arrival order. Conflicting
+/// observations at one coordinate cannot be ranked. No inferred final score.
+pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: bool) -> Value {
+    let mut by_key: BTreeMap<String, BTreeMap<u64, Option<f64>>> = BTreeMap::new();
+    let mut contexts = BTreeMap::new();
+    for row in records {
+        let conflicting = row["status"] == "CONFLICTING";
+        if row["summary"] == true || (row["status"] != "VALID" && !conflicting) {
+            continue;
+        }
+        let (Some(step), Some(name)) = (row["step"].as_u64(), row["name"].as_str()) else {
+            continue;
+        };
+        let value = if conflicting {
+            None
+        } else if let Some(v) = row["value"].as_f64() {
+            Some(v)
+        } else {
+            continue;
+        };
+        let ctx = json!({"name":name,"unit":row["unit"],"dataset_id":row["dataset_id"],"variant_id":row["variant_id"],"protocol_id":row["protocol_id"]});
+        let key = ctx.to_string();
+        contexts.entry(key.clone()).or_insert(ctx);
+        by_key
+            .entry(key)
+            .or_default()
+            .entry(step)
+            .and_modify(|old| {
+                if *old != value {
+                    *old = None
+                }
+            })
+            .or_insert(value);
+    }
+    let total = by_key.len();
+    let mut entries = Vec::new();
+    for (key, points) in by_key {
+        let ctx = &contexts[&key];
+        let name = ctx["name"].as_str().unwrap_or_default();
+        let rule = resolve(rules, name);
+        if !all && rule.primary != Some(true) && rule.visible != Some(true) {
+            continue;
+        }
+        let mut best: Option<(u64, f64)> = None;
+        let mut conflicts = BTreeSet::new();
+        for (&s, v) in &points {
+            let Some(v) = *v else {
+                conflicts.insert(s);
+                continue;
+            };
+            if rule.goal.is_some()
+                && best.is_none_or(|(_, prev)| {
+                    if rule.goal.as_deref() == Some("minimize") {
+                        v < prev
+                    } else {
+                        v > prev
+                    }
+                })
+            {
+                best = Some((s, v))
+            }
+        }
+        let point = |step: u64| {
+            points
+                .get(&step)
+                .copied()
+                .flatten()
+                .map(|value| json!({"step":step,"value":value}))
+        };
+        entries.push(
+            json!({"context":ctx,"rule":rule,"points":points.len()-conflicts.len(),
+            "conflicts":conflicts,"latest":points.last_key_value().and_then(|(&s,_)|point(s)),
+            "best":best.and_then(|(s,_)|point(s)),"final":final_step.and_then(point)}),
+        );
+    }
+    json!({"series":entries,"total_series":total,"final_step":final_step})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn score_keeps_history_and_late_results_do_not_rewind_progress() {
+        let rules: Rules =
+            serde_json::from_value(json!({"eval/*":{"kind":"detail","visible":false},
+            "eval/f1":{"primary":true,"kind":"score","goal":"maximize"}}))
+            .unwrap();
+        assert!(validate(&rules));
+        let row = |step: u64, value: f64| json!({"name":"eval/f1","status":"VALID","step":step,"unit":"1","value":value});
+        let rows = [row(4000, 0.6), row(2000, 0.8), row(2000, 0.8)];
+        let r = overview(&rows, &rules, Some(6000), false);
+        let s = &r["series"][0];
+        assert_eq!(s["points"], 2);
+        assert_eq!(s["latest"]["step"], 4000);
+        assert_eq!(s["best"]["step"], 2000);
+        assert!(s["final"].is_null());
+        assert_eq!(
+            overview(&rows, &rules, Some(4000), false)["series"][0]["final"]["value"],
+            0.6
+        );
+        assert_eq!(
+            overview(&[row(1, 0.3), row(1, 0.6)], &rules, None, false)["series"][0]["conflicts"],
+            json!([1])
+        );
+    }
+}

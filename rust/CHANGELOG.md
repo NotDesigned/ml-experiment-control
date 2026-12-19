@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.42.0 (2026-12-19)
+
+- Define metric display groups, priorities and goals in ml-exp.toml. Inspect point counts, latest, best and exact checkpoint values with `ml-exp run metrics RUN --overview`.
+- Authorize a separate, bounded evaluator with `submit --periodic-eval`. A verified checkpoint can start an independent job with frozen code and report scores at the original step, including while training continues.
+- Use `ml_exp.log_table` for per-checkpoint breakdowns. W&B receives native tables and MLflow managed artifact stores receive JSON. Keep the shared `global_step` axis aligned when evaluations arrive late.
+
 ## 0.41.23 (2026-12-19)
 
 - macOS client releases now target Apple Silicon only. Intel Mac builds have been removed from the release workflow, installer and updater. Earlier release assets remain available.

@@ -130,6 +130,10 @@ pub fn documents(
     }
     let mut protocol = json!({"source_id":runtime.source_id,"image":runtime.image,"runtime_id":runtime.runtime_id,
         "command":request.command,"parameters":request.parameters,"seed":request.seed,"evaluation":request.evaluation,"metrics_schema":request.metrics_schema});
+    if let Some(plan) = &request.periodic_eval {
+        // Two different evaluators must never silently share a scientific protocol.
+        protocol["periodic_eval"] = json!({"label":plan.label,"command":plan.command,"executor":plan.executor,"runtime_id":plan.runtime_id});
+    }
     if !request.data.is_empty() {
         protocol["data"] = json!(request.data);
     }
@@ -170,6 +174,9 @@ pub fn documents(
         "native_creation":{"format":"native-cloud-run.v1","request_sha256":request.identity(project).map_err(|_|Error("Run request hash"))?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,"backend_config_sha256":authority.profile_sha256,
             "runtime_sha256":digest(&json!(runtime))?}});
+    if !request.display.is_empty() {
+        run["display"] = json!(request.display);
+    }
     if let Some(group) = &request.group {
         run["group"] = json!(group);
     }
@@ -205,6 +212,9 @@ pub fn documents(
     }
     if request.auto_purge_state_on_success {
         run["native_cloud"]["auto_purge_state_on_success"] = json!(true);
+    }
+    if request.periodic_eval.is_some() {
+        run["native_cloud"]["periodic_eval"] = json!(true);
     }
     if let Some(glob) = &request.checkpoint_glob {
         run["native_cloud"]["checkpoint_glob"] = json!(glob);

@@ -193,7 +193,8 @@ fn missing() -> (u16, Value) {
 }
 fn info(run: &Run) -> Value {
     json!({"run_id":run.id,"experiment_id":run.experiment,"run_name":run.name,"status":run.status,
-        "lifecycle_stage":run.lifecycle,"start_time":run.start_time})
+        "lifecycle_stage":run.lifecycle,"start_time":run.start_time,
+        "artifact_uri":format!("mlflow-artifacts:/{}/{}/artifacts",run.experiment,run.id)})
 }
 fn document(run: &Run) -> Value {
     let pairs = |map: &BTreeMap<String, String>| -> Vec<Value> {
@@ -222,6 +223,12 @@ fn route(
     request: &Value,
 ) -> (u16, Value) {
     match (method, endpoint) {
+        ("PUT", path)
+            if path.starts_with("/api/2.0/mlflow-artifacts/artifacts/")
+                && request["rows"].is_array() =>
+        {
+            (200, json!({}))
+        }
         ("GET", "experiments/get-by-name") => {
             let name = query.get("experiment_name").cloned().unwrap_or_default();
             match data.experiments.iter().find(|e| e.1 == name) {

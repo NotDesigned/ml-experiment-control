@@ -294,6 +294,8 @@ struct State {
     skipped_params: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     skipped_points: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    skipped_tables: u64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     skipped_names: BTreeSet<String>,
     /// The MLflow run carries its terminal status for every record up to `confirmed`.
@@ -668,6 +670,24 @@ pub(crate) fn publish_ended(
                 .map_err(|error| delivery_error(runtime, &run_id, error))
             {
                 stop_if_missing(store, &guard, scope, &mut state, error)?;
+                return Ok(Next::Idle);
+            }
+        }
+        let tables: Vec<_> = events
+            .iter()
+            .filter(|e| e.seq <= batch.through && e.payload["kind"] == "metric_table")
+            .map(|e| (e.seq, &e.payload["table"]))
+            .collect();
+        match runtime.client.tables(&experiment_id, &run_id, &tables) {
+            Ok(skipped) => state.skipped_tables = state.skipped_tables.saturating_add(skipped),
+            Err(err) => {
+                stop_if_missing(
+                    store,
+                    &guard,
+                    scope,
+                    &mut state,
+                    delivery_error(runtime, &run_id, err),
+                )?;
                 return Ok(Next::Idle);
             }
         }

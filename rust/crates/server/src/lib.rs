@@ -22,6 +22,7 @@ mod local_http;
 mod native_contract;
 pub mod objects;
 pub mod operations;
+pub mod periodic;
 mod preparation_http;
 pub use preparation_http::start_auto_submit_worker;
 pub mod projects;

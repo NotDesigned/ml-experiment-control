@@ -1,0 +1,56 @@
+# Merge these sections into ml-exp.toml. Keep the trainer, datasets and runtime
+# already selected by the project. The scanning trainer needs this setting in
+# its effective config (root or executor section).
+# checkpoint_glob = "work/train/checkpoints/step_*.pt"
+# checkpoint_archive = "all"
+
+[display."train/*"]
+kind = "diagnostic"
+visible = false
+
+[display."train/loss"]
+kind = "curve"
+group = "Training"
+goal = "minimize"
+visible = true
+primary = true
+
+[display."val/loss"]
+group = "Validation"
+goal = "minimize"
+primary = true
+
+[display."eval/*"]
+kind = "detail"
+visible = false
+
+[display."eval/quick/*"]
+group = "Quick evaluation"
+kind = "score"
+visible = true
+
+[display."eval/quick/val_loss"]
+goal = "minimize"
+primary = true
+
+[display."eval/quick/val_bpb"]
+goal = "minimize"
+
+[display."eval/quick/passkey_acc_mean"]
+goal = "maximize"
+primary = true
+
+[display."eval/quick/recall6_f1_mean"]
+goal = "maximize"
+
+[periodic_eval]
+label = "quick"
+every_steps = 2000
+max_jobs = 4
+executor = "polaris-slurm-h200"
+runtime = "host"
+gpus = 1
+cpus = 8
+memory_gb = 32
+walltime_seconds = 1800
+command = ["bash", "-c", "source scripts/polaris/env.sh && exec python scripts/recon_periodic.py --config configs/clean/recon_v2_125M.yaml --dataset fineweb_edu --eval-tasks val,length,passkey"]

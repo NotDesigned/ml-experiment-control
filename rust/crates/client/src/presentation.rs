@@ -645,6 +645,7 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
         }
     }
     lines.extend(next_lines(value));
+    lines.extend(periodic_lines(value));
     lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
 }
@@ -2726,10 +2727,95 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
     }
 
+    lines.extend(periodic_lines(value));
     lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
 }
 
+fn periodic_lines(value: &Value) -> Vec<String> {
+    value["periodic_eval"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|job| {
+            format!(
+                "Evaluation @ {}  {}  {}",
+                job["step"],
+                job["state"].as_str().unwrap_or("-"),
+                job["run_id"].as_str().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+pub fn metrics_overview(view: &Value) -> String {
+    let mut lines = vec![format!(
+        "{}  {} series · value @ measured step",
+        view["run_id"].as_str().unwrap_or("-"),
+        view["total_series"]
+    )];
+    lines.extend(periodic_lines(view));
+    if view["truncated"] == true {
+        lines.push("Partial history · rankings cover received points only".into());
+    }
+    let txt = |v: &Value| v.as_str().unwrap_or("-").to_owned();
+    let point = |v: &Value| {
+        if v["step"].is_number() {
+            format!("{} @ {}", fmt_metric_number(&v["value"]), v["step"])
+        } else {
+            "-".into()
+        }
+    };
+    lines.push(format!(
+        "{:<16} {:<36} {:>6}  {:<21} {:<21} {}",
+        "GROUP", "METRIC", "POINTS", "LATEST", "BEST", "FINAL"
+    ));
+    let mut rows = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
+    let series = view["series"].as_array().map_or(&[][..], Vec::as_slice);
+    for s in series {
+        *names.entry(txt(&s["context"]["name"])).or_insert(0usize) += 1;
+    }
+    for s in series {
+        let mut name = txt(&s["context"]["name"]);
+        if names[&name] > 1 {
+            let ctx = &s["context"];
+            let labels = ["unit", "dataset_id", "variant_id", "protocol_id"]
+                .into_iter()
+                .filter(|k| !ctx[*k].is_null())
+                .map(|k| format!("{k}={}", ctx[k]))
+                .collect::<Vec<_>>();
+            name.push_str(&format!(" [{}]", labels.join(", ")));
+        }
+        let extra = if s["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+            format!("  conflicts {}", s["conflicts"])
+        } else {
+            String::new()
+        };
+        rows.push(format!(
+            "{:<16} {:<36} {:>6}  {:<21} {:<21} {}{}",
+            txt(&s["rule"]["group"]),
+            name,
+            s["points"].as_u64().unwrap_or(0),
+            point(&s["latest"]),
+            point(&s["best"]),
+            point(&s["final"]),
+            extra
+        ));
+    }
+    rows.sort();
+    if rows.len() < view["total_series"].as_u64().unwrap_or(0) as usize {
+        lines.push(format!(
+            "{} visible · use --details for all series",
+            rows.len()
+        ))
+    }
+    lines.extend(rows);
+    if view["final_step"].is_null() {
+        lines.push("Final is unset · use --final-step <checkpoint step> to select it.".into());
+    }
+    lines.join("\n")
+}
 fn metric_health_lines(value: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let metrics = &value["metrics"];

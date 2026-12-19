@@ -1,7 +1,5 @@
-//! Post-hoc derived batches of an ended Attempt. They continue the Attempt's
-//! sequence, so the publisher proves each row as it proves any other, but they
-//! live in their own tables: training records, results and validation never
-//! read them, and an older server sees only the training journal.
+//! Post-hoc and verified periodic batches share the Attempt's publication
+//! sequence. The training journal and its progress counters stay independent.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -28,6 +26,35 @@ impl Store {
         submitted_at: &str,
         observations: &[Value],
     ) -> Result<DerivedBatch> {
+        self.append_assessment(guard, scope, sha256, submitted_at, observations, false)
+    }
+    /// Only the scheduler can bind a verified result to a live parent.
+    pub(crate) fn append_periodic(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+        sha256: &str,
+        submitted_at: &str,
+        observations: &[Value],
+    ) -> Result<DerivedBatch> {
+        if observations.iter().any(|o| {
+            o["source"] != "periodic-evaluation"
+                || !o["name"].as_str().is_some_and(|n| n.starts_with("eval/"))
+                || !o["checkpoint_id"].is_string()
+        }) {
+            return Err(Error::Invalid("periodic evaluation provenance"));
+        }
+        self.append_assessment(guard, scope, sha256, submitted_at, observations, true)
+    }
+    fn append_assessment(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+        sha256: &str,
+        submitted_at: &str,
+        observations: &[Value],
+        periodic: bool,
+    ) -> Result<DerivedBatch> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -46,8 +73,11 @@ impl Store {
             .iter()
             .enumerate()
             .map(|(index, observation)| {
-                let payload = json!({"kind":records::DERIVED_KIND,"batch_sha256":sha256,
-                    "submitted_at":submitted_at,"observations":[observation]});
+                let payload=if periodic && observation["table"].is_object(){
+                    if !records::valid_table(&observation["table"]) || observation["table"]["checkpoint_id"]!=observation["checkpoint_id"] || observation["table"]["name"]!=observation["name"]{return Err(Error::Invalid("evaluation table"))}
+                    json!({"kind":"metric_table","batch_sha256":sha256,"submitted_at":submitted_at,"table":observation["table"]})
+                }else{json!({"kind":records::DERIVED_KIND,"batch_sha256":sha256,
+                    "submitted_at":submitted_at,"observations":[observation]})};
                 Ok((
                     format!("derived.{sha256}.{}", index + 1),
                     records::encoded(&payload)?,
@@ -82,7 +112,7 @@ impl Store {
                     Some(payload) => serde_json::from_str::<Value>(&payload)?["data"].clone(),
                     None => Value::Null,
                 };
-                if !records::ended(&lifecycle) {
+                if !periodic && !records::ended(&lifecycle) {
                     return Err(Error::NotEnded);
                 }
                 let training: BTreeSet<String> = {

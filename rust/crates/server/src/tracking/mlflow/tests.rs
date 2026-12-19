@@ -743,3 +743,22 @@ fn sdk_config_arriving_after_run_creation_is_published_once() {
     assert_eq!(runs[0].params["sdk.opt.name"], "sgd");
     assert_eq!(runs[0].params["lr"], "0.001");
 }
+
+#[test]
+fn checkpoint_tables_go_to_managed_storage_once_without_a_metric_point() {
+    let mut f = Fixture::new();
+    let scope = f.scope("tables");
+    f.append(&scope, 1..=1);
+    f.events(&scope,vec![Event{event_id:"t2".into(),payload:json!({"kind":"metric_table","table":{"name":"eval/short/lengths","columns":["length","accuracy"],"rows":[[512,0.7]],"step":2000}})}]);
+    f.until_idle(&scope);
+    f.until_idle(&scope);
+    let state = f.state(&scope);
+    let path = format!(
+        "/api/2.0/mlflow-artifacts/artifacts/{}/{}/artifacts/tables/eval/short/lengths/step-2000-2.json",
+        state["experiment_id"].as_str().unwrap(),
+        state["run_id"].as_str().unwrap()
+    );
+    assert_eq!(f.server.calls(&path), 1);
+    assert_eq!(state["confirmed"], 2);
+    assert!(state["skipped_tables"].is_null());
+}

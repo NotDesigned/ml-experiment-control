@@ -307,3 +307,13 @@ The server checks the SHA256 against the text (`WANDB_REBUILD_DIGEST_MISMATCH`).
 A server older than this feature cannot load a rebuilt scope's publication state,
 so after a downgrade it reports `PUBLICATION_RECONCILE_REQUIRED` for that scope
 rather than publishing the excluded names.
+
+## Display rules and checkpoint tables
+
+[Display rules](periodic-evaluation.md) control default visibility on Runs
+that declare them. Hidden series remain in history. Plot a comparison against
+`global_step`, the measured coordinate. W&B's internal step counts delivered
+rows. Older evaluations can arrive after newer training points. The publisher
+applies the summary after each history batch and maintains
+`ml_expd/last_training_step` for `train/` metrics. The SDK sends tables under
+`tables/<name>` with their measured step.

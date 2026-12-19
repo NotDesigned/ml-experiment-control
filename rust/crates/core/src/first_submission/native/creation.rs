@@ -104,6 +104,10 @@ pub struct Request {
     pub evaluation: Map<String, Value>,
     #[serde(default)]
     pub metrics_schema: MetricSchema,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display: crate::metric_view::Rules,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic_eval: Option<crate::periodic::Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<crate::checkpoints::Reference>,
     /// Inherit raw `state/` files from a prior Run/Attempt (same or cross-Project) on shared storage.
@@ -193,6 +197,19 @@ impl Request {
         serde_json::from_value(Value::Object(value)).map_err(|_| Error("Run request schema"))
     }
     pub fn validate(&self, project: &str) -> Result<()> {
+        if !crate::metric_view::validate(&self.display) {
+            return Err(Error("invalid metric display rules"));
+        }
+        if let Some(plan) = &self.periodic_eval {
+            if !plan.validate()
+                || self.checkpoint_glob.is_none()
+                || self.checkpoint_archive.unwrap_or_default() != CheckpointArchiveMode::All
+            {
+                return Err(Error(
+                    "periodic_eval requires a valid bounded plan and checkpoint_glob with archive=all",
+                ));
+            }
+        }
         crate::environment::validate(&self.env).map_err(|_| Error("Run environment"))?;
         if let Some(group) = &self.group {
             identity::validate_id(group).map_err(|_| Error("Run group"))?;
@@ -594,6 +611,9 @@ pub fn plan_with_archive(
         "native_creation":{"format":"native-run-creation.v1","request_sha256":request.identity(project)?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,
             "backend_config_sha256":authority.backend_config_sha256}});
+    if !request.display.is_empty() {
+        run["display"] = json!(request.display);
+    }
     if let Some(group) = &request.group {
         run["group"] = json!(group);
     }

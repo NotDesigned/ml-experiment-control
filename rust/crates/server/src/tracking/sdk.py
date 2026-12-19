@@ -155,6 +155,19 @@ def dispatch(job):
         transition_note = job.get("transition_note")
         if isinstance(transition_note, str) and transition_note:
             handle.summary["ml_expd/last_transition"] = transition_note
+        step = start = max(handle.step, floors.get(job["wandb_id"], 0))
+        note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
+        for raw_record in job["history"]:
+            record = dict(raw_record)
+            if record.get("ml_expd/kind") == "metric_table":
+                table = json.loads(record["ml_expd/record"])["table"]
+                record["global_step"] = table["step"]
+                record["tables/" + table["name"]] = sdk.Table(columns=table["columns"], data=table["rows"])
+            if note_pending is not None:
+                record.setdefault("ml_expd/transition", note_pending)
+                note_pending = None
+            request('WRITE', lambda rec=record, st=step: handle.log(rec, step=st, commit=True))
+            step += 1
         if job.get("display") is not None:
             patch = job["display"]
             for key in patch["delete"]:
@@ -162,15 +175,6 @@ def dispatch(job):
                     del handle.summary[key]
             for key, value in patch["set"].items():
                 handle.summary[key] = value
-        step = start = max(handle.step, floors.get(job["wandb_id"], 0))
-        note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
-        for raw_record in job["history"]:
-            record = dict(raw_record)
-            if note_pending is not None:
-                record.setdefault("ml_expd/transition", note_pending)
-                note_pending = None
-            request('WRITE', lambda rec=record, st=step: handle.log(rec, step=st, commit=True))
-            step += 1
         # The SDK's own acknowledgement: wandb-core has taken every row above.
         # It is not a read of W&B, which may still miss or repeat a row.
         if job["history"] and handle.step != step:

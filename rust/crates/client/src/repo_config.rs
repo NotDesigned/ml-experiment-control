@@ -45,6 +45,8 @@ pub struct RepoConfig {
     pub auto_upscale: Option<bool>,
     pub path_prepend: Vec<String>,
     pub metrics: Vec<String>,
+    pub display: ml_exp_core::metric_view::Rules,
+    pub periodic_eval: serde_json::Map<String, serde_json::Value>,
     pub command: Vec<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -309,6 +311,8 @@ fn read_bounded(path: &Path) -> Result<String, Error> {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Section {
+    Display(String),
+    Periodic,
     Root,
     Env,
     Data,
@@ -378,6 +382,34 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             }
             let header = line[1..line.len() - 1].trim();
             let norm: String = header.chars().filter(|c| !c.is_whitespace()).collect();
+            let ext = if pyproject {
+                norm.strip_prefix("tool.ml-exp.")
+                    .or_else(|| norm.strip_prefix("tool.ml_exp."))
+            } else {
+                Some(norm.as_str())
+            };
+            if ext == Some("periodic_eval") {
+                found_tool = true;
+                section = Section::Periodic;
+                continue;
+            }
+            if let Some(pat) = ext.and_then(|s| s.strip_prefix("display.")) {
+                let name = unquote_key(pat);
+                if name.is_empty()
+                    || cfg
+                        .display
+                        .insert(name.clone(), Default::default())
+                        .is_some()
+                {
+                    return Err(parse_err(
+                        lineno + 1,
+                        "empty or duplicate metric display pattern",
+                    ));
+                }
+                found_tool = true;
+                section = Section::Display(name);
+                continue;
+            }
             section = if pyproject {
                 match norm.as_str() {
                     "tool.ml-exp" | "tool.ml_exp" => {
@@ -473,6 +505,37 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             }
         }
         match &section {
+            Section::Periodic => {
+                let bad = || parse_err(lineno + 1, "invalid periodic_eval option");
+                let value = match key.as_str() {
+                    "command" => serde_json::json!(
+                        crate::toml_lite::parse_string_list(&rhs).ok_or_else(bad)?
+                    ),
+                    "executor" | "runtime" | "runtime_id" | "label" => {
+                        serde_json::json!(parse_string(&rhs).ok_or_else(bad)?)
+                    }
+                    "every_steps" | "max_jobs" | "gpus" | "cpus" | "memory_gb"
+                    | "walltime_seconds" => {
+                        serde_json::json!(rhs.parse::<u64>().map_err(|_| bad())?)
+                    }
+                    _ => return Err(bad()),
+                };
+                if cfg.periodic_eval.insert(key, value).is_some() {
+                    return Err(bad());
+                }
+            }
+            Section::Display(pat) => {
+                let rule = cfg.display.entry(pat.clone()).or_default();
+                let bad = || parse_err(lineno + 1, "invalid metric display option");
+                match key.as_str() {
+                    "kind" => rule.kind = Some(parse_string(&rhs).ok_or_else(bad)?),
+                    "group" => rule.group = Some(parse_string(&rhs).ok_or_else(bad)?),
+                    "goal" => rule.goal = Some(parse_string(&rhs).ok_or_else(bad)?),
+                    "primary" => rule.primary = Some(parse_bool(&rhs).ok_or_else(bad)?),
+                    "visible" => rule.visible = Some(parse_bool(&rhs).ok_or_else(bad)?),
+                    _ => return Err(bad()),
+                }
+            }
             Section::Env => {
                 let val = parse_scalar_as_string(&rhs)
                     .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
@@ -533,6 +596,9 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             }
             Section::Ignored => {}
         }
+    }
+    if !ml_exp_core::metric_view::validate(&cfg.display) {
+        return Err(parse_err(1, "invalid metric display rules"));
     }
     Ok((found_tool, cfg))
 }
@@ -1070,4 +1136,36 @@ backend_timeout = "3s"
         assert!(!b_cfg.allows_executor_in_listing("wyd-h100"));
         assert!(!b_cfg.allows_executor_in_listing("colab-a100"));
     }
+}
+
+#[test]
+fn periodic_plan_and_display_are_independent_of_the_metric_schema() {
+    let (_, cfg) = parse_sections(
+        r#"
+[display."eval/*"]
+kind = "detail"
+visible = false
+[display."eval/quick/recall"]
+group = "quick"
+goal = "maximize"
+primary = true
+[periodic_eval]
+command = ["python", "eval.py", "task=a,b"]
+every_steps = 2000
+label = "quick"
+max_jobs = 4
+cpus = 4
+memory_gb = 16
+gpus = 1
+walltime_seconds = 1200
+"#,
+        false,
+    )
+    .unwrap();
+    let plan: ml_exp_core::periodic::Plan =
+        serde_json::from_value(serde_json::Value::Object(cfg.periodic_eval)).unwrap();
+    assert!(plan.validate());
+    assert_eq!(plan.command[2], "task=a,b");
+    assert_eq!(cfg.display["eval/*"].visible, Some(false));
+    assert_eq!(cfg.display["eval/quick/recall"].primary, Some(true));
 }
