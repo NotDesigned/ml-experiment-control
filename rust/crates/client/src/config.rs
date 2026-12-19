@@ -314,6 +314,9 @@ pub fn api_url(base: &str, path: &str) -> Result<Url, Error> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::synthetic_connection;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -345,10 +348,19 @@ mod tests {
 
     #[test]
     fn environment_precedence_is_explicit() {
+        let (settings, plan) = synthetic_connection();
+        assert_environment_precedence(settings, plan);
+    }
+
+    pub(crate) fn synthetic_connection() -> (Settings, ConnectionPlan) {
         let settings =
             Settings::from_token_reference("https://example.invalid", "saved-token".into())
                 .unwrap();
         let plan = settings.resolve(None, None, None).unwrap();
+        (settings, plan)
+    }
+
+    fn assert_environment_precedence(settings: Settings, plan: ConnectionPlan) {
         assert!(
             matches!(plan.token_source, TokenSource::File(path) if path == Path::new("saved-token"))
         );
