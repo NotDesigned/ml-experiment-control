@@ -797,6 +797,8 @@ mod health;
 #[path = "rebuild.rs"]
 mod rebuild;
 pub use rebuild::WandbRebuild;
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "mlflow.rs"]
 mod mlflow;
 #[path = "publication.rs"]

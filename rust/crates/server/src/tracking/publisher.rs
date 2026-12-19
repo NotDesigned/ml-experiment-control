@@ -25,9 +25,6 @@ use std::{
 mod session;
 use session::{Next, Session};
 
-/// An idle scope costs two local reads and no cloud request.
-const IDLE_SECONDS: u64 = 2;
-
 /// Unknown fields are ignored, so the reservations, repair records and
 /// duplicate counts an earlier release saved still load; they are dropped on
 /// the next save.
@@ -145,28 +142,15 @@ impl Publisher {
             // Moved in by name: the flock must live as long as this thread.
             let _leader = leader;
             let start = Instant::now();
-            let policy = ml_exp_core::polling::Policy {
-                enabled: true,
-                ..Default::default()
-            };
-            let mut schedule = ml_exp_core::polling::Schedule::default();
+            let clock = || start.elapsed().as_secs();
+            let mut queue = super::queue::Queue::default();
             let mut session = Session::default();
-            let mut candidates = BTreeSet::new();
-            let mut discover_at = 0;
             while !stop.requested() {
-                let elapsed = start.elapsed().as_secs();
-                if elapsed >= discover_at {
-                    if let Ok(scopes) = service.publication_scopes(&store) {
-                        session.retain(&scopes);
-                        candidates = scopes;
-                    }
-                    discover_at = elapsed.saturating_add(30);
-                }
-                let (next, selected) = schedule.select(&candidates, elapsed, &policy);
-                schedule = next;
-                // Sleep only when no scope is due: the rotation inside `select`
-                // is what shares the thread between Runs, one batch at a time.
-                let Some((scope, _)) = selected else {
+                let Some(scope) = queue.next(&store, &clock, || {
+                    let scopes = service.publication_scopes(&store).ok()?;
+                    session.retain(&scopes);
+                    Some(scopes)
+                }) else {
                     if !stop.pause() {
                         break;
                     }
@@ -174,12 +158,12 @@ impl Publisher {
                 };
                 let outcome =
                     publish_scope(&*service, &store, &runtime, &mut session, &scope, flag);
-                let now = start.elapsed().as_secs();
-                schedule = match &outcome {
-                    Ok(Next::More) => schedule.due_at(&scope, now),
-                    Ok(Next::Idle) => schedule.due_at(&scope, now.saturating_add(IDLE_SECONDS)),
-                    Err(_) => schedule.outcome(&scope, now, &policy, false, false),
-                };
+                let now = clock();
+                match &outcome {
+                    Ok(Next::More) => queue.backlog(&scope, now),
+                    Ok(Next::Idle) => queue.idle(&scope, now),
+                    Err(_) => queue.failed(&scope, now),
+                }
                 match outcome {
                     Err(error) if !stop.requested() => {
                         record_failure(&store, &scope, &mut session, &error);
@@ -197,30 +181,7 @@ impl Publisher {
     }
 }
 fn candidate_scopes(store: &Store) -> Result<BTreeSet<String>> {
-    let mut scopes = BTreeSet::new();
-    for (project, run) in store.publication_runs().map_err(why!(Error::Storage))? {
-        let Ok(guard) = store.guard(&project, &run) else {
-            continue;
-        };
-        for scope in store.run_scopes(&guard).map_err(why!(Error::Storage))? {
-            let id = scope["id"].as_str().ok_or(Error::Identity)?;
-            let saved = store
-                .publication_state(&guard, id)
-                .map_err(why!(Error::Storage))?;
-            let confirmed = scope["confirmed"].as_i64().ok_or(Error::Identity)?;
-            if saved.as_ref().is_some_and(|s| s["remote_missing"] == true) {
-                continue;
-            }
-            if !saved.is_some_and(|s| s["remote_finished"] == true)
-                || store
-                    .derived_after(&guard, id, confirmed)
-                    .map_err(why!(Error::Storage))?
-            {
-                scopes.insert(id.into());
-            }
-        }
-    }
-    Ok(scopes)
+    store.wandb_candidates().map_err(why!(Error::Storage))
 }
 fn record_failure(store: &Store, scope: &str, session: &mut Session, error: &Error) {
     // A complete per-Run error frame leaves the pipe usable. A broken pipe does

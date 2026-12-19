@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.3 (2026-12-19)
+
+- Reduce idle CPU use in the W&B and MLflow publishers. They filter finished runs in SQLite and check for new journal entries every two seconds on idle runs. Full checks gradually slow to once every 30 seconds while a run stays quiet. Backlogs remain eligible immediately and send failures keep their retry delays.
+
 ## 0.45.2 (2026-12-19)
 
 - Slurm skips worker and metrics reads while a fresh scheduler check confirms a job is still waiting to start. FB-4267080f52c40e4f.

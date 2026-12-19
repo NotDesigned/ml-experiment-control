@@ -33,10 +33,6 @@ const CHUNKS_PER_VISIT: usize = 8;
 /// Journal events read for one batch; MLflow takes at most 1000 points.
 const EVENTS_PER_BATCH: i64 = 1000;
 const WINDOW_BYTES: usize = 4 * 1024 * 1024;
-/// An idle scope costs a few local reads and no MLflow request.
-const IDLE_SECONDS: u64 = 2;
-const DISCOVER_SECONDS: u64 = 30;
-
 const ACK_PENDING: &str = "MLFLOW_ACK_PENDING";
 const SYNCED: &str = "MLFLOW_SYNCED";
 const FINISHED: &str = "MLFLOW_FINISHED";
@@ -343,25 +339,12 @@ impl Publisher {
             let _leader = leader;
             let flag = stop.flag();
             let start = Instant::now();
-            let policy = ml_exp_core::polling::Policy {
-                enabled: true,
-                ..Default::default()
-            };
-            let mut schedule = ml_exp_core::polling::Schedule::default();
+            let clock = || start.elapsed().as_secs();
+            let mut queue = super::queue::Queue::default();
             let mut session = Session::default();
-            let mut candidates = BTreeSet::new();
-            let mut discover_at = 0;
             while !stop.requested() {
-                let elapsed = start.elapsed().as_secs();
-                if elapsed >= discover_at {
-                    if let Ok(scopes) = candidate_scopes(&store) {
-                        candidates = scopes;
-                    }
-                    discover_at = elapsed.saturating_add(DISCOVER_SECONDS);
-                }
-                let (next, selected) = schedule.select(&candidates, elapsed, &policy);
-                schedule = next;
-                let Some((scope, _)) = selected else {
+                let Some(scope) = queue.next(&store, &clock, || candidate_scopes(&store).ok())
+                else {
                     if !stop.pause() {
                         break;
                     }
@@ -369,12 +352,12 @@ impl Publisher {
                 };
                 let outcome =
                     publish_scope(&*service, &store, &runtime, &mut session, &scope, flag);
-                let now = start.elapsed().as_secs();
-                schedule = match &outcome {
-                    Ok(Next::Backlog) => schedule.due_at(&scope, now),
-                    Ok(Next::Idle) => schedule.due_at(&scope, now.saturating_add(IDLE_SECONDS)),
-                    Err(_) => schedule.outcome(&scope, now, &policy, false, false),
-                };
+                let now = clock();
+                match &outcome {
+                    Ok(Next::Backlog) => queue.backlog(&scope, now),
+                    Ok(Next::Idle) => queue.idle(&scope, now),
+                    Err(_) => queue.failed(&scope, now),
+                }
                 if let Err(error) = outcome {
                     if !stop.requested() {
                         record_failure(&store, &scope, error);
@@ -406,22 +389,7 @@ fn leader(store: &Store) -> Result<ml_exp_io::directory::FileLock> {
 
 /// Scopes of MLflow Runs with records to send or a status to set.
 pub(crate) fn candidate_scopes(store: &Store) -> Result<BTreeSet<String>> {
-    let mut scopes = BTreeSet::new();
-    for (project, run) in store.mlflow_runs().map_err(why!(Error::Storage))? {
-        let Ok(guard) = store.guard(&project, &run) else {
-            continue;
-        };
-        for scope in store.run_scopes(&guard).map_err(why!(Error::Storage))? {
-            let view = &scope["mlflow"];
-            if view["status"] == STOPPED {
-                continue;
-            }
-            if view["finished"] != true || view["pending"].as_i64().unwrap_or(1) > 0 {
-                scopes.insert(scope["id"].as_str().ok_or(Error::Identity)?.to_owned());
-            }
-        }
-    }
-    Ok(scopes)
+    store.mlflow_candidates().map_err(why!(Error::Storage))
 }
 
 fn load(store: &Store, guard: &RecordGuard<'_>, scope: &str) -> Result<State> {

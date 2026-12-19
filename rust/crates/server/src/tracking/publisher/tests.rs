@@ -1239,3 +1239,91 @@ fn a_resumed_run_whose_sdk_step_trails_its_history_keeps_publishing() {
     );
     fixture.assert_each_record_once(&scope, 10);
 }
+
+#[test]
+fn idle_journals_sleep_but_a_new_record_wakes_only_its_scope() {
+    let mut fixture = Fixture::new(json!({}));
+    let a = fixture.scope("quiet");
+    let b = fixture.scope("active");
+    for scope in [&a, &b] {
+        fixture.append(scope, 1..=1);
+        settle(&mut fixture, scope);
+    }
+    let mut queue = crate::tracking::queue::Queue::default();
+    let mut visits = Vec::new();
+    for now in (0..=92).step_by(2) {
+        while let Some(id) = queue.next(&fixture.store, &|| now, || {
+            Some(candidate_scopes(&fixture.store).unwrap())
+        }) {
+            visits.push(now);
+            queue.idle(&id, now);
+        }
+    }
+    assert_eq!(visits, [0, 0, 2, 2, 6, 6, 14, 14, 30, 30, 60, 60, 90, 90]);
+    fixture.append(&b, 2..=2);
+    assert_eq!(
+        queue.next(&fixture.store, &|| 94, || unreachable!()),
+        Some(b.clone())
+    );
+    settle(&mut fixture, &b);
+    fixture.assert_each_record_once(&b, 2);
+    fixture.assert_each_record_once(&a, 1);
+    queue.idle(&b, 94);
+    assert!(
+        queue
+            .next(&fixture.store, &|| 94, || unreachable!())
+            .is_none()
+    );
+    assert_eq!(
+        queue.next(&fixture.store, &|| 96, || unreachable!()),
+        Some(b)
+    );
+}
+
+#[test]
+fn journal_growth_never_bypasses_failure_backoff_or_starves_backlog() {
+    let fixture = Fixture::new(json!({}));
+    let a = fixture.scope("a");
+    let b = fixture.scope("b");
+    let mut queue = crate::tracking::queue::Queue::default();
+    let next = |queue: &mut crate::tracking::queue::Queue, now| {
+        queue.next(&fixture.store, &|| now, || {
+            Some(candidate_scopes(&fixture.store).unwrap())
+        })
+    };
+    assert_eq!(next(&mut queue, 0), Some(a.clone()));
+    queue.backlog(&a, 0);
+    assert_eq!(next(&mut queue, 0), Some(b.clone()));
+    queue.idle(&b, 0);
+    assert_eq!(next(&mut queue, 0), Some(a.clone()));
+    queue.failed(&a, 0);
+    fixture.append(&a, 1..=1);
+    for now in 1..20 {
+        if let Some(id) = next(&mut queue, now) {
+            assert_eq!(id, b);
+            queue.idle(&id, now);
+        }
+    }
+    assert_eq!(next(&mut queue, 20), Some(a));
+}
+
+#[test]
+fn slow_discovery_is_paced_from_completion_and_failure_keeps_known_scopes() {
+    use std::cell::Cell;
+    let fixture = Fixture::new(json!({}));
+    let scope = fixture.scope("work");
+    let mut queue = crate::tracking::queue::Queue::default();
+    let clock = Cell::new(0);
+    let found = queue.next(&fixture.store, &|| clock.get(), || {
+        clock.set(45);
+        Some(candidate_scopes(&fixture.store).unwrap())
+    });
+    assert_eq!(found, Some(scope.clone()));
+    queue.backlog(&scope, 45);
+    assert_eq!(
+        queue.next(&fixture.store, &|| 46, || unreachable!()),
+        Some(scope.clone())
+    );
+    queue.idle(&scope, 46);
+    assert_eq!(queue.next(&fixture.store, &|| 75, || None), Some(scope));
+}

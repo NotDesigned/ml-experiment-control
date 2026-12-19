@@ -2,6 +2,7 @@
 //! reducers; canonical record acceptance never depends on cloud publication success.
 pub mod mlflow;
 mod publisher;
+mod queue;
 mod transport;
 pub(crate) mod workspace;
 use ml_exp_core::tracking::{RoutingSettings, WandbOptions, WandbSettings};
