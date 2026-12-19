@@ -2,12 +2,22 @@
 //! This operation cannot invoke a scheduler, launch a worker or select a path.
 use super::*;
 use ml_exp_core::managed::{
-    evidence::Phase,
+    evidence::{Observation, Phase},
     history::{self, Cursor, Page},
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+
+// A bounded walk of state/ can cover a different number of entries on
+// each sample, even for a finished job. Only the launch and process evidence
+// must match. Metrics still have independent cursor, hash and file checks.
+fn stable_worker(before: &Observation, after: &Observation) -> Result<()> {
+    if !before.same_terminal_evidence(after) {
+        return Err(Error::Metadata);
+    }
+    Ok(())
+}
 
 impl Helper {
     pub(super) fn metric_history(
@@ -38,9 +48,9 @@ impl Helper {
                 && request.history_cursor().is_none()
             {
                 self.observe_shared(request.intent(), &snapshot.directory, false)?;
-                if crate::managed::sample(&package.config).map_err(|_| Error::Metadata)? != worker
-                    || outputs.entry_exists(OsStr::new("metrics.jsonl"))?
-                {
+                let after = crate::managed::sample(&package.config).map_err(|_| Error::Metadata)?;
+                stable_worker(&worker, &after)?;
+                if outputs.entry_exists(OsStr::new("metrics.jsonl"))? {
                     return Err(Error::Metadata);
                 }
                 let page = Page {
@@ -97,9 +107,7 @@ impl Helper {
             self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let after_worker =
                 crate::managed::sample(&package.config).map_err(|_| Error::Metadata)?;
-            if worker != after_worker {
-                return Err(Error::Metadata);
-            }
+            stable_worker(&worker, &after_worker)?;
             let page = Page {
                 contract: history::CONTRACT.into(),
                 config_sha256: helper::sha256_bytes(&package.config_bytes()?),
@@ -127,5 +135,42 @@ impl Helper {
         };
         self.verify_issued(request.intent())?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_tolerates_partial_state_counts_but_requires_same_worker_evidence() {
+        let before = Observation {
+            contract: ml_exp_core::managed::evidence::CONTRACT.into(),
+            identity: ml_exp_core::launch::Identity {
+                project: "demo".into(),
+                run_id: "eval".into(),
+                attempt_id: "attempt-001".into(),
+            },
+            manifest_sha256: helper::sha256_bytes(b"manifest"),
+            phase: Phase::Started,
+            safe_to_retry: false,
+            receipt: None,
+            runtime_environment_sha256: None,
+            state_bytes: Some(1739884954),
+            state_files: Some(11916),
+            fs_avail_bytes: None,
+            fs_total_bytes: None,
+        };
+        let mut after = before.clone();
+        after.state_bytes = Some(1746880558);
+        after.state_files = Some(12145);
+        assert!(stable_worker(&before, &after).is_ok());
+        after.phase = Phase::Finished;
+        assert!(stable_worker(&before, &after).is_err());
+        let finished = after.clone();
+        after.state_files = None;
+        assert!(stable_worker(&finished, &after).is_ok());
+        after.identity.attempt_id = "attempt-002".into();
+        assert!(stable_worker(&finished, &after).is_err());
     }
 }

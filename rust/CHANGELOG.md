@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.22 (2026-12-19)
+
+- Slurm history can now finish draining metrics when a large working directory yields different size estimates between samples. Jobs without a metrics file can accept post-run evaluation metrics once their worker receipt is confirmed.
+
 ## 0.41.21 (2026-12-18)
 
 - Slurm can now stage verified OSS checkpoints on GPFS clusters such as Polaris. The helper reserves a new private destination before moving the sealed files, so an unsupported no-replace rename no longer stops the submission before sbatch.
