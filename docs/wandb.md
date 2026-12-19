@@ -13,7 +13,7 @@ Install wandb-workspaces==0.5.0 in the server tracking interpreter. The optional
 workspace worker uses the same private W&B settings and its own bounded process.
 A failed workspace write can retry independently of metric delivery.
 
-Enable automatic views with the [llm-training template](examples/llm-training.toml).
+Enable automatic views with the [llm-training template](../rust/sdk/examples/llm-training.toml).
 The frozen W&B entity, project and group select one saved view. Without a group
 each Run has its own view. Choose unique groups within a W&B project. The service
 sets the global_step axis and filters the view by group. It adds visible metrics,

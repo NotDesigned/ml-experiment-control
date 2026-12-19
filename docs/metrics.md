@@ -16,8 +16,8 @@ ml-exp tracking suggest my-project/trial
 ml-exp workspace sync --project my-project --group lr-sweep
 ```
 
-The first command writes an [SDK example](examples/llm_training.py) and
-[a template](examples/llm-training.toml). If configuration already exists,
+The first command writes an [SDK example](../rust/sdk/examples/llm_training.py) and
+[a template](../rust/sdk/examples/llm-training.toml). If configuration already exists,
 merge the generated ml-exp.metrics.toml manually. In pyproject.toml use
 the tool.ml-exp prefix. Choose your project and executor before submitting.
 Preflight only previews the request. Use the same command without --preflight to launch.

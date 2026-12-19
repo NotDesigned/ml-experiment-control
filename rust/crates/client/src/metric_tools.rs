@@ -23,11 +23,9 @@ pub fn init(dir: &Path) -> Result<Value> {
         return Err("template file already exists, nothing changed".into());
     }
     let mut out = fs::File::create_new(&config)?;
-    out.write_all(include_bytes!(
-        "../../../../docs/examples/llm-training.toml"
-    ))?;
+    out.write_all(include_bytes!("../../../sdk/examples/llm-training.toml"))?;
     fs::File::create_new(&sample)?
-        .write_all(include_bytes!("../../../../docs/examples/llm_training.py"))?;
+        .write_all(include_bytes!("../../../sdk/examples/llm_training.py"))?;
     Ok(
         json!({"config":config,"example":sample,"merge_required":existing,"next":if existing{
         "Merge the snippet into your existing project configuration. In pyproject.toml prefix the sections with tool.ml-exp."
@@ -211,10 +209,9 @@ mod tests {
     use super::*;
     #[test]
     fn template_and_suggestion_parse_and_do_not_hide_unknown_keys() {
-        let cfg = RepoConfig::parse_ml_exp_toml(include_str!(
-            "../../../../docs/examples/llm-training.toml"
-        ))
-        .unwrap();
+        let cfg =
+            RepoConfig::parse_ml_exp_toml(include_str!("../../../sdk/examples/llm-training.toml"))
+                .unwrap();
         assert!(cfg.workspace.unwrap().auto_create);
         assert_eq!(
             metric_view::resolve(&cfg.display, "eval/detail/x").publish,
