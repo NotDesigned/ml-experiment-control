@@ -1266,6 +1266,17 @@ mod tests {
             vec![crc],
         )
         .unwrap();
+        assert!(store.slurm_checkpoint_upload(&document).is_err());
+        let registered =
+            ml_exp_core::checkpoints::register(&document, "2026-12-18T00:00:00Z").unwrap();
+        let ml_exp_core::slurm::staging::CheckpointSync::Upload { urls, headers, .. } =
+            store.slurm_checkpoint_upload(&registered).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(urls.len(), 1);
+        assert_eq!(url::Url::parse(&urls[0]).unwrap().path(), key);
+        assert_eq!(headers["x-oss-forbid-overwrite"], "true");
         let urls = store.slurm_checkpoint_urls(&document, &receipt).unwrap();
         assert_eq!(urls.len(), 1);
         assert_eq!(url::Url::parse(&urls[0]).unwrap().path(), key);

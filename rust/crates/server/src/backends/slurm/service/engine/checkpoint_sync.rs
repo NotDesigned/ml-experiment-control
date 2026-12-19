@@ -196,10 +196,10 @@ impl Service {
             .ok_or(Error::Authority)?;
         if backend.profile.target != intent.target
             || intent.staging.runs_root != backend.profile.run_root
-            || !backend
+            || backend
                 .delivery
                 .as_ref()
-                .is_some_and(|d| d.root == frozen.root)
+                .is_none_or(|d| d.root != frozen.root)
         {
             return Err(Error::Authority);
         }
@@ -336,5 +336,33 @@ impl Service {
         } else {
             Ok(Progress::Watching)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn archive_policy_distinguishes_pending_receipts_and_final_drain() {
+        let context = checkpoints::Context {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            source_id: format!("source.{}", "a".repeat(64)),
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            storage_scope: format!("storage.{}", "c".repeat(64)),
+            state_root: "/shared/demo/train/attempts/attempt-001/state".into(),
+        };
+        let make = |step| {
+            checkpoints::document(&context,&json!({"step":step,"files":[{"path":format!("work/step_{step}.pt"),"bytes":2,"sha256":"a".repeat(64)}]})).unwrap()
+        };
+        let mut rows = vec![(make(20), None), (make(10), None)];
+        assert!(pending(&rows, Mode::Off, true).is_none());
+        assert!(pending(&rows, Mode::Final, false).is_none());
+        assert_eq!(pending(&rows, Mode::Final, true).unwrap()["step"], 20);
+        assert_eq!(pending(&rows, Mode::All, false).unwrap()["step"], 20);
+        rows[0].1 = Some(Receipt::new(&rows[0].0, "2026-12-19T00:00:00Z", vec![1]).unwrap());
+        assert!(pending(&rows, Mode::Final, true).is_none());
+        assert_eq!(pending(&rows, Mode::All, true).unwrap()["step"], 10);
     }
 }

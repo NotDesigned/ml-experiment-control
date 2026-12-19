@@ -54,7 +54,7 @@ recent window marked partial. Its best value covers only that window.
 
 ## Enable one bounded evaluator per training Run
 
-Use a trainer with checkpoint scanning and OSS archiving, such as PAI. Save a
+Use a trainer with checkpoint scanning and OSS archiving, such as PAI or a managed Slurm gateway on 0.44 or newer. Save a
 checkpoint on every desired evaluation step. The following root settings go
 before any section headers.
 

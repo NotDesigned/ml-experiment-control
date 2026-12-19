@@ -1191,7 +1191,8 @@ mod tests {
             assert!(matches!(rejected, Err(Error(reason)) if reason.contains("executable")));
             value["torchrun"] = json!(true);
         }
-        let with_code: Request = serde_json::from_value(value).unwrap();
+        let mut with_code: Request = serde_json::from_value(value).unwrap();
+        with_code.checkpoint_glob = Some("work/train/step_*.pt".to_owned());
         // A foreign cloud path is never usable as a shared filesystem path.
         // Only verified delivery gives the job an Attempt-local RESUME_DIR.
         {
@@ -1259,6 +1260,14 @@ mod tests {
             "2026-10-29T00:00:00Z",
         )
         .unwrap();
+        assert_eq!(
+            documents.attempt["native_creation"]["checkpoint_glob"],
+            "work/train/step_*.pt"
+        );
+        assert_eq!(
+            documents.attempt["native_creation"]["checkpoint_archive"],
+            "all"
+        );
         let workdir = format!("/shared/ml-exp/code/{code}/code");
         assert_eq!(documents.run["execution"]["workdir"], workdir.as_str());
         assert_eq!(documents.run["execution"]["source_mount"], "/workspace");

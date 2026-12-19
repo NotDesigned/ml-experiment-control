@@ -725,6 +725,14 @@ pub fn checkpoints(value: &Value, named: bool) -> String {
             }
         )
     };
+    if let Some(sync) = value.get("checkpoint_sync") {
+        lines.push(format!(
+            "Checkpoint sync · {} · {} · failures {}",
+            show(&sync["status"]),
+            show(&sync["phase"]),
+            show(&sync["failures"])
+        ));
+    }
     match get(value, "checkpoints").as_array() {
         // One exact checkpoint is its own document.
         None => lines.push(format!("Checkpoint: {}", row(value, false))),

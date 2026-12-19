@@ -66,7 +66,6 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         let mut req: Request = serde_json::from_value(read_json(&directory, "request.json")?)
             .map_err(why!(Error::Authority))?;
-        req.periodic_eval = None; // Independent runs must explicitly authorize their own budget.
         if req.run_id != run
             || req.executor != facts.backend
             || req.runtime_id != facts.runtime
@@ -74,6 +73,7 @@ impl Service {
         {
             return Err(Error::Authority);
         }
+        req.periodic_eval = None; // Independent runs must explicitly authorize their own budget.
         if changes
             .executor
             .as_ref()

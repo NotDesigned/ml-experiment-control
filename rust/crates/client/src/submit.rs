@@ -2451,7 +2451,11 @@ pub fn periodic_plan(
 ) -> Result<ml_exp_core::periodic::Plan, Error> {
     let rows = catalog["executors"].as_array().ok_or(Error::Response)?;
     let parent = choose(spec, rows)?;
-    if matches!(parent["kind"].as_str(), Some("slurm" | "baremetal")) {
+    if parent["kind"] == "baremetal"
+        || (parent["kind"] == "slurm"
+            && (parent["capabilities"]["checkpoint_glob"] != true
+                || parent["capabilities"]["oss_checkpoint_archive"] != true))
+    {
         return Err(Error::Submit("periodic evaluation needs a trainer with checkpoint scanning and object-store archives".into()));
     }
     let mut raw = config.clone();
@@ -3067,7 +3071,7 @@ fn evaluate_preflight_resume(
         ));
     }
 
-    let delivery = if cross_executor || state_purged {
+    let delivery = if cross_executor || state_purged || (slurm_restore && oss_archived) {
         "oss_archive"
     } else if oss_archived {
         "local_or_oss"
