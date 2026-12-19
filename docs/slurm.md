@@ -17,6 +17,20 @@ partition set `"launcher": "ht-run", "gpu_request": "gpus-per-node"` inside
 jump host in deployment configuration. Use a partition dedicated to that model
 when requesting GPUs by count.
 
+## Background status checks
+
+When a fresh scheduler query reports `PENDING` and there is no worker evidence,
+the observer skips worker and metric reads for that round. A failed query
+leaves those probes enabled so the server can still receive evidence from a
+job that has started or finished.
+
+Each job has its own scheduler retry deadline. With the default 10-second
+interval, consecutive scheduler failures schedule a new query after 20, 40,
+then 60 seconds. A successful scheduler read resets that delay. The cap
+respects a configured interval longer than 60 seconds. Worker and metric
+reads can run during the wait without extending it. A busy observer or a
+slow SSH call can delay the actual query. Polling never resubmits the job.
+
 ## Host environment with ht-run
 
 Configure `delivery.root` and an operator-registered `prebuilt: true` runtime.

@@ -2,11 +2,13 @@
 //! Each tick performs at most one bounded RPC and releases the execution lock.
 use super::*;
 use crate::background::{Polled, Worker};
-use ml_exp_core::polling::{Phase, Policy};
+use ml_exp_core::{
+    managed::evidence::Phase as WorkerPhase,
+    polling::{Phase, Policy, Schedule},
+    state::RunState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-
-use ml_exp_core::{managed::evidence::Phase as WorkerPhase, state::RunState};
 
 const COLLECT_TRIES: u32 = 5;
 
@@ -96,6 +98,10 @@ struct Polling {
     limit: std::time::Duration,
 }
 impl Polled for Polling {
+    fn schedule(&self) -> Schedule {
+        Schedule::slurm()
+    }
+
     fn discover(&self) -> Option<BTreeSet<String>> {
         match self.service.background_candidates() {
             Ok(found) => {
@@ -561,15 +567,13 @@ mod terminal_settle_tests {
 
     #[test]
     fn pending_skips_both_reads_until_dispatch_or_direct_completion() {
-        use ml_exp_core::polling::Schedule;
-
         let policy = Policy {
             enabled: true,
             interval_seconds: 10,
             rpc_timeout_seconds: 5,
         };
         let actions = BTreeSet::from(["trial".to_owned()]);
-        let mut schedule = Schedule::default();
+        let mut schedule = Schedule::slurm();
         let mut samples = Samples::default();
         let pending = PendingRounds::default();
         for round in 0..5 {

@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.2 (2026-12-19)
+
+- Slurm skips worker and metrics reads while a fresh scheduler check confirms a job is still waiting to start. FB-4267080f52c40e4f.
+- Slurm now schedules retries from consecutive scheduler failures alone. With the default interval, retry delays are 20, 40 and at most 60 seconds. A successful scheduler query resets the delay.
+
 ## 0.45.1 (2026-12-19)
 
 - Report AWAITING_ARCHIVE as soon as Slurm registers a checkpoint without an OSS receipt. The read-only retention view now counts registered and verified generations from the same inventory as the checkpoint list. FB-c105762b2d362561.

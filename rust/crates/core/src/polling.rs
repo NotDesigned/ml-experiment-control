@@ -64,13 +64,54 @@ struct Entry {
     due: u64,
     failures: u32,
     phase: Phase,
+    scheduler_retry_at: Option<u64>,
+}
+impl Entry {
+    // Slurm interleaves three real reads. Only the scheduler result controls
+    // its retry deadline. Evidence probes use the time until that deadline.
+    fn finish_slurm_phase(&mut self, now: u64, policy: &Policy, success: bool) {
+        if self.phase == Phase::Scheduler {
+            if success {
+                self.failures = 0;
+                self.scheduler_retry_at = None;
+            } else {
+                self.failures = (self.failures + 1).min(5);
+                let interval = policy.interval_seconds;
+                let delay = interval
+                    .saturating_mul(1 << self.failures)
+                    .min(interval.max(60));
+                self.scheduler_retry_at = Some(now.saturating_add(delay));
+            }
+        }
+        self.advance_slurm(now, policy);
+    }
+
+    fn advance_slurm(&mut self, now: u64, policy: &Policy) {
+        self.phase = self.phase.next();
+        self.due = if self.phase == Phase::Scheduler {
+            self.scheduler_retry_at
+                .unwrap_or_else(|| now.saturating_add(policy.interval_seconds))
+                .max(now.saturating_add(1))
+        } else {
+            now.saturating_add(1)
+        };
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
     entries: BTreeMap<String, Entry>,
     after: String,
+    slurm: bool,
 }
 impl Schedule {
+    /// Pace Slurm by scheduler reads. Cloud and tracking keep per-call backoff.
+    pub fn slurm() -> Self {
+        Self {
+            slurm: true,
+            ..Self::default()
+        }
+    }
+
     pub fn select(
         mut self,
         candidates: &BTreeSet<String>,
@@ -111,6 +152,10 @@ impl Schedule {
                 entry.due = now.saturating_add(1);
                 return self;
             }
+            if self.slurm {
+                entry.finish_slurm_phase(now, policy, success);
+                return self;
+            }
             entry.failures = if success {
                 0
             } else {
@@ -133,6 +178,7 @@ impl Schedule {
     pub fn due_at(mut self, key: &str, due: u64) -> Self {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.failures = 0;
+            entry.scheduler_retry_at = None;
             entry.due = due;
         }
         self
@@ -142,6 +188,10 @@ impl Schedule {
     /// not waited again. A healthy entry returns to its usual interval.
     pub fn skipped(mut self, key: &str, now: u64, policy: &Policy) -> Self {
         if let Some(entry) = self.entries.get_mut(key) {
+            if self.slurm {
+                entry.advance_slurm(now, policy);
+                return self;
+            }
             entry.phase = entry.phase.next();
             let wait = entry.phase == Phase::Scheduler && entry.failures == 0;
             entry.due = now.saturating_add(if wait { policy.interval_seconds } else { 1 });
@@ -153,6 +203,101 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slurm_scheduler_waits_once_per_round_and_recovers_on_its_own_success() {
+        let policy = Policy {
+            enabled: true,
+            ..Policy::default()
+        };
+        let actions = BTreeSet::from(["a".to_owned()]);
+        let mut state = Schedule::slurm();
+        // Two missing pre-start files used to prime the failure count before
+        // a transient scheduler error. Probe outcomes must not move its deadline.
+        let rounds = [
+            (0, true, false, false),
+            (12, false, false, false),
+            (32, false, true, true),
+            (72, false, true, false),
+            (132, false, false, true),
+            (192, true, false, false),
+            (204, false, false, false),
+            (224, true, true, true),
+        ];
+        let mut now = 0;
+        for (start, scheduler, worker, history) in rounds {
+            while now < start {
+                let (next, selected) = state.select(&actions, now, &policy);
+                assert_eq!(selected, None, "early poll at {now}");
+                state = next;
+                now += 1;
+            }
+            for (phase, ok) in [
+                (Phase::Scheduler, scheduler),
+                (Phase::Worker, worker),
+                (Phase::History, history),
+            ] {
+                let (next, selected) = state.select(&actions, now, &policy);
+                assert_eq!(selected, Some(("a".to_owned(), phase)), "tick {now}");
+                state = next.outcome("a", now, &policy, ok, false);
+                now += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn slurm_busy_and_slow_evidence_do_not_restart_the_retry_clock() {
+        let policy = Policy {
+            enabled: true,
+            ..Policy::default()
+        };
+        let actions = BTreeSet::from(["a".to_owned()]);
+        let (state, _) = Schedule::slurm().select(&actions, 0, &policy);
+        let state = state.outcome("a", 5, &policy, false, false);
+        let state = state.outcome("a", 6, &policy, false, true);
+        let (state, selected) = state.select(&actions, 7, &policy);
+        assert_eq!(selected, Some(("a".into(), Phase::Worker)));
+        let state = state.outcome("a", 17, &policy, false, false);
+        let (state, selected) = state.select(&actions, 18, &policy);
+        assert_eq!(selected, Some(("a".into(), Phase::History)));
+        let state = state.outcome("a", 28, &policy, false, false);
+        assert_eq!(
+            state.select(&actions, 29, &policy).1,
+            Some(("a".into(), Phase::Scheduler))
+        );
+    }
+
+    #[test]
+    fn slurm_respects_long_intervals_and_independent_job_deadlines() {
+        let policy = Policy {
+            enabled: true,
+            interval_seconds: 90,
+            rpc_timeout_seconds: 10,
+        };
+        let actions = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+        let (state, _) = Schedule::slurm().select(&actions, 0, &policy);
+        let state = state.outcome("a", 0, &policy, false, false);
+        let (state, selected) = state.select(&actions, 1, &policy);
+        assert_eq!(selected, Some(("b".into(), Phase::Scheduler)));
+        let state = state.outcome("b", 1, &policy, true, false);
+        let state = state.outcome("a", 2, &policy, false, false);
+        let state = state.skipped("b", 3, &policy);
+        let state = state.outcome("a", 4, &policy, false, false);
+        let state = state.skipped("b", 5, &policy);
+        let (state, selected) = state.select(&actions, 89, &policy);
+        assert_eq!(selected, None);
+        let (state, selected) = state.select(&actions, 90, &policy);
+        assert_eq!(selected, Some(("a".into(), Phase::Scheduler)));
+        let state = state.outcome("a", 90, &policy, true, false);
+        let (state, _) = state.select(&actions, 91, &policy);
+        let state = state.skipped("a", 91, &policy).skipped("a", 92, &policy);
+        let (state, selected) = state.select(&actions, 94, &policy);
+        assert_eq!(selected, None);
+        assert_eq!(
+            state.select(&actions, 95, &policy).1,
+            Some(("b".into(), Phase::Scheduler))
+        );
+    }
     /// Walks an entry whose scheduler phase has the given results and whose other
     /// phases have nothing to do, and returns the time of each scheduler read.
     fn scheduler_reads(results: &[bool]) -> Vec<u64> {
