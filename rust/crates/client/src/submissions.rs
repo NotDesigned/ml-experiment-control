@@ -846,6 +846,113 @@ fn observe_with(
     observe_polling(command, current, send, std::thread::sleep)
 }
 
+// The outbox can acquire a job before the Action records its submission.
+// A slot may gain a handle, but neither identity can disappear or change.
+fn consistent_cloud_job(previous: &Value, snapshot: &Value) -> bool {
+    let cloud = &snapshot["cloud_observation"];
+    if cloud.is_null() {
+        return previous.is_null();
+    }
+    let handle = &cloud["handle"];
+    let binding = &snapshot["execution"]["result"]["submission"];
+    cloud["slot"].as_str().is_some_and(|slot| !slot.is_empty())
+        && (previous.is_null() || previous["slot"] == cloud["slot"])
+        && (previous["handle"].is_null() || previous["handle"] == *handle)
+        && ["project", "run_id", "attempt_id"]
+            .iter()
+            .all(|key| cloud[*key] == snapshot[*key])
+        && if handle.is_null() {
+            cloud["phase"] != "OWNED"
+        } else {
+            cloud["phase"] == "OWNED"
+                && handle["job_id"].as_str().is_some_and(|id| !id.is_empty())
+                && (binding.is_null() || binding["backend_job_id"] == handle["job_id"])
+                && (cloud["observation"].is_null()
+                    || cloud["observation"]["job_id"] == handle["job_id"])
+        }
+}
+
+// A receipt alone does not establish ownership. Check the observation from
+// the original Action or its bound cloud outbox before accepting a recovery GET.
+fn confirmed_job(current: &Value, snapshot: &Value) -> bool {
+    use ml_exp_core::{cloud::JobObservation, slurm::StatusObservation, state::RunState};
+    let result = &snapshot["execution"]["result"];
+    let binding = &result["submission"];
+    let original = &current["execution"]["result"]["submission"];
+    let Some(job) = binding["backend_job_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    if binding["backend"].as_str().is_none_or(str::is_empty)
+        || (!original.is_null() && original != binding)
+    {
+        return false;
+    }
+    let cloud = &snapshot["cloud_observation"];
+    let previous = &current["cloud_observation"];
+    let refresh = current["status"] == "VERIFIED";
+    if cloud.is_null() {
+        let (Some(run), Some(attempt)) =
+            (current["run_id"].as_str(), current["attempt_id"].as_str())
+        else {
+            return false;
+        };
+        let Ok(expected_name) = ml_exp_core::slurm::scheduler_job_name(run, attempt) else {
+            return false;
+        };
+        return !refresh
+            && previous.is_null()
+            && !job.contains('_')
+            && serde_json::from_value::<StatusObservation>(result["observation"].clone())
+                .is_ok_and(|obs| {
+                    !obs.retained_previous
+                        && obs.checked_at == obs.status.observed_at
+                        && obs.status.job_id.as_str() == job
+                        && obs.status.scheduler_name == expected_name
+                        && obs.status.state != RunState::Unknown
+                        && obs.status.validate().is_ok()
+                });
+    }
+    if cloud["phase"] != "OWNED"
+        || cloud["handle"]["job_id"] != job
+        || ["project", "run_id", "attempt_id"]
+            .iter()
+            .any(|key| cloud[*key] != snapshot[*key])
+        || (!previous["handle"].is_null() && previous["handle"] != cloud["handle"])
+        || result["observation"]["job_id"] != job
+    {
+        return false;
+    }
+    let Ok(obs) = serde_json::from_value::<JobObservation>(cloud["observation"].clone()) else {
+        return false;
+    };
+    if obs.job_id != job
+        || obs.provider_state.is_empty()
+        || matches!(
+            obs.state,
+            RunState::Unknown | RunState::NotSubmitted | RunState::Created | RunState::Submitting
+        )
+    {
+        return false;
+    }
+    // Refreshing a verified Action updates only the outbox. A different
+    // queue diagnostic alone cannot confirm a state transition.
+    !refresh
+        || (original == binding
+            && previous["phase"] == "OWNED"
+            && previous["handle"] == cloud["handle"]
+            && previous["slot"].is_string()
+            && previous["slot"] == cloud["slot"]
+            && ["project", "run_id", "attempt_id"]
+                .iter()
+                .all(|key| previous[*key] == current[*key])
+            && serde_json::from_value::<JobObservation>(previous["observation"].clone()).is_ok_and(
+                |old| old.job_id == job && old.state != obs.state && old.state.allows(obs.state),
+            ))
+}
+
 fn observe_polling(
     command: Command<'_>,
     current: &Value,
@@ -872,7 +979,12 @@ fn observe_polling(
     let (mut initial, recovery_error) = match send(&plan(command)?) {
         Ok(value) => (Some(value), None),
         Err(Error::Http(failure))
-            if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
+            if (failure.status == 500
+                && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN")
+                || (executing
+                    && current["status"] == "PREPARED"
+                    && failure.status == 503
+                    && failure.error_code == "SLURM_DELIVERY_UNCONFIRMED") =>
         {
             (None, Some(Error::Http(failure)))
         }
@@ -895,8 +1007,14 @@ fn observe_polling(
             .as_u64()
             .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
     };
-    // File delivery can outlast the execute response. Only poll the original
-    // ledger entry. A reconciliation error gets one lookup and no further write.
+    // Delivery or reconciliation can outlast the response. Poll only the
+    // original ledger entry while a claim or known job may still settle.
+    let delivery_failed = recovery_error
+        .as_ref()
+        .and_then(Error::http)
+        .is_some_and(|failure| failure.status == 503);
+    let mut binding = current["execution"]["result"]["submission"].clone();
+    let mut cloud = current["cloud_observation"].clone();
     let mut delays = [3, 6, 9].into_iter();
     let mut previous = revision(current)?;
     let mut prior_status = current["status"]
@@ -923,7 +1041,10 @@ fn observe_polling(
             .iter()
             .any(|key| snapshot[*key] != current[*key])
         {
-            return Err(unconfirmed("ledger identity mismatch".into()));
+            return Err(with_source(
+                "ledger identity mismatch".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
@@ -931,18 +1052,79 @@ fn observe_polling(
             || (observed == previous && status != prior_status)
             || (prior_status == "EXECUTING" && status == "PREPARED")
         {
-            return Err(unconfirmed("ledger revision conflict".into()));
+            return Err(with_source(
+                "ledger revision conflict".into(),
+                recovery_error.map(Box::new),
+            ));
         }
-        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+        let observed_binding = &snapshot["execution"]["result"]["submission"];
+        if recovery_error.is_some() && !binding.is_null() && &binding != observed_binding {
+            return Err(with_source(
+                "scheduler job identity mismatch".into(),
+                recovery_error.map(Box::new),
+            ));
+        }
+        if recovery_error.is_some()
+            && (!consistent_cloud_job(&Value::Null, current)
+                || !consistent_cloud_job(&cloud, &snapshot))
+        {
+            let detail = if prior_status == "VERIFIED" {
+                "job was already VERIFIED, cloud job identity mismatch"
+            } else {
+                "cloud job identity mismatch"
+            };
+            return Err(with_source(detail.into(), recovery_error.map(Box::new)));
+        }
+        let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
+        if recovery_error.is_some()
+            && prior_status != "VERIFIED"
+            && ((executing && status == "PREPARED")
+                || status == "EXECUTING"
+                // Interrupted claims can be reconciled from the original request
+                // before the scheduler job has been bound to the ledger.
+                || (status == "RECONCILE_REQUIRED"
+                    && (!executing || (delivery_failed && !observed_binding.is_null()))))
+        {
             if let Some(seconds) = delays.next() {
+                binding = observed_binding.clone();
+                cloud = snapshot["cloud_observation"].clone();
                 previous = observed;
                 prior_status = status.to_owned();
                 wait(std::time::Duration::from_secs(seconds));
                 continue;
             }
         }
-        let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
-        if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
+        let verified = status == "VERIFIED";
+        if recovery_error.is_some()
+            && (verified || prior_status == "VERIFIED")
+            && (!verified
+                || (delivery_failed && !snapshot["cloud_observation"].is_null())
+                || !confirmed_job(current, &snapshot))
+        {
+            let detail = if prior_status == "VERIFIED" {
+                "job was already VERIFIED, reconciliation outcome unavailable"
+            } else {
+                "scheduler observation missing or inconsistent"
+            };
+            return Err(with_source(detail.into(), recovery_error.map(Box::new)));
+        }
+        if status == "PREPARED" && recovery_error.is_some() {
+            if let Ok(reason) = serde_json::from_value::<
+                ml_exp_core::slurm::delivery::DeliveryFailure,
+            >(snapshot["delivery_failure"].clone())
+            {
+                return Err(with_source(
+                    format!(
+                        "ledger status PREPARED, scheduler outcome unavailable. Last recorded delivery failure ({}): {}",
+                        reason.code(),
+                        reason.detail()
+                    ),
+                    recovery_error.map(Box::new),
+                ));
+            }
+        }
+        if (recovery_error.is_some() && !verified && !pending)
+            || ((!executing || delivery_failed) && pending)
         {
             return Err(with_source(
                 format!("ledger status {status}, scheduler outcome unavailable"),
@@ -1046,12 +1228,22 @@ mod recovery_tests {
     const ID: &str = "action-0123456789abcdef";
 
     fn snapshot(status: &str, revision: i64) -> Value {
-        json!({
+        let mut value = json!({
             "submission_id": ID, "project": "demo", "run_id": "train",
             "attempt_id": "attempt-001", "operation": "SUBMIT_RUN",
             "confirmation": format!("EXECUTE {ID}"), "status": status,
             "execution": {"status": status, "revision": revision}
-        })
+        });
+        if status == "VERIFIED" {
+            value["execution"]["result"] = json!({
+                "submission":{"backend":"cluster","backend_job_id":"42"},
+                "observation":{"retained_previous":false,"status":{
+                    "ssh_alias":"gateway","partition":"compute","scheduler_name":"train--attempt-001",
+                    "job_id":"42","state":"RUNNING","raw_state":"RUNNING","observation_source":"squeue"
+                }}
+            });
+        }
+        value
     }
 
     fn uncertain() -> Error {
@@ -1255,15 +1447,30 @@ mod recovery_tests {
                     &snapshot("PREPARED", 1),
                     &mut send,
                 )?;
-                observe_with(Command::Reconcile { submission: ID }, &pending, send)
+                observe_polling(
+                    Command::Reconcile { submission: ID },
+                    &pending,
+                    send,
+                    |_| {},
+                )
             })
             .collect();
-            assert_eq!(requests, ["execute", ID, "reconcile", ID]);
+            if field == "status" {
+                assert_eq!(requests, ["execute", ID, "reconcile", ID, ID, ID, ID]);
+            } else {
+                assert_eq!(requests, ["execute", ID, "reconcile", ID]);
+            }
             assert_eq!(outcomes.len(), 1);
             let error = outcomes[0].1.as_ref().unwrap_err();
             let document = crate::error_document(error);
             assert_eq!(document["error"]["submission_id"], ID);
             assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            assert_eq!(document["error"]["code"], "SUBMISSION_OPERATION_UNCERTAIN");
+            assert_eq!(
+                document["error"]["http_code"],
+                "SUBMISSION_OPERATION_UNCERTAIN"
+            );
+            assert_eq!(document["error"]["http_status"], 500);
             assert!(error.to_string().contains(reason));
         }
     }
@@ -1326,6 +1533,373 @@ mod recovery_tests {
             assert_eq!(diagnostic["http_code"], code);
             assert_eq!(diagnostic["http_status"], status);
             assert_eq!(diagnostic["retry_after_seconds"], json!(retry));
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_cannot_confirm_a_refresh_from_cached_verification() {
+        let mut current = snapshot("VERIFIED", 4);
+        current["cloud_observation"] = json!({"observation":{"state":"RUNNING"}});
+        let mut requests = Vec::new();
+        let error = observe_with(Command::Reconcile { submission: ID }, &current, |request| {
+            requests.push(request.is_mutation());
+            if request.is_mutation() {
+                Err(uncertain())
+            } else {
+                response(request, current.clone())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(requests, [true, false]);
+        let document = crate::error_document(&error);
+        assert_eq!(document["error"]["submission_id"], ID);
+        assert_eq!(document["error"]["http_status"], 500);
+        assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        assert!(error.to_string().contains("already VERIFIED"));
+    }
+
+    #[test]
+    fn uncertain_prepared_execution_reports_only_known_delivery_failures() {
+        for reason in ["CONNECTION_FAILED", "untrusted diagnostic"] {
+            let mut prepared = snapshot("PREPARED", 1);
+            prepared["delivery_failure"] = json!(reason);
+            let mut requests = Vec::new();
+            let error = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        Err(uncertain())
+                    } else {
+                        response(request, prepared.clone())
+                    }
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(requests, [true, false, false, false, false]);
+            assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+            let message = error.to_string();
+            assert!(message.contains(ID));
+            assert!(message.contains("PREPARED"));
+            assert_eq!(
+                message.contains("SSH connection"),
+                reason == "CONNECTION_FAILED"
+            );
+            assert!(!message.contains("untrusted diagnostic"));
+        }
+    }
+
+    #[test]
+    fn delivery_failure_reads_only_the_original_submission() {
+        let mut prepared = snapshot("PREPARED", 1);
+        prepared["delivery_failure"] = json!("CONNECTION_FAILED");
+        let verified = snapshot("VERIFIED", 4);
+        let mut foreign = verified.clone();
+        foreign["execution"]["result"]["observation"]["status"]["job_id"] = json!("43");
+        let mut bound = snapshot("RECONCILE_REQUIRED", 3);
+        bound["execution"]["result"]["submission"] =
+            verified["execution"]["result"]["submission"].clone();
+        let mut changed = verified.clone();
+        changed["execution"]["result"]["submission"]["backend_job_id"] = json!("44");
+        changed["execution"]["result"]["observation"]["status"]["job_id"] = json!("44");
+        let mut other_attempt = verified.clone();
+        other_attempt["attempt_id"] = json!("attempt-002");
+        let mut stale = verified.clone();
+        stale["execution"]["revision"] = json!(2);
+        for (intermediate, last, conflict) in [
+            (&prepared, prepared.clone(), None),
+            (&prepared, foreign, None),
+            (&prepared, verified.clone(), None),
+            (&bound, changed, None),
+            (&bound, other_attempt, Some("ledger identity mismatch")),
+            (&bound, stale, Some("ledger revision conflict")),
+        ] {
+            let mut requests = Vec::new();
+            let mut delays = Vec::new();
+            let outcome = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &prepared,
+                |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        return Err(Error::Http(Box::new(
+                            ml_exp_core::diagnostic::HttpFailure::from_response(
+                                503,
+                                Some("SLURM_DELIVERY_UNCONFIRMED"),
+                                None,
+                                b"{}",
+                                "",
+                                0,
+                            ),
+                        )));
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(
+                        request,
+                        if requests.len() == 5 {
+                            last.clone()
+                        } else {
+                            intermediate.clone()
+                        },
+                    )
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(requests, [true, false, false, false, false]);
+            assert_eq!(delays, [3, 6, 9]);
+            if last == verified {
+                assert_eq!(outcome.unwrap(), verified);
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code(), "SLURM_DELIVERY_UNCONFIRMED");
+                assert_eq!(error.http().unwrap().status, 503);
+                let document = crate::error_document(&error);
+                assert_eq!(document["error"]["code"], "SLURM_DELIVERY_UNCONFIRMED");
+                assert_eq!(document["error"]["http_code"], "SLURM_DELIVERY_UNCONFIRMED");
+                assert_eq!(document["error"]["http_status"], 503);
+                assert_eq!(document["error"]["status"], "UNCONFIRMED");
+                assert_eq!(document["error"]["submission_id"], ID);
+                if let Some(reason) = conflict {
+                    assert!(error.to_string().contains(reason));
+                }
+                assert!(error.to_string().contains(ID));
+                assert_eq!(
+                    error.to_string().contains("SSH connection"),
+                    last == prepared
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_reconciliation_polls_without_a_job_binding_until_verified_or_exhausted() {
+        let pending = snapshot("RECONCILE_REQUIRED", 3);
+        assert!(pending["execution"]["result"]["submission"].is_null());
+        let verified = snapshot("VERIFIED", 4);
+        for settles in [true, false] {
+            let mut requests = Vec::new();
+            let mut delays = Vec::new();
+            let outcome = observe_polling(
+                Command::Reconcile { submission: ID },
+                &snapshot("EXECUTING", 2),
+                |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        assert!(request.path().ends_with("/reconcile"));
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    if settles && requests.len() == 4 {
+                        response(request, verified.clone())
+                    } else {
+                        response(request, pending.clone())
+                    }
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            if settles {
+                assert_eq!(requests, [true, false, false, false]);
+                assert_eq!(delays, [3, 6]);
+                assert_eq!(outcome.unwrap(), verified);
+            } else {
+                assert_eq!(requests, [true, false, false, false, false]);
+                assert_eq!(delays, [3, 6, 9]);
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+                assert_eq!(error.http().unwrap().status, 500);
+                assert!(error.to_string().contains("RECONCILE_REQUIRED"));
+                let document = crate::error_document(&error);
+                assert_eq!(document["error"]["submission_id"], ID);
+                assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_rejects_same_job_id_named_for_another_attempt() {
+        let mut verified = snapshot("VERIFIED", 4);
+        let mut pending = snapshot("RECONCILE_REQUIRED", 3);
+        pending["execution"]["result"]["submission"] =
+            verified["execution"]["result"]["submission"].clone();
+        verified["execution"]["result"]["observation"]["status"]["scheduler_name"] =
+            json!("train--attempt-002");
+        let mut requests = Vec::new();
+        let error = observe_polling(
+            Command::Reconcile { submission: ID },
+            &pending,
+            |request| {
+                requests.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(uncertain());
+                }
+                assert!(request.path().ends_with(ID));
+                response(request, verified.clone())
+            },
+            |_| panic!("inconsistent scheduler evidence must stop polling"),
+        )
+        .unwrap_err();
+        assert_eq!(requests, [true, false]);
+        let document = crate::error_document(&error);
+        assert_eq!(document["error"]["submission_id"], ID);
+        assert_eq!(document["error"]["status"], "UNCONFIRMED");
+        assert_eq!(document["error"]["http_status"], 500);
+        assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+    }
+
+    #[test]
+    fn uncertain_reconciliation_waits_for_owned_scheduler_evidence() {
+        let verified = snapshot("VERIFIED", 4);
+        let mut pending = snapshot("RECONCILE_REQUIRED", 3);
+        pending["execution"]["result"]["submission"] =
+            verified["execution"]["result"]["submission"].clone();
+        for invalid in ["", "retained", "missing", "changed"] {
+            let mut last = verified.clone();
+            let result = &mut last["execution"]["result"];
+            match invalid {
+                "retained" => result["observation"]["retained_previous"] = json!(true),
+                "missing" => result["observation"] = Value::Null,
+                "changed" => result["submission"]["backend_job_id"] = json!("44"),
+                _ => {}
+            }
+            let mut requests = Vec::new();
+            let outcome = observe_polling(
+                Command::Reconcile { submission: ID },
+                &pending,
+                |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(
+                        request,
+                        if requests.len() == 2 {
+                            pending.clone()
+                        } else {
+                            last.clone()
+                        },
+                    )
+                },
+                |delay| assert_eq!(delay.as_secs(), 3),
+            );
+            assert_eq!(requests, [true, false, false]);
+            if invalid.is_empty() {
+                assert_eq!(outcome.unwrap(), verified);
+            } else {
+                assert!(matches!(outcome, Err(Error::SubmissionUnconfirmed { .. })));
+                let error = outcome.unwrap_err();
+                let document = crate::error_document(&error);
+                assert_eq!(document["error"]["code"], "SUBMISSION_OPERATION_UNCERTAIN");
+                assert_eq!(
+                    document["error"]["http_code"],
+                    "SUBMISSION_OPERATION_UNCERTAIN"
+                );
+                assert_eq!(document["error"]["http_status"], 500);
+                assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_pins_cloud_ownership_before_submission_is_bound() {
+        let current = snapshot("EXECUTING", 2);
+        let mut pending = snapshot("RECONCILE_REQUIRED", 3);
+        pending["cloud_observation"] = json!({
+            "project":"demo","run_id":"train","attempt_id":"attempt-001",
+            "slot":"slot-1","phase":"OWNED",
+            "handle":{"job_id":"job-1","provider_uid":"uid-1"}
+        });
+        assert!(pending["execution"]["result"]["submission"].is_null());
+        for (slot, job, uid, accepted) in [
+            ("slot-1", "job-1", "uid-1", true),
+            ("slot-1", "job-2", "uid-2", false),
+            ("slot-2", "job-1", "uid-1", false),
+            ("slot-1", "job-1", "uid-2", false),
+        ] {
+            let mut verified = snapshot("VERIFIED", 4);
+            let observation = json!({"job_id":job,"state":"RUNNING","provider_state":"Running"});
+            verified["execution"]["result"] = json!({
+                "submission":{"backend":"cloud","backend_job_id":job},
+                "observation":observation
+            });
+            verified["cloud_observation"] = pending["cloud_observation"].clone();
+            let cloud = &mut verified["cloud_observation"];
+            cloud["slot"] = json!(slot);
+            cloud["handle"] = json!({"job_id":job,"provider_uid":uid});
+            cloud["observation"] = observation;
+            let mut requests = Vec::new();
+            let outcome = observe_polling(
+                Command::Reconcile { submission: ID },
+                &current,
+                |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    if requests.len() == 2 {
+                        response(request, pending.clone())
+                    } else {
+                        response(request, verified.clone())
+                    }
+                },
+                |delay| assert_eq!(delay.as_secs(), 3),
+            );
+            assert_eq!(requests, [true, false, false]);
+            if accepted {
+                assert_eq!(outcome.unwrap(), verified);
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+                assert_eq!(error.http().unwrap().status, 500);
+                assert_eq!(
+                    crate::error_document(&error)["error"]["status"],
+                    "UNCONFIRMED"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verified_cloud_recovery_requires_a_new_state_for_the_same_owned_job() {
+        let mut current = snapshot("VERIFIED", 4);
+        let queued = json!({"job_id":"job-1","state":"QUEUED","provider_state":"Queued"});
+        current["execution"]["result"] = json!({
+            "submission":{"backend":"cloud","backend_job_id":"job-1"},
+            "observation":queued
+        });
+        current["cloud_observation"] = json!({
+            "project":"demo","run_id":"train","attempt_id":"attempt-001",
+            "phase":"OWNED","slot":"slot-1","handle":{"job_id":"job-1"},"observation":queued
+        });
+        let mut updated = current.clone();
+        updated["cloud_observation"]["observation"] =
+            json!({"job_id":"job-1","state":"RUNNING","provider_state":"Running"});
+        let mut other = updated.clone();
+        other["cloud_observation"]["attempt_id"] = json!("attempt-002");
+        for read in [&updated, &current, &other] {
+            let mut requests = Vec::new();
+            let outcome =
+                observe_with(Command::Reconcile { submission: ID }, &current, |request| {
+                    requests.push(request.is_mutation());
+                    if request.is_mutation() {
+                        Err(uncertain())
+                    } else {
+                        response(request, read.clone())
+                    }
+                });
+            assert_eq!(requests, [true, false]);
+            assert_eq!(outcome.is_ok(), read == &updated);
         }
     }
 
