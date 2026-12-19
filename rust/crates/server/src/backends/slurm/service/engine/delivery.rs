@@ -18,6 +18,29 @@ fn gateway_failure(stderr: &[u8]) -> Error {
     )
 }
 
+fn incomplete_delivery(outcome: &process::Outcome) -> Error {
+    if outcome.cancelled {
+        Error::DeliveryUnavailable
+    } else if outcome.timed_out {
+        Error::DeliveryGateway(DeliveryFailure::GatewayTimedOut)
+    } else if outcome.spawned && !outcome.stdin_complete {
+        Error::DeliveryGateway(DeliveryFailure::InputIncomplete)
+    } else {
+        Error::DeliveryUnavailable
+    }
+}
+
+// A login notice may precede the receiver's reply. Require the final line
+// to be the only protocol record, even when two records would agree.
+fn code_answer(stdout: &str) -> Option<&str> {
+    let output = stdout.trim_end();
+    let (notice, reply) = output.rsplit_once('\n').unwrap_or(("", output));
+    if notice.contains("ML_EXPD_") || !reply.starts_with("ML_EXPD_CODE=") {
+        return None;
+    }
+    Some(reply)
+}
+
 fn failure_of(error: &Error) -> Option<DeliveryFailure> {
     match error {
         Error::DeliveryGateway(reason) => Some(*reason),
@@ -187,7 +210,7 @@ impl Service {
             || outcome.stdout.truncated
         {
             crate::why::record(file!(), line!(), &outcome.diagnostic().to_string());
-            return Err(Error::DeliveryUnavailable);
+            return Err(incomplete_delivery(&outcome));
         }
         let succeeded = outcome.exit_code == Some(0) && outcome.termination_signal.is_none();
         if !succeeded {
@@ -299,11 +322,11 @@ impl Service {
     ) -> Result<bool> {
         let tail = delivery::receive_code(frozen, true).map_err(why!(Error::Configuration))?;
         let answer = self.gateway(backend, tail, Input::Null, CHECK, cancelled)?;
-        match (answer.succeeded, answer.stdout.trim_end()) {
-            (true, delivery::CODE_READY) => Ok(true),
-            (true, delivery::CODE_ABSENT) => Ok(false),
+        match (answer.succeeded, code_answer(&answer.stdout)) {
+            (true, Some(delivery::CODE_READY)) => Ok(true),
+            (true, Some(delivery::CODE_ABSENT)) => Ok(false),
             // The Run's worker ran and refused the copy that is there.
-            (false, delivery::CODE_REFUSED) => Err(Error::DeliveryRefused),
+            (false, Some(delivery::CODE_REFUSED)) => Err(Error::DeliveryRefused),
             _ => Err(Error::DeliveryUnavailable),
         }
     }
@@ -352,9 +375,9 @@ impl Service {
             TRANSFER,
             cancelled,
         )?;
-        match (answer.succeeded, answer.stdout.trim_end()) {
-            (true, delivery::CODE_READY | delivery::CODE_REUSED) => Ok(()),
-            (false, delivery::CODE_REFUSED) => Err(Error::DeliveryRefused),
+        match (answer.succeeded, code_answer(&answer.stdout)) {
+            (true, Some(delivery::CODE_READY | delivery::CODE_REUSED)) => Ok(()),
+            (false, Some(delivery::CODE_REFUSED)) => Err(Error::DeliveryRefused),
             _ => Err(Error::DeliveryUnavailable),
         }
     }
@@ -445,6 +468,60 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_receipt_must_be_unique_and_final() {
+        use delivery::{CODE_ABSENT, CODE_READY, CODE_REFUSED, CODE_REUSED};
+        for reply in [CODE_ABSENT, CODE_READY, CODE_REFUSED, CODE_REUSED] {
+            assert_eq!(code_answer(reply), Some(reply));
+            assert_eq!(code_answer(&format!("Notice\r\n{reply}\r\n")), Some(reply));
+            assert_eq!(code_answer(&format!("{reply}\n{CODE_READY}")), None);
+        }
+        assert_eq!(code_answer("Notice only"), None);
+        assert_eq!(code_answer(&format!("Notice {CODE_READY}")), None);
+        assert_eq!(code_answer(&format!("{CODE_READY}\nextra")), None);
+        assert_eq!(
+            code_answer(&format!("ML_EXPD_CODE=UNKNOWN\n{CODE_READY}")),
+            None
+        );
+    }
+
+    #[test]
+    fn incomplete_delivery_keeps_fixed_reasons_in_http_and_attempt_records() {
+        let mut outcome = process::Outcome {
+            spawned: true,
+            ..Default::default()
+        };
+        outcome.stderr.bytes = b"synthetic-sensitive-text".to_vec();
+        for (timed_out, expected, detail) in [
+            (
+                false,
+                DeliveryFailure::InputIncomplete,
+                "send all delivery input",
+            ),
+            (true, DeliveryFailure::GatewayTimedOut, "deadline expired"),
+        ] {
+            outcome.timed_out = timed_out;
+            let error = incomplete_delivery(&outcome);
+            let bytes = serde_json::to_vec(&("slot", "action", failure_of(&error))).unwrap();
+            assert_eq!(decode_failure(&bytes, "slot", "action"), Some(expected));
+            assert_eq!(decode_failure(&bytes, "slot", "other"), None);
+            let response = crate::error::Error::from(error);
+            assert_eq!(response.status, 503);
+            assert_eq!(response.code, "SLURM_DELIVERY_UNCONFIRMED");
+            assert!(response.detail.contains(detail));
+            assert!(!response.detail.contains("synthetic-sensitive-text"));
+        }
+        outcome.cancelled = true;
+        assert!(matches!(
+            incomplete_delivery(&outcome),
+            Error::DeliveryUnavailable
+        ));
+        assert!(matches!(
+            incomplete_delivery(&process::Outcome::default()),
+            Error::DeliveryUnavailable
+        ));
+    }
 
     #[test]
     fn gateway_failures_preserve_the_http_contract_and_only_fixed_reasons() {
