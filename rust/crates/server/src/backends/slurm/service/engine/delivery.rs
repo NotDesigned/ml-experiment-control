@@ -113,9 +113,9 @@ impl Service {
         };
         let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
         let intent = prepared.request.intent();
-        let reference = serde_json::from_value(attempt["resume_from"].clone())
-            .map_err(|_| Error::CheckpointConflict)?;
-        let reference: ml_exp_core::checkpoints::Reference = reference;
+        let reference: ml_exp_core::checkpoints::Reference =
+            serde_json::from_value(attempt["resume_from"].clone())
+                .map_err(|_| Error::CheckpointConflict)?;
         let project = &intent.scope.project;
         let src = self.resolve(project, &reference.run_id)?;
         let snapshot = self

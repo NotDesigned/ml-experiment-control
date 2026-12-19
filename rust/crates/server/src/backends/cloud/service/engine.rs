@@ -47,7 +47,8 @@ pub(super) struct Prepared {
 }
 pub struct Service {
     // Slurm already holds an Arc to this service for signing. Avoid a cycle.
-    slurm_source: std::sync::OnceLock<std::sync::Weak<crate::backends::slurm::service::Service>>,
+    registration_source:
+        std::sync::OnceLock<std::sync::Weak<dyn crate::checkpoints::RegistrationSource>>,
     settings: read_config::Settings,
     workspace: String,
     pub(super) directory: Directory,
@@ -147,11 +148,11 @@ fn client_transport(definition: &Definition) -> cloud::Result<Shared> {
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 impl Service {
-    pub(crate) fn attach_slurm_source(
+    pub(crate) fn attach_registration_source(
         &self,
-        source: &Arc<crate::backends::slurm::service::Service>,
+        source: Arc<dyn crate::checkpoints::RegistrationSource>,
     ) {
-        let _ = self.slurm_source.set(Arc::downgrade(source));
+        let _ = self.registration_source.set(Arc::downgrade(&source));
     }
     pub fn initialize(settings: &read_config::Settings) -> cloud::Result<()> {
         settings
@@ -323,7 +324,7 @@ impl Service {
             builds.validate()?;
         }
         Ok(Self {
-            slurm_source: Default::default(),
+            registration_source: Default::default(),
             settings,
             workspace,
             directory,

@@ -4,6 +4,18 @@ use super::*;
 use crate::backends::slurm::{CallOutcome, call};
 use ml_exp_core::checkpoints::{self, Context};
 
+impl crate::checkpoints::RegistrationSource for Service {
+    fn registration(&self, project: &str, reference: &checkpoints::Reference) -> Option<Value> {
+        self.checkpoints(
+            project,
+            &reference.run_id,
+            &reference.attempt_id,
+            Some(&reference.checkpoint_id),
+        )
+        .ok()
+    }
+}
+
 impl Service {
     pub(super) fn checkpoint_context(&self, prepared: &Prepared) -> Result<Context> {
         let (manifest, _) = prepared

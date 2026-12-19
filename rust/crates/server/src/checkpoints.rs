@@ -8,6 +8,12 @@ use ml_exp_io::directory::{Directory, FileLock, LockOptions};
 use serde_json::Value;
 use std::{ffi::OsStr, path::Path};
 
+/// Read one registration through the service that owns the live source Attempt.
+/// Callers must still verify its archive receipt in this workspace.
+pub(crate) trait RegistrationSource: Send + Sync {
+    fn registration(&self, project: &str, reference: &checkpoints::Reference) -> Option<Value>;
+}
+
 const NAMESPACE: &str = "persistent-checkpoints";
 const LOCK: &str = ".checkpoints.lock";
 

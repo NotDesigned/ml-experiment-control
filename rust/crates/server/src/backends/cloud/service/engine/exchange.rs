@@ -307,19 +307,12 @@ impl Service {
         else {
             // A Slurm source has no cloud slot. Reopen the exact live Attempt through its
             // owning service and require a verified archive, never a foreign mount path.
-            let slurm = self
-                .slurm_source
+            let document = self
+                .registration_source
                 .get()
                 .and_then(std::sync::Weak::upgrade)
+                .and_then(|owner| owner.registration(project, reference))
                 .ok_or_else(missing)?;
-            let document = slurm
-                .checkpoints(
-                    project,
-                    &reference.run_id,
-                    &reference.attempt_id,
-                    Some(&reference.checkpoint_id),
-                )
-                .map_err(|_| missing())?;
             let (context, _) = ml_exp_core::checkpoints::validate_document(
                 &document,
                 None,

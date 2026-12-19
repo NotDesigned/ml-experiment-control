@@ -213,7 +213,7 @@ impl Api {
             return Err(read_config::Error);
         }
         if let Some(cloud) = &self.cloud {
-            cloud.attach_slurm_source(&service);
+            cloud.attach_registration_source(service.clone());
         }
         self.submissions = Some(service);
         Ok(self)
@@ -233,7 +233,7 @@ impl Api {
             return Err(read_config::Error);
         }
         if let Some(slurm) = &self.submissions {
-            service.attach_slurm_source(slurm);
+            service.attach_registration_source(slurm.clone());
         }
         self.cloud = Some(service);
         Ok(self)
