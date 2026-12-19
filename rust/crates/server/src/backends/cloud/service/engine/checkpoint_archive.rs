@@ -179,6 +179,33 @@ impl Service {
                 }
                 let receipt = archive::Receipt::new(&document, now, part_crc64.clone())
                     .map_err(why!(cloud::Error::evidence()))?;
+                // Only a frozen, authenticated request can reserve evaluation work.
+                // Reserve before the receipt is visible, never dispatch on the exchange thread.
+                let dir = self
+                    .authority(project, run)?
+                    .child(OsStr::new(run), false)
+                    .map_err(io)?;
+                let raw = read(&dir, "request.json")?;
+                if !raw["periodic_eval"].is_null() {
+                    let parent: run::Create =
+                        serde_json::from_value(raw).map_err(why!(cloud::Error::evidence()))?;
+                    let manifest = read(&dir, "manifest.json")?;
+                    if manifest["native_creation"]["request_sha256"]
+                        != parent
+                            .identity(project)
+                            .map_err(why!(cloud::Error::evidence()))?
+                    {
+                        return Err(cloud::Error::evidence());
+                    }
+                    crate::periodic::enqueue(
+                        &self.settings.registry_root,
+                        &parent,
+                        &context,
+                        &prepared.execution.binding.run_sha256,
+                        &document,
+                    )
+                    .map_err(why!(cloud::Error::evidence()))?;
+                }
                 let kept = registry
                     .record_archive(&context, &receipt)
                     .map_err(why!(cloud::Error::evidence()))?;

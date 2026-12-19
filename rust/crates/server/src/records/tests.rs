@@ -1450,3 +1450,51 @@ fn sdk_rollup_counts_only_new_observations_and_explains_rejections() {
     assert_eq!(view["issues"][1]["reason"], "ML_EXP_SDK_REQUIRED");
     assert_eq!(view["issues"][1]["count"], 2);
 }
+
+#[test]
+fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "train", enabled(), json!({}));
+    let guard = store.guard("demo", "train").unwrap();
+    store
+        .append(&guard, &scope, &[event("m1", metric(2.0, 3500))])
+        .unwrap();
+    let values = vec![
+        json!({"source":"periodic-evaluation","status":"VALID","name":"eval/short/f1","checkpoint_id":"checkpoint.abc","value":0.4,"unit":"1","step":2000}),
+    ];
+    let hash = "a".repeat(64);
+    let now = "2026-12-19T00:00:00Z";
+    assert!(matches!(
+        store.append_derived(&guard, &scope, &hash, now, &values),
+        Err(Error::NotEnded)
+    ));
+    let first = store
+        .append_periodic(&guard, &scope, &hash, now, &values)
+        .unwrap();
+    assert_eq!(first.first, 2);
+    store
+        .append(&guard, &scope, &[event("m2", metric(1.9, 3600))])
+        .unwrap();
+    let replay = store
+        .append_periodic(&guard, &scope, &hash, now, &values)
+        .unwrap();
+    assert_eq!(first, replay);
+    assert_eq!(
+        store
+            .events(&guard, &scope, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.seq)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        store.metric_records(&guard, "attempt-001").unwrap().len(),
+        2
+    );
+    assert_eq!(
+        store.tracking_scopes(&guard).unwrap()[0]["metrics"]["latest_step"],
+        3600
+    );
+}

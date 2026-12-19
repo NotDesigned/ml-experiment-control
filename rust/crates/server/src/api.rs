@@ -268,6 +268,9 @@ impl Api {
         }
         Ok(())
     }
+    pub(crate) fn periodic_root(&self) -> &std::path::Path {
+        &self.registry_root
+    }
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
@@ -804,7 +807,7 @@ impl Api {
             cloud.apply_observation(&mut snapshot)?;
         }
         let kind = RunKind::of(&snapshot.run.metadata);
-        let value = match query.view {
+        let mut value = match query.view {
             View::Run => {
                 let attempt = snapshot.current_attempt_id.as_deref();
                 // Status needs only the latest point. A history beyond the read
@@ -880,6 +883,18 @@ impl Api {
                 now_unix,
             )?,
         };
+        if let Some(id) = value["current_attempt_id"]
+            .as_str()
+            .or_else(|| value["attempt_id"].as_str())
+        {
+            if let Ok(jobs) =
+                crate::periodic::report(&self.registry_root, &query.project, &query.run, id)
+            {
+                if !jobs.is_empty() {
+                    value["periodic_eval"] = serde_json::json!(jobs);
+                }
+            }
+        }
         guard
             .require_observed_live(&query.project, &query.run)
             .map_err(why!({

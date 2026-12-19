@@ -25,6 +25,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub struct Store {
+    registry_root: std::path::PathBuf,
     namespace: Directory,
 }
 
@@ -33,14 +34,20 @@ impl Store {
         let root = Directory::open(registry_root, true)?;
         let namespace = root.child(OsStr::new(NAMESPACE), true)?;
         namespace.create_lock_file(OsStr::new(LOCK))?;
-        Ok(Self { namespace })
+        Ok(Self {
+            registry_root: registry_root.to_owned(),
+            namespace,
+        })
     }
 
     pub fn open_existing(registry_root: &Path) -> Result<Self> {
         let root = Directory::open(registry_root, false)?;
         let namespace = root.child(OsStr::new(NAMESPACE), false)?;
         namespace.open_regular_read(OsStr::new(LOCK))?;
-        Ok(Self { namespace })
+        Ok(Self {
+            registry_root: registry_root.to_owned(),
+            namespace,
+        })
     }
 
     fn lock(&self) -> Result<FileLock> {
@@ -407,6 +414,9 @@ impl Store {
         let directory = self
             .attempt_directory(context, false)?
             .ok_or(Error::Document)?;
+        if crate::periodic::pinned(&self.registry_root, context, id).map_err(|_| Error::Document)? {
+            return Err(Error::Busy);
+        }
         let original = Self::read_value(&directory, OsStr::new(&format!("{id}.json")))?;
         checkpoints::validate_document(&original, Some(context), Some(id))
             .map_err(why!(Error::Document))?;

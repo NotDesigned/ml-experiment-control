@@ -28,6 +28,35 @@ impl Store {
         submitted_at: &str,
         observations: &[Value],
     ) -> Result<DerivedBatch> {
+        self.append_assessment(guard, scope, sha256, submitted_at, observations, false)
+    }
+    /// Only the scheduler can bind a verified result to a live parent.
+    pub(crate) fn append_periodic(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+        sha256: &str,
+        submitted_at: &str,
+        observations: &[Value],
+    ) -> Result<DerivedBatch> {
+        if observations.iter().any(|o| {
+            o["source"] != "periodic-evaluation"
+                || !o["name"].as_str().is_some_and(|n| n.starts_with("eval/"))
+                || !o["checkpoint_id"].is_string()
+        }) {
+            return Err(Error::Invalid("periodic evaluation provenance"));
+        }
+        self.append_assessment(guard, scope, sha256, submitted_at, observations, true)
+    }
+    fn append_assessment(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+        sha256: &str,
+        submitted_at: &str,
+        observations: &[Value],
+        periodic: bool,
+    ) -> Result<DerivedBatch> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -82,7 +111,7 @@ impl Store {
                     Some(payload) => serde_json::from_str::<Value>(&payload)?["data"].clone(),
                     None => Value::Null,
                 };
-                if !records::ended(&lifecycle) {
+                if !periodic && !records::ended(&lifecycle) {
                     return Err(Error::NotEnded);
                 }
                 let training: BTreeSet<String> = {
