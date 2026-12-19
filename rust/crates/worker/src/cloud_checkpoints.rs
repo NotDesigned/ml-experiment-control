@@ -46,12 +46,16 @@ const PARTIAL_SUFFIX: &str = ".ml-exp-partial";
 const PARALLEL_UPLOAD_PARTS: usize = 4;
 
 fn client() -> Result<reqwest::blocking::Client> {
+    // Completion reads a whole copy back on the server.
+    client_with_timeout(Duration::from_secs(4 * 3600))
+}
+
+fn client_with_timeout(timeout: Duration) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
-        // Completion reads a whole copy back on the server.
-        .timeout(Duration::from_secs(4 * 3600));
+        .timeout(timeout);
     if std::env::var_os("ML_EXP_USE_PROXY").is_none() {
         builder = builder.no_proxy();
     }
@@ -878,7 +882,7 @@ fn seal_tree(directory: &Directory, depth: usize) -> Result<()> {
 }
 
 mod slurm_sync;
-pub use slurm_sync::sync_slurm;
+pub use slurm_sync::{sync_slurm, sync_slurm_guarded};
 
 /// Runs on the Slurm gateway before any scheduler action. Never read the
 /// foreign state_root, even if the same pathname happens to exist here.
