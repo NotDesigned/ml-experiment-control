@@ -66,6 +66,19 @@ struct State {
     pruning: bool,
 }
 impl State {
+    // The observer can be busy transferring a new checkpoint for minutes.
+    // Only project discovery states onto the inventory read by this GET.
+    // Keep holds, destructive claims and tombstones authoritative.
+    fn display_status(&self, registered: usize, verified: usize) -> &str {
+        match self.status.as_str() {
+            "NO_CHECKPOINTS" | "WATCHING" | "PRUNED" | "UNARCHIVED" if registered > verified => {
+                "AWAITING_ARCHIVE"
+            }
+            "NO_CHECKPOINTS" | "UNARCHIVED" if registered > 0 => "WATCHING",
+            status => status,
+        }
+    }
+
     fn local_available(&self, id: Option<&str>) -> bool {
         !self.purging
             && !self.pruning
@@ -157,7 +170,12 @@ impl Service {
             .map_err(|_| Error::Authority)
     }
 
-    pub(super) fn retention_view(&self, p: &Prepared) -> Result<Option<Value>> {
+    pub(super) fn retention_view(
+        &self,
+        p: &Prepared,
+        registered: usize,
+        verified: usize,
+    ) -> Result<Option<Value>> {
         let Some(seconds) = delay(&document(p)?)? else {
             return Ok(None);
         };
@@ -166,6 +184,9 @@ impl Service {
         view.as_object_mut()
             .ok_or(Error::Authority)?
             .remove("readers");
+        view["status"] = json!(state.display_status(registered, verified));
+        view["registered_checkpoints"] = json!(registered);
+        view["verified_archives"] = json!(verified);
         view["local_readers"] = json!(state.readers.len());
         view["delay_seconds"] = json!(seconds);
         view["keep_latest"] = json!(KEEP);
@@ -408,6 +429,30 @@ impl Service {
 mod tests {
     use super::*;
     use ml_exp_core::checkpoints;
+    #[test]
+    fn live_inventory_supersedes_stale_empty_scan_without_overriding_holds() {
+        let mut state = State {
+            status: "NO_CHECKPOINTS".into(),
+            ..State::default()
+        };
+        assert_eq!(state.display_status(0, 0), "NO_CHECKPOINTS");
+        assert_eq!(state.display_status(1, 0), "AWAITING_ARCHIVE");
+        assert_eq!(state.display_status(3, 2), "AWAITING_ARCHIVE");
+        assert_eq!(state.display_status(4, 4), "WATCHING");
+        assert_eq!(state.status, "NO_CHECKPOINTS");
+        for status in [
+            "IN_USE",
+            "PRUNING",
+            "PURGING",
+            "PURGED",
+            "UNARCHIVED_FILES",
+            "RECLAIM_UNCONFIRMED",
+        ] {
+            state.status = status.into();
+            assert_eq!(state.display_status(3, 2), status);
+        }
+    }
+
     #[test]
     fn grace_period_survives_restart_and_never_moves_forward_on_poll() {
         let mut state = State::default();
