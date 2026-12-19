@@ -91,6 +91,12 @@ with ml_exp.init(config={"lr": 0.0003}, units={"train/loss": "nats/token"}) as r
   See [local attachment](#attach-metrics-from-local-training). Managed runs write
   `OUTPUT_DIR/metrics.jsonl` and include it in results automatically. Never truncate it.
 
+A delayed checkpoint evaluation keeps its own measured step. When the latest
+observation is an evaluation, status and list use the recorded training point
+for progress. New observations maintain this per-attempt cache even when the
+evaluation exceeds the recent window. The CLI applies display rules to the
+short evaluation list. Use JSON or the full history to inspect detail values.
+
 Use `ml-exp status PROJECT/RUN` to see metrics, latest step, server receipt time,
 invalid counts and up to 12 problem groups for the selected Attempt. Historical
 records can lack receipt times. Invalid counts include malformed lines. W&B and

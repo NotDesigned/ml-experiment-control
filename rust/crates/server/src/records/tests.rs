@@ -318,6 +318,46 @@ fn list_reads_only_the_recent_metric_batches_in_journal_order() {
 }
 
 #[test]
+fn checkpoint_results_keep_the_cached_training_point_across_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "run-a", enabled(), json!({}));
+    {
+        let guard = store.guard("demo", "run-a").unwrap();
+        let point = |name: &str, step: u64| {
+            normalized_metric(
+                &json!({"name":name,"step":step,"value":1.0,"unit":"1"}),
+                &json!({}),
+            )
+            .unwrap()
+        };
+        store
+            .append(&guard, &scope, &[event("train", point("train/loss", 100))])
+            .unwrap();
+        let rows = (0..25)
+            .map(|i| event(&format!("e{i}"), point(&format!("eval/v{i}"), 50)))
+            .collect::<Vec<_>>();
+        store.append(&guard, &scope, &rows).unwrap();
+    }
+    let reader = Store::read_only(temp.path());
+    let guard = reader.guard("demo", "run-a").unwrap();
+    assert_eq!(
+        reader.cached_training(&guard, &scope).unwrap().unwrap()["step"],
+        100
+    );
+    assert_eq!(
+        reader.tracking_scopes(&guard).unwrap()[0]["metrics"]["latest_step"],
+        100
+    );
+    assert_eq!(
+        reader
+            .latest_metric_observation(&guard, &scope)
+            .unwrap()
+            .unwrap()["observation"]["step"],
+        50
+    );
+}
+#[test]
 fn last_received_metrics_and_worker_stage_do_not_invent_freshness_or_highest_step() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();

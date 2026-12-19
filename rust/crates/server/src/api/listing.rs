@@ -847,10 +847,11 @@ fn list_metrics(
     };
     let latest = recent
         .as_ref()
-        .and_then(|rows| rows.last())
-        .filter(|v| v.is_object())
+        .and_then(|rows| ml_exp_core::metric_view::progress(rows))
+        .filter(|v| v.is_object() && !ml_exp_core::metric_view::is_evaluation(v))
         .cloned()
         .or_else(|| read(MetricRead::Latest).and_then(|mut rows| rows.pop()))
+        .or_else(|| recent.as_ref().and_then(|rows| rows.last().cloned()))
         .unwrap_or(Value::Null);
     // History can include derived events that are not live observations.
     let records = if explicit_columns {
@@ -1107,6 +1108,20 @@ mod list_metric_tests {
         assert_eq!(records[1], latest);
     }
 
+    #[test]
+    fn late_eval_uses_training_progress_even_beyond_the_recent_window() {
+        let training = json!({"name":"train/loss","step":100,"status":"VALID"});
+        let evaluation = json!({"name":"eval/score","step":50,"status":"VALID"});
+        for active in [true, false] {
+            for explicit in [true, false] {
+                let (latest, _) = list_metrics(active, explicit, |mode| match mode {
+                    MetricRead::Recent | MetricRead::History => Some(vec![evaluation.clone()]),
+                    MetricRead::Latest => Some(vec![training.clone()]),
+                });
+                assert_eq!(latest, training);
+            }
+        }
+    }
     #[test]
     fn missing_window_preserves_latest_and_history_never_supplies_live_state() {
         for window in [None, Some(vec![])] {

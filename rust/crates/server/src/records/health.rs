@@ -8,6 +8,8 @@ struct Health {
     records: u64,
     invalid: u64,
     latest_step: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    training: Option<Value>,
     last_received_at: Option<String>,
     issues: Vec<Issue>,
 }
@@ -51,8 +53,21 @@ impl Health {
         for item in payload["observations"].as_array().into_iter().flatten() {
             self.records += 1;
             self.last_received_at = received.map(str::to_owned);
+            if ml_exp_core::metric_view::training_observation(item)
+                && self.training.as_ref().is_none_or(|old| {
+                    (item["step"].as_u64(), item["name"] == "train/loss")
+                        >= (old["step"].as_u64(), old["name"] == "train/loss")
+                })
+            {
+                self.training = Some(item.clone());
+            }
             if item["step"].is_number() && item["summary"] != true {
-                self.latest_step = Some(item["step"].clone());
+                let row = if ml_exp_core::metric_view::is_evaluation(item) {
+                    self.training.as_ref().unwrap_or(item)
+                } else {
+                    item
+                };
+                self.latest_step = Some(row["step"].clone());
             }
             if !matches!(item["status"].as_str(), Some("VALID" | "PARTIAL"))
                 || !item["value"].as_f64().is_some_and(f64::is_finite)
@@ -123,6 +138,33 @@ pub(super) fn advance(
 }
 
 impl Store {
+    /// One indexed lookup, even when a checkpoint produces thousands of
+    /// observations. Older health rows have no cached training point.
+    pub(crate) fn cached_training(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+    ) -> Result<Option<Value>> {
+        self.require_scope(guard, scope)?;
+        if !self.has_table("metric_health")? {
+            return Ok(None);
+        }
+        self.database.read_only(|db| -> Result<_> {
+            let key = ScopeRow::find(db, scope)?;
+            let body: Option<String> = db
+                .query_row(
+                    "SELECT body FROM metric_health WHERE scope_key=?",
+                    [key.key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(body
+                .as_deref()
+                .map(serde_json::from_str::<Health>)
+                .transpose()?
+                .and_then(|h| h.training))
+        })
+    }
     /// Kept out of run_scopes: background publishers poll all scopes frequently.
     pub fn tracking_scopes(&self, guard: &RecordGuard<'_>) -> Result<Vec<Value>> {
         let mut scopes = self.run_scopes(guard)?;
@@ -131,12 +173,13 @@ impl Store {
             for scope in &mut scopes {
                 let id = scope["id"].as_str().ok_or(Error::Scope)?;
                 let through = scope["total"].as_i64().ok_or(Error::Scope)?;
-                let health = if through == 0 {
+                let mut health = if through == 0 {
                     Health::default()
                 } else {
                     let key = ScopeRow::find(db, id)?;
                     load(db, &key, through, cached)?
                 };
+                health.training = None;
                 scope["metrics"] = json!(health);
             }
             Ok(())
