@@ -215,7 +215,7 @@ impl Client {
         if experiment.is_empty()
             || !experiment.bytes().all(|b| b.is_ascii_digit())
             || run.is_empty()
-            || !run.bytes().all(|b| b.is_ascii_hexdigit())
+            || !run.bytes().all(|b| b.is_ascii_alphanumeric())
             || info["info"]["artifact_uri"] != format!("mlflow-artifacts:/{path}")
         {
             return Ok(tables.len() as u64);

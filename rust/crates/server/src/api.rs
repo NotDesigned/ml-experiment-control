@@ -675,19 +675,48 @@ impl Api {
                 ),
             })?;
         let remaining_records = 100_000usize.saturating_sub(combined.len());
-        if remaining_records > 0 {
-            if let Ok(derived) = records.derived_metric_records_bounded(
+        let derived = records
+            .derived_metric_records_bounded(
                 &guard,
                 attempt,
                 2 * 1024 * 1024,
                 remaining_records.min(10_000),
-            ) {
-                if !derived.is_empty() {
-                    combined.extend(derived);
-                }
-            }
-        }
+            )
+            .map_err(|e| match e {
+                crate::records::Error::Invalid("metric history exceeds read budget") => error(
+                    413,
+                    "METRIC_HISTORY_LIMIT",
+                    "complete evaluation history exceeds the read budget",
+                ),
+                _ => error(
+                    409,
+                    "JOURNAL_UNAVAILABLE",
+                    "evaluation history is unavailable",
+                ),
+            })?;
+        combined.extend(derived);
         Ok(combined)
+    }
+    /// Recheck the journal identity before returning the newest bounded window.
+    /// This read must always be surfaced as partial, including for rankings.
+    fn periodic_window(&self, snapshot: &Snapshot, attempt: &str) -> Result<Vec<Value>, Error> {
+        let mut recent = self.journal_metrics(snapshot, Some(attempt), MetricRead::Recent)?;
+        let store = crate::records::Store::read_only(&self.registry_root);
+        let unavailable = || {
+            error(
+                409,
+                "JOURNAL_UNAVAILABLE",
+                "evaluation history is unavailable",
+            )
+        };
+        let guard = store
+            .guard(&snapshot.project, &snapshot.run_id)
+            .map_err(|_| unavailable())?;
+        let (derived, _) = store
+            .derived_window(&guard, attempt, 2 * 1024 * 1024, 10_000)
+            .map_err(|_| unavailable())?;
+        recent.extend(derived);
+        Ok(recent)
     }
     fn native_view(
         &self,
@@ -815,7 +844,19 @@ impl Api {
                 let (records, complete) = match self.live_metrics(&snapshot, attempt) {
                     Ok(records) => (records, true),
                     Err(error) if error.code == "METRIC_HISTORY_LIMIT" => {
-                        (self.latest_live_metric(&snapshot, attempt)?, false)
+                        let records = match attempt {
+                            Some(id)
+                                if snapshot
+                                    .run
+                                    .metadata
+                                    .get("native_cloud")
+                                    .is_some_and(|v| v["periodic_eval"] == true) =>
+                            {
+                                self.periodic_window(&snapshot, id)?
+                            }
+                            _ => self.latest_live_metric(&snapshot, attempt)?,
+                        };
+                        (records, false)
                     }
                     Err(error) => return Err(error),
                 };
@@ -858,7 +899,20 @@ impl Api {
                 attempt,
                 query: metric_query,
             } => {
-                let records = self.live_metrics(&snapshot, Some(&attempt))?;
+                let (records, complete) = match self.live_metrics(&snapshot, Some(&attempt)) {
+                    Ok(rows) => (rows, true),
+                    Err(e)
+                        if e.code == "METRIC_HISTORY_LIMIT"
+                            && snapshot
+                                .run
+                                .metadata
+                                .get("native_cloud")
+                                .is_some_and(|v| v["periodic_eval"] == true) =>
+                    {
+                        (self.periodic_window(&snapshot, &attempt)?, false)
+                    }
+                    Err(e) => return Err(e),
+                };
                 let mut response = read_model::attempt_metrics(
                     &snapshot,
                     &attempt,
@@ -866,9 +920,18 @@ impl Api {
                     Some(LiveMetrics {
                         attempt_id: &attempt,
                         records: &records,
-                        complete: true,
+                        complete,
                     }),
                 )?;
+                if !complete {
+                    response["truncated"] = serde_json::json!(true);
+                    response["validation"]["coverage"] =
+                        serde_json::json!("bounded_partial_history");
+                    response["validation"]["complete_history"] = serde_json::json!(false);
+                    if response["validation"]["state"] != "FAILED" {
+                        response["validation"]["state"] = serde_json::json!("PARTIAL");
+                    }
+                }
                 if let Some(rules) = snapshot.run.metadata.get("display") {
                     response["display"] = rules.clone();
                 }

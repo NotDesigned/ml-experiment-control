@@ -108,6 +108,7 @@ pub(crate) fn handle(
                 .primary
                 .get_or_insert(true);
         }
+        let evaluation_config = raw_repo_cfg.periodic_eval.clone();
         let evaluation_catalog = if periodic_eval {
             if raw_repo_cfg.periodic_eval.is_empty() {
                 return Err("--periodic-eval needs [periodic_eval] in ml-exp.toml".into());
@@ -128,11 +129,8 @@ pub(crate) fn handle(
                         .insert("display".into(), serde_json::json!(rules));
                 }
                 if let Some(catalog) = &evaluation_catalog {
-                    let plan = ml_exp_client::submit::periodic_plan(
-                        spec,
-                        &raw_repo_cfg.periodic_eval,
-                        catalog,
-                    )?;
+                    let plan =
+                        ml_exp_client::submit::periodic_plan(spec, &evaluation_config, catalog)?;
                     if !spec.extra.contains_key("checkpoint_glob")
                         || spec
                             .extra

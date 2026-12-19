@@ -1474,6 +1474,10 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
         .append_periodic(&guard, &scope, &hash, now, &values)
         .unwrap();
     assert_eq!(first.first, 2);
+    assert_eq!(
+        store.derived_window(&guard, "attempt-001", 10, 2).unwrap(),
+        (vec![], false)
+    );
     store
         .append(&guard, &scope, &[event("m2", metric(1.9, 3600))])
         .unwrap();
