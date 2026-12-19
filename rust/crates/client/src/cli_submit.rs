@@ -302,6 +302,7 @@ pub(crate) fn handle(
                             None
                         }
                     });
+                let batch_no_checkpoints = item.no_checkpoints.or(defs.no_checkpoints);
                 let mut spec = ml_exp_client::submit::spec(
                     ml_exp_client::submit::Options {
                         project: inline_proj
@@ -379,12 +380,14 @@ pub(crate) fn handle(
                                 auto_purge_state_on_success
                                     || repo_cfg.auto_purge_state_on_success == Some(true),
                             ),
-                        checkpoint_glob: item
-                            .checkpoint_glob
-                            .clone()
-                            .or_else(|| defs.checkpoint_glob.clone())
-                            .or_else(|| checkpoint_glob.clone())
-                            .or(repo_cfg.checkpoint_glob),
+                        checkpoint_glob: resolve_checkpoint_glob(
+                            item.checkpoint_glob
+                                .clone()
+                                .or_else(|| defs.checkpoint_glob.clone())
+                                .or_else(|| checkpoint_glob.clone()),
+                            repo_cfg.checkpoint_glob,
+                            batch_no_checkpoints.unwrap_or(no_checkpoints),
+                        ),
                         checkpoint_archive: item
                             .checkpoint_archive
                             .clone()
@@ -400,9 +403,7 @@ pub(crate) fn handle(
                             }
                             ex
                         },
-                        no_checkpoints: item
-                            .no_checkpoints
-                            .or(defs.no_checkpoints)
+                        no_checkpoints: batch_no_checkpoints
                             .unwrap_or(no_checkpoints || repo_cfg.no_checkpoints == Some(true)),
                         retry_on_preempt: item
                             .retry_on_preempt
@@ -702,7 +703,11 @@ pub(crate) fn handle(
                     keep_state: keep_state || repo_cfg.keep_state == Some(true),
                     auto_purge_state_on_success: auto_purge_state_on_success
                         || repo_cfg.auto_purge_state_on_success == Some(true),
-                    checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
+                    checkpoint_glob: resolve_checkpoint_glob(
+                        checkpoint_glob,
+                        repo_cfg.checkpoint_glob,
+                        no_checkpoints,
+                    ),
                     checkpoint_archive: checkpoint_archive.or(repo_cfg.checkpoint_archive),
                     exclude: {
                         let mut ex = repo_cfg.exclude;
@@ -778,6 +783,15 @@ pub(crate) fn handle(
     Ok(out)
 }
 
+fn resolve_checkpoint_glob(
+    explicit: Option<String>,
+    inherited: Option<String>,
+    explicit_no_checkpoints: bool,
+) -> Option<String> {
+    // Keep explicit conflicts visible to submit::spec, including batch values.
+    explicit.or(inherited.filter(|_| !explicit_no_checkpoints))
+}
+
 fn resolve_drain_grace(
     explicit_drain: Option<u64>,
     repo_drain: Option<u64>,
@@ -826,4 +840,69 @@ fn resolve_max_continuations(
         return Ok(Some(needed as u32));
     }
     Ok(repo_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubmitArgs;
+    use super::resolve_checkpoint_glob;
+    use clap::Parser;
+    use ml_exp_client::{repo_config::RepoConfig, submit};
+
+    #[test]
+    fn evaluation_preflight_skips_only_the_inherited_checkpoint_glob() {
+        #[derive(Parser)]
+        struct Submit {
+            #[command(flatten)]
+            args: SubmitArgs,
+        }
+        let args = Submit::try_parse_from([
+            "submit",
+            "--profile",
+            "evaluation",
+            "--no-checkpoints",
+            "--preflight",
+        ])
+        .unwrap()
+        .args;
+        assert!(args.preflight);
+        let repo = RepoConfig::parse_ml_exp_toml(
+            r#"
+checkpoint_glob = "weights/step_*.pt"
+[profiles.evaluation]
+executor = "synthetic-slurm"
+"#,
+        )
+        .unwrap();
+        let profile = repo.with_profile(args.profile.as_deref().unwrap()).unwrap();
+        let cfg = profile.for_executor(profile.executor.as_deref());
+        let build = |glob, disabled| {
+            submit::spec(
+                submit::Options {
+                    checkpoint_glob: resolve_checkpoint_glob(
+                        glob,
+                        cfg.checkpoint_glob.clone(),
+                        disabled,
+                    ),
+                    no_checkpoints: disabled,
+                    command: vec!["synthetic-evaluation".into()],
+                    gpus: Some(1),
+                    walltime_seconds: Some(60),
+                    ..Default::default()
+                },
+                None,
+                Some("synthetic"),
+                cfg.executor.as_deref(),
+            )
+        };
+        let eval = build(args.checkpoint_glob, args.no_checkpoints).unwrap();
+        assert_eq!(eval.executor, "synthetic-slurm");
+        assert_eq!(eval.extra["no_checkpoints"], true);
+        assert!(!eval.extra.contains_key("checkpoint_glob"));
+        assert_eq!(
+            build(None, false).unwrap().extra["checkpoint_glob"],
+            "weights/step_*.pt"
+        );
+        assert!(build(Some("explicit/*.pt".into()), true).is_err());
+    }
 }
