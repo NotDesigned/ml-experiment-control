@@ -58,8 +58,9 @@ impl Service {
                     .iter()
                     .filter_map(|(_, r)| r.as_ref().map(|v| (v.checkpoint_id.clone(), json!(v))))
                     .collect::<serde_json::Map<_, _>>();
+                let retention = self.retention_view(&prepared, rows.len(), archives.len())?;
                 let mut value = json!({"project":project,"run_id":run,"attempt_id":attempt,"checkpoints":rows.into_iter().map(|(d,_)|d).collect::<Vec<_>>(),"archives":archives});
-                if let Some(state) = self.retention_view(&prepared)? {
+                if let Some(state) = retention {
                     value["state_purge"] = state;
                 }
                 if let Some(status) = self.checkpoint_status(&prepared)? {

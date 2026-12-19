@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.1 (2026-12-19)
+
+- Report AWAITING_ARCHIVE as soon as Slurm registers a checkpoint without an OSS receipt. The read-only retention view now counts registered and verified generations from the same inventory as the checkpoint list. FB-c105762b2d362561.
+
 ## 0.45.0 (2026-12-19)
 
 - New managed Slurm runs with a checkpoint glob and archive=all keep the latest two local generations. Reclaim older weights only after verifying OSS and checking local content. Use --keep-state to disable both cleanup stages.
