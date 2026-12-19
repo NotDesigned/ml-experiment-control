@@ -140,6 +140,7 @@ pub struct Service {
     /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
     /// Slurm background discovery passes.
     settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+    transfers: delivery::Transfers,
     /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
     /// per cluster without holding the global `.submissions.lock` across slow transfers.
     delivery_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
@@ -459,6 +460,7 @@ impl Service {
             checkpoint_queue: Default::default(),
             settled_attempts: Default::default(),
             delivery_locks: Default::default(),
+            transfers: Default::default(),
             gateway_health: Default::default(),
         })
     }
@@ -487,7 +489,9 @@ impl Service {
         let snapshot = self.actions.observe(action)?;
         let mut result = self.public(snapshot, now)?;
         if result["status"] == "PREPARED" {
-            if let Some(reason) = self.delivery_failure(&prepared) {
+            if let Some(progress) = self.transfers.current(&prepared) {
+                result["delivery_progress"] = progress;
+            } else if let Some(reason) = self.delivery_failure(&prepared) {
                 result["delivery_failure"] = json!(reason);
             }
         }

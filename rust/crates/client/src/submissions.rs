@@ -846,6 +846,37 @@ fn observe_with(
     observe_polling(command, current, send, std::thread::sleep)
 }
 
+pub(crate) fn prepared_unconfirmed(
+    submission: &str,
+    snapshot: &Value,
+    source: Option<Error>,
+) -> Error {
+    let progress = delivery_progress(snapshot);
+    let detail = if progress.is_some() {
+        "ledger status PREPARED, file delivery is in progress"
+    } else {
+        "the server record shows no job has been sent yet (PREPARED). Delivery may still be in progress"
+    };
+    Error::SubmissionUnconfirmed {
+        submission: submission.to_owned(),
+        ledger_status: Some("PREPARED"),
+        delivery_progress: progress,
+        detail: detail.into(),
+        source: source.map(Box::new),
+    }
+}
+
+// Only expose fixed transfer phases and lengths from an identity-checked read.
+pub(crate) fn delivery_progress(snapshot: &Value) -> Option<Box<Value>> {
+    let progress = &snapshot["delivery_progress"];
+    let phase = progress["phase"].as_str()?;
+    if !matches!(phase, "UPLOADING_WORKER" | "UPLOADING_CODE") {
+        return None;
+    }
+    let length = progress["total_bytes"].as_u64()?;
+    Some(Box::new(json!({"phase":phase,"total_bytes":length})))
+}
+
 fn observe_polling(
     command: Command<'_>,
     current: &Value,
@@ -862,6 +893,8 @@ fn observe_polling(
     }
     let with_source = |detail, source| Error::SubmissionUnconfirmed {
         submission: submission.to_owned(),
+        ledger_status: None,
+        delivery_progress: None,
         detail,
         source,
     };
@@ -871,6 +904,7 @@ fn observe_polling(
     };
     let (mut initial, recovery_error) = match send(&plan(command)?) {
         Ok(value) => (Some(value), None),
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => (None, Some(error)),
         Err(Error::Http(failure))
             if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
         {
@@ -933,13 +967,19 @@ fn observe_polling(
         {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
-        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+        if executing
+            && matches!(recovery_error, Some(Error::Http(_)))
+            && matches!(status, "PREPARED" | "EXECUTING")
+        {
             if let Some(seconds) = delays.next() {
                 previous = observed;
                 prior_status = status.to_owned();
                 wait(std::time::Duration::from_secs(seconds));
                 continue;
             }
+        }
+        if executing && status == "PREPARED" {
+            return Err(prepared_unconfirmed(submission, &snapshot, recovery_error));
         }
         let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
         if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
@@ -1131,6 +1171,48 @@ mod recovery_tests {
     }
 
     #[test]
+    fn execute_transport_timeout_writes_one_json_error_for_the_same_upload() {
+        for phase in ["UPLOADING_WORKER", "UPLOADING_CODE"] {
+            let current = snapshot("PREPARED", 1);
+            let mut uploading = current.clone();
+            let transfer = json!({"phase": phase, "total_bytes": 12_582_912});
+            uploading["delivery_progress"] = transfer.clone();
+            let mut requests = Vec::new();
+            let error = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &current,
+                |request| {
+                    requests.push((request.is_mutation(), request.path().to_owned()));
+                    if request.is_mutation() {
+                        return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                    }
+                    response(request, uploading.clone())
+                },
+                |_| panic!("unexpected delay after transport failure"),
+            )
+            .unwrap_err();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].0 && requests[0].1.ends_with(&format!("/{ID}/execute")));
+            assert!(!requests[1].0 && requests[1].1.ends_with(ID));
+
+            let mut stdout = Vec::new();
+            crate::write_json_error(&mut stdout, &error).unwrap();
+            assert!(stdout.ends_with(b"\n"));
+            let document: Value = serde_json::from_slice(&stdout).unwrap();
+            let diagnostic = &document["error"];
+            assert_eq!(diagnostic["status"], "UNCONFIRMED");
+            assert_eq!(diagnostic["ledger_status"], "PREPARED");
+            assert_eq!(diagnostic["action_id"], ID);
+            assert_eq!(diagnostic["submission_id"], ID);
+            assert_eq!(diagnostic["delivery_progress"], transfer);
+        }
+    }
+
+    #[test]
     fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
         let poll = |reads: Vec<Value>, expected: &[u64]| {
             let mut reads = reads.into_iter();
@@ -1175,6 +1257,30 @@ mod recovery_tests {
         assert_eq!(poll(vec![pending.clone(); 4], &[3, 6, 9]).unwrap(), pending);
         let error = poll(vec![snapshot("PREPARED", 1); 4], &[3, 6, 9]).unwrap_err();
         assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        for phase in ["UPLOADING_WORKER", "UPLOADING_CODE"] {
+            let mut prepared = snapshot("PREPARED", 1);
+            prepared["delivery_progress"] =
+                json!({"phase":phase,"total_bytes":12582912,"extra":"discard"});
+            let err = poll(vec![prepared.clone(); 4], &[3, 6, 9]).unwrap_err();
+            let doc = crate::error_document(&err);
+            let error = &doc["error"];
+            assert_eq!(error["submission_id"], ID);
+            assert_eq!(error["action_id"], ID);
+            assert_eq!(error["status"], "UNCONFIRMED");
+            assert_eq!(error["ledger_status"], "PREPARED");
+            assert_eq!(error["http_status"], 500);
+            assert_eq!(
+                error["delivery_progress"],
+                json!({"phase":phase,"total_bytes":12582912})
+            );
+            prepared["attempt_id"] = json!("attempt-002");
+            let err = poll(vec![prepared], &[]).unwrap_err();
+            assert!(
+                crate::error_document(&err)["error"]
+                    .get("delivery_progress")
+                    .is_none()
+            );
+        }
         let mut other = verified;
         other["attempt_id"] = json!("attempt-002");
         for stale in [other, snapshot("VERIFIED", 2), snapshot("PREPARED", 4)] {

@@ -642,6 +642,16 @@ impl Flow {
             "verification":{"status":get_or(&self.collection,"verification",json!("NOT_OBSERVED"))},"progress":progress,
             "queue":otherwise(&queue,Value::Null),"worker":{"state":worker["state"],"observed_at":worker["as_of"],"stale":get_or(&worker,"stale",json!(true))},
             "model":model_view,"input_delivery":self.progress["input_delivery"],"worker_phase":self.progress["worker_phase"]});
+        if self.progress["project"] == self.reference.project
+            && self.progress["action_id"].is_string()
+            && self.progress["action_id"] == self.progress["submission_id"]
+            && self.progress["availability"] == "AVAILABLE"
+        {
+            if let Some(transfer) = crate::submissions::delivery_progress(&self.progress) {
+                value["progress"]["action_id"] = self.progress["submission_id"].clone();
+                value["progress"]["delivery_progress"] = *transfer;
+            }
+        }
         let launch_error = [
             &training["launch_error"],
             &self.collection["process"]["launch_error"],

@@ -92,6 +92,8 @@ pub enum Error {
     )]
     SubmissionUnconfirmed {
         submission: String,
+        ledger_status: Option<&'static str>,
+        delivery_progress: Option<Box<serde_json::Value>>,
         detail: String,
         #[source]
         source: Option<Box<Error>>,
@@ -165,8 +167,21 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         serde_json::json!({"code":"CLIENT_ERROR","http_status":null,"message":error.to_string()});
     if let Some(error) = error.downcast_ref::<Error>() {
         document["code"] = error.code().into();
-        if let Error::SubmissionUnconfirmed { submission, .. } = error {
+        if let Error::SubmissionUnconfirmed {
+            submission,
+            ledger_status,
+            delivery_progress,
+            ..
+        } = error
+        {
             document["submission_id"] = submission.clone().into();
+            document["action_id"] = submission.clone().into();
+            if let Some(status) = ledger_status {
+                document["ledger_status"] = (*status).into();
+            }
+            if let Some(progress) = delivery_progress {
+                document["delivery_progress"] = progress.as_ref().clone();
+            }
             document["status"] = "UNCONFIRMED".into();
         }
         if let Some(failure) = error.http() {
@@ -181,6 +196,16 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
     }
     serde_json::json!({ "error": document })
 }
+
+/// Write a single JSON error line to the CLI output stream.
+pub fn write_json_error(
+    mut out: impl std::io::Write,
+    error: &(dyn std::error::Error + 'static),
+) -> std::io::Result<()> {
+    out.write_all(error_document(error).to_string().as_bytes())?;
+    out.write_all(b"\n")
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::*;

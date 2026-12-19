@@ -311,11 +311,15 @@ impl Api {
                 return Ok(value);
             }
         }
-        Ok(
-            serde_json::json!({"submission_id":submission["submission_id"],"project":submission["project"],
+        let mut progress = serde_json::json!({"submission_id":submission["submission_id"],"project":submission["project"],
             "run_id":submission["run_id"],"attempt_id":submission["attempt_id"],
-            "availability":"NOT_REPORTED"}),
-        )
+            "availability":"NOT_REPORTED"});
+        if submission["status"] == "PREPARED" && submission["delivery_progress"].is_object() {
+            progress["availability"] = serde_json::json!("AVAILABLE");
+            progress["action_id"] = submission["submission_id"].clone();
+            progress["delivery_progress"] = submission["delivery_progress"].clone();
+        }
+        Ok(progress)
     }
     pub fn experiment_submissions(
         &self,
