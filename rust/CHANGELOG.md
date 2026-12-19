@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.43.1 (2026-12-19)
+
+- Keep training progress at its measured step in status and list when an older checkpoint finishes evaluation. Raw history retains the evaluation step.
+- Human status now respects display rules for evaluation scores. Full results remain available in JSON and with run metrics --overview --details.
+
 ## 0.43.0 (2026-12-19)
 
 - Log training, validation and checkpoint scores with log_train, log_val and log_eval. Pass breakdowns as tables. Upgrade workers or export the new SDK with ml-exp sdk.

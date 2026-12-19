@@ -2652,7 +2652,18 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             .and_then(Value::as_object)
             .filter(|m| !m.is_empty())
         {
-            let mut pairs: Vec<(&String, &Value)> = eval_obj.iter().collect();
+            let rules = value.get("display").and_then(|v| {
+                serde_json::from_value::<ml_exp_core::metric_view::Rules>(v.clone()).ok()
+            });
+            let mut pairs: Vec<(&String, &Value)> = eval_obj
+                .iter()
+                .filter(|(key, _)| {
+                    rules.as_ref().is_none_or(|rules| {
+                        let rule = ml_exp_core::metric_view::resolve(rules, key);
+                        rule.visible == Some(true) || rule.primary == Some(true)
+                    })
+                })
+                .collect();
             pairs.sort_by(|a, b| a.0.cmp(b.0));
             let formatted: Vec<String> = pairs
                 .iter()
@@ -2664,7 +2675,9 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             } else {
                 String::new()
             };
-            lines.push(format!("Eval: {}{extra}", formatted.join(" · ")));
+            if !formatted.is_empty() {
+                lines.push(format!("Eval: {}{extra}", formatted.join(" · ")));
+            }
         }
     }
 
@@ -5629,6 +5642,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn concise_eval_respects_rules_and_keeps_raw_scores() {
+        let doc = json!({"project":"demo","run_id":"r","scheduler":{"state":"RUNNING"},
+            "eval_metrics":{"eval/raw":1,"eval/main":2},
+            "display":{"eval/*":{"visible":false},"eval/main":{"primary":true}}});
+        let view = concise_status_for(&doc, false).unwrap();
+        assert!(view.contains("eval/main="));
+        assert!(!view.contains("eval/raw"));
+        assert_eq!(doc["eval_metrics"]["eval/raw"], 1);
+    }
     #[test]
     fn concise_status_renders_stepped_down_shape() {
         let val = json!({

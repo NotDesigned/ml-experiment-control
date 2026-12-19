@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 
-__version__ = "0.43.0"
+__version__ = "0.43.1"
 _active = None
 _lock = threading.RLock()
 _context = {"epoch", "timestamp", "dataset_id", "variant_id", "checkpoint_id",

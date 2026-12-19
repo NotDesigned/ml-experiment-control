@@ -655,10 +655,19 @@ impl Api {
             let latest = records
                 .latest_metric_observation(&guard, &scope)
                 .map_err(why!(unavailable()))?;
-            return Ok(latest
-                .map(|latest| latest["observation"].clone())
-                .into_iter()
-                .collect());
+            let observation = latest.map(|latest| latest["observation"].clone());
+            if observation
+                .as_ref()
+                .is_some_and(ml_exp_core::metric_view::is_evaluation)
+            {
+                if let Some(train) = records
+                    .cached_training(&guard, &scope)
+                    .map_err(why!(unavailable()))?
+                {
+                    return Ok(vec![train]);
+                }
+            }
+            return Ok(observation.into_iter().collect());
         }
         let mut combined = records
             .metric_records_bounded(&guard, attempt, 8 * 1024 * 1024, 100_000)
@@ -871,6 +880,9 @@ impl Api {
                 )?;
                 let mut view =
                     self.native_view(value, kind, &query.project, &query.run, None, now_unix)?;
+                if let Some(rules) = snapshot.run.metadata.get("display") {
+                    view["display"] = rules.clone();
+                }
                 if let Some(shape) = run_shape_summary(&snapshot) {
                     if let Some(obj) = view.as_object_mut() {
                         obj.insert("shape".into(), shape);

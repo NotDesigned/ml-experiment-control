@@ -745,6 +745,9 @@ impl Flow {
             .is_some_and(|m| !m.is_empty())
         {
             value["eval_metrics"] = self.run["eval_metrics"].clone();
+            if let Some(rules) = self.run.get("display") {
+                value["display"] = rules.clone();
+            }
         }
         if self.details {
             value["evidence"] = Value::Object(self.evidence);

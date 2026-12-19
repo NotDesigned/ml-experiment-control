@@ -117,6 +117,40 @@ pub fn resolve(rules: &Rules, name: &str) -> Rule {
     rule
 }
 
+pub fn is_evaluation(row: &Value) -> bool {
+    row["name"].as_str().is_some_and(|s| s.starts_with("eval/"))
+        || row["source"] == "periodic-evaluation"
+}
+/// Keep an actual training observation with its original coordinates. A late
+/// checkpoint evaluation must never acquire a newer step by relabelling it.
+pub fn training_observation(row: &Value) -> bool {
+    row["name"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("train/"))
+        && row["step"].as_u64().is_some()
+        && row["summary"] != true
+        && row["source"] != "derived-post-hoc"
+        && row["source"] != "periodic-evaluation"
+        && matches!(row["status"].as_str(), Some("VALID" | "PARTIAL"))
+}
+pub fn progress(records: &[Value]) -> Option<&Value> {
+    let last = records
+        .iter()
+        .rev()
+        .find(|r| r["source"] != "periodic-evaluation")
+        .or_else(|| records.last())?;
+    if is_evaluation(last) {
+        if let Some(train) = records
+            .iter()
+            .filter(|r| training_observation(r))
+            .max_by_key(|r| (r["step"].as_u64(), r["name"] == "train/loss"))
+        {
+            return Some(train);
+        }
+    }
+    Some(last)
+}
+
 /// Latest and best use measured steps, never arrival order. Conflicting
 /// observations at one coordinate cannot be ranked. No inferred final score.
 pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: bool) -> Value {
@@ -198,6 +232,19 @@ pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_checkpoint_scores_never_relabel_or_rewind_progress() {
+        let eval = json!({"name":"eval/accuracy","step":50,"value":0.3,"status":"VALID"});
+        let train = json!({"name":"train/loss","step":100,"value":1.1,"status":"VALID"});
+        let summary = json!({"name":"train/best","step":999,"summary":true,"status":"VALID"});
+        assert_eq!(
+            progress(&[train.clone(), summary, eval.clone()]),
+            Some(&train)
+        );
+        assert_eq!(progress(std::slice::from_ref(&eval)), Some(&eval));
+        let resumed = json!({"name":"train/loss","step":2,"status":"VALID"});
+        assert_eq!(progress(&[train, resumed.clone()]), Some(&resumed));
+    }
     #[test]
     fn publication_is_independent_from_visibility_and_tables() {
         let rules: Rules = serde_json::from_value(json!({"eval/*":{"publish":false},
