@@ -453,10 +453,10 @@ pub fn plan_with_archive(
     }
     let archive = archive.map(|receipt| json!(receipt));
     request.validate(project)?;
-    if profile.kind.is_slurm() && request.checkpoint_glob.is_some() {
-        return Err(Error(
-            "Slurm does not scan checkpoint_glob; register checkpoints explicitly",
-        ));
+    if request.checkpoint_glob.is_some()
+        && (!profile.kind.is_slurm() || authority.delivery.is_none())
+    {
+        return Err(Error("checkpoint_glob requires a Slurm delivery worker"));
     }
     if request.scheduling.is_some() {
         return Err(Error("cloud scheduling requires a cloud executor"));
@@ -613,6 +613,14 @@ pub fn plan_with_archive(
         "native_creation":{"format":"native-run-creation.v1","request_sha256":request.identity(project)?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,
             "backend_config_sha256":authority.backend_config_sha256}});
+    if let Some(pattern) = &request.checkpoint_glob {
+        run["native_creation"]["checkpoint_glob"] = json!(pattern);
+        run["native_creation"]["checkpoint_archive"] =
+            json!(request.checkpoint_archive.unwrap_or_default());
+        if request.periodic_eval.is_some() {
+            run["native_creation"]["periodic_eval"] = json!(true);
+        }
+    }
     if let Some(view) = &request.workspace {
         run["workspace"] = json!(view);
     }
@@ -1183,7 +1191,8 @@ mod tests {
             assert!(matches!(rejected, Err(Error(reason)) if reason.contains("executable")));
             value["torchrun"] = json!(true);
         }
-        let with_code: Request = serde_json::from_value(value).unwrap();
+        let mut with_code: Request = serde_json::from_value(value).unwrap();
+        with_code.checkpoint_glob = Some("work/train/step_*.pt".to_owned());
         // A foreign cloud path is never usable as a shared filesystem path.
         // Only verified delivery gives the job an Attempt-local RESUME_DIR.
         {
@@ -1251,6 +1260,14 @@ mod tests {
             "2026-10-29T00:00:00Z",
         )
         .unwrap();
+        assert_eq!(
+            documents.attempt["native_creation"]["checkpoint_glob"],
+            "work/train/step_*.pt"
+        );
+        assert_eq!(
+            documents.attempt["native_creation"]["checkpoint_archive"],
+            "all"
+        );
         let workdir = format!("/shared/ml-exp/code/{code}/code");
         assert_eq!(documents.run["execution"]["workdir"], workdir.as_str());
         assert_eq!(documents.run["execution"]["source_mount"], "/workspace");

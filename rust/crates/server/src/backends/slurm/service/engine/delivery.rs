@@ -56,6 +56,39 @@ struct Answer {
     stdout: String,
 }
 impl Service {
+    pub(super) fn supports_scanning(&self, backend: &Backend) -> bool {
+        self.checkpoint_polling
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && backend.profile.kind.is_slurm()
+            && backend.worker_binary.is_none()
+            && self.delivery_offer(backend).is_some()
+    }
+
+    pub(super) fn sync_gateway(
+        &self,
+        backend: &Backend,
+        worker: &str,
+        request: ml_exp_core::slurm::staging::CheckpointSync,
+        stop: &AtomicBool,
+    ) -> Result<ml_exp_core::slurm::staging::SyncResult> {
+        use ml_exp_core::slurm::staging;
+        let bytes = serde_json::to_vec(&request).map_err(|_| Error::CheckpointConflict)?;
+        if bytes.len() as u64 > staging::TRANSFER_LIMIT {
+            return Err(Error::DeliveryRefused);
+        }
+        let answer = self.gateway(
+            backend,
+            vec![worker.to_owned(), staging::CHECKPOINT_SYNC.into()],
+            Input::Bytes(&bytes),
+            TRANSFER,
+            stop,
+        )?;
+        if !answer.succeeded {
+            return Err(Error::CheckpointUnavailable);
+        }
+        serde_json::from_str(&answer.stdout).map_err(|_| Error::CheckpointConflict)
+    }
+
     pub(super) fn supports_archive_restore(&self, backend: &Backend) -> bool {
         backend.profile.kind.is_slurm()
             && self.delivery_offer(backend).is_some()
@@ -80,13 +113,31 @@ impl Service {
         };
         let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
         let intent = prepared.request.intent();
-        let reference = serde_json::from_value(attempt["resume_from"].clone())
-            .map_err(|_| Error::CheckpointConflict)?;
-        let (document, receipt) = builder.archived_checkpoint(
-            &intent.scope.project,
-            &intent.target.backend_id,
-            &reference,
-        )?;
+        let reference: ml_exp_core::checkpoints::Reference =
+            serde_json::from_value(attempt["resume_from"].clone())
+                .map_err(|_| Error::CheckpointConflict)?;
+        let project = &intent.scope.project;
+        let src = self.resolve(project, &reference.run_id)?;
+        let snapshot = self
+            .evidence
+            .snapshot_metadata(&src)
+            .map_err(|_| Error::Authority)?;
+        let (document, receipt) = if ml_exp_core::records::RunKind::of(&snapshot.run.metadata)
+            == ml_exp_core::records::RunKind::Cloud
+        {
+            builder.archived_checkpoint(project, &intent.target.backend_id, &reference)?
+        } else {
+            let doc = self.checkpoints(
+                project,
+                &reference.run_id,
+                &reference.attempt_id,
+                Some(&reference.checkpoint_id),
+            )?;
+            let r = self
+                .slurm_archive(&doc)?
+                .ok_or(Error::CheckpointUnavailable)?;
+            (doc, r)
+        };
         if document != attempt["native_checkpoint"]
             || json!(receipt) != *frozen_receipt
             || intent.staging.runs_root != backend.profile.run_root
@@ -164,7 +215,16 @@ impl Service {
             cwd: &ssh.local_cwd,
             environment: Environment::Replace(&environment),
             stdin,
-            stdout: Capture::Memory { limit: 4096 },
+            stdout: Capture::Memory {
+                limit: if argv
+                    .last()
+                    .is_some_and(|arg| arg == ml_exp_core::slurm::staging::CHECKPOINT_SYNC)
+                {
+                    ml_exp_core::slurm::staging::TRANSFER_LIMIT as usize
+                } else {
+                    4096
+                },
+            },
             stderr: Capture::Memory { limit: 8192 },
             deadline: Instant::now() + timeout,
             termination_grace: ssh.budget.termination_grace,

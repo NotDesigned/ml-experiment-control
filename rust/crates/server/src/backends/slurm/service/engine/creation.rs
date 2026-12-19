@@ -66,7 +66,6 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         let mut req: Request = serde_json::from_value(read_json(&directory, "request.json")?)
             .map_err(why!(Error::Authority))?;
-        req.periodic_eval = None; // Independent runs must explicitly authorize their own budget.
         if req.run_id != run
             || req.executor != facts.backend
             || req.runtime_id != facts.runtime
@@ -74,6 +73,7 @@ impl Service {
         {
             return Err(Error::Authority);
         }
+        req.periodic_eval = None; // Independent runs must explicitly authorize their own budget.
         if changes
             .executor
             .as_ref()
@@ -173,7 +173,7 @@ impl Service {
         Ok(receipt)
     }
 
-    fn creation_root(&self, project: &str) -> Result<Directory> {
+    pub(super) fn creation_root(&self, project: &str) -> Result<Directory> {
         let root = if let Some(directory) = self.creation_roots.get(project) {
             directory.clone()
         } else if self.run_creation_enabled {
@@ -240,6 +240,21 @@ impl Service {
             .backends
             .get(&request.executor)
             .ok_or(Error::Authority)?;
+        if request.checkpoint_glob.is_some() {
+            if !self.supports_scanning(backend) {
+                return Err(Error::Admission(native::Error(
+                    "checkpoint_glob requires enabled Slurm polling and a managed delivery worker",
+                )));
+            }
+            if request.checkpoint_archive.unwrap_or_default()
+                != native::creation::CheckpointArchiveMode::Off
+                && !self.supports_archive_restore(backend)
+            {
+                return Err(Error::Admission(native::Error(
+                    "Slurm checkpoint archiving requires object storage or explicit checkpoint_archive=off",
+                )));
+            }
+        }
         if !backend.profile.kind.is_baremetal()
             && !backend.profile.launcher.is_apptainer()
             && !request.shared_data.is_empty()
@@ -289,15 +304,18 @@ impl Service {
                     .archived_checkpoint(project, &request.executor, reference)?;
                 (Some(doc), Some(receipt))
             } else {
-                (
-                    Some(self.checkpoints(
-                        project,
-                        &reference.run_id,
-                        &reference.attempt_id,
-                        Some(&reference.checkpoint_id),
-                    )?),
-                    None,
-                )
+                let document = self.checkpoints(
+                    project,
+                    &reference.run_id,
+                    &reference.attempt_id,
+                    Some(&reference.checkpoint_id),
+                )?;
+                let archive = if self.supports_archive_restore(backend) {
+                    self.slurm_archive(&document)?
+                } else {
+                    None
+                };
+                (Some(document), archive)
             }
         } else {
             (None, None)

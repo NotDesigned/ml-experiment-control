@@ -302,9 +302,36 @@ impl Service {
         reference
             .validate()
             .map_err(why!(cloud::Error::evidence()))?;
-        let prepared = self
-            .saved_attempt(project, &reference.run_id, &reference.attempt_id)?
-            .ok_or_else(missing)?;
+        let Some(prepared) =
+            self.saved_attempt(project, &reference.run_id, &reference.attempt_id)?
+        else {
+            // A Slurm source has no cloud slot. Reopen the exact live Attempt through its
+            // owning service and require a verified archive, never a foreign mount path.
+            let document = self
+                .registration_source
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|owner| owner.registration(project, reference))
+                .ok_or_else(missing)?;
+            let (context, _) = ml_exp_core::checkpoints::validate_document(
+                &document,
+                None,
+                Some(&reference.checkpoint_id),
+            )
+            .map_err(|_| cloud::Error::evidence())?;
+            let store = crate::checkpoints::Store::open_existing(&self.settings.registry_root)
+                .map_err(|_| cloud::Error::evidence())?;
+            if !self.has_artifacts()
+                || !matches!(store.archived(&context,&reference.checkpoint_id),Ok(Some((current,Some(_)))) if current==document)
+            {
+                return Err(cloud::Error {
+                    code: "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED".into(),
+                    http_status: Some(409),
+                    uncertain: false,
+                });
+            }
+            return Ok((document, Some((context.storage_scope, context.state_root))));
+        };
         if prepared.execution.job.attempt_id != reference.attempt_id {
             return Err(cloud::Error::evidence());
         }

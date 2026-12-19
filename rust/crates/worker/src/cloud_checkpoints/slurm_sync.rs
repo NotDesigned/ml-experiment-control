@@ -1,0 +1,138 @@
+//! Short-lived SSH gateway operation. No scheduler credentials or cloud keys.
+//! Only a verified document supplies paths, part ranges and expected hashes.
+use super::*;
+use ml_exp_core::slurm::staging::{CheckpointSync, SyncResult, TRANSFER_LIMIT};
+
+pub fn sync_slurm(reader: impl Read, writer: impl Write) -> Result<()> {
+    let mut bytes = Vec::new();
+    reader
+        .take(TRANSFER_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Binding)?;
+    if bytes.len() as u64 > TRANSFER_LIMIT {
+        return Err(Error::Binding);
+    }
+    let request: CheckpointSync = serde_json::from_slice(&bytes).map_err(|_| Error::Binding)?;
+    let reply = match request {
+        CheckpointSync::Scan {
+            state_root,
+            pattern,
+            registered,
+            next_step,
+        } => {
+            checkpoints::validate_glob(&pattern).map_err(|_| Error::Binding)?;
+            let root = Directory::open(Path::new(&state_root), false)
+                .map_err(crate::managed::storage_failure!())?;
+            crate::checkpoint_scanner::scan_slurm(&root, &pattern, &registered, next_step)
+                .map_err(crate::managed::storage_failure!())?
+                .map_or(SyncResult::Idle, SyncResult::Ready)
+        }
+        CheckpointSync::Upload {
+            document,
+            urls,
+            headers,
+        } => upload_slurm(&document, &urls, &headers)?,
+    };
+    serde_json::to_writer(writer, &reply).map_err(|_| Error::Binding)
+}
+
+fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<SyncResult> {
+    let (context, manifest) =
+        checkpoints::validate_document(document, None, None).map_err(|_| Error::Binding)?;
+    let parts = archive::parts(&manifest.files).map_err(|_| Error::Binding)?;
+    if document["status"] != "REGISTERED" || parts.len() != urls.len() {
+        return Err(Error::Binding);
+    }
+    let root = Directory::open(Path::new(&context.state_root), false)
+        .map_err(crate::managed::storage_failure!())?;
+    let http = client()?;
+    let mut part_crc64 = Vec::with_capacity(parts.len());
+    let mut file_sha256 = Vec::with_capacity(manifest.files.len());
+    let mut parts = parts.into_iter().peekable();
+    for (index, record) in manifest.files.iter().enumerate() {
+        let mut file = open_for_upload(&root, &manifest, &record.path)?.ok_or(Error::Binding)?;
+        let before = file
+            .metadata()
+            .map_err(crate::managed::storage_failure!())?;
+        if before.len() != record.bytes {
+            return Err(Error::Binding);
+        }
+        let mut digest = Sha256::new();
+        while let Some(part) = parts.next_if(|p| p.file == index) {
+            let (uri, kind) = object_url(
+                &serde_json::json!({"url":urls[part.index as usize],"headers":headers}),
+                true,
+            )?;
+            let mut bytes = vec![0; part.bytes as usize];
+            file.read_exact(&mut bytes)
+                .map_err(crate::managed::storage_failure!())?;
+            digest.update(&bytes);
+            let crc = archive::crc64(&bytes);
+            if !put(&http, &uri, kind, &bytes, crc)? {
+                return Err(Error::Uncertain);
+            }
+            part_crc64.push(crc);
+        }
+        let sha = format!("{:x}", digest.finalize());
+        let after = file
+            .metadata()
+            .map_err(crate::managed::storage_failure!())?;
+        if sha != record.sha256
+            || after.len() != record.bytes
+            || before.modified().ok() != after.modified().ok()
+        {
+            return Err(Error::Binding);
+        }
+        file_sha256.push(sha);
+    }
+    Ok(SyncResult::Uploaded {
+        part_crc64,
+        file_sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn gateway_scans_each_stable_file_once_without_overwriting_an_explicit_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("weights")).unwrap();
+        fs::write(root.join("checkpoint.ready.json"), b"manual").unwrap();
+        for name in ["step_10.pt", "step_20.pt", "step_30.pt.tmp", ".step_40.pt"] {
+            fs::write(root.join("weights").join(name), b"weights").unwrap();
+        }
+        std::os::unix::fs::symlink(
+            root.join("weights/step_10.pt"),
+            root.join("weights/step_99.pt"),
+        )
+        .unwrap();
+        let mut registered = BTreeSet::new();
+        for expected in [Some(20), Some(10), None] {
+            let input = serde_json::to_vec(&CheckpointSync::Scan {
+                state_root: root.to_str().unwrap().into(),
+                pattern: "weights/step_*.pt".into(),
+                registered: registered.clone(),
+                next_step: 1,
+            })
+            .unwrap();
+            let mut reply = Vec::new();
+            sync_slurm(input.as_slice(), &mut reply).unwrap();
+            match serde_json::from_slice(&reply).unwrap() {
+                SyncResult::Ready(value) => {
+                    let manifest = checkpoints::manifest(&value).unwrap();
+                    assert_eq!(Some(manifest.step), expected);
+                    registered.extend(manifest.files.into_iter().map(|f| f.path));
+                }
+                SyncResult::Idle => assert!(expected.is_none()),
+                _ => panic!(),
+            }
+        }
+        assert_eq!(
+            fs::read(root.join("checkpoint.ready.json")).unwrap(),
+            b"manual"
+        );
+    }
+}

@@ -77,6 +77,19 @@ fn main() -> ExitCode {
             .as_deref()
             .and_then(std::ffi::OsStr::to_str)
         {
+            Some(ml_exp_core::slurm::staging::CHECKPOINT_SYNC) => {
+                if arguments.next().is_none()
+                    && ml_exp_worker::cloud_checkpoints::sync_slurm(
+                        std::io::stdin().lock(),
+                        std::io::stdout().lock(),
+                    )
+                    .is_ok()
+                {
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("Slurm checkpoint scan or upload failed");
+                return ExitCode::FAILURE;
+            }
             Some(ml_exp_core::slurm::staging::RECEIVE) => {
                 if arguments.next().is_none()
                     && ml_exp_worker::cloud_checkpoints::receive_slurm(std::io::stdin().lock())

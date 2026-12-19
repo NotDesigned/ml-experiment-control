@@ -2451,7 +2451,11 @@ pub fn periodic_plan(
 ) -> Result<ml_exp_core::periodic::Plan, Error> {
     let rows = catalog["executors"].as_array().ok_or(Error::Response)?;
     let parent = choose(spec, rows)?;
-    if matches!(parent["kind"].as_str(), Some("slurm" | "baremetal")) {
+    if parent["kind"] == "baremetal"
+        || (parent["kind"] == "slurm"
+            && (parent["capabilities"]["checkpoint_glob"] != true
+                || parent["capabilities"]["oss_checkpoint_archive"] != true))
+    {
         return Err(Error::Submit("periodic evaluation needs a trainer with checkpoint scanning and object-store archives".into()));
     }
     let mut raw = config.clone();
@@ -2898,10 +2902,14 @@ fn validate_environment(spec: &Spec) -> Result<(), Error> {
     Ok(())
 }
 fn validate_glob_executor(spec: &Spec, executor_id: &str, executor: &Value) -> Result<(), Error> {
-    // Slurm verifies explicit ready manifests and has no automatic glob scanner.
-    if executor["kind"] == "slurm" && spec.extra.contains_key("checkpoint_glob") {
+    if executor["kind"] == "slurm"
+        && spec.extra.contains_key("checkpoint_glob")
+        && (executor["capabilities"]["checkpoint_glob"] != true
+            || (spec.extra.get("checkpoint_archive").and_then(Value::as_str) != Some("off")
+                && executor["capabilities"]["oss_checkpoint_archive"] != true))
+    {
         return Err(Error::Submit(format!(
-            "{executor_id} (Slurm) does not support --checkpoint-glob. Matching files will not be registered or archived automatically. Remove the glob or choose an executor with checkpoint scanning."
+            "{executor_id} (Slurm) does not support --checkpoint-glob with the requested archive policy. Check executor capabilities or choose a scanning executor."
         )));
     }
     Ok(())
@@ -3063,7 +3071,7 @@ fn evaluate_preflight_resume(
         ));
     }
 
-    let delivery = if cross_executor || state_purged {
+    let delivery = if cross_executor || state_purged || (slurm_restore && oss_archived) {
         "oss_archive"
     } else if oss_archived {
         "local_or_oss"
@@ -5298,6 +5306,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Slurm") && err.contains("--checkpoint-glob"));
+        let mut supported = slurm.clone();
+        supported["capabilities"] = json!({"checkpoint_glob":true,"oss_checkpoint_archive":true});
+        validate_executor_inputs(&s, "compute", &supported).unwrap();
+        supported["capabilities"]["oss_checkpoint_archive"] = json!(false);
+        assert!(validate_executor_inputs(&s, "compute", &supported).is_err());
+        s.extra.insert("checkpoint_archive".into(), json!("off"));
+        validate_executor_inputs(&s, "compute", &supported).unwrap();
         assert!(!err.contains(glob));
     }
 

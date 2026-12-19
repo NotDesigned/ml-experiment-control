@@ -378,8 +378,15 @@ impl Job {
             }
             results
         };
-        let parent = api.cloud_only()?;
-        let (_fence, records) = parent.derived_journal(&c.project, &c.run_id, &c.attempt_id)?;
+        let parent = api.run_owner(&c.project, &c.run_id)?;
+        let (_fence, records) = match &parent {
+            runs::Owner::Cloud(parent) => {
+                parent.derived_journal(&c.project, &c.run_id, &c.attempt_id)?
+            }
+            runs::Owner::Slurm(parent) => {
+                parent.derived_journal(&c.project, &c.run_id, &c.attempt_id)?
+            }
+        };
         let guard = records
             .guard(&c.project, &c.run_id)
             .map_err(|_| evidence())?;

@@ -135,6 +135,8 @@ pub struct Service {
     creation_roots: BTreeMap<String, Directory>,
     tracking: ml_exp_core::tracking::RoutingSettings,
     runtime_builder: Option<Arc<dyn RuntimeBuilder>>,
+    checkpoint_polling: AtomicBool,
+    checkpoint_queue: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
     /// Slurm background discovery passes.
     settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
@@ -148,6 +150,15 @@ pub struct Service {
 /// built for it, and the workers those builds keep. This is all Slurm asks of
 /// whoever keeps the builds.
 pub trait RuntimeBuilder: Send + Sync {
+    fn checkpoint_upload(
+        &self,
+        _document: &Value,
+    ) -> Result<ml_exp_core::slurm::staging::CheckpointSync> {
+        Err(Error::CheckpointUnavailable)
+    }
+    fn verify_upload(&self, _document: &Value, _parts: &[u64]) -> Result<bool> {
+        Err(Error::CheckpointUnavailable)
+    }
     fn supports_archive_restore(&self) -> bool {
         false
     }
@@ -280,6 +291,7 @@ mod artifacts;
 mod authority;
 mod background;
 mod cancellation;
+mod checkpoint_sync;
 mod checkpoints;
 mod creation;
 mod datasets;
@@ -442,6 +454,8 @@ impl Service {
             creation_roots: BTreeMap::new(),
             tracking: ml_exp_core::tracking::RoutingSettings::default(),
             runtime_builder: None,
+            checkpoint_polling: AtomicBool::new(false),
+            checkpoint_queue: Default::default(),
             settled_attempts: Default::default(),
             delivery_locks: Default::default(),
             gateway_health: Default::default(),

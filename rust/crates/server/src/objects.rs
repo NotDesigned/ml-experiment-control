@@ -733,8 +733,30 @@ impl Store {
         document: &serde_json::Value,
         receipt: &ml_exp_core::checkpoints::archive::Receipt,
     ) -> io::Result<Vec<String>> {
-        use ml_exp_core::checkpoints::{archive, validate_document};
         receipt.validate(document).map_err(|_| invalid())?;
+        self.gateway_part_urls(document, "GET")
+    }
+
+    pub(crate) fn slurm_checkpoint_upload(
+        &self,
+        document: &serde_json::Value,
+    ) -> io::Result<ml_exp_core::slurm::staging::CheckpointSync> {
+        if document["status"] != "REGISTERED" {
+            return Err(invalid());
+        }
+        Ok(ml_exp_core::slurm::staging::CheckpointSync::Upload {
+            document: document.clone(),
+            urls: self.gateway_part_urls(document, "PUT")?,
+            headers: self.upload_headers(),
+        })
+    }
+
+    fn gateway_part_urls(
+        &self,
+        document: &serde_json::Value,
+        method: &str,
+    ) -> io::Result<Vec<String>> {
+        use ml_exp_core::checkpoints::{archive, validate_document};
         let (source, manifest) = validate_document(document, None, None).map_err(|_| invalid())?;
         let ttl = 1200;
         let expires = time::OffsetDateTime::now_utc().unix_timestamp() + ttl;
@@ -747,15 +769,15 @@ impl Store {
                     &source.project,
                     &source.run_id,
                     &source.attempt_id,
-                    &receipt.checkpoint_id,
+                    document["checkpoint_id"].as_str().ok_or_else(invalid)?,
                     &manifest.files[part.file],
                     part.part,
                 )
                 .map_err(|_| invalid())?;
                 let key = format!("{}{suffix}", self.settings.prefix);
                 let url = match self.settings.provider {
-                    ObjectProvider::Oss => self.signed_url_oss("GET", &key, expires, false)?,
-                    ObjectProvider::S3 => self.signed_url_s3("GET", &key, expires, ttl)?,
+                    ObjectProvider::Oss => self.signed_url_oss(method, &key, expires, true)?,
+                    ObjectProvider::S3 => self.signed_url_s3(method, &key, expires, ttl)?,
                 };
                 budget = budget.checked_sub(url.len() as u64).ok_or_else(invalid)?;
                 Ok(url)
@@ -1244,6 +1266,17 @@ mod tests {
             vec![crc],
         )
         .unwrap();
+        assert!(store.slurm_checkpoint_upload(&document).is_err());
+        let registered =
+            ml_exp_core::checkpoints::register(&document, "2026-12-18T00:00:00Z").unwrap();
+        let ml_exp_core::slurm::staging::CheckpointSync::Upload { urls, headers, .. } =
+            store.slurm_checkpoint_upload(&registered).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(urls.len(), 1);
+        assert_eq!(url::Url::parse(&urls[0]).unwrap().path(), key);
+        assert_eq!(headers["x-oss-forbid-overwrite"], "true");
         let urls = store.slurm_checkpoint_urls(&document, &receipt).unwrap();
         assert_eq!(urls.len(), 1);
         assert_eq!(url::Url::parse(&urls[0]).unwrap().path(), key);

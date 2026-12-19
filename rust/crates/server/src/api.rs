@@ -212,6 +212,9 @@ impl Api {
         ) {
             return Err(read_config::Error);
         }
+        if let Some(cloud) = &self.cloud {
+            cloud.attach_registration_source(service.clone());
+        }
         self.submissions = Some(service);
         Ok(self)
     }
@@ -228,6 +231,9 @@ impl Api {
             self.sources.as_ref(),
         ) {
             return Err(read_config::Error);
+        }
+        if let Some(slurm) = &self.submissions {
+            service.attach_registration_source(slurm.clone());
         }
         self.cloud = Some(service);
         Ok(self)
@@ -855,11 +861,13 @@ impl Api {
                     Err(error) if error.code == "METRIC_HISTORY_LIMIT" => {
                         let records = match attempt {
                             Some(id)
-                                if snapshot
-                                    .run
-                                    .metadata
-                                    .get("native_cloud")
-                                    .is_some_and(|v| v["periodic_eval"] == true) =>
+                                if ["native_cloud", "native_creation"].iter().any(|key| {
+                                    snapshot
+                                        .run
+                                        .metadata
+                                        .get(*key)
+                                        .is_some_and(|v| v["periodic_eval"] == true)
+                                }) =>
                             {
                                 self.periodic_window(&snapshot, id)?
                             }
@@ -915,11 +923,13 @@ impl Api {
                     Ok(rows) => (rows, true),
                     Err(e)
                         if e.code == "METRIC_HISTORY_LIMIT"
-                            && snapshot
-                                .run
-                                .metadata
-                                .get("native_cloud")
-                                .is_some_and(|v| v["periodic_eval"] == true) =>
+                            && ["native_cloud", "native_creation"].iter().any(|key| {
+                                snapshot
+                                    .run
+                                    .metadata
+                                    .get(*key)
+                                    .is_some_and(|v| v["periodic_eval"] == true)
+                            }) =>
                     {
                         (self.periodic_window(&snapshot, &attempt)?, false)
                     }

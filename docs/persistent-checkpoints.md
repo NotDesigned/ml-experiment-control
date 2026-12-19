@@ -58,8 +58,9 @@ generation, not by a later report.
 
 ## Register and restore
 
-Registration uploads only metadata. On PAI DLC the bytes then also go to the object
-store; see [object-store copies](#object-store-copies-on-pai-dlc). The checkpoint ID binds project/Run/Attempt,
+Registration uploads only metadata. On PAI DLC and managed Slurm gateways with
+archiving enabled the bytes then also go to the object store.
+For PAI DLC see [object-store copies](#object-store-copies-on-pai-dlc). The checkpoint ID binds project/Run/Attempt,
 source/image/storage context and sorted file hashes. Registration is idempotent
 and reports REGISTERED / worker-sha256: the worker verified bytes, not an
 independent server read of backend storage. The platform exports acknowledged references
@@ -94,6 +95,45 @@ restores all scientific state. Missing/corrupt files block training without a
 latest/older fallback. References stay within one Project. In-place restores require the same storage
 scope. DLC scope also binds the approved user and storage endpoint.
 
+### Automatic Slurm checkpoints
+
+Starting in 0.44, check `ml-exp backend --json` for `checkpoint_glob` and
+`oss_checkpoint_archive`. Both need Slurm polling and a managed delivery worker.
+Archive uploads also need the object store and gateway HTTPS access.
+Use an executor section in ml-exp.toml or supply the equivalent submit options.
+
+```toml
+[executors.polaris-slurm-h200]
+checkpoint_glob = "work/train/checkpoints/step_*.pt"
+checkpoint_archive = "all"
+```
+
+Save to a temporary file under STATE_DIR and atomically rename it to a unique
+final name including the step. Keep the generation available and immutable
+until the archive receipt arrives. The gateway checks for stable files during
+training and drains remaining matches after a terminal scheduler observation.
+Rolling retention that deletes a file before scanning or upload can lose it.
+Each poll handles one generation. The gateway sends parts directly to OSS
+with short-lived URLs over SSH stdin. The server verifies part sizes and CRC64
+against OSS and checks uploaded file hashes against the registration.
+Retries reuse completed registrations and verified archives after restart.
+
+- `all` archives every registered generation. This is the default with a glob.
+- `final` registers matches and archives the highest step after the final scan.
+- `off` registers matches without an OSS copy.
+
+Inspect `ml-exp run checkpoints PROJECT/RUN --json`. The checkpoint ID must
+appear in `archives` with a verified receipt before treating it as backed up.
+`checkpoint_sync` reports background progress and the failed phase when retrying.
+A completed scan can have zero matches. Registration, scan completion and
+training success alone do not prove an OSS copy.
+
+Slurm does not automatically purge shared state. To reclaim space keep a
+recent working generation, check for active readers and verify a new Run can
+restore the exact checkpoint with `--resume-from`. In-place retry and
+`--mount-run` may still need shared files. Deleting an entire state directory
+also loses files outside the selected generations.
+
 ### Restore a cloud checkpoint on Slurm
 
 With client and server 0.41.20 or later, a Slurm executor advertising
@@ -106,8 +146,8 @@ ml-exp submit eval-oss --executor polaris-slurm-h200 --resume-from training:chec
 ```
 
 Remove `--preflight` to submit. Use a fresh Run name for a previously failed
-preparation. Omit `--checkpoint-glob` on Slurm, which requires explicit registration
-of new checkpoints. Only the selected files are delivered, not the entire source
+preparation. Omit `--checkpoint-glob` on evaluation jobs that produce no checkpoints.
+New Runs can also select verified Slurm archives starting with 0.44. Only the selected files are delivered, not the entire source
 state directory.
 
 The gateway needs HTTPS access to the object store and sufficient space under

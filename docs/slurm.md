@@ -86,8 +86,8 @@ passed to Slurm. See [builds](builds.md) and [preparation diagnostics](recovery.
 
 Uploaded parts pass through the bounded API transfer buffer and go over SSH to
 shared storage. The remote receiver verifies the complete archive and files
-before admitting a Run. Complete checkpoints stay on shared storage; the API
-registers their exact identity. Result collection reads the frozen output path.
+before admitting a Run. Checkpoints stay on shared storage. Managed gateways can also
+[scan and archive checkpoints](persistent-checkpoints.md#automatic-slurm-checkpoints). Result collection reads the frozen output path.
 
 An Attempt lives at `profile.run_root/PROJECT/RUN/attempts/ATTEMPT`. Slurm uses the same path
 variables as every other backend, documented in
