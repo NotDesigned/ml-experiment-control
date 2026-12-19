@@ -877,6 +877,9 @@ fn seal_tree(directory: &Directory, depth: usize) -> Result<()> {
         .map_err(crate::managed::storage_failure!())
 }
 
+mod slurm_sync;
+pub use slurm_sync::sync_slurm;
+
 /// Runs on the Slurm gateway before any scheduler action. Never read the
 /// foreign state_root, even if the same pathname happens to exist here.
 pub fn receive_slurm(reader: impl Read) -> Result<()> {

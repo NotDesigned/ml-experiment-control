@@ -23,6 +23,36 @@ pub struct Transfer {
     pub urls: Vec<String>,
 }
 
+/// Ephemeral gateway requests. A scan has no OSS access. Only an already
+/// registered document can be sent with tightly scoped PUT capabilities.
+pub const CHECKPOINT_SYNC: &str = "slurm-checkpoint-sync";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CheckpointSync {
+    Scan {
+        state_root: String,
+        pattern: String,
+        registered: std::collections::BTreeSet<String>,
+        next_step: u64,
+    },
+    Upload {
+        document: Value,
+        urls: Vec<String>,
+        headers: Value,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SyncResult {
+    Idle,
+    Ready(Value),
+    Uploaded {
+        part_crc64: Vec<u64>,
+        file_sha256: Vec<String>,
+    },
+}
+
 pub fn incoming_name(attempt: &str, checkpoint_id: &str) -> helper::Result<String> {
     crate::identity::validate_attempt(attempt).map_err(|_| helper::Error::Identity)?;
     crate::checkpoints::validate_checkpoint_id(checkpoint_id)

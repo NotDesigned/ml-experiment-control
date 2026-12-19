@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.44.0 (2026-12-19)
+
+- Enable checkpoint scanning for managed Slurm gateways. Register stable files and verify OSS copies with the existing archive receipts. FB-7056d8e96cc6f1d7.
+- Inspect archived checkpoints and sync progress with ml-exp run checkpoints. Slurm keeps local files until explicit cleanup.
+
 ## 0.43.1 (2026-12-19)
 
 - Keep training progress at its measured step in status and list when an older checkpoint finishes evaluation. Raw history retains the evaluation step.

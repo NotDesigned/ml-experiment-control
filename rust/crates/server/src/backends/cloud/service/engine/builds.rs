@@ -855,6 +855,32 @@ impl Service {
 }
 
 impl crate::backends::slurm::service::RuntimeBuilder for Service {
+    fn checkpoint_upload(
+        &self,
+        document: &Value,
+    ) -> std::result::Result<
+        ml_exp_core::slurm::staging::CheckpointSync,
+        crate::backends::slurm::service::Error,
+    > {
+        use crate::backends::slurm::service::Error as E;
+        self.objects
+            .as_ref()
+            .ok_or(E::CheckpointUnavailable)?
+            .slurm_checkpoint_upload(document)
+            .map_err(|_| E::CheckpointUnavailable)
+    }
+    fn verify_upload(
+        &self,
+        document: &Value,
+        parts: &[u64],
+    ) -> std::result::Result<bool, crate::backends::slurm::service::Error> {
+        use crate::backends::slurm::service::Error as E;
+        self.objects
+            .as_ref()
+            .ok_or(E::CheckpointUnavailable)?
+            .verify_checkpoint_parts(document, parts)
+            .map_err(|_| E::CheckpointUnavailable)
+    }
     fn supports_archive_restore(&self) -> bool {
         self.has_artifacts()
     }

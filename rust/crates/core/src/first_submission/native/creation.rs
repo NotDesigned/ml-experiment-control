@@ -453,10 +453,10 @@ pub fn plan_with_archive(
     }
     let archive = archive.map(|receipt| json!(receipt));
     request.validate(project)?;
-    if profile.kind.is_slurm() && request.checkpoint_glob.is_some() {
-        return Err(Error(
-            "Slurm does not scan checkpoint_glob; register checkpoints explicitly",
-        ));
+    if request.checkpoint_glob.is_some()
+        && (!profile.kind.is_slurm() || authority.delivery.is_none())
+    {
+        return Err(Error("checkpoint_glob requires a Slurm delivery worker"));
     }
     if request.scheduling.is_some() {
         return Err(Error("cloud scheduling requires a cloud executor"));
@@ -613,6 +613,14 @@ pub fn plan_with_archive(
         "native_creation":{"format":"native-run-creation.v1","request_sha256":request.identity(project)?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,
             "backend_config_sha256":authority.backend_config_sha256}});
+    if let Some(pattern) = &request.checkpoint_glob {
+        run["native_creation"]["checkpoint_glob"] = json!(pattern);
+        run["native_creation"]["checkpoint_archive"] =
+            json!(request.checkpoint_archive.unwrap_or_default());
+        if request.periodic_eval.is_some() {
+            run["native_creation"]["periodic_eval"] = json!(true);
+        }
+    }
     if let Some(view) = &request.workspace {
         run["workspace"] = json!(view);
     }

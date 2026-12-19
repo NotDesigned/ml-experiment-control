@@ -595,14 +595,35 @@ pub fn publish_checkpoint(
     primary_paths: &[String],
     companion_paths: &[String],
 ) -> io::Result<bool> {
-    if primary_paths.is_empty() {
+    let Some(ready) = build_manifest(state_dir, step, primary_paths, companion_paths)? else {
         return Ok(false);
+    };
+    let state_root = Directory::open(state_dir, false)?;
+    let bytes = serde_json::to_vec(&ready)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    state_root.replace_regular(OsStr::new("checkpoint.ready.json"), &bytes)?;
+    eprintln!(
+        "ML_EXPD_CHECKPOINT_SCAN=READY step={step} files={} primary={}",
+        ready["files"].as_array().map_or(0, Vec::len),
+        primary_paths[0]
+    );
+    Ok(true)
+}
+
+fn build_manifest(
+    state_dir: &Path,
+    step: u64,
+    primary_paths: &[String],
+    companion_paths: &[String],
+) -> io::Result<Option<serde_json::Value>> {
+    if primary_paths.is_empty() {
+        return Ok(None);
     }
     let is_legacy = primary_paths.iter().all(|p| p.starts_with("checkpoints/"));
     let generation = if is_legacy {
         match checkpoints::safe_relative_path(&primary_paths[0]) {
             Ok(Some(gen_name)) => gen_name.to_owned(),
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
     } else {
         format!("step-{step}")
@@ -614,7 +635,7 @@ pub fn publish_checkpoint(
     // Hash primary checkpoint files directly in `$STATE_DIR` (never copy multi-GB weights).
     for rel in primary_paths {
         if checkpoints::safe_relative_path(rel).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
         match hash_stable_file(&state_root, rel)? {
             HashOutcome::Stable { bytes, sha256 } => {
@@ -622,10 +643,10 @@ pub fn publish_checkpoint(
             }
             HashOutcome::Vanished => {
                 eprintln!("ML_EXPD_CHECKPOINT_SCAN=SKIPPED_VANISHED step={step} path={rel}");
-                return Ok(false);
+                return Ok(None);
             }
             HashOutcome::Changed => {
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
@@ -655,17 +676,78 @@ pub fn publish_checkpoint(
     });
     if checkpoints::manifest(&ready).is_err() {
         cleanup_staging(state_dir, &generation);
-        return Ok(false);
+        return Ok(None);
     }
-    let bytes = serde_json::to_vec(&ready)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    state_root.replace_regular(OsStr::new("checkpoint.ready.json"), &bytes)?;
-    eprintln!(
-        "ML_EXPD_CHECKPOINT_SCAN=READY step={step} files={} primary={}",
-        records.len(),
-        primary_paths[0]
-    );
-    Ok(true)
+    Ok(Some(ready))
+}
+
+/// A gateway process lasts one request. The server supplies the durable cursor
+/// (all registered paths) so reconnects never skip older generations or
+/// rewrite a previous companion snapshot. Do not touch an explicit ready marker.
+pub(crate) fn scan_slurm(
+    state: &Directory,
+    pattern: &str,
+    registered: &BTreeSet<String>,
+    next_step: u64,
+) -> io::Result<Option<serde_json::Value>> {
+    let root = state.path();
+    let known = |path: &str| {
+        registered.contains(path) || {
+            let prefix = format!("{path}/");
+            registered
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&prefix))
+        }
+    };
+    let Some(candidate) = discover_candidates(&root, pattern)
+        .into_iter()
+        .filter(|c| !known(&c.rel_path))
+        .max_by_key(|c| {
+            (
+                infer_step(&c.rel_path, next_step),
+                c.fingerprint.max_mtime_sec,
+                c.rel_path.clone(),
+            )
+        })
+    else {
+        return Ok(None);
+    };
+    // Require a second independent observation, then hash stable handles.
+    std::thread::sleep(DEFAULT_SETTLE_WINDOW);
+    let unchanged = || {
+        discover_candidates(&root, pattern).into_iter().any(|c| {
+            c.rel_path == candidate.rel_path
+                && c.is_dir == candidate.is_dir
+                && c.fingerprint == candidate.fingerprint
+        })
+    };
+    if !unchanged() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let step = infer_step(&candidate.rel_path, next_step);
+    let primary = if candidate.is_dir {
+        collect_regular_files_under(&root, &candidate.rel_path)?
+    } else {
+        vec![candidate.rel_path.clone()]
+    };
+    let legacy = primary.iter().all(|p| p.starts_with("checkpoints/"));
+    let companions = if legacy {
+        Vec::new()
+    } else {
+        discover_companions(&root, &primary, Some(pattern))
+    };
+    let ready =
+        build_manifest(&root, step, &primary, &companions)?.ok_or(io::ErrorKind::WouldBlock)?;
+    if !unchanged() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    if legacy {
+        let manifest = checkpoints::manifest(&ready).map_err(|_| io::ErrorKind::InvalidData)?;
+        ml_exp_io::checkpoints::verify(state, &manifest, true)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+    }
+    Ok(Some(ready))
 }
 
 /// Queue an asynchronous checkpoint registration request in `$STATE_DIR/.checkpoint-register-queue/`.

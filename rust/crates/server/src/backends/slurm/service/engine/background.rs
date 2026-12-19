@@ -30,6 +30,7 @@ struct Sample {
 /// service as a retry of the same phase and reports each result in `observer.json`.
 struct Polling {
     service: Arc<Service>,
+    _checkpoints: Worker,
     limit: std::time::Duration,
 }
 impl Polled for Polling {
@@ -106,6 +107,7 @@ impl Service {
         let leader = self.background_leader()?;
         let limit = std::time::Duration::from_secs(policy.rpc_timeout_seconds);
         let polling = Polling {
+            _checkpoints: self.start_checkpoint_sync()?,
             service: self,
             limit,
         };
@@ -325,6 +327,14 @@ impl Service {
                         saved.evidence.worker.phase
                             == ml_exp_core::managed::evidence::Phase::Finished
                     });
+                    if terminal
+                        || scheduler.as_ref().is_some_and(|s| {
+                            s.observation.status.state == ml_exp_core::state::RunState::Running
+                        })
+                        || finished
+                    {
+                        self.schedule_checkpoint_sync(&prepared);
+                    }
                     if terminal
                         && if finished {
                             self.results_settled(&prepared)?

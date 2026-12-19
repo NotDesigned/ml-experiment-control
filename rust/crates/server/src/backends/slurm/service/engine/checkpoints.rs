@@ -5,7 +5,7 @@ use crate::backends::slurm::{CallOutcome, call};
 use ml_exp_core::checkpoints::{self, Context};
 
 impl Service {
-    fn checkpoint_context(&self, prepared: &Prepared) -> Result<Context> {
+    pub(super) fn checkpoint_context(&self, prepared: &Prepared) -> Result<Context> {
         let (manifest, _) = prepared
             .request
             .prepared_content()
@@ -38,9 +38,20 @@ impl Service {
                 .read(&context, id)
                 .map_err(why!(Error::CheckpointConflict))?
                 .ok_or(Error::CheckpointMissing),
-            None => Ok(
-                json!({"project":project,"run_id":run,"attempt_id":attempt,"checkpoints":store.list(&context).map_err(why!(Error::CheckpointConflict))?}),
-            ),
+            None => {
+                let rows = store
+                    .list_archived(&context)
+                    .map_err(why!(Error::CheckpointConflict))?;
+                let archives = rows
+                    .iter()
+                    .filter_map(|(_, r)| r.as_ref().map(|v| (v.checkpoint_id.clone(), json!(v))))
+                    .collect::<serde_json::Map<_, _>>();
+                let mut value = json!({"project":project,"run_id":run,"attempt_id":attempt,"checkpoints":rows.into_iter().map(|(d,_)|d).collect::<Vec<_>>(),"archives":archives});
+                if let Some(status) = self.checkpoint_status(&prepared)? {
+                    value["checkpoint_sync"] = status
+                }
+                Ok(value)
+            }
         }
     }
     /// The Run's checkpoints: those of its current Attempt, or the one checkpoint `id`
@@ -73,6 +84,26 @@ impl Service {
         };
         self.checkpoints(project, run, &attempt, id)
     }
+    pub(super) fn slurm_archive(
+        &self,
+        document: &Value,
+    ) -> Result<Option<checkpoints::archive::Receipt>> {
+        let (context, _) = checkpoints::validate_document(document, None, None)
+            .map_err(|_| Error::CheckpointConflict)?;
+        let id = document["checkpoint_id"]
+            .as_str()
+            .ok_or(Error::CheckpointConflict)?;
+        let (current, receipt) =
+            crate::checkpoints::Store::open_existing(&self.settings.registry_root)
+                .and_then(|s| s.archived(&context, id))
+                .map_err(|_| Error::CheckpointConflict)?
+                .ok_or(Error::CheckpointMissing)?;
+        if current != *document {
+            return Err(Error::CheckpointConflict);
+        }
+        Ok(receipt)
+    }
+
     pub fn refresh_checkpoint(
         &self,
         action: &str,
