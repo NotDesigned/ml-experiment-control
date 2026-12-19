@@ -44,7 +44,7 @@ impl Plan {
                 .is_none_or(|e| crate::identity::validate_id(e).is_ok())
             && self.runtime_id.as_deref().is_none_or(|r| {
                 r.strip_prefix("runtime.")
-                    .is_some_and(crate::slurm::helper::valid_digest)
+                    .is_some_and(crate::canonical::valid_hex_sha256)
             })
     }
     pub fn due(&self, step: u64) -> bool {
@@ -77,6 +77,25 @@ impl Plan {
             }
         }
         serde_json::from_value(req).map_err(|_| "invalid evaluation job")
+    }
+    /// Apply the same checkpoint provenance and namespace as a scalar result.
+    pub fn table(&self, mut table: Value, step: u64, id: &str) -> Result<Value, &'static str> {
+        let tail = table["name"]
+            .as_str()
+            .and_then(|n| n.strip_prefix("eval/"))
+            .ok_or("invalid evaluation table")?;
+        if table["step"].as_u64() != Some(step)
+            || table["checkpoint_id"].as_str().is_some_and(|v| v != id)
+        {
+            return Err("off-step evaluation table");
+        }
+        let name = format!("eval/{}/{tail}", self.label);
+        table["name"] = json!(name);
+        table["checkpoint_id"] = json!(id);
+        if !crate::records::valid_table(&table) {
+            return Err("invalid evaluation table");
+        }
+        Ok(json!({"source":"periodic-evaluation","name":name,"checkpoint_id":id,"table":table}))
     }
     /// Normalize only complete scalar results. No arrival timestamps, worker
     /// identities or retry counters enter the stable result of one checkpoint.

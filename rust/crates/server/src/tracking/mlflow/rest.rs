@@ -64,8 +64,16 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        let mut url = url::Url::parse(&format!("{}{endpoint}", self.api))
-            .map_err(why!(Error::Configuration))?;
+        let upload = method == reqwest::Method::PUT;
+        let base = if upload {
+            self.api
+                .strip_suffix("mlflow/")
+                .ok_or(Error::Configuration)?
+        } else {
+            &self.api
+        };
+        let mut url =
+            url::Url::parse(&format!("{base}{endpoint}")).map_err(why!(Error::Configuration))?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
@@ -100,6 +108,7 @@ impl Client {
             serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)
         };
         match status {
+            200..=204 if upload => Ok(json!({})),
             200 if value.is_object() => Ok(value),
             200 => Err(Error::ResponseInvalid),
             401 | 403 => Err(Error::AuthFailed),
@@ -189,6 +198,39 @@ impl Client {
             &json!({"run_id":run,"metrics":metrics,"params":params}),
         )
         .map(drop)
+    }
+    /// Upload only to the configured tracking server's managed store. Never
+    /// forward credentials to a host or filesystem path from an artifact URI.
+    pub fn tables(
+        &self,
+        experiment: &str,
+        run: &str,
+        tables: &[(i64, &Value)],
+    ) -> Result<u64, Error> {
+        if tables.is_empty() {
+            return Ok(0);
+        }
+        let info = self.get_run(run)?.ok_or(Error::NotFound)?;
+        let path = format!("{experiment}/{run}/artifacts");
+        if experiment.is_empty()
+            || !experiment.bytes().all(|b| b.is_ascii_digit())
+            || run.is_empty()
+            || !run.bytes().all(|b| b.is_ascii_hexdigit())
+            || info["info"]["artifact_uri"] != format!("mlflow-artifacts:/{path}")
+        {
+            return Ok(tables.len() as u64);
+        }
+        for (seq, table) in tables {
+            if !ml_exp_core::records::valid_table(table) {
+                return Err(Error::Identity);
+            }
+            let name = table["name"].as_str().ok_or(Error::Identity)?;
+            let step = table["step"].as_i64().ok_or(Error::Identity)?;
+            let endpoint =
+                format!("mlflow-artifacts/artifacts/{path}/tables/{name}/step-{step}-{seq}.json");
+            self.call(reqwest::Method::PUT, &endpoint, &[], Some(table))?;
+        }
+        Ok(0)
     }
     pub fn update_run(&self, run: &str, status: &str, end_time: i64) -> Result<(), Error> {
         self.post(

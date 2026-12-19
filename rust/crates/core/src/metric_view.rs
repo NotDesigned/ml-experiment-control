@@ -69,8 +69,9 @@ pub fn resolve(rules: &Rules, name: &str) -> Rule {
         rule.primary = r.primary.or(rule.primary);
         rule.visible = r.visible.or(rule.visible);
     }
-    rule.visible
-        .get_or_insert(rule.primary == Some(true) || rule.kind.as_deref() == Some("curve"));
+    rule.visible.get_or_insert(
+        rule.primary == Some(true) || matches!(rule.kind.as_deref(), Some("curve" | "score")),
+    );
     rule
 }
 
@@ -110,11 +111,7 @@ pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: 
         let ctx = &contexts[&key];
         let name = ctx["name"].as_str().unwrap_or_default();
         let rule = resolve(rules, name);
-        if !all
-            && rule.primary != Some(true)
-            && rule.visible != Some(true)
-            && !(rule.kind.as_deref() == Some("score") && rule.visible != Some(false))
-        {
+        if !all && rule.primary != Some(true) && rule.visible != Some(true) {
             continue;
         }
         let mut best: Option<(u64, f64)> = None;

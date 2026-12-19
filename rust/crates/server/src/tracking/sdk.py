@@ -159,6 +159,10 @@ def dispatch(job):
         note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
         for raw_record in job["history"]:
             record = dict(raw_record)
+            if record.get("ml_expd/kind") == "metric_table":
+                table = json.loads(record["ml_expd/record"])["table"]
+                record["global_step"] = table["step"]
+                record["tables/" + table["name"]] = sdk.Table(columns=table["columns"], data=table["rows"])
             if note_pending is not None:
                 record.setdefault("ml_expd/transition", note_pending)
                 note_pending = None

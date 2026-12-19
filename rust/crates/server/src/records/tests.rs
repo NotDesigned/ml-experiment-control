@@ -1462,6 +1462,7 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
         .unwrap();
     let values = vec![
         json!({"source":"periodic-evaluation","status":"VALID","name":"eval/short/f1","checkpoint_id":"checkpoint.abc","value":0.4,"unit":"1","step":2000}),
+        json!({"source":"periodic-evaluation","name":"eval/short/table","checkpoint_id":"checkpoint.abc","table":{"name":"eval/short/table","checkpoint_id":"checkpoint.abc","step":2000,"columns":["length"],"rows":[[512]]}}),
     ];
     let hash = "a".repeat(64);
     let now = "2026-12-19T00:00:00Z";
@@ -1487,7 +1488,18 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
             .iter()
             .map(|r| r.seq)
             .collect::<Vec<_>>(),
-        [1, 2, 3]
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        store.events(&guard, &scope, 0, 10).unwrap()[2].payload["kind"],
+        "metric_table"
+    );
+    assert_eq!(
+        store
+            .derived_metric_records_bounded(&guard, "attempt-001", 2048, 2)
+            .unwrap()
+            .len(),
+        1
     );
     assert_eq!(
         store.metric_records(&guard, "attempt-001").unwrap().len(),

@@ -75,8 +75,11 @@ impl Store {
             .iter()
             .enumerate()
             .map(|(index, observation)| {
-                let payload = json!({"kind":records::DERIVED_KIND,"batch_sha256":sha256,
-                    "submitted_at":submitted_at,"observations":[observation]});
+                let payload=if periodic && observation["table"].is_object(){
+                    if !records::valid_table(&observation["table"]) || observation["table"]["checkpoint_id"]!=observation["checkpoint_id"] || observation["table"]["name"]!=observation["name"]{return Err(Error::Invalid("evaluation table"))}
+                    json!({"kind":"metric_table","batch_sha256":sha256,"submitted_at":submitted_at,"table":observation["table"]})
+                }else{json!({"kind":records::DERIVED_KIND,"batch_sha256":sha256,
+                    "submitted_at":submitted_at,"observations":[observation]})};
                 Ok((
                     format!("derived.{sha256}.{}", index + 1),
                     records::encoded(&payload)?,

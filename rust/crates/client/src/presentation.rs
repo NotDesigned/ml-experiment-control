@@ -645,6 +645,7 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
         }
     }
     lines.extend(next_lines(value));
+    lines.extend(periodic_lines(value));
     lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
 }
@@ -2726,8 +2727,25 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
     }
 
+    lines.extend(periodic_lines(value));
     lines.extend(metric_health_lines(value));
     Ok(lines.join("\n"))
+}
+
+fn periodic_lines(value: &Value) -> Vec<String> {
+    value["periodic_eval"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|job| {
+            format!(
+                "Evaluation @ {}  {}  {}",
+                job["step"],
+                job["state"].as_str().unwrap_or("-"),
+                job["run_id"].as_str().unwrap_or("-")
+            )
+        })
+        .collect()
 }
 
 pub fn metrics_overview(view: &Value) -> String {
@@ -2736,6 +2754,7 @@ pub fn metrics_overview(view: &Value) -> String {
         view["run_id"].as_str().unwrap_or("-"),
         view["total_series"]
     )];
+    lines.extend(periodic_lines(view));
     if view["truncated"] == true {
         lines.push("Partial history · rankings cover received points only".into());
     }
@@ -2770,6 +2789,12 @@ pub fn metrics_overview(view: &Value) -> String {
         ));
     }
     rows.sort();
+    if rows.len() < view["total_series"].as_u64().unwrap_or(0) as usize {
+        lines.push(format!(
+            "{} visible · use --details for all series",
+            rows.len()
+        ))
+    }
     lines.extend(rows);
     if view["final_step"].is_null() {
         lines.push("Final is unset · use --final-step <checkpoint step> to select it.".into());

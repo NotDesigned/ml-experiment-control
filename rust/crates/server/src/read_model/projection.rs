@@ -623,6 +623,7 @@ pub fn run_detail(
     }
     let history_limited = live.as_ref().is_some_and(|live| !live.complete);
     let mut eval_metrics = Map::new();
+    let mut eval_steps = std::collections::BTreeMap::new();
     if let Some(live_ref) = live.as_ref() {
         for rec in live_ref.records {
             let Some(name) = rec.get("name").and_then(Value::as_str) else {
@@ -636,7 +637,14 @@ pub fn run_detail(
                     .get("value")
                     .filter(|v| v.is_number() && ml_exp_core::metrics::finite(v))
                 {
-                    eval_metrics.insert(name.to_owned(), val.clone());
+                    let step = rec["step"].as_u64().unwrap_or(0);
+                    if eval_steps
+                        .get(name)
+                        .is_none_or(|previous| step >= *previous)
+                    {
+                        eval_steps.insert(name, step);
+                        eval_metrics.insert(name.to_owned(), val.clone());
+                    }
                 }
             }
         }

@@ -189,6 +189,50 @@ fn frozen_binding(run: &Value, raw_sha256: &str, route: Value) -> Result<Value> 
     Ok(json!({"route":route,"config":{"ml_expd":config}}))
 }
 
+/// Public, bounded artifact; never treated as a scalar observation or implicit progress.
+pub fn valid_table(table: &Value) -> bool {
+    let Some(map) = table.as_object() else {
+        return false;
+    };
+    let Some(name) = table["name"].as_str() else {
+        return false;
+    };
+    let (Some(columns), Some(rows)) = (table["columns"].as_array(), table["rows"].as_array())
+    else {
+        return false;
+    };
+    let good_label = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)
+        })
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    map.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "name" | "step" | "checkpoint_id" | "rows" | "columns"
+        )
+    }) && name.len() <= 128
+        && name.split('/').all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        && table["step"].as_i64().is_some_and(|v| v >= 0)
+        && table.get("checkpoint_id").is_none_or(good_label)
+        && (1..=64).contains(&columns.len())
+        && columns
+            .iter()
+            .all(|v| good_label(v) && seen.insert(v.as_str()))
+        && (1..=1024).contains(&rows.len())
+        && rows.iter().all(|v| {
+            v.as_array().is_some_and(|r| {
+                r.len() == columns.len()
+                    && r.iter().all(|cell| !cell.is_array() && !cell.is_object())
+            })
+        })
+}
+
 pub fn normalized_metric(record: &Value, config: &Value) -> Result<Value> {
     normalized_metric_typed(&metrics::ObservationInput::from_json(record)?, config)
 }
@@ -510,6 +554,18 @@ impl JsonlImporter {
                     let payload = json!({"kind":"sdk_config","config":v["config"]});
                     return Ok(Event {
                         event_id: format!("sdk.{}", digest(&payload)?),
+                        payload,
+                    });
+                }
+                if sdk
+                    && v.get("table").is_some()
+                    && v.as_object().is_some_and(|m| m.len() == 2)
+                    && valid_table(&v["table"])
+                    && serde_json::from_slice::<Value>(bytes).is_ok()
+                {
+                    let payload = json!({"kind":"metric_table","table":v["table"]});
+                    return Ok(Event {
+                        event_id: format!("table.{}", digest(&payload)?),
                         payload,
                     });
                 }
@@ -878,4 +934,26 @@ mod tests {
         assert!(!ended(&lifecycle("METRICS_DRAINED", "UNKNOWN")));
         assert!(!ended(&json!({})));
     }
+}
+
+#[test]
+fn sdk_tables_are_events_without_implicit_observations() {
+    let importer = JsonlImporter::new(
+        "metrics.jsonl",
+        json!({"ml_expd":{"metrics_protocol":SDK_PROTOCOL}}),
+    )
+    .unwrap();
+    let table =
+        json!({"name":"eval/lengths","columns":["length","acc"],"rows":[[128,0.6]],"step":2000});
+    let input = format!("{}\n", json!({"ml_exp":1,"table":table}));
+    let (importer, out) = importer.feed(input.as_bytes()).unwrap();
+    assert_eq!(
+        out.events[0].payload,
+        json!({"kind":"metric_table","table":table})
+    );
+    assert_eq!(out.counts.records, 0);
+    let (_, bad) = importer
+        .feed(input.replace("eval/lengths", "../bad").as_bytes())
+        .unwrap();
+    assert_eq!(bad.counts.invalid_lines, 1);
 }

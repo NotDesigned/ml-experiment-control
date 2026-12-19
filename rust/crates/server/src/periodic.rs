@@ -83,9 +83,6 @@ impl Job {
         let request = plan
             .child(parent, &ctx.source_id, &reference, &id)
             .map_err(Error::Invalid)?;
-        request
-            .validate(&ctx.project)
-            .map_err(|_| Error::Invalid("invalid evaluation child"))?;
         Ok(Some(Self {
             ctx: ctx.clone(),
             reference,
@@ -199,6 +196,9 @@ enum Next {
 impl Job {
     fn submit(&self, api: &Api, context: runs::Context<'_>) -> Drive<Next> {
         let project = &self.ctx.project;
+        self.request.validate(project).map_err(|_| {
+            crate::error::error(422, "EVAL_INVALID_REQUEST", "invalid evaluation job")
+        })?;
         let cloud = api.cloud_only()?;
         let approval = Approval {
             max_gpu_hours: f64::from(self.plan.gpus) * self.plan.walltime_seconds as f64 / 3600.0,
@@ -348,9 +348,28 @@ impl Job {
             let rows = store
                 .metric_records_bounded(&guard, "attempt-001", 2 * 1024 * 1024, 5000)
                 .map_err(|_| invalid())?;
-            self.plan
+            let mut results = self
+                .plan
                 .results(&rows, self.step, &self.reference.checkpoint_id)
+                .map_err(|_| invalid())?;
+            let mut names = std::collections::BTreeSet::new();
+            for table in store
+                .metric_tables(&guard, "attempt-001")
                 .map_err(|_| invalid())?
+            {
+                let item = self
+                    .plan
+                    .table(table, self.step, &self.reference.checkpoint_id)
+                    .map_err(|_| invalid())?;
+                if !names.insert(item["name"].as_str().ok_or_else(invalid)?.to_owned()) {
+                    return Err(invalid());
+                }
+                results.push(item);
+            }
+            if results.len() > ml_exp_core::records::DERIVED_MAX_RECORDS {
+                return Err(invalid());
+            }
+            results
         };
         let parent = api.cloud_only()?;
         let (_fence, records) = parent.derived_journal(&c.project, &c.run_id, &c.attempt_id)?;
@@ -430,7 +449,7 @@ mod tests {
     fn request() -> Request {
         serde_json::from_value(json!({"run_id":"train","command":["python","train.py"],"executor":"pai",
           "runtime_id":format!("runtime.{}","1".repeat(64)),"resources":{"gpus":2,"memory_gb":32},"seed":0,
-          "checkpoint_glob":"state/*.pt","walltime_seconds":4000,"env":{"TRAIN_ONLY":"private"},
+          "checkpoint_glob":"state/*.pt","checkpoint_archive":"all","walltime_seconds":4000,"env":{"TRAIN_ONLY":"private"},
           "periodic_eval":{"label":"short","every_steps":2000,"max_jobs":1,"executor":"polaris","runtime_id":format!("runtime.{}","2".repeat(64)),
           "command":["bash","evaluate.sh"],"gpus":1,"cpus":4,"memory_gb":16,"walltime_seconds":900}})).unwrap()
     }
@@ -457,6 +476,7 @@ mod tests {
         let jobs = pending(&db(root)).unwrap();
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0].job;
+        job.request.validate("demo").unwrap();
         assert_eq!(job.step, 2000);
         assert_eq!(job.request.executor, "polaris");
         assert_eq!(
@@ -493,6 +513,12 @@ mod tests {
     #[test]
     fn late_evaluations_cannot_write_the_current_step_or_overwrite_training_keys() {
         let plan = request().periodic_eval.unwrap();
+        let table = json!({"name":"eval/lengths","columns":["x"],"rows":[[1]],"step":2000});
+        assert!(plan.table(table.clone(), 3500, "ckpt").is_err());
+        assert_eq!(
+            plan.table(table, 2000, "ckpt").unwrap()["table"]["name"],
+            "eval/short/lengths"
+        );
         let score =
             json!({"name":"eval/recall","step":2000,"status":"VALID","value":0.3,"unit":"1"});
         let rows = [score.clone(), json!({"name":"train/loss"})];

@@ -25,6 +25,21 @@ class Tests(unittest.TestCase):
         self.path = Path(temp.name, "metrics.jsonl")
         self.addCleanup(ml_exp.finish)
 
+    def test_checkpoint_table_is_atomic_and_does_not_move_the_step(self):
+        with ml_exp.init(path=self.path) as run:
+            run.log({"train/loss": 1}, step=3500)
+            for rows in ([], [[float("nan")]], [[{}]], [[1, 2]], [["a" * 66000]]):
+                with self.assertRaises(ValueError):
+                    run.log_table("eval/example", ["x"], rows, step=2000)
+            with self.assertRaises(ValueError):
+                run.log_table("eval/../bad", ["x"], [[1]], step=2000)
+            ml_exp.log_table("eval/passkey", ["length", "acc"], [[512, 0.6]], step=2000)
+        with ml_exp.init(path=self.path, append=True) as run:
+            run.log({"train/loss": 0.9})
+        _, table, tail = map(json.loads, self.path.read_text().splitlines())
+        self.assertEqual(table["table"]["rows"], [[512, 0.6]])
+        self.assertEqual(tail["step"], 3501)
+
     def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
         import io
         import runpy

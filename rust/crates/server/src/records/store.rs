@@ -22,7 +22,7 @@ const PUBLISHED_TOTAL: &str = "MAX((SELECT COALESCE(MAX(seq),0) FROM events WHER
 const KEY: &str = "(SELECT scope_key FROM scope_keys WHERE scope=SCOPE)";
 const METRIC_ROWS: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
 const METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
-const DERIVED_METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),payload FROM derived_events WHERE scope_key=? ORDER BY seq";
+const DERIVED_METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),payload FROM derived_events WHERE scope_key=? AND json_extract(payload,'$.kind')!='metric_table' ORDER BY seq";
 const LATEST_LIFECYCLE: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='lifecycle' ORDER BY seq DESC LIMIT 1";
 
 pub struct Store {
@@ -572,6 +572,28 @@ impl Store {
         Ok(result)
     }
 
+    pub(crate) fn metric_tables(
+        &self,
+        guard: &RecordGuard<'_>,
+        attempt: &str,
+    ) -> Result<Vec<Value>> {
+        self.require_guard(guard)?;
+        let scope = Scope::new(&guard.project, &guard.run, attempt).encoded()?;
+        self.database.read_only(|connection| -> Result<_> {
+            let keyed=ScopeRow::find(connection,&scope)?;
+            let mut q=connection.prepare("SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metric_table' ORDER BY seq LIMIT 129")?;
+            let mut rows=q.query([keyed.key])?;
+            let mut out=Vec::new();
+            let mut bytes=0usize;
+            while let Some(row)=rows.next()? {
+                let raw=keyed.text(row.get(1)?,row.get(0)?)?;
+                bytes=bytes.saturating_add(raw.len());
+                if bytes>2*1024*1024 || out.len()>=128 {return Err(Error::Invalid("evaluation tables exceed read budget"))}
+                out.push(serde_json::from_str::<Value>(&raw)?["table"].take());
+            }
+            Ok(out)
+        })
+    }
     /// Read post-hoc derived metric observations (`derived_events`, e.g. from
     /// `ml-exp attach-eval` or `append-derived`) for `attempt` within explicit
     /// HTTP-boundary budgets, while keeping `metric_records` strictly limited
