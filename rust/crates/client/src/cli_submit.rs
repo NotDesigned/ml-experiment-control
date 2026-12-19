@@ -44,6 +44,7 @@ pub(crate) fn handle(
         checkpoint_archive,
         exclude,
         no_checkpoints,
+        periodic_eval,
         retry_on_preempt,
         max_continuations,
         total_time,
@@ -99,6 +100,54 @@ pub(crate) fn handle(
             (None, None, r) => (PathBuf::from("."), r),
         };
         let raw_repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(&directory)?;
+        let mut rules = raw_repo_cfg.display.clone();
+        for key in &raw_repo_cfg.metrics {
+            rules
+                .entry(key.clone())
+                .or_default()
+                .primary
+                .get_or_insert(true);
+        }
+        let plan = if periodic_eval {
+            let plan: ml_exp_core::periodic::Plan = serde_json::from_value(
+                serde_json::Value::Object(raw_repo_cfg.periodic_eval.clone()),
+            )
+            .map_err(|e| format!("--periodic-eval needs [periodic_eval] in ml-exp.toml ({e})"))?;
+            if !plan.validate() {
+                return Err(
+                    "invalid periodic evaluation budget, interval, command or runtime identity"
+                        .into(),
+                );
+            }
+            Some(plan)
+        } else {
+            None
+        };
+        let apply_views =
+            |spec: &mut ml_exp_client::submit::Spec| -> Result<(), Box<dyn std::error::Error>> {
+                if spec.extra.contains_key("periodic_eval") {
+                    return Err(
+                        "use [periodic_eval] and --periodic-eval to authorize a budget".into(),
+                    );
+                }
+                if !rules.is_empty() {
+                    spec.extra
+                        .insert("display".into(), serde_json::json!(rules));
+                }
+                if let Some(plan) = &plan {
+                    if !spec.extra.contains_key("checkpoint_glob")
+                        || spec
+                            .extra
+                            .get("checkpoint_archive")
+                            .is_some_and(|m| m != "all")
+                    {
+                        return Err("periodic evaluation requires checkpoint_glob and checkpoint_archive = all".into());
+                    }
+                    spec.extra
+                        .insert("periodic_eval".into(), serde_json::json!(plan));
+                }
+                Ok(())
+            };
         let file_bytes = file
             .map(|path| {
                 std::fs::read(&path)
@@ -252,7 +301,7 @@ pub(crate) fn handle(
                             None
                         }
                     });
-                let spec = ml_exp_client::submit::spec(
+                let mut spec = ml_exp_client::submit::spec(
                     ml_exp_client::submit::Options {
                         project: inline_proj
                             .map(str::to_owned)
@@ -402,6 +451,7 @@ pub(crate) fn handle(
                     settings.project.as_deref(),
                     settings.executor.as_deref(),
                 )?;
+                apply_views(&mut spec)?;
                 ml_exp_core::identity::validate_id(&spec.project)?;
                 ml_exp_core::identity::validate_id(&spec.executor)?;
                 specs.push(spec);
@@ -613,7 +663,7 @@ pub(crate) fn handle(
                     None
                 }
             });
-            let spec = ml_exp_client::submit::spec(
+            let mut spec = ml_exp_client::submit::spec(
                 ml_exp_client::submit::Options {
                     project: inline_proj.or(project).or(repo_cfg.project),
                     executor: executor.or(repo_cfg.executor),
@@ -684,6 +734,7 @@ pub(crate) fn handle(
                 settings.project.as_deref(),
                 settings.executor.as_deref(),
             )?;
+            apply_views(&mut spec)?;
             ml_exp_core::identity::validate_id(&spec.project)?;
             ml_exp_core::identity::validate_id(&spec.executor)?;
             if preflight {

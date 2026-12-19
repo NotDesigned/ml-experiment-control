@@ -170,6 +170,9 @@ pub fn documents(
         "native_creation":{"format":"native-cloud-run.v1","request_sha256":request.identity(project).map_err(|_|Error("Run request hash"))?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,"backend_config_sha256":authority.profile_sha256,
             "runtime_sha256":digest(&json!(runtime))?}});
+    if !request.display.is_empty() {
+        run["display"] = json!(request.display);
+    }
     if let Some(group) = &request.group {
         run["group"] = json!(group);
     }

@@ -35,6 +35,7 @@ impl Service {
         let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
         let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
             .map_err(why!(cloud::Error::evidence()))?;
+        req.periodic_eval = None; // Independent runs must explicitly authorize their own budget.
         let parent_gpus = parent_prep.execution.job.gpus;
         let parent_executor = req.executor.clone();
         let parent_runtime_id = req.runtime_id.clone();

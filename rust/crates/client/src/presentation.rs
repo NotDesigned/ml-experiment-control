@@ -2730,6 +2730,52 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+pub fn metrics_overview(view: &Value) -> String {
+    let mut lines = vec![format!(
+        "{}  {} series · value @ measured step",
+        view["run_id"].as_str().unwrap_or("-"),
+        view["total_series"]
+    )];
+    if view["truncated"] == true {
+        lines.push("Partial history · rankings cover received points only".into());
+    }
+    let txt = |v: &Value| v.as_str().unwrap_or("-").to_owned();
+    let point = |v: &Value| {
+        if v["step"].is_number() {
+            format!("{} @ {}", fmt_metric_number(&v["value"]), v["step"])
+        } else {
+            "-".into()
+        }
+    };
+    lines.push(format!(
+        "{:<16} {:<36} {:>6}  {:<21} {:<21} {}",
+        "GROUP", "METRIC", "POINTS", "LATEST", "BEST", "FINAL"
+    ));
+    let mut rows = Vec::new();
+    for s in view["series"].as_array().into_iter().flatten() {
+        let extra = if s["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
+            format!("  conflicts {}", s["conflicts"])
+        } else {
+            String::new()
+        };
+        rows.push(format!(
+            "{:<16} {:<36} {:>6}  {:<21} {:<21} {}{}",
+            txt(&s["rule"]["group"]),
+            txt(&s["context"]["name"]),
+            s["points"].as_u64().unwrap_or(0),
+            point(&s["latest"]),
+            point(&s["best"]),
+            point(&s["final"]),
+            extra
+        ));
+    }
+    rows.sort();
+    lines.extend(rows);
+    if view["final_step"].is_null() {
+        lines.push("Final is unset · use --final-step <checkpoint step> to select it.".into());
+    }
+    lines.join("\n")
+}
 fn metric_health_lines(value: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let metrics = &value["metrics"];

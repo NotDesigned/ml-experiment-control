@@ -540,16 +540,57 @@ fn send(
         .iter()
         .map(|event| tracking::history_record(&event.document(), &display).map_err(history_error))
         .collect::<Result<Vec<_>>>()?;
-    let patch = tracking::summary_patch(
+    let mut patch = tracking::summary_patch(
         &display,
         &summary_names(&display),
         "worker JSONL; accepted observations",
     )
     .map_err(why!(Error::Identity))?;
     job["operation"] = json!("apply");
-    job["definitions"] = json!(tracking::definition_specs(&display).map_err(why!(
-        Error::Publication("JOURNAL_METRIC_DEFINITIONS_INVALID")
-    ))?);
+    let mut specs = tracking::definition_specs(&display).map_err(why!(Error::Publication(
+        "JOURNAL_METRIC_DEFINITIONS_INVALID"
+    )))?;
+    let binding = store
+        .binding(guard)
+        .map_err(why!(Error::Storage))?
+        .ok_or(Error::Identity)?;
+    if let Some(raw) = binding["config"]["ml_expd"].get("display") {
+        let rules: ml_exp_core::metric_view::Rules =
+            serde_json::from_value(raw.clone()).map_err(why!(Error::Identity))?;
+        for spec in &mut specs {
+            if !matches!(
+                spec.name.as_str(),
+                "ml_expd/*" | "global_step" | "global_epoch"
+            ) {
+                let rule = ml_exp_core::metric_view::resolve(&rules, &spec.name);
+                spec.options["hidden"] = json!(rule.visible != Some(true));
+            }
+        }
+    }
+    let latest = display["series"]
+        .as_object()
+        .into_iter()
+        .flat_map(|series| series.values())
+        .filter_map(|s| {
+            s["latest"]["step"]
+                .as_u64()
+                .map(|step| (s["name"].as_str().unwrap_or(""), step))
+        })
+        .collect::<Vec<_>>();
+    if let Some(step) = latest
+        .iter()
+        .filter(|(k, _)| k.starts_with("train/"))
+        .map(|(_, v)| *v)
+        .max()
+    {
+        patch
+            .set
+            .insert("ml_expd/last_training_step".into(), json!(step));
+        patch.set.insert("global_step".into(), json!(step));
+    } else if let Some(step) = latest.iter().map(|(_, v)| *v).max() {
+        patch.set.insert("global_step".into(), json!(step));
+    }
+    job["definitions"] = json!(specs);
     if let Some(event) = events.iter().find(|e| e.payload["kind"] == "sdk_config") {
         job["sdk_config"] = event.payload["config"].clone();
     }

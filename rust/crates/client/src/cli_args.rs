@@ -2228,6 +2228,15 @@ pub(crate) enum Run {
         run_pos: Option<String>,
         #[command(flatten)]
         target: Target,
+        /// Show grouped primary curves and scores, with latest, best and final by step.
+        #[arg(long)]
+        overview: bool,
+        /// Include diagnostic and detail series in the overview.
+        #[arg(long, requires = "overview")]
+        details: bool,
+        /// Exact final checkpoint, never inferred from the last received score.
+        #[arg(long, requires = "overview")]
+        final_step: Option<u64>,
         #[arg(long, default_value_t = 2000)]
         max_points: i64,
         #[arg(long = "name")]
@@ -2469,6 +2478,9 @@ pub(crate) struct SubmitArgs {
     /// Declare that this Run writes no checkpoints (e.g. eval/benchmark/diagnostic jobs) when server enforces checkpoint management.
     #[arg(long, conflicts_with_all = ["keep_state", "checkpoint_glob"])]
     pub(crate) no_checkpoints: bool,
+    /// Authorize the bounded [periodic_eval] plan in ml-exp.toml for each submitted Run.
+    #[arg(long, conflicts_with = "no_checkpoints")]
+    pub(crate) periodic_eval: bool,
     /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
     #[arg(long)]
     pub(crate) retry_on_preempt: Option<u32>,

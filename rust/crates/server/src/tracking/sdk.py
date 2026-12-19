@@ -155,13 +155,6 @@ def dispatch(job):
         transition_note = job.get("transition_note")
         if isinstance(transition_note, str) and transition_note:
             handle.summary["ml_expd/last_transition"] = transition_note
-        if job.get("display") is not None:
-            patch = job["display"]
-            for key in patch["delete"]:
-                if key in handle.summary.keys():
-                    del handle.summary[key]
-            for key, value in patch["set"].items():
-                handle.summary[key] = value
         step = start = max(handle.step, floors.get(job["wandb_id"], 0))
         note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
         for raw_record in job["history"]:
@@ -171,6 +164,13 @@ def dispatch(job):
                 note_pending = None
             request('WRITE', lambda rec=record, st=step: handle.log(rec, step=st, commit=True))
             step += 1
+        if job.get("display") is not None:
+            patch = job["display"]
+            for key in patch["delete"]:
+                if key in handle.summary.keys():
+                    del handle.summary[key]
+            for key, value in patch["set"].items():
+                handle.summary[key] = value
         # The SDK's own acknowledgement: wandb-core has taken every row above.
         # It is not a read of W&B, which may still miss or repeat a row.
         if job["history"] and handle.step != step:

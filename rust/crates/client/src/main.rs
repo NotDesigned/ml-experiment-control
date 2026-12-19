@@ -5275,16 +5275,55 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             target,
                             max_points,
                             names,
+                            overview,
+                            details,
+                            final_step,
                             ..
-                        } => Output::Json(read::observe(
-                            &client,
-                            saved.as_ref(),
-                            target.selection(),
-                            read::View::Metrics {
-                                max_points,
-                                names: (!names.is_empty()).then_some(names),
-                            },
-                        )?),
+                        } => {
+                            let raw = read::observe(
+                                &client,
+                                saved.as_ref(),
+                                target.selection(),
+                                read::View::Metrics {
+                                    max_points: if overview { 100_000 } else { max_points },
+                                    names: (!names.is_empty()).then_some(names),
+                                },
+                            )?;
+                            if !overview {
+                                Output::Json(raw)
+                            } else {
+                                let records =
+                                    raw["records"].as_array().ok_or("missing metric records")?;
+                                if raw["downsampled"] == true {
+                                    return Err("cannot rank downsampled metrics".into());
+                                }
+                                let rules = raw
+                                    .get("display")
+                                    .cloned()
+                                    .map(serde_json::from_value)
+                                    .transpose()?
+                                    .unwrap_or_default();
+                                let mut view = ml_exp_core::metric_view::overview(
+                                    records, &rules, final_step, details,
+                                );
+                                for key in [
+                                    "project",
+                                    "run_id",
+                                    "attempt_id",
+                                    "truncated",
+                                    "periodic_eval",
+                                ] {
+                                    if let Some(v) = raw.get(key) {
+                                        view[key] = v.clone();
+                                    }
+                                }
+                                if args.json {
+                                    Output::Json(view)
+                                } else {
+                                    Output::Text(presentation::metrics_overview(&view))
+                                }
+                            }
+                        }
                     }
                 }
                 _ => unreachable!(),

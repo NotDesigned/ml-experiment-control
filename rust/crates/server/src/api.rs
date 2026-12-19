@@ -856,7 +856,7 @@ impl Api {
                 query: metric_query,
             } => {
                 let records = self.live_metrics(&snapshot, Some(&attempt))?;
-                read_model::attempt_metrics(
+                let mut response = read_model::attempt_metrics(
                     &snapshot,
                     &attempt,
                     &metric_query,
@@ -865,7 +865,11 @@ impl Api {
                         records: &records,
                         complete: true,
                     }),
-                )?
+                )?;
+                if let Some(rules) = snapshot.run.metadata.get("display") {
+                    response["display"] = rules.clone();
+                }
+                response
             }
             View::Collection { attempt } => self.native_view(
                 read_model::attempt_collection(&snapshot, &attempt, now_unix)?,

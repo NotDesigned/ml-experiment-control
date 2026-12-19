@@ -1476,6 +1476,12 @@ pub fn summary(spec: &Spec, plan: &Plan, files: usize, environment: &str) -> Str
         let names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
         lines.push(format!("  env       {}", names.join(", ")));
     }
+    if let Some(p) = spec.extra.get("periodic_eval") {
+        lines.push(format!(
+            "  periodic  every {} steps, at most {} evaluations × {} GPU × {} seconds per Run",
+            p["every_steps"], p["max_jobs"], p["gpus"], p["walltime_seconds"]
+        ));
+    }
     if !spec.extra.is_empty() {
         let names: Vec<&str> = spec.extra.keys().map(String::as_str).collect();
         lines.push(format!("  also      {}", names.join(", ")));
@@ -3318,6 +3324,9 @@ pub fn preflight_with_seeds(
         doc["seed_delivery"] = json!(
             "frozen in request.seed metadata & run_id suffix `-s<SEED>` (pass explicit CLI arg if your script reads a flag)"
         );
+    }
+    if let Some(p) = spec.extra.get("periodic_eval") {
+        doc["periodic_eval"] = p.clone();
     }
     if let Some(rf) = resume_from_info {
         doc["resume_from"] = rf;
