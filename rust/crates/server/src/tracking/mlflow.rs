@@ -350,6 +350,10 @@ impl Publisher {
                     }
                     continue;
                 };
+                if queue.can_defer(&scope, &*service) {
+                    queue.idle(&scope, clock());
+                    continue;
+                }
                 let outcome =
                     publish_scope(&*service, &store, &runtime, &mut session, &scope, flag);
                 let now = clock();

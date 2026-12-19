@@ -1327,3 +1327,99 @@ fn slow_discovery_is_paced_from_completion_and_failure_keeps_known_scopes() {
     queue.idle(&scope, 46);
     assert_eq!(queue.next(&fixture.store, &|| 75, || None), Some(scope));
 }
+
+#[test]
+fn drained_on_metric_journals_close_without_opening_and_keep_late_first_metrics() {
+    for derived in [false, true] {
+        let mut fixture = Fixture::new(json!({}));
+        let scope = {
+            let guard = fixture.store.guard("demo", "train").unwrap();
+            fixture.store.bind(&guard,
+                &json!({"enabled":true,"mirror":"on_metric","entity":"fixture","project":"science"}),
+                &json!({"ml_expd":{"run_id":"train"}})).unwrap();
+            fixture.store.scope(&guard, "attempt-001").unwrap()
+        };
+        settle(&mut fixture, &scope);
+        assert!(candidate_scopes(&fixture.store).unwrap().contains(&scope));
+        fixture.succeed(&scope);
+        settle(&mut fixture, &scope);
+        assert_eq!(fixture.status(&scope)["status"], "SKIPPED_NO_METRICS");
+        assert_eq!(fixture.status(&scope)["confirmed"], 0);
+        assert_eq!(fixture.state(&scope)["skipped_through"], 1);
+        assert_eq!(fixture.cloud()["inits"], 0);
+        fixture.restart();
+        assert!(!candidate_scopes(&fixture.store).unwrap().contains(&scope));
+        if derived {
+            append_derived_text(
+                &fixture,
+                &scope,
+                r#"{"name":"eval/fid","value":3.0,"unit":"fid","step":1}
+"#,
+            );
+        } else {
+            fixture.append(&scope, 1..=1);
+        }
+        assert!(candidate_scopes(&fixture.store).unwrap().contains(&scope));
+        until_finished(&mut fixture, &scope);
+        assert_eq!(fixture.status(&scope)["confirmed"], 2);
+        assert!(fixture.state(&scope).get("skipped_through").is_none());
+        assert_eq!(fixture.cloud()["inits"], 1);
+        assert!(!candidate_scopes(&fixture.store).unwrap().contains(&scope));
+    }
+}
+
+#[test]
+fn idle_only_skips_an_unchanged_journal_with_no_provider_transition() {
+    struct Provider(Option<&'static str>);
+    impl Source for Provider {
+        fn publisher_leader(&self) -> Result<ml_exp_io::directory::FileLock> {
+            unreachable!()
+        }
+        fn publisher_store(&self) -> Result<Store> {
+            unreachable!()
+        }
+        fn tracking_journal(&self, _: &str, _: &str) -> Result<Store> {
+            unreachable!()
+        }
+        fn provider_terminal(
+            &self,
+            project: &str,
+            run: &str,
+            attempt: &str,
+        ) -> Result<Option<String>> {
+            assert_eq!((project, run, attempt), ("demo", "work", "attempt-001"));
+            if self.0 == Some("error") {
+                Err(Error::Storage)
+            } else {
+                Ok(self.0.map(String::from))
+            }
+        }
+    }
+    let fixture = Fixture::new(json!({}));
+    let scope = fixture.scope("work");
+    let mut queue = crate::tracking::queue::Queue::default();
+    let turn = |queue: &mut crate::tracking::queue::Queue, now| {
+        assert_eq!(
+            queue.next(&fixture.store, &|| now, || Some(
+                candidate_scopes(&fixture.store).unwrap()
+            )),
+            Some(scope.clone())
+        );
+    };
+    turn(&mut queue, 0);
+    assert!(!queue.can_defer(&scope, &Provider(None)));
+    // Appended during the first visit, before any periodic probe.
+    fixture.append(&scope, 1..=1);
+    queue.idle(&scope, 0);
+    turn(&mut queue, 2);
+    assert!(!queue.can_defer(&scope, &Provider(None)));
+    queue.idle(&scope, 2);
+    turn(&mut queue, 4);
+    assert!(queue.can_defer(&scope, &Provider(None)));
+    assert!(!queue.can_defer(&scope, &Provider(Some("FAILED"))));
+    assert!(!queue.can_defer(&scope, &Provider(Some("error"))));
+    queue.idle(&scope, 4);
+    fixture.append(&scope, 2..=2);
+    turn(&mut queue, 6);
+    assert!(!queue.can_defer(&scope, &Provider(None)));
+}

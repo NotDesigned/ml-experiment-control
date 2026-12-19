@@ -2,6 +2,7 @@
 //! sleep longer. Errors keep their retry deadline even if more data arrives.
 use crate::records::Store;
 use ml_exp_core::polling::{Policy, Schedule};
+use ml_exp_core::records::Scope;
 use std::collections::{BTreeMap, BTreeSet};
 
 const DISCOVER_SECONDS: u64 = 30;
@@ -47,16 +48,8 @@ impl Queue {
         if !self.idle.is_empty() && clock() >= self.check_at {
             if let Ok(heads) = store.publication_heads(self.idle.keys()) {
                 for (scope, head) in heads {
-                    let Some(idle) = self.idle.get_mut(&scope) else {
-                        continue;
-                    };
-                    if idle.head.as_ref() != Some(&head) {
-                        if idle.head.is_some() || idle.delay > CHECK_SECONDS {
-                            idle.delay = 0;
-                            self.schedule =
-                                std::mem::take(&mut self.schedule).due_at(&scope, clock());
-                        }
-                        idle.head = Some(head);
+                    if self.idle[&scope].head.as_ref() != Some(&head) {
+                        self.schedule = std::mem::take(&mut self.schedule).due_at(&scope, clock());
                     }
                 }
             }
@@ -65,7 +58,41 @@ impl Queue {
         let (schedule, selected) =
             std::mem::take(&mut self.schedule).select(&self.candidates, clock(), &policy());
         self.schedule = schedule;
-        selected.map(|(id, _)| id)
+        let (id, _) = selected?;
+        // Remember what was visible BEFORE this turn. An append during a visit
+        // must wake the next turn, even before the first periodic probe.
+        let head = store
+            .publication_heads(std::iter::once(&id))
+            .ok()
+            .and_then(|mut heads| heads.remove(&id));
+        let idle = self.idle.entry(id.clone()).or_default();
+        if head.is_none() || idle.head != head {
+            idle.delay = 0;
+            idle.head = head;
+        }
+        Some(id)
+    }
+
+    /// A successful idle visit covered this exact journal and W&B destination.
+    /// Check the one change that can happen without a journal append. A failure
+    /// to read any hint falls back to a full visit with all authority checks.
+    pub(super) fn can_defer(&self, scope: &str, source: &dyn super::Source) -> bool {
+        if !self
+            .idle
+            .get(scope)
+            .is_some_and(|idle| idle.delay > 0 && idle.head.is_some())
+        {
+            return false;
+        }
+        let Ok(parsed) = Scope::parse(scope) else {
+            return false;
+        };
+        parsed.attempt.as_str().is_none_or(|attempt| {
+            matches!(
+                source.provider_terminal(&parsed.project, &parsed.run, attempt),
+                Ok(None)
+            )
+        })
     }
 
     pub(super) fn idle(&mut self, scope: &str, now: u64) {

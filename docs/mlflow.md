@@ -155,8 +155,9 @@ points and under 1 MB, in journal order.
 The publisher checks for new scopes and late records on finished scopes every
 30 seconds. For idle scopes already in the queue it checks the journal sequence
 every two seconds. A new record makes the scope eligible for the next turn.
-Full checks for a job ending without new records slow from two seconds to
-30 seconds while the journal stays quiet.
+Checks for a job ending without new records slow from two seconds to 30 seconds
+while the journal stays quiet. An unchanged run with no provider transition skips
+the full project scan.
 
 A scope with a backlog sends up to 8 batches, then the publisher turns to the next
 Run. Errors back off up to five minutes per scope. Measured against MLflow 3.18 with

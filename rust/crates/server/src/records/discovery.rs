@@ -10,6 +10,9 @@ impl Store {
              WHERE json_extract(r.route,'$.enabled')=1
                AND json_extract(w.state,'$.remote_missing') IS NOT 1
                AND (json_extract(w.state,'$.remote_finished') IS NOT 1
+                 OR (json_extract(w.state,'$.skipped_through') IS NOT NULL
+                     AND EXISTS(SELECT 1 FROM events WHERE scope_key=k.scope_key
+                         AND seq>json_extract(w.state,'$.skipped_through')))
                  OR EXISTS(SELECT 1 FROM derived_events
                     WHERE scope_key=k.scope_key AND seq>s.confirmed))",
         )
