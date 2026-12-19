@@ -193,7 +193,13 @@ pub(crate) fn handle(
                     .as_deref()
                     .or(profiled.executor.as_deref())
                     .or(settings.executor.as_deref());
-                let repo_cfg = profiled.for_executor(target_exec);
+                let mut repo_cfg = profiled.for_executor(target_exec);
+                apply_checkpoint_override(
+                    &mut repo_cfg,
+                    item.no_checkpoints
+                        .or(defs.no_checkpoints)
+                        .or(no_checkpoints.then_some(true)),
+                );
                 let (inline_proj, bare_run) = ml_exp_client::submit::split_project_run(
                     item.project
                         .as_deref()
@@ -395,10 +401,7 @@ pub(crate) fn handle(
                             }
                             ex
                         },
-                        no_checkpoints: item
-                            .no_checkpoints
-                            .or(defs.no_checkpoints)
-                            .unwrap_or(no_checkpoints || repo_cfg.no_checkpoints == Some(true)),
+                        no_checkpoints: repo_cfg.no_checkpoints == Some(true),
                         retry_on_preempt: item
                             .retry_on_preempt
                             .or(defs.retry_on_preempt)
@@ -601,7 +604,8 @@ pub(crate) fn handle(
                 .as_deref()
                 .or(profiled_cfg.executor.as_deref())
                 .or(settings.executor.as_deref());
-            let repo_cfg = profiled_cfg.for_executor(target_executor);
+            let mut repo_cfg = profiled_cfg.for_executor(target_executor);
+            apply_checkpoint_override(&mut repo_cfg, no_checkpoints.then_some(true));
             let allocation_from_config = allocation.is_none() && repo_cfg.allocation.is_some();
             let mut merged_env: Vec<(String, String)> = repo_cfg.env.clone().into_iter().collect();
             for (k, v) in env {
@@ -708,7 +712,7 @@ pub(crate) fn handle(
                         }
                         ex
                     },
-                    no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
+                    no_checkpoints: repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                     max_continuations: effective_max_continuations,
                     drain_grace_seconds: resolve_drain_grace(
@@ -773,6 +777,19 @@ pub(crate) fn handle(
     Ok(out)
 }
 
+fn apply_checkpoint_override(
+    config: &mut ml_exp_client::repo_config::RepoConfig,
+    explicit: Option<bool>,
+) {
+    if let Some(disabled) = explicit {
+        config.no_checkpoints = Some(disabled);
+        // Only drop the inherited glob. Explicit globs still go through conflict checks.
+        if disabled {
+            config.checkpoint_glob = None;
+        }
+    }
+}
+
 fn resolve_drain_grace(
     explicit_drain: Option<u64>,
     repo_drain: Option<u64>,
@@ -821,4 +838,50 @@ fn resolve_max_continuations(
         return Ok(Some(needed as u32));
     }
     Ok(repo_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_checkpoint_override;
+    use ml_exp_client::{repo_config::RepoConfig, submit};
+
+    #[test]
+    fn evaluation_opt_out_skips_only_the_inherited_glob() {
+        let base = RepoConfig::parse_ml_exp_toml(
+            r#"
+checkpoint_glob = "weights/step_*.pt"
+[profiles.evaluation]
+gpus = 1
+"#,
+        )
+        .unwrap();
+        let profile = base.with_profile("evaluation").unwrap();
+        let build = |disabled, explicit_glob: Option<String>| {
+            let mut config = profile.for_executor(Some("synthetic"));
+            apply_checkpoint_override(&mut config, disabled);
+            submit::spec(
+                submit::Options {
+                    command: vec!["synthetic-evaluation".into()],
+                    gpus: config.gpus,
+                    walltime_seconds: Some(600),
+                    checkpoint_glob: explicit_glob.or(config.checkpoint_glob),
+                    no_checkpoints: config.no_checkpoints == Some(true),
+                    ..Default::default()
+                },
+                None,
+                Some("fixture"),
+                Some("synthetic"),
+            )
+        };
+
+        let evaluation = build(Some(true), None).unwrap();
+        assert_eq!(evaluation.extra["no_checkpoints"], true);
+        assert!(!evaluation.extra.contains_key("checkpoint_glob"));
+        for disabled in [None, Some(false)] {
+            let training = build(disabled, None).unwrap();
+            assert_eq!(training.extra["checkpoint_glob"], "weights/step_*.pt");
+            assert!(!training.extra.contains_key("no_checkpoints"));
+        }
+        assert!(build(Some(true), Some("explicit/*.pt".into())).is_err());
+    }
 }
