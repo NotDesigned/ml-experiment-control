@@ -176,6 +176,12 @@ acknowledgement shows them all taken. W&B is not read back. `confirmed` is then
 the cursor: how many rows the SDK accepted, and `pending` is the rest of `total`.
 `last_confirmed_at` is when the cursor last moved.
 
+**Idle runs.** Every 30 seconds the publisher looks for new runs and late
+evaluation results in the local journal. For an idle run already in the queue,
+it checks the latest sequence and W&B run ID every two seconds. A change makes
+that run eligible for the next turn. Full checks for a job ending without new
+metrics slow from two seconds to 30 seconds while the journal stays quiet.
+
 **Errors.** A failed send leaves the cursor where it was, and the same rows are
 sent again on the next attempt, with backoff up to five minutes. Rows the SDK took
 before the failure can then appear twice in W&B. `failures` counts consecutive

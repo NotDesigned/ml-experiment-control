@@ -152,6 +152,12 @@ points and under 1 MB, in journal order.
   next visit finds the run by its tag and does not create a second one.
 - A scope with nothing new makes no MLflow request.
 
+The publisher checks for new scopes and late records on finished scopes every
+30 seconds. For idle scopes already in the queue it checks the journal sequence
+every two seconds. A new record makes the scope eligible for the next turn.
+Full checks for a job ending without new records slow from two seconds to
+30 seconds while the journal stays quiet.
+
 A scope with a backlog sends up to 8 batches, then the publisher turns to the next
 Run. Errors back off up to five minutes per scope. Measured against MLflow 3.18 with
 the SQL store, one server accepted about 450 to 500 points per second.
