@@ -261,6 +261,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             }
         }
         Command::Logs {
+            submission,
             run_pos,
             mut target,
             stream,
@@ -273,7 +274,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             all,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
-            if unnamed(&target) {
+            if unnamed(&target) && submission.is_none() {
                 return Err(ml_exp_client::Error::Submit(
                     "specify which Run to inspect: `ml-exp logs <RUN>`".into(),
                 ));
@@ -290,6 +291,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             };
             Command::Run {
                 command: Run::Logs {
+                    submission,
                     run_pos: None,
                     target,
                     stream: effective_stream,
@@ -5130,7 +5132,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             }
                         }
                         Run::Logs {
-                            target,
+                            mut target,
                             stream,
                             lines,
                             head,
@@ -5140,6 +5142,10 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             all,
                             ..
                         } => {
+                            if let Some(plan) = submission_plan.as_ref() {
+                                let value = submissions::execute(&client, plan, &health)?;
+                                target.bind_log_submission(&value)?;
+                            }
                             if summary {
                                 let head_logs_val = read::observe(
                                     &client,
