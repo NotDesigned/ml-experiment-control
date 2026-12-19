@@ -511,7 +511,7 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                     "command" => serde_json::json!(
                         crate::toml_lite::parse_string_list(&rhs).ok_or_else(bad)?
                     ),
-                    "executor" | "runtime_id" | "label" => {
+                    "executor" | "runtime" | "runtime_id" | "label" => {
                         serde_json::json!(parse_string(&rhs).ok_or_else(bad)?)
                     }
                     "every_steps" | "max_jobs" | "gpus" | "cpus" | "memory_gb"

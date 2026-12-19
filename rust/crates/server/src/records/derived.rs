@@ -1,7 +1,5 @@
-//! Post-hoc derived batches of an ended Attempt. They continue the Attempt's
-//! sequence, so the publisher proves each row as it proves any other, but they
-//! live in their own tables: training records, results and validation never
-//! read them, and an older server sees only the training journal.
+//! Post-hoc and verified periodic batches share the Attempt's publication
+//! sequence. The training journal and its progress counters stay independent.
 use super::*;
 use std::collections::BTreeSet;
 

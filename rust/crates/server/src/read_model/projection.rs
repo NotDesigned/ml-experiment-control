@@ -336,7 +336,13 @@ fn metric_last(
         if live.attempt_id != attempt.attempt_id {
             return Err(Error::Identity);
         }
-        if let Some(record) = live.records.last() {
+        if let Some(record) = live
+            .records
+            .iter()
+            .rev()
+            .find(|r| r["source"] != "periodic-evaluation")
+            .or_else(|| live.records.last())
+        {
             return Ok(Some((
                 record.clone(),
                 json!("canonical_record_journal"),

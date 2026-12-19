@@ -1478,8 +1478,8 @@ pub fn summary(spec: &Spec, plan: &Plan, files: usize, environment: &str) -> Str
     }
     if let Some(p) = spec.extra.get("periodic_eval") {
         lines.push(format!(
-            "  periodic  every {} steps, at most {} evaluations × {} GPU × {} seconds per Run",
-            p["every_steps"], p["max_jobs"], p["gpus"], p["walltime_seconds"]
+            "  periodic  {} on {} every {} steps, at most {} evaluations × {} GPU × {} seconds per Run",
+            p["label"].as_str().unwrap_or("-"),p["executor"].as_str().unwrap_or(&spec.executor),p["every_steps"], p["max_jobs"], p["gpus"], p["walltime_seconds"]
         ));
     }
     if !spec.extra.is_empty() {
@@ -2440,6 +2440,72 @@ pub fn report(value: &Value) -> String {
             .map(|next| format!("  {next}")),
     );
     lines.join("\n")
+}
+
+/// Freeze the evaluator runtime while resolving the training spec. A queue
+/// entry must never follow an alias that changed after the user authorized it.
+pub fn periodic_plan(
+    spec: &Spec,
+    config: &Map<String, Value>,
+    catalog: &Value,
+) -> Result<ml_exp_core::periodic::Plan, Error> {
+    let rows = catalog["executors"].as_array().ok_or(Error::Response)?;
+    let parent = choose(spec, rows)?;
+    if matches!(parent["kind"].as_str(), Some("slurm" | "baremetal")) {
+        return Err(Error::Submit("periodic evaluation needs a trainer with checkpoint scanning and object-store archives".into()));
+    }
+    let mut raw = config.clone();
+    let mut child = spec.clone();
+    let target = if let Some(executor) = raw.get("executor").and_then(Value::as_str) {
+        child.executor = executor.to_owned();
+        let target = rows
+            .iter()
+            .find(|row| row["executor_id"] == executor)
+            .ok_or_else(|| Error::Submit(format!("unknown evaluation executor {executor}")))?;
+        if raw.contains_key("runtime") && raw.contains_key("runtime_id") {
+            return Err(Error::Submit("specify only one evaluation runtime".into()));
+        }
+        child.runtime = Some(
+            raw.remove("runtime")
+                .or_else(|| raw.remove("runtime_id"))
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    Error::Submit("evaluation executor needs a prebuilt runtime".into())
+                })?,
+        );
+        let (id, _) = select_prebuilt_runtime(&child, target)?.ok_or(Error::Response)?;
+        raw.insert("runtime_id".into(), json!(id));
+        target
+    } else {
+        parent
+    };
+    let plan: ml_exp_core::periodic::Plan = serde_json::from_value(Value::Object(raw))
+        .map_err(|e| Error::Submit(format!("invalid [periodic_eval] ({e})")))?;
+    if !plan.validate()
+        || target["enabled"] == false
+        || target["run_creation"] == false
+        || (plan.gpus == 0 && matches!(target["kind"].as_str(), Some("slurm" | "baremetal")))
+    {
+        return Err(Error::Submit(
+            "invalid periodic evaluation plan or unsupported evaluator".into(),
+        ));
+    }
+    child.gpus = plan.gpus;
+    child.cpus = Some(plan.cpus);
+    child.memory_gb = Some(plan.memory_gb);
+    child.walltime_seconds = plan.walltime_seconds;
+    let actual = resources(
+        &child,
+        target["executor_id"].as_str().ok_or(Error::Response)?,
+        &target["limits"],
+    )?;
+    if actual != (plan.gpus, plan.cpus, plan.memory_gb) {
+        return Err(Error::Submit(format!(
+            "periodic_eval must match the fixed executor size of {} GPUs, {} CPUs and {} GiB",
+            actual.0, actual.1, actual.2
+        )));
+    }
+    Ok(plan)
 }
 
 fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
@@ -4761,6 +4827,19 @@ fn prepared(
 mod tests {
     use super::*;
     const PINNED: &str = "docker.io/library/python@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    #[test]
+    fn evaluator_alias_resolves_once_and_rejects_over_budget_resources() {
+        let id = format!("runtime.{}", "a".repeat(64));
+        let catalog = json!({"executors":[{"executor_id":"pai-h200","kind":"pai"},{"executor_id":"polaris","kind":"slurm","limits":{"gpus":1},"capabilities":{"prebuilt_runtimes":[{"name":"host","runtime_id":id,"image":"host"}]}}]});
+        let mut config = json!({"label":"quick","command":["eval"],"executor":"polaris","runtime":"host","every_steps":2000,"max_jobs":3,"walltime_seconds":900,"gpus":1,"cpus":4,"memory_gb":16});
+        let make = |cfg: &Value| periodic_plan(&spec(), cfg.as_object().unwrap(), &catalog);
+        assert_eq!(make(&config).unwrap().runtime_id, Some(id));
+        config["gpus"] = json!(2);
+        assert!(make(&config).is_err());
+        config["gpus"] = json!(0);
+        assert!(make(&config).is_err());
+    }
+
     fn spec() -> Spec {
         Spec {
             project: "demo".into(),

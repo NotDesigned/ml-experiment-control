@@ -469,7 +469,6 @@ async fn main() -> std::process::ExitCode {
         .as_ref()
         .and_then(|api| api.cloud())
         .and_then(|service| service.start_metric_gap_fill());
-    // Auto-complete explicitly armed experiment preparations once their image/SIF is READY.
     let _periodic = reads
         .as_ref()
         .filter(|api| api.cloud().is_some())
@@ -478,6 +477,7 @@ async fn main() -> std::process::ExitCode {
                 .map_err(|e| eprintln!("periodic evaluator unavailable: {e}"))
                 .ok()
         });
+    // Auto-complete explicitly armed experiment preparations once their image/SIF is READY.
     let _auto_submit = reads
         .as_ref()
         .filter(|api| api.cloud().is_some())

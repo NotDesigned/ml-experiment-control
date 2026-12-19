@@ -108,18 +108,11 @@ pub(crate) fn handle(
                 .primary
                 .get_or_insert(true);
         }
-        let plan = if periodic_eval {
-            let plan: ml_exp_core::periodic::Plan = serde_json::from_value(
-                serde_json::Value::Object(raw_repo_cfg.periodic_eval.clone()),
-            )
-            .map_err(|e| format!("--periodic-eval needs [periodic_eval] in ml-exp.toml ({e})"))?;
-            if !plan.validate() {
-                return Err(
-                    "invalid periodic evaluation budget, interval, command or runtime identity"
-                        .into(),
-                );
+        let evaluation_catalog = if periodic_eval {
+            if raw_repo_cfg.periodic_eval.is_empty() {
+                return Err("--periodic-eval needs [periodic_eval] in ml-exp.toml".into());
             }
-            Some(plan)
+            Some(client.get("/api/executors")?)
         } else {
             None
         };
@@ -134,7 +127,12 @@ pub(crate) fn handle(
                     spec.extra
                         .insert("display".into(), serde_json::json!(rules));
                 }
-                if let Some(plan) = &plan {
+                if let Some(catalog) = &evaluation_catalog {
+                    let plan = ml_exp_client::submit::periodic_plan(
+                        spec,
+                        &raw_repo_cfg.periodic_eval,
+                        catalog,
+                    )?;
                     if !spec.extra.contains_key("checkpoint_glob")
                         || spec
                             .extra

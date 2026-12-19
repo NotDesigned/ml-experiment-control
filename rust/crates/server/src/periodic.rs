@@ -184,6 +184,13 @@ fn evidence() -> crate::error::Error {
         "evaluation evidence unavailable",
     )
 }
+fn missing_receipt() -> crate::error::Error {
+    crate::error::error(
+        503,
+        "EVAL_RECEIPT_PENDING",
+        "evaluator has no complete training receipt",
+    )
+}
 fn invalid() -> crate::error::Error {
     crate::error::error(422, "EVAL_INVALID_OUTPUT", "evaluation output invalid")
 }
@@ -326,7 +333,7 @@ impl Job {
             context,
         )?;
         if history["status"] != "COMPLETE" {
-            return Err(evidence());
+            return Err(missing_receipt());
         }
         if history["invalid_lines"].as_u64().unwrap_or(0) > 0 {
             return Err(invalid());
@@ -340,7 +347,7 @@ impl Job {
                 .latest_lifecycle(&guard, &scope)
                 .map_err(|_| evidence())?;
             if !ml_exp_core::records::ended(&receipt) {
-                return Err(evidence());
+                return Err(missing_receipt());
             }
             if receipt["state"] != "SUCCEEDED" {
                 return Ok(Next::End("EVALUATOR_UNSUCCESSFUL"));
@@ -387,6 +394,13 @@ impl Job {
         let mut observations = observations;
         for obs in &mut observations {
             obs["protocol_id"] = config["evaluation"]["protocol_id"].clone();
+            if obs.get("table").is_none() {
+                crate::read_model::validate_journal_observations(
+                    std::slice::from_ref(obs),
+                    &config["evaluation"],
+                )
+                .map_err(|_| invalid())?;
+            }
         }
         let scope = Scope::new(&c.project, &c.run_id, &c.attempt_id)
             .encoded()
@@ -421,6 +435,10 @@ fn tick(api: &Api, stop: &crate::background::Stop) -> Result<()> {
             Ok(Next::Wait(s)) => update(&db, id, s, None, false, false)?,
             Ok(Next::End(s)) => update(&db, id, s, None, true, false)?,
             Err(e) => {
+                if e.code == "EVAL_RECEIPT_PENDING" && row.failures >= 119 {
+                    update(&db, id, "EVAL_RECEIPT_MISSING", None, true, true)?;
+                    continue;
+                }
                 let settled = matches!(e.status, 400 | 403 | 422)
                     || (row.failures >= 89 && row.action.is_none());
                 update(&db, id, e.code, None, settled, true)?;
@@ -525,6 +543,13 @@ mod tests {
         let result = plan.results(&rows, 2000, "ckpt").unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["name"], "eval/short/recall");
+        let mut scored = result[0].clone();
+        scored["protocol_id"] = json!("parent");
+        crate::read_model::validate_journal_observations(
+            &[scored],
+            &json!({"protocol_id":"parent"}),
+        )
+        .unwrap();
         assert!(plan.results(&rows, 3500, "ckpt").is_err());
         assert!(plan.results(&[score.clone(), score], 2000, "ckpt").is_err());
     }
