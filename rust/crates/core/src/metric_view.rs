@@ -81,14 +81,18 @@ pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: 
     let mut by_key: BTreeMap<String, BTreeMap<u64, Option<f64>>> = BTreeMap::new();
     let mut contexts = BTreeMap::new();
     for row in records {
-        if row["summary"] == true || row["status"] != "VALID" {
+        let conflicting = row["status"] == "CONFLICTING";
+        if row["summary"] == true || (row["status"] != "VALID" && !conflicting) {
             continue;
         }
-        let (Some(step), Some(value), Some(name)) = (
-            row["step"].as_u64(),
-            row["value"].as_f64(),
-            row["name"].as_str(),
-        ) else {
+        let (Some(step), Some(name)) = (row["step"].as_u64(), row["name"].as_str()) else {
+            continue;
+        };
+        let value = if conflicting {
+            None
+        } else if let Some(v) = row["value"].as_f64() {
+            Some(v)
+        } else {
             continue;
         };
         let ctx = json!({"name":name,"unit":row["unit"],"dataset_id":row["dataset_id"],"variant_id":row["variant_id"],"protocol_id":row["protocol_id"]});
@@ -99,11 +103,11 @@ pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: 
             .or_default()
             .entry(step)
             .and_modify(|old| {
-                if *old != Some(value) {
+                if *old != value {
                     *old = None
                 }
             })
-            .or_insert(Some(value));
+            .or_insert(value);
     }
     let total = by_key.len();
     let mut entries = Vec::new();

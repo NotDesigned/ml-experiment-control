@@ -216,3 +216,12 @@ The publisher takes its own lock, `tracking/.mlflow-publisher.lock`.
   view the W&B publisher uses, so a rebuild's exclusions apply to them.
 - There is no command that changes MLflow settings, and no repair command: replays
   are safe, so none is needed.
+
+## Checkpoint results
+
+[Periodic evaluation](periodic-evaluation.md) adds scalar points at the
+restored step on the parent Run. MLflow keeps the original metric paths.
+With a managed `mlflow-artifacts:/<experiment>/<run>/artifacts` location the
+publisher saves JSON tables under `tables/<name>/step-<step>-<sequence>.json`.
+Delivery uses the configured server and its existing authentication. Other
+artifact stores are counted in `skipped_tables` and scalar delivery continues.

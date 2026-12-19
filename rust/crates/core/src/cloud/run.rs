@@ -130,6 +130,10 @@ pub fn documents(
     }
     let mut protocol = json!({"source_id":runtime.source_id,"image":runtime.image,"runtime_id":runtime.runtime_id,
         "command":request.command,"parameters":request.parameters,"seed":request.seed,"evaluation":request.evaluation,"metrics_schema":request.metrics_schema});
+    if let Some(plan) = &request.periodic_eval {
+        // Two different evaluators must never silently share a scientific protocol.
+        protocol["periodic_eval"] = json!({"label":plan.label,"command":plan.command,"executor":plan.executor,"runtime_id":plan.runtime_id});
+    }
     if !request.data.is_empty() {
         protocol["data"] = json!(request.data);
     }

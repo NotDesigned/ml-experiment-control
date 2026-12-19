@@ -2771,7 +2771,22 @@ pub fn metrics_overview(view: &Value) -> String {
         "GROUP", "METRIC", "POINTS", "LATEST", "BEST", "FINAL"
     ));
     let mut rows = Vec::new();
-    for s in view["series"].as_array().into_iter().flatten() {
+    let mut names = std::collections::BTreeMap::new();
+    let series = view["series"].as_array().map_or(&[][..], Vec::as_slice);
+    for s in series {
+        *names.entry(txt(&s["context"]["name"])).or_insert(0usize) += 1;
+    }
+    for s in series {
+        let mut name = txt(&s["context"]["name"]);
+        if names[&name] > 1 {
+            let ctx = &s["context"];
+            let labels = ["unit", "dataset_id", "variant_id", "protocol_id"]
+                .into_iter()
+                .filter(|k| !ctx[*k].is_null())
+                .map(|k| format!("{k}={}", ctx[k]))
+                .collect::<Vec<_>>();
+            name.push_str(&format!(" [{}]", labels.join(", ")));
+        }
         let extra = if s["conflicts"].as_array().is_some_and(|a| !a.is_empty()) {
             format!("  conflicts {}", s["conflicts"])
         } else {
@@ -2780,7 +2795,7 @@ pub fn metrics_overview(view: &Value) -> String {
         rows.push(format!(
             "{:<16} {:<36} {:>6}  {:<21} {:<21} {}{}",
             txt(&s["rule"]["group"]),
-            txt(&s["context"]["name"]),
+            name,
             s["points"].as_u64().unwrap_or(0),
             point(&s["latest"]),
             point(&s["best"]),

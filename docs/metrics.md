@@ -1,5 +1,9 @@
 # Metrics, curves and provenance
 
+Use [periodic evaluation and metric views](periodic-evaluation.md) to select
+primary curves, compare latest, best and final values and run bounded
+checkpoint evaluations while training continues.
+
 ## Record and query
 
 Starting in 0.39.0, upgrade the client and workers and migrate training code to
@@ -248,6 +252,18 @@ this is not a second copy of weights or datasets. See [W&B](wandb.md) for displa
 publication confirmation and the distinction between curves and final results, and
 [MLflow](mlflow.md) for how the same records reach an MLflow server.
 
+## Store breakdowns as tables
+
+With the 0.42 worker SDK use `run.log_table("eval/passkey", ["length", "accuracy"], [[512, 0.81]], step=2000)`.
+A table has 1–64 unique column names, 1–1024 rows of JSON scalars or nulls,
+and a maximum encoded record size of 64 KiB. Use a relative name with
+alphanumeric, underscore and hyphen components separated by slashes.
+Specify an absolute step and optionally `checkpoint_id`. Tables do not
+advance the step used by `log`. Keep larger datasets in the result bundle.
+A periodic evaluator may return up to 128 tables within 2 MiB and must also
+report a scalar. Only publish public scientific data. Table cells are sent
+to the configured external trackers.
+
 ## Add derived metrics to an ended Run
 
 Metrics computed after a cloud Run ended, such as an evaluation of its saved
@@ -285,8 +301,9 @@ nothing and returns the same result, so a lost response is safe to repeat. A
 different file is a new batch. Records never replace or deduplicate against
 existing ones.
 
-Derived records do not enter the training journal, the result archive, or
-`run metrics` reads and their validation. Each is stored in its own table with
+Derived scalars share the measured history shown by `run metrics`.
+The training journal, progress counters and result archive stay independent.
+Each derived scalar is stored in a separate table with
 kind `derived_metrics`, its batch SHA256 and submission time, and an event ID
 `derived.<sha256>.<n>`, continuing the Attempt's publication sequence.
 `ml-exp run tracking` lists each batch with its SHA256, submission time, record

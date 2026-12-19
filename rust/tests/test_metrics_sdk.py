@@ -40,6 +40,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(table["table"]["rows"], [[512, 0.6]])
         self.assertEqual(tail["step"], 3501)
 
+    def test_recon_adapter_preserves_checkpoint_and_separates_the_table(self):
+        import runpy
+        example = Path(__file__).resolve().parents[2] / "docs/examples/recon_periodic.py"
+        publish = runpy.run_path(str(example))["publish"]
+        report = {
+            "eval/val_loss": 3.0, "eval/passkey_acc_len512": 0.8,
+            "global_step": 9537, "eval/passkey_acc_mean": 0.6,
+            "tables": {"eval/passkey": {"columns": ["length", "accuracy"], "rows": [[512, 0.8]]}},
+        }
+        with patch.dict(os.environ, {"ML_EXP_METRICS_FILE": str(self.path)}):
+            with self.assertRaises(ValueError):
+                publish(report, 10000, "checkpoint-x")
+            publish(report, 9537, "checkpoint-x")
+        loss, score, table = map(json.loads, self.path.read_text().splitlines())
+        self.assertEqual(loss["unit"], "nats/token")
+        self.assertEqual(score["name"], "eval/passkey_acc_mean")
+        self.assertEqual(table["table"]["step"], 9537)
+        self.assertEqual(table["table"]["checkpoint_id"], "checkpoint-x")
+
     def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
         import io
         import runpy

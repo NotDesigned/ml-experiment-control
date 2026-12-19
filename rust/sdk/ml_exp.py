@@ -1,4 +1,4 @@
-"""ML-Exp scalar SDK. Standalone Python 3.8+, no network or dependencies."""
+"""ML-Exp scalar and table SDK. Standalone Python 3.8+, no network or dependencies."""
 import atexit
 import json
 import math
