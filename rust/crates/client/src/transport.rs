@@ -12,6 +12,105 @@ const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 /// transport failures or 502/503/504 responses (total attempts = 1 + READ_GET_RETRIES).
 const READ_GET_RETRIES: usize = 2;
 
+fn start_exec_once(
+    body: &serde_json::Value,
+    send: impl FnOnce(Vec<u8>, Duration) -> Result<serde_json::Value, Error>,
+) -> Result<serde_json::Value, Error> {
+    // Slurm returns the final result in the POST. Match exec_http::start_exec's
+    // wait budget plus ten seconds for transport, even at the server cap.
+    let seconds = body["max_time_seconds"].as_u64().ok_or(Error::Response)?;
+    let timeout = Duration::from_secs(seconds.clamp(30, 300) + 20 + 10);
+    let bytes = serde_json::to_vec(body).map_err(|_| Error::Response)?;
+    if bytes.len() > 768 * 1024 {
+        return Err(Error::Response);
+    }
+    send(bytes, timeout).map_err(|err| {
+        let uncertain = match &err {
+            Error::Transport | Error::Response => true,
+            Error::Http(failure) => {
+                matches!(
+                    failure.error_code.as_str(),
+                    "OPERATION_UNCERTAIN" | "EXEC_ALREADY_STARTED"
+                ) || matches!(failure.status, 502 | 504)
+                    || (failure.status == 503
+                        && matches!(
+                            failure.error_code.as_str(),
+                            "API_ERROR" | "SERVICE_UNAVAILABLE" | "GATEWAY_UNAVAILABLE" | ""
+                        ))
+            }
+            _ => false,
+        };
+        if uncertain {
+            Error::ExecOutcomeUnknown(Box::new(err))
+        } else {
+            err
+        }
+    })
+}
+
+const RECOVERY_HEADER: &str = "x-ml-exp-exec-request";
+
+fn recover_exec(
+    initial: Result<serde_json::Value, Error>,
+    body: &serde_json::Value,
+    key: &str,
+    mut read: impl FnMut() -> Result<serde_json::Value, Error>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<serde_json::Value, Error> {
+    let Err(Error::ExecOutcomeUnknown(_)) = &initial else {
+        return initial;
+    };
+    // A pending receipt is positive evidence the blocking Slurm task started.
+    // Only that evidence permits polling beyond the transient GET retry budget.
+    let seconds = body["max_time_seconds"]
+        .as_u64()
+        .unwrap_or_default()
+        .clamp(10, 1800);
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds + 20);
+    let mut failures = 0;
+    while std::time::Instant::now() < deadline {
+        match read() {
+            Ok(mut doc) if doc["request_id"].as_str() == Some(key) => {
+                if doc.get("result").is_some_and(serde_json::Value::is_null) {
+                    failures = 0;
+                    sleep(Duration::from_secs(2));
+                    continue;
+                }
+                let result = doc["result"].take();
+                if result["kind"] == "slurm-ssh"
+                    && result["exec_id"].as_str().is_some_and(|id| {
+                        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    && result["executor"]
+                        .as_str()
+                        .is_some_and(|name| !name.is_empty() && body["executor"] == name)
+                    && matches!(
+                        result["state"].as_str(),
+                        Some("SUCCEEDED" | "FAILED" | "TIMEOUT")
+                    )
+                    && result["exit_code"].as_i64().is_some()
+                    && result["logs"].is_array()
+                {
+                    return Ok(result);
+                }
+                break;
+            }
+            Err(err) if failures < READ_GET_RETRIES && is_retryable_exec_read_error(&err) => {
+                sleep(read_retry_backoff(failures));
+                failures += 1;
+            }
+            _ => break,
+        }
+    }
+    initial
+}
+
+fn is_retryable_exec_read_error(err: &Error) -> bool {
+    is_retryable_read_error(err)
+        || matches!(err, Error::Http(failure)
+            if failure.status == 503 && failure.error_code == "GATEWAY_UNAVAILABLE")
+}
+
 fn read_retry_backoff(attempt: usize) -> Duration {
     match attempt {
         0 => Duration::from_millis(250),
@@ -322,6 +421,50 @@ impl Client {
         self.post_inner(path, body, None)
     }
 
+    pub fn start_exec(&self, body: &serde_json::Value) -> Result<serde_json::Value, Error> {
+        let endpoint = api_url(&self.base, "/api/exec")?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| Error::Config)?;
+        let key = format!("{:032x}", u128::from_be_bytes(random));
+        let mut unsent = false;
+        let initial = start_exec_once(body, |payload, timeout| {
+            let response = self
+                .http
+                .post(endpoint.clone())
+                .bearer_auth(&self.token)
+                .header(RECOVERY_HEADER, key.as_str())
+                .header("content-type", "application/json")
+                .body(payload)
+                .timeout(timeout)
+                .send()
+                .map_err(|err| {
+                    unsent = err.is_builder() || err.is_connect();
+                    Error::Transport
+                })?;
+            self.decode(response)
+        });
+        if unsent {
+            return Err(Error::Transport);
+        }
+        recover_exec(
+            initial,
+            body,
+            &key,
+            || {
+                let response = self
+                    .http
+                    .get(endpoint.clone())
+                    .bearer_auth(&self.token)
+                    .header(RECOVERY_HEADER, key.as_str())
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .map_err(|_| Error::Transport)?;
+                self.decode(response)
+            },
+            std::thread::sleep,
+        )
+    }
+
     pub fn post_timeout(
         &self,
         path: &str,
@@ -619,6 +762,162 @@ mod tests {
                 0,
             ),
         ))
+    }
+
+    #[test]
+    fn exec_with_published_code_waits_for_slurm_and_never_replays_on_disconnect() {
+        for (seconds, expected) in [(1, 60), (120, 150), (u64::MAX, 330)] {
+            let body = serde_json::json!({
+                "max_time_seconds": seconds,
+                "code_source_id": "source.synthetic",
+                "gpus": 4
+            });
+            let mut calls = 0;
+            let err = start_exec_once(&body, |payload, timeout| {
+                calls += 1;
+                assert_eq!(
+                    &serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                    &body
+                );
+                assert_eq!(timeout, Duration::from_secs(expected));
+                Err(Error::Transport)
+            })
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            let doc = crate::error_document(&err);
+            assert_eq!(doc["error"]["code"], "HTTP_TRANSPORT_FAILED");
+            assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+            assert!(err.to_string().contains("may have run"));
+            assert!(!doc.to_string().contains("source.synthetic"));
+        }
+    }
+
+    #[test]
+    fn exec_preserves_gateway_details_and_definitive_rejections() {
+        let body = serde_json::json!({"max_time_seconds": 120});
+        let err =
+            start_exec_once(&body, |_, _| Err(archive_error(504, "GATEWAY_TIMEOUT"))).unwrap_err();
+        let doc = crate::error_document(&err);
+        assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+        assert_eq!(doc["error"]["http_status"], 504);
+        assert_eq!(doc["error"]["code"], "GATEWAY_TIMEOUT");
+        let rejected = start_exec_once(&body, |_, _| {
+            Err(archive_error(422, "INVALID_EXEC_REQUEST"))
+        });
+        assert!(matches!(rejected, Err(Error::Http(_))));
+    }
+
+    #[test]
+    fn exec_preflight_and_clock_rejection_never_poll() {
+        let body =
+            serde_json::json!({"max_time_seconds":120,"script":"x".repeat(8 * 1024 * 1024 + 1)});
+        let oversized = start_exec_once(&body, |_, _| panic!("unexpected send"));
+        assert!(matches!(oversized, Err(Error::Response)));
+        let body = serde_json::json!({"max_time_seconds":120});
+        let rejected = start_exec_once(&body, |_, _| Err(archive_error(503, "CLOCK_UNAVAILABLE")));
+        let err = recover_exec(
+            rejected,
+            &body,
+            "unused",
+            || panic!("unexpected read"),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Http(_)));
+        assert_eq!(
+            crate::error_document(&err)["error"]["code"],
+            "CLOCK_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn exec_gateway_unavailable_retries_only_receipt_reads_until_success_or_exhaustion() {
+        let body = serde_json::json!({
+            "executor": "synthetic", "code_source_id": "source.synthetic",
+            "gpus": 4, "max_time_seconds": 120
+        });
+        let key = "a".repeat(32);
+        let result = serde_json::json!({
+            "kind": "slurm-ssh", "executor": "synthetic", "exec_id": "b".repeat(32),
+            "state": "SUCCEEDED", "exit_code": 0, "logs": []
+        });
+        for recovers in [true, false] {
+            let mut posts = 0;
+            let mut gets = 0;
+            let mut delays = Vec::new();
+            let initial = start_exec_once(&body, |_, _| {
+                posts += 1;
+                Err(archive_error(503, "GATEWAY_UNAVAILABLE"))
+            });
+            let outcome = recover_exec(
+                initial,
+                &body,
+                &key,
+                || {
+                    gets += 1;
+                    assert!(gets <= READ_GET_RETRIES + 1);
+                    if recovers && gets == 2 {
+                        Ok(serde_json::json!({"request_id": key, "result": result}))
+                    } else {
+                        Err(archive_error(503, "GATEWAY_UNAVAILABLE"))
+                    }
+                },
+                |delay| delays.push(delay),
+            );
+            assert_eq!(posts, 1);
+            if recovers {
+                assert_eq!(gets, 2);
+                assert_eq!(delays, [Duration::from_millis(250)]);
+                assert_eq!(outcome.unwrap(), result);
+            } else {
+                assert_eq!(gets, READ_GET_RETRIES + 1);
+                assert_eq!(
+                    delays,
+                    [Duration::from_millis(250), Duration::from_millis(750)]
+                );
+                let err = outcome.unwrap_err();
+                assert!(matches!(err, Error::ExecOutcomeUnknown(_)));
+                let doc = crate::error_document(&err);
+                assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+                assert_eq!(doc["error"]["code"], "GATEWAY_UNAVAILABLE");
+                assert_eq!(doc["error"]["http_status"], 503);
+            }
+        }
+    }
+
+    #[test]
+    fn published_code_recovers_only_the_matching_slurm_result_after_gateway_loss() {
+        let body = serde_json::json!({"executor":"synthetic","code_source_id":"source.synthetic","gpus":4,"max_time_seconds":120});
+        let key = "a".repeat(32);
+        let result = serde_json::json!({"kind":"slurm-ssh","executor":"synthetic","exec_id":"b".repeat(32),
+            "state":"FAILED","exit_code":7,"logs":["synthetic output"]});
+        for failure in [Error::Transport, archive_error(504, "GATEWAY_TIMEOUT")] {
+            let mut posts = 0;
+            let initial = start_exec_once(&body, |_, _| {
+                posts += 1;
+                Err(failure)
+            });
+            let mut reads = [
+                Err(Error::Transport),
+                Ok(serde_json::json!({"request_id":key,"result":null})),
+                Ok(serde_json::json!({"request_id":key,"result":result})),
+            ]
+            .into_iter();
+            let recovered =
+                recover_exec(initial, &body, &key, || reads.next().unwrap(), |_| {}).unwrap();
+            assert_eq!(posts, 1);
+            assert_eq!(recovered, result);
+            assert!(reads.next().is_none());
+        }
+        let initial = start_exec_once(&body, |_, _| Err(Error::Transport));
+        let wrong = recover_exec(
+            initial,
+            &body,
+            &key,
+            || Ok(serde_json::json!({"request_id":"other","result":result})),
+            |_| unreachable!(),
+        );
+        assert!(matches!(wrong, Err(Error::ExecOutcomeUnknown(_))));
     }
 
     #[test]

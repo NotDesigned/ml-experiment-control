@@ -670,7 +670,7 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
         "code_source_id": code_source_id,
     });
 
-    let mut doc = client.post("/api/exec", &exec_body)?;
+    let mut doc = client.start_exec(&exec_body)?;
     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
     let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();
     if !opts.json_mode {

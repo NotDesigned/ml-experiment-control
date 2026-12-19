@@ -67,6 +67,10 @@ pub enum Error {
     Path,
     #[error("HTTP request failed; no automatic retry was attempted")]
     Transport,
+    #[error(
+        "Remote exec outcome is unknown. The command may have run. Check remote effects before rerunning. No automatic replay was attempted. {0}"
+    )]
+    ExecOutcomeUnknown(Box<Error>),
     #[error("{0}")]
     Http(Box<ml_exp_core::diagnostic::HttpFailure>),
     #[error("API response failed size, format or identity validation")]
@@ -121,6 +125,7 @@ impl Error {
             Self::CredentialScope => "CREDENTIAL_SCOPE_MISMATCH",
             Self::Path => "INVALID_API_PATH",
             Self::Transport => "HTTP_TRANSPORT_FAILED",
+            Self::ExecOutcomeUnknown(inner) => return inner.code(),
             Self::Http(failure) => return failure.error_code.clone(),
             Self::Response => "INVALID_API_RESPONSE",
             Self::Protocol => "INVALID_HEALTH_DOCUMENT",
@@ -149,7 +154,8 @@ impl Error {
                 source: Some(source),
                 ..
             } => source.http(),
-            Self::ProjectOutcomeUnknown(inner)
+            Self::ExecOutcomeUnknown(inner)
+            | Self::ProjectOutcomeUnknown(inner)
             | Self::SourceOutcomeUnknown(inner)
             | Self::SubmissionOutcomeUnknown(inner)
             | Self::ArtifactAcknowledgementUnconfirmed(inner)
@@ -165,6 +171,9 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         serde_json::json!({"code":"CLIENT_ERROR","http_status":null,"message":error.to_string()});
     if let Some(error) = error.downcast_ref::<Error>() {
         document["code"] = error.code().into();
+        if matches!(error, Error::ExecOutcomeUnknown(_)) {
+            document["status"] = "UNCONFIRMED".into();
+        }
         if let Error::SubmissionUnconfirmed { submission, .. } = error {
             document["submission_id"] = submission.clone().into();
             document["status"] = "UNCONFIRMED".into();

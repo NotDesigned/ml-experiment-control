@@ -2869,7 +2869,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         "env": env_map,
                         "code_source_id": code_source_id,
                     });
-                    let mut doc = client.post("/api/exec", &body)?;
+                    let mut doc = client.start_exec(&body)?;
                     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
                     let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();
                     let mut printed_lines = 0usize;
