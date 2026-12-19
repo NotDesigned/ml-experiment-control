@@ -420,7 +420,9 @@ A registered checkpoint whose CPFS files were removed before its copy was made c
 be copied. Remove it with `admin plan --kind checkpoint` ([deletion](resource-deletion.md))
 to let the purge proceed. Runs that do not copy checkpoints, including all Runs created
 before this release, are never purged; use [administrative deletion](resource-deletion.md)
-for them. Slurm keeps its shared storage and has no purge.
+for them. Managed Slurm uses a separate [checkpoint retention policy](persistent-checkpoints.md#managed-slurm-retention)
+for new Runs with a glob and full archiving. Inspect its status with
+`ml-exp run checkpoints PROJECT/RUN`.
 
 ## Read-only collector diagnostics
 

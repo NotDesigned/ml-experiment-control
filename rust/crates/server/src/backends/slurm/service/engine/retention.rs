@@ -73,6 +73,10 @@ impl State {
             && id.is_none_or(|id| !self.pruned.contains(id))
     }
 
+    fn remaining(&mut self, now: i64, seconds: i64) -> i64 {
+        (*self.purge_after.get_or_insert(now + seconds) - now).max(0)
+    }
+
     fn preview(&mut self, rows: &Rows) -> Result<()> {
         let mut steps = BTreeMap::new();
         for (doc, receipt) in rows {
@@ -294,7 +298,7 @@ impl Service {
                 return wait(&mut state, "AWAITING_RESULTS", Some(120));
             }
             let now = OffsetDateTime::now_utc().unix_timestamp();
-            let remaining = *state.purge_after.get_or_insert(now + seconds) - now;
+            let remaining = state.remaining(now, seconds);
             if remaining > 0 {
                 return wait(&mut state, "SCHEDULED", Some(remaining.min(600) as u64));
             }
@@ -364,7 +368,11 @@ impl Service {
             archives,
             operation,
         }));
-        self.require_live(&context.project, &context.run_id)?;
+        let live = self
+            .fence
+            .existing_observation_guard(&context.project, &context.run_id)
+            .map_err(|_| Error::Authority)?;
+        self.still_live(&live, &context.project, &context.run_id)?;
         if !self.enabled || read()? != rows || stop.load(Ordering::Relaxed) {
             return Err(Error::Authority);
         }
@@ -400,6 +408,16 @@ impl Service {
 mod tests {
     use super::*;
     use ml_exp_core::checkpoints;
+    #[test]
+    fn grace_period_survives_restart_and_never_moves_forward_on_poll() {
+        let mut state = State::default();
+        assert_eq!(state.remaining(100, DAY), 86400);
+        let mut resumed: State = serde_json::from_value(json!(state)).unwrap();
+        assert_eq!(resumed.remaining(101, DAY), 86399);
+        assert_eq!(resumed.remaining(100 + DAY, DAY), 0);
+        assert_eq!(State::default().remaining(100, 0), 0);
+    }
+
     #[test]
     fn no_implicit_upgrade_or_unverified_pruning() {
         let mut manifest =

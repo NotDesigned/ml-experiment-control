@@ -117,8 +117,8 @@ pub(crate) fn run_checked(
         Err(error) if check.is_none() && error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    if let Some(check) = check {
-        check(&root)?;
+    if check.is_some() && plan.selection != ml_exp_core::maintenance::Selection::State {
+        return Err(invalid());
     }
     let id = plan.id().map_err(|_| invalid())?;
     let name = format!("{id}.json");
@@ -154,6 +154,9 @@ pub(crate) fn run_checked(
                             let directory = parent.child(OsStr::new(&leaf), false)?;
                             if directory.identity()?.1 != inode {
                                 return Err(invalid());
+                            }
+                            if let Some(verify) = check {
+                                verify(&directory)?;
                             }
                             remove(&directory, 0, &mut 0)?;
                             parent.remove_staged_empty_child(&directory)?;
@@ -198,6 +201,9 @@ pub(crate) fn run_checked(
                     let inode = directory.identity()?.1;
                     Some(FoundTarget::Dir(parent, directory, inode))
                 } else {
+                    if check.is_some() {
+                        return Err(invalid());
+                    }
                     let file = parent.open_regular_read(OsStr::new(&leaf))?;
                     use std::os::unix::fs::MetadataExt;
                     let inode = file.metadata()?.ino();
@@ -214,6 +220,10 @@ pub(crate) fn run_checked(
     for (path, entry) in pending {
         let inode = match entry {
             Some(FoundTarget::Dir(parent, directory, inode)) => {
+                // Verify and remove through the same retained descriptor.
+                if let Some(verify) = check {
+                    verify(&directory)?;
+                }
                 remove(&directory, 0, &mut 0)?;
                 parent.remove_staged_empty_child(&directory)?;
                 Some(inode)
@@ -355,7 +365,7 @@ mod tests {
         let send = |operation| {
             let req = CheckpointSync::Reclaim(Box::new(Reclaim {
                 plan: plan(&config, Selection::State, 'e'),
-                pattern: "weights/step_*.pt".into(),
+                pattern: "**/weights/step_*.pt".into(),
                 archives: archives.clone(),
                 operation,
             }));
@@ -406,6 +416,14 @@ mod tests {
         ));
         assert!(root.join("latest.txt").exists());
         fs::remove_file(root.join("latest.txt")).unwrap();
+        fs::create_dir_all(root.join("cache/weights")).unwrap();
+        fs::write(root.join("cache/weights/step_50.pt"), b"unarchived").unwrap();
+        assert!(matches!(
+            send(ReclaimOperation::PurgeState),
+            Some(SyncResult::Protected)
+        ));
+        fs::remove_file(root.join("cache/weights/step_50.pt")).unwrap();
+        fs::write(root.join("cache/compiled.so"), b"disposable").unwrap();
         for _ in 0..2 {
             assert!(matches!(
                 send(ReclaimOperation::PurgeState),

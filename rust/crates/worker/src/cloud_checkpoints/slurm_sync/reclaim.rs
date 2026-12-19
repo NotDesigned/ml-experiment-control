@@ -73,6 +73,7 @@ type Inventory = BTreeMap<String, Vec<FileRecord>>;
 fn covered(
     dir: &Directory,
     prefix: &str,
+    pattern: &str,
     files: &Inventory,
     budget: &mut usize,
 ) -> io::Result<bool> {
@@ -84,11 +85,11 @@ fn covered(
         let leaf = name.to_str().ok_or_else(invalid)?;
         let path = format!("{prefix}{leaf}");
         match dir.entry_type(&name)? {
-            Some(EntryType::Directory) if path == "cache" => continue,
             Some(EntryType::Directory) => {
                 if !covered(
                     &dir.child(&name, false)?,
                     &format!("{path}/"),
+                    pattern,
                     files,
                     budget,
                 )? {
@@ -96,6 +97,12 @@ fn covered(
                 }
             }
             Some(EntryType::Regular) => {
+                if path.starts_with("cache/")
+                    && !primary(pattern, &path)
+                    && !files.contains_key(&path)
+                {
+                    continue;
+                }
                 let Some(versions) = files.get(&path) else {
                     return Ok(false);
                 };
@@ -208,10 +215,7 @@ pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {
         ReclaimOperation::PurgeState => {
             let protected = std::cell::Cell::new(false);
             let check = |root: &Directory| {
-                let name = OsStr::new("state");
-                if root.entry_exists(name)?
-                    && !covered(&root.child(name, false)?, "", &files, &mut 100_000)?
-                {
+                if !covered(root, "", &request.pattern, &files, &mut 100_000)? {
                     protected.set(true);
                     return Err(invalid());
                 }
