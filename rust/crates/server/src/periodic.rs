@@ -115,7 +115,7 @@ pub(crate) fn enqueue(
             params![context.project,context.run_id],|row|row.get(0))?;
         if n<job.plan.max_jobs {
             tx.execute("INSERT INTO jobs(id,project,parent,attempt,checkpoint,step,payload,state) VALUES (?,?,?,?,?,?,?,'WAITING_ARCHIVE') ON CONFLICT DO NOTHING",
-                params![job.id(),context.project,context.run_id,context.attempt_id,job.reference.checkpoint_id,job.step,serde_json::to_string(&job)?])?;
+                params![job.id(),context.project,context.run_id,context.attempt_id,job.reference.checkpoint_id,i64::try_from(job.step).map_err(|_|Error::Invalid("checkpoint step"))?,serde_json::to_string(&job)?])?;
         }
         Ok(())
     })
@@ -143,7 +143,7 @@ pub(crate) fn report(
         let mut rows=q.query(params![project,parent,attempt])?;
         let mut out=vec![];
         while let Some(r)=rows.next()?{
-            out.push(json!({"run_id":r.get::<_,String>(0)?,"step":r.get::<_,u64>(1)?,"checkpoint_id":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"submission_id":r.get::<_,Option<String>>(4)?,"protected":!r.get::<_,bool>(5)?}));
+            out.push(json!({"run_id":r.get::<_,String>(0)?,"step":r.get::<_,i64>(1)?,"checkpoint_id":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"submission_id":r.get::<_,Option<String>>(4)?,"protected":!r.get::<_,bool>(5)?}));
         }
         Ok(out)
     })
