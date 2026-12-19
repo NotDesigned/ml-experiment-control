@@ -642,6 +642,54 @@ impl Flow {
             "verification":{"status":get_or(&self.collection,"verification",json!("NOT_OBSERVED"))},"progress":progress,
             "queue":otherwise(&queue,Value::Null),"worker":{"state":worker["state"],"observed_at":worker["as_of"],"stale":get_or(&worker,"stale",json!(true))},
             "model":model_view,"input_delivery":self.progress["input_delivery"],"worker_phase":self.progress["worker_phase"]});
+        if self.progress.get("delivery_progress").is_some() {
+            // Saved references read progress before the Run. Discovery reads it last.
+            let native = &self.run["native_submission"];
+            // Collection and expanded Attempt reads follow both paths.
+            let exact = self
+                .evidence
+                .get("attempt")
+                .and_then(|attempt| attempt.get("native_submission"))
+                .or_else(|| self.collection.get("native_submission"));
+            let latest = exact.unwrap_or(if self.saved && self.reference.submission.is_some() {
+                native
+            } else {
+                &self.progress
+            });
+            let id = current_submission(&self.run, &value["attempt_id"]);
+            let active = id.is_some()
+                && id == self.progress["action_id"].as_str()
+                && self.progress["action_id"] == self.progress["submission_id"]
+                && self.progress["availability"] == "AVAILABLE"
+                && self.progress["project"] == self.reference.project
+                && self.run["project"] == self.progress["project"]
+                && self.run["run_id"] == self.progress["run_id"]
+                && self.progress["attempt_id"] == value["attempt_id"]
+                && self
+                    .listing
+                    .get("current_attempt_id")
+                    .is_none_or(|attempt| attempt == &value["attempt_id"])
+                && native["source"] == "native-action-commit"
+                && native["status"] == "PREPARED"
+                && exact.is_none_or(|record| {
+                    record["source"] == native["source"]
+                        && record["submission_id"] == native["submission_id"]
+                        && record["status"] == "PREPARED"
+                })
+                && value["scheduler"]["job_id"].is_null()
+                && matches!(
+                    value["scheduler"]["state"].as_str(),
+                    Some("UNKNOWN" | "NOT_SUBMITTED")
+                );
+            if let Some(transfer) =
+                ml_exp_core::first_submission::native::delivery_progress(latest).filter(|_| active)
+            {
+                value["progress"]["action_id"] = self.progress["action_id"].clone();
+                value["progress"]["delivery_progress"] = transfer;
+            } else {
+                value["progress"]["availability"] = json!("NOT_REPORTED");
+            }
+        }
         let launch_error = [
             &training["launch_error"],
             &self.collection["process"]["launch_error"],
@@ -750,7 +798,20 @@ impl Flow {
             }
         }
         if self.details {
-            value["evidence"] = Value::Object(self.evidence);
+            // Keep ephemeral transfers only in the reconciled progress view.
+            let mut evidence = Value::Object(self.evidence);
+            for path in [
+                "/progress",
+                "/submission",
+                "/run/native_submission",
+                "/attempt/native_submission",
+                "/collection/native_submission",
+            ] {
+                if let Some(record) = evidence.pointer_mut(path).and_then(Value::as_object_mut) {
+                    record.remove("delivery_progress");
+                }
+            }
+            value["evidence"] = evidence;
         }
         value
     }
@@ -779,6 +840,90 @@ fn apply_delivery_failure(run: &Value, value: &mut Value) {
     ) {
         value["delivery_failure"] =
             json!({"code":reason.code(),"reason":reason,"detail":reason.detail()});
+    }
+}
+
+#[test]
+fn status_uses_current_delivery_evidence_for_the_same_prepared_action() {
+    use ml_exp_core::first_submission::native::project_run;
+
+    let id = "action-0123456789abcdef";
+    let run = json!({"project":"sample","run_id":"trial","current_attempt_id":"attempt-001",
+        "evidence":{"scheduler":{"attempt_id":"attempt-001","state":"NOT_SUBMITTED"}}});
+    let worker = json!({"phase":"UPLOADING_WORKER","total_bytes":12582912});
+    let code = json!({"phase":"UPLOADING_CODE","total_bytes":1024});
+    let submission = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+        "submission_id":id,"operation":"SUBMIT_RUN","status":"PREPARED",
+        "execution":{"status":"PREPARED"},"delivery_progress":worker});
+    let finish = |run: Value, saved: bool| {
+        let mut flow = Flow {
+            reference: Reference {
+                server: String::new(),
+                project: "sample".into(),
+                run_id: "trial".into(),
+                attempt_id: Some("attempt-001".into()),
+                saved: Value::Null,
+                preparation: None,
+                submission: saved.then(|| submission.clone()),
+            },
+            attempt: Some("attempt-001".into()),
+            evidence: Map::new(),
+            preparation: json!({}),
+            run,
+            listing: json!({"current_attempt_id":"attempt-001"}),
+            materialized: true,
+            progress: json!({}),
+            collection: json!({}),
+            collection_error: None,
+            progress_enabled: true,
+            preparations_enabled: false,
+            details: true,
+            saved,
+        };
+        flow.progress(id, json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+            "action_id":id,"submission_id":id,"availability":"AVAILABLE","delivery_progress":worker})).unwrap();
+        crate::presentation::compact_status_json(&flow.finish())
+    };
+    let prepared = project_run(run.clone(), &submission).unwrap();
+    let live = finish(prepared.clone(), true);
+    assert_eq!(live["progress"]["action_id"], id);
+    assert_eq!(live["progress"]["delivery_progress"], worker);
+
+    let mut updated = submission.clone();
+    updated["delivery_progress"] = code.clone();
+    let uploading = project_run(run.clone(), &updated).unwrap();
+    assert_eq!(
+        finish(uploading.clone(), true)["progress"]["delivery_progress"],
+        code
+    );
+    assert_eq!(
+        finish(uploading, false)["progress"]["delivery_progress"],
+        worker
+    );
+
+    updated.as_object_mut().unwrap().remove("delivery_progress");
+    let ended = project_run(run, &updated).unwrap();
+    let mut replaced = prepared.clone();
+    replaced["native_submission"]["submission_id"] = json!("action-fedcba9876543210");
+    let mut submitted = prepared.clone();
+    submitted["native_submission"]["status"] = json!("VERIFIED");
+    let mut running = prepared.clone();
+    running["evidence"]["scheduler"]["state"] = json!("RUNNING");
+    let mut assigned = prepared.clone();
+    assigned["evidence"]["scheduler"]["state"] = json!("UNKNOWN");
+    assigned["evidence"]["scheduler"]["detail"] = json!({"backend_job_id":"123"});
+    let mut next = prepared;
+    next["current_attempt_id"] = json!("attempt-002");
+    for snapshot in [ended, replaced, submitted, running, assigned, next] {
+        let status = finish(snapshot, true);
+        assert!(status["progress"].get("delivery_progress").is_none());
+        assert!(status["progress"].get("action_id").is_none());
+        assert_eq!(status["progress"]["availability"], "NOT_REPORTED");
+        assert!(
+            status["evidence"]["progress"]
+                .get("delivery_progress")
+                .is_none()
+        );
     }
 }
 

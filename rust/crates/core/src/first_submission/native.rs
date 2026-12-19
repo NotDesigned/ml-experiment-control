@@ -15,6 +15,17 @@ const FORMAT: &str = "native-first-submission.v1";
 pub mod creation;
 pub mod retry;
 
+/// Only expose fixed transfer phases and lengths from an identity-checked read.
+pub fn delivery_progress(snapshot: &Value) -> Option<Value> {
+    let progress = &snapshot["delivery_progress"];
+    let phase = progress["phase"].as_str()?;
+    if !matches!(phase, "UPLOADING_WORKER" | "UPLOADING_CODE") {
+        return None;
+    }
+    let length = progress["total_bytes"].as_u64()?;
+    Some(json!({"phase":phase,"total_bytes":length}))
+}
+
 /// Project committed native submission evidence into an otherwise unsubmitted
 /// Run read. This never refreshes a provider or replaces an existing scheduler
 /// state. A receipt proves the recorded observation, not current liveness.
@@ -42,7 +53,9 @@ pub fn project_run(mut run: Value, submission: &Value) -> Result<Value> {
     }
     let (state, detail, at) = match submission["status"].as_str() {
         Some("PREPARED") => {
-            if let Some(reason) = submission.get("delivery_failure") {
+            if let Some(progress) = delivery_progress(submission) {
+                run["native_submission"]["delivery_progress"] = progress;
+            } else if let Some(reason) = submission.get("delivery_failure") {
                 if let Ok(failure) =
                     serde_json::from_value::<slurm::delivery::DeliveryFailure>(reason.clone())
                 {
