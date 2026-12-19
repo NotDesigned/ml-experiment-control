@@ -18,9 +18,9 @@ done
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) native_target=x86_64-unknown-linux-gnu ;;
   Linux/aarch64|Linux/arm64) native_target=aarch64-unknown-linux-musl ;;
-  Darwin/x86_64) native_target=x86_64-apple-darwin ;;
+  Darwin/x86_64) echo 'macOS requires Apple Silicon. Use a native arm64 terminal on Apple Silicon.' >&2; exit 2 ;;
   Darwin/arm64) native_target=aarch64-apple-darwin ;;
-  *) echo 'This installer supports Linux and macOS on x86_64/ARM64' >&2; exit 2 ;;
+  *) echo 'This installer supports Linux on x86_64/ARM64 and macOS on Apple Silicon' >&2; exit 2 ;;
 esac
 command -v curl >/dev/null
 native_file_hash() {

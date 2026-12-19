@@ -23,7 +23,6 @@ pub fn client_target(os: &str, arch: &str) -> Result<&'static str, &'static str>
     match (os, arch) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         _ => Err("no native client release for this platform"),
@@ -142,10 +141,10 @@ mod latest_tests {
     use serde_json::json;
     #[test]
     fn selects_only_published_platforms() {
+        assert!(client_target("macos", "x86_64").is_err());
         for (os, arch, expected) in [
             ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
             ("linux", "aarch64", "aarch64-unknown-linux-musl"),
-            ("macos", "x86_64", "x86_64-apple-darwin"),
             ("macos", "aarch64", "aarch64-apple-darwin"),
             ("windows", "x86_64", "x86_64-pc-windows-msvc"),
         ] {

@@ -148,11 +148,7 @@ jobs:
         include:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          # Best effort: macOS runners can queue for a long time, and a release ships
-          # whichever of these finish. They are built but not tested.
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            optional: true
+          # The Apple Silicon client remains a best-effort build.
           - os: macos-15
             target: aarch64-apple-darwin
             optional: true
@@ -306,7 +302,7 @@ jobs:
           body = "\n".join(lines).strip()
           footer = (
               "---\n"
-              "Native `ml-exp` clients for Linux x86_64/ARM64, macOS Intel/Apple Silicon and Windows x86_64; "
+              "Native `ml-exp` clients for Linux x86_64/ARM64, macOS on Apple Silicon (when built) and Windows x86_64. "
               "Linux x86_64 API/worker bundle. Includes SHA256 manifests and POSIX/PowerShell installers. "
               "Run `ml-exp changelog` anytime for offline release notes."
           )

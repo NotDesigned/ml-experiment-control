@@ -61,8 +61,8 @@ evidence; missing evidence or an API failure causes full checks, and direct chan
 unsuccessful without verified reuse evidence.
 
 `native-release` builds and tests the exact release executables, including a
-static musl worker. macOS clients are built but not tested, and are best effort: their
-runners can queue for a long time, so a release ships whichever finished. A manual run packages candidates without publication. After
+static musl worker. The Apple Silicon client is the only macOS build. It is optional
+because macOS runners may be unavailable. A manual run packages candidates without publication. After
 acceptance, an immutable `native-vX.Y.Z` tag publishes the binaries, manifest,
 installer, deployment bundle and SHA256SUMS. Never replace an existing tag or
 asset. Version changes update the workspace and its six owned lockfile entries;

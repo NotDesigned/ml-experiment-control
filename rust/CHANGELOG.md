@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.41.23 (2026-12-19)
+
+- macOS client releases now target Apple Silicon only. Intel Mac builds have been removed from the release workflow, installer and updater. Earlier release assets remain available.
+
 ## 0.41.22 (2026-12-19)
 
 - Slurm history can now finish draining metrics when a large working directory yields different size estimates between samples. Jobs without a metrics file can accept post-run evaluation metrics once their worker receipt is confirmed.

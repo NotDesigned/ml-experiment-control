@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-gnu"
 BINARIES = ("ml-exp", "ml-expd-rs", "ml-exp-worker-rs")
 REQUIRED_CLIENT_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc")
-# macOS runners can queue for a long time, so a release ships whichever finished.
-OPTIONAL_CLIENT_TARGETS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+# The Apple Silicon client is optional when macOS runners are unavailable.
+OPTIONAL_CLIENT_TARGETS = ("aarch64-apple-darwin",)
 # The image bridge the server's builder imports; not a Python service install.
 BRIDGE = {"experiment_control": "src/experiment_control",
           "ml_exp_server": "server/src/ml_exp_server",
@@ -52,8 +52,8 @@ def client_format(path, target):
             return False
         if target == 'aarch64-unknown-linux-musl':
             return header[:6] == b'\x7fELF\x02\x01' and struct.unpack_from('<H', header, 18)[0] == 183
-        if 'apple-darwin' in target:
-            return header[:4] == b'\xcf\xfa\xed\xfe' and struct.unpack_from('<I', header, 4)[0] == (0x0100000c if target.startswith('aarch64') else 0x01000007)
+        if target == 'aarch64-apple-darwin':
+            return header[:4] == b'\xcf\xfa\xed\xfe' and struct.unpack_from('<I', header, 4)[0] == 0x0100000c
         if target == 'x86_64-pc-windows-msvc':
             offset = struct.unpack_from('<I', header, 60)[0]
             if header[:2] != b'MZ' or not 64 <= offset <= 65536:

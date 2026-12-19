@@ -58,9 +58,9 @@ class Clients(unittest.TestCase):
     def targets(self, manifest):
         return {asset["target"] for asset in manifest["assets"]}
 
-    def test_a_release_ships_whichever_mac_clients_finished_and_never_runs_a_client(self):
+    def test_apple_silicon_is_optional_and_no_client_is_run(self):
         required = list(tool.REQUIRED_CLIENT_TARGETS)
-        for optional in ([], ["x86_64-apple-darwin"], list(tool.OPTIONAL_CLIENT_TARGETS)):
+        for optional in ([], ["aarch64-apple-darwin"]):
             try:
                 manifest = self.build(required + optional)
             except subprocess.CalledProcessError as error:
@@ -68,6 +68,28 @@ class Clients(unittest.TestCase):
             self.assertTrue(set(required + optional) <= self.targets(manifest))
             for target in set(tool.OPTIONAL_CLIENT_TARGETS) - set(optional):
                 self.assertNotIn(target, self.targets(manifest))
+
+    def test_intel_mac_is_not_a_release_target(self):
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            self.build([*tool.REQUIRED_CLIENT_TARGETS, "x86_64-apple-darwin"])
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "client"
+            binary.write_bytes(CONTENT["x86_64-apple-darwin"])
+            self.assertFalse(tool.client_format(binary, "aarch64-apple-darwin"))
+            self.assertFalse(tool.client_format(binary, "x86_64-apple-darwin"))
+
+    def test_installer_refuses_intel_macos_before_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            uname = Path(temp) / "uname"
+            uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo x86_64;; esac\n')
+            uname.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", str(ROOT / "rust/install.sh"), "--version", "1.2.3"],
+                env={"HOME": temp, "PATH": temp}, text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Apple Silicon", result.stderr)
+            self.assertFalse((Path(temp) / ".local").exists())
 
     def test_a_missing_required_client_is_refused(self):
         with self.assertRaises(ValueError):

@@ -32,7 +32,7 @@ existing revisions. No training code or client changes are needed for this.
 
 Download `install-native.sh` from the
 [latest native release](https://github.com/NotDesigned/ml-experiment-control/releases/latest).
-Clients are published for Linux x86_64/ARM64, macOS Intel/Apple Silicon when built, and
+Clients are published for Linux x86_64/ARM64, macOS on Apple Silicon when built, and
 Windows x86_64. The API and worker deployment bundle targets Linux x86_64.
 
 Replace `X.Y.Z` with that release's version; the installer requires an exact
