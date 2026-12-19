@@ -50,6 +50,54 @@ const CHECK: Duration = Duration::from_secs(600);
 /// Up to 64 MiB of code, or a worker, through the gateway.
 const TRANSFER: Duration = Duration::from_secs(1200);
 
+// Live only for the duration of gateway I/O. The backend lock serializes
+// writers for a given Action. Readers never acquire that lock.
+type TransferKey = (String, String, String, String);
+
+fn transfer_key(prepared: &Prepared) -> Option<TransferKey> {
+    let binding = &prepared.binding;
+    Some((
+        prepared.plan["action_id"].as_str()?.to_owned(),
+        binding.project.clone(),
+        binding.run_id.clone(),
+        binding.attempt_id.clone(),
+    ))
+}
+
+#[derive(Default)]
+pub(super) struct Transfers(std::sync::Mutex<BTreeMap<TransferKey, Value>>);
+
+struct ActiveTransfer<'a>(&'a Transfers, TransferKey);
+
+impl Drop for ActiveTransfer<'_> {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+impl Transfers {
+    fn start(&self, key: TransferKey, phase: &'static str, length: u64) -> ActiveTransfer<'_> {
+        let guard = ActiveTransfer(self, key);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(guard.1.clone(), json!({"phase":phase,"total_bytes":length}));
+        guard
+    }
+
+    pub(super) fn current(&self, prepared: &Prepared) -> Option<Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&transfer_key(prepared)?)
+            .cloned()
+    }
+}
+
 /// What one gateway command did. A transport failure is never an answer.
 struct Answer {
     succeeded: bool,
@@ -286,6 +334,7 @@ impl Service {
         frozen: &Frozen,
         helper: bool,
         cancelled: &AtomicBool,
+        submission: Option<&Prepared>,
     ) -> Result<()> {
         if self.worker_state(backend, frozen, helper, cancelled)? == delivery::PRESENT {
             return Ok(());
@@ -300,6 +349,9 @@ impl Service {
             builder.worker_file(&frozen.worker_sha256)?
         };
         let tail = delivery::place_worker(frozen).map_err(why!(Error::Configuration))?;
+        let active = submission
+            .and_then(transfer_key)
+            .map(|key| self.transfers.start(key, "UPLOADING_WORKER", length));
         let answer = self.gateway(
             backend,
             tail,
@@ -310,6 +362,7 @@ impl Service {
             TRANSFER,
             cancelled,
         )?;
+        drop(active);
         if !answer.succeeded || delivery::answer(&answer.stdout) != Some(delivery::PLACED) {
             return Err(Error::DeliveryUnavailable);
         }
@@ -322,13 +375,21 @@ impl Service {
     /// This server's worker, and the gateway's helper with it, so that a release needs
     /// nothing uploaded by hand. Only where a delivery root is configured.
     pub(super) fn refresh_helper(&self, backend: &Backend, cancelled: &AtomicBool) -> Result<()> {
+        self.refresh_for(backend, cancelled, None)
+    }
+    fn refresh_for(
+        &self,
+        backend: &Backend,
+        cancelled: &AtomicBool,
+        submission: Option<&Prepared>,
+    ) -> Result<()> {
         let Some((settings, worker)) = self.delivery_offer(backend) else {
             return Ok(());
         };
         let current = settings
             .freeze(&worker, None)
             .map_err(why!(Error::Configuration))?;
-        self.ensure_worker(backend, &current, true, cancelled)
+        self.ensure_worker(backend, &current, true, cancelled, submission)
     }
     pub(super) fn exec_source(
         &self,
@@ -347,8 +408,8 @@ impl Service {
             .map_err(why!(Error::Authority))?;
         let lock = self.delivery_lock(&backend.profile.target.backend_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_worker(backend, &frozen, false, cancelled)?;
-        self.ensure_code(backend, project, &frozen, cancelled)?;
+        self.ensure_worker(backend, &frozen, false, cancelled, None)?;
+        self.ensure_code(backend, project, &frozen, cancelled, None)?;
         frozen.workdir().ok_or(Error::Authority)
     }
     fn code_state(
@@ -375,6 +436,7 @@ impl Service {
         project: &str,
         frozen: &Frozen,
         cancelled: &AtomicBool,
+        submission: Option<&Prepared>,
     ) -> Result<()> {
         let code = frozen.code_source_id.as_deref().ok_or(Error::Authority)?;
         if self.code_state(backend, frozen, cancelled)? {
@@ -402,6 +464,9 @@ impl Service {
             .stream_position()
             .map_err(why!(Error::DeliveryUnavailable))?;
         let tail = delivery::receive_code(frozen, false).map_err(why!(Error::Configuration))?;
+        let active = submission
+            .and_then(transfer_key)
+            .map(|key| self.transfers.start(key, "UPLOADING_CODE", length));
         let answer = self.gateway(
             backend,
             tail,
@@ -412,6 +477,7 @@ impl Service {
             TRANSFER,
             cancelled,
         )?;
+        drop(active);
         match (answer.succeeded, answer.stdout.trim_end()) {
             (true, delivery::CODE_READY | delivery::CODE_REUSED) => Ok(()),
             (false, delivery::CODE_REFUSED) => Err(Error::DeliveryRefused),
@@ -476,7 +542,7 @@ impl Service {
         prepared: &Prepared,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        self.refresh_helper(backend, cancelled)?;
+        self.refresh_for(backend, cancelled, Some(prepared))?;
         let (manifest, _) = prepared
             .request
             .prepared_content()
@@ -493,10 +559,16 @@ impl Service {
         if current.as_ref().is_none_or(|current| {
             current.root != frozen.root || current.worker_sha256 != frozen.worker_sha256
         }) {
-            self.ensure_worker(backend, &frozen, false, cancelled)?;
+            self.ensure_worker(backend, &frozen, false, cancelled, Some(prepared))?;
         }
         if frozen.code_source_id.is_some() {
-            self.ensure_code(backend, &prepared.binding.project, &frozen, cancelled)?;
+            self.ensure_code(
+                backend,
+                &prepared.binding.project,
+                &frozen,
+                cancelled,
+                Some(prepared),
+            )?;
         }
         Ok(())
     }
@@ -505,6 +577,29 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_is_visible_only_during_gateway_io_for_the_exact_attempt() {
+        let transfers = Transfers::default();
+        let key: TransferKey = (
+            "action-0123456789abcdef".into(),
+            "demo".into(),
+            "train".into(),
+            "attempt-001".into(),
+        );
+        let mut other = key.clone();
+        other.3 = "attempt-002".into();
+        for phase in ["UPLOADING_WORKER", "UPLOADING_CODE"] {
+            let active = transfers.start(key.clone(), phase, 12582912);
+            {
+                let live = transfers.0.lock().unwrap();
+                assert_eq!(live[&key], json!({"phase":phase, "total_bytes":12582912}));
+                assert!(!live.contains_key(&other));
+            }
+            drop(active);
+            assert!(transfers.0.lock().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn gateway_failures_preserve_the_http_contract_and_only_fixed_reasons() {

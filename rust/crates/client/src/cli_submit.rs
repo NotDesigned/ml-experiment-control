@@ -514,7 +514,15 @@ pub(crate) fn handle(
                         {
                             row["submission_id"] = submission.clone().into();
                             let diagnostic = ml_exp_client::error_document(&err);
-                            for key in ["code", "http_code", "http_status", "retry_after_seconds"] {
+                            for key in [
+                                "code",
+                                "http_code",
+                                "http_status",
+                                "retry_after_seconds",
+                                "action_id",
+                                "ledger_status",
+                                "delivery_progress",
+                            ] {
                                 if let Some(value) = diagnostic["error"].get(key) {
                                     row[key] = value.clone();
                                 }
