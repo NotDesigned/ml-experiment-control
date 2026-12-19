@@ -1,5 +1,6 @@
 //! Short-lived SSH gateway operation. No scheduler credentials or cloud keys.
 //! Only a verified document supplies paths, part ranges and expected hashes.
+mod reclaim;
 use super::*;
 use ml_exp_core::slurm::staging::{CheckpointSync, SyncResult, TRANSFER_LIMIT};
 
@@ -14,6 +15,9 @@ pub fn sync_slurm(reader: impl Read, writer: impl Write) -> Result<()> {
     }
     let request: CheckpointSync = serde_json::from_slice(&bytes).map_err(|_| Error::Binding)?;
     let reply = match request {
+        CheckpointSync::Reclaim(request) => {
+            reclaim::execute(&request).map_err(crate::managed::storage_failure!())?
+        }
         CheckpointSync::Scan {
             state_root,
             pattern,

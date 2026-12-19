@@ -23,7 +23,7 @@ struct Saved {
     targets: Vec<Target>,
     complete: bool,
 }
-fn parent(root: &Directory, path: &str) -> io::Result<(Directory, String)> {
+pub(crate) fn parent(root: &Directory, path: &str) -> io::Result<(Directory, String)> {
     let mut components = path.split('/').collect::<Vec<_>>();
     let name = components.pop().ok_or_else(invalid)?.to_owned();
     let mut parent = root.clone();
@@ -66,12 +66,24 @@ fn is_quota_or_space_full(error: &io::Error) -> bool {
 }
 
 pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
+    run_checked(plan, None)
+}
+
+type CheckState<'a> = &'a dyn Fn(&Directory) -> io::Result<()>;
+
+/// Automatic cleanup requires an initialized, bound worker and an inventory
+/// check under its phase lock. Explicit operator maintenance can also recover
+/// attempts which never reached initialization.
+pub(crate) fn run_checked(
+    plan: &Plan,
+    check: Option<CheckState<'_>>,
+) -> io::Result<serde_json::Value> {
     plan.validate().map_err(|_| invalid())?;
     let worker = match Directory::open(&plan.config.attempt_root, false) {
         Ok(dir) => dir,
         // Never-booted Attempts (cancelled in QUEUED or failed before startup
         // directory creation due to QuotaExceeded) have no directory on CPFS at all.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if check.is_none() && error.kind() == io::ErrorKind::NotFound => {
             return plan.receipt().map_err(|_| invalid());
         }
         Err(error) => return Err(error),
@@ -90,7 +102,7 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
         },
     ) {
         Ok(lock) => Some(lock),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if check.is_none() && error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
     match worker.read_regular(
@@ -102,8 +114,11 @@ pub fn run(plan: &Plan) -> io::Result<serde_json::Value> {
             let binding = plan.config.binding().map_err(|_| invalid())?;
             ml_exp_core::launch::verify_binding(&manifest, &binding).map_err(|_| invalid())?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if check.is_none() && error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
+    }
+    if let Some(check) = check {
+        check(&root)?;
     }
     let id = plan.id().map_err(|_| invalid())?;
     let name = format!("{id}.json");
@@ -307,6 +322,103 @@ mod tests {
             request_id: request.to_string().repeat(32),
         }
     }
+    #[test]
+    fn slurm_prunes_only_archived_old_weights_and_protects_extra_state() {
+        use ml_exp_core::slurm::staging::{CheckpointSync, Reclaim, ReclaimOperation, SyncResult};
+        let temp = tempfile::tempdir().unwrap();
+        let attempt = temp.path().join("runs/demo/train/attempts/attempt-001");
+        let config = config(&attempt);
+        let root = attempt.join("state");
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(attempt.join("worker/evidence"), b"receipt").unwrap();
+        let context = Context {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            source_id: format!("source.{}", "a".repeat(64)),
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            storage_scope: format!("sha256:{}", "c".repeat(64)),
+            state_root: root.to_str().unwrap().into(),
+        };
+        let now = "2026-12-19T00:00:00Z";
+        let mut archives = Vec::new();
+        for step in [20, 40, 10, 30] {
+            let path = format!("weights/step_{step}.pt");
+            fs::write(root.join(&path), b"weights").unwrap();
+            let ready = json!({"step":step,"files":[{"path":path,"bytes":7,
+                "sha256":"9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c"}]});
+            let doc = checkpoints::register(&checkpoints::document(&context, &ready).unwrap(), now)
+                .unwrap();
+            let r = checkpoints::archive::Receipt::new(&doc, now, vec![1]).unwrap();
+            archives.push((doc, r));
+        }
+        let send = |operation| {
+            let req = CheckpointSync::Reclaim(Box::new(Reclaim {
+                plan: plan(&config, Selection::State, 'e'),
+                pattern: "weights/step_*.pt".into(),
+                archives: archives.clone(),
+                operation,
+            }));
+            let mut out = Vec::new();
+            crate::cloud_checkpoints::sync_slurm(
+                serde_json::to_vec(&req).unwrap().as_slice(),
+                &mut out,
+            )
+            .ok()?;
+            serde_json::from_slice::<SyncResult>(&out).ok()
+        };
+        let prune = |index: usize| {
+            ReclaimOperation::Prune([archives[index].1.checkpoint_id.clone()].into())
+        };
+        assert!(send(prune(1)).is_none());
+        let old = root.join("weights/step_10.pt");
+        fs::write(&old, b"changed").unwrap();
+        assert!(send(prune(2)).is_none());
+        assert_eq!(fs::read(&old).unwrap(), b"changed");
+        fs::remove_file(&old).unwrap();
+        symlink(attempt.join("worker/evidence"), &old).unwrap();
+        assert!(send(prune(2)).is_none());
+        fs::remove_file(&old).unwrap();
+        fs::write(&old, b"weights").unwrap();
+        fs::write(root.join("latest.txt"), b"40").unwrap();
+        for index in [0, 2] {
+            assert!(matches!(
+                send(prune(index)),
+                Some(SyncResult::Reclaimed {
+                    removed_bytes: 7,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                send(prune(index)),
+                Some(SyncResult::Reclaimed {
+                    removed_bytes: 0,
+                    ..
+                })
+            ));
+        }
+        assert!(!old.exists());
+        assert!(root.join("weights/step_30.pt").exists());
+        assert!(root.join("weights/step_40.pt").exists());
+        assert!(matches!(
+            send(ReclaimOperation::PurgeState),
+            Some(SyncResult::Protected)
+        ));
+        assert!(root.join("latest.txt").exists());
+        fs::remove_file(root.join("latest.txt")).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                send(ReclaimOperation::PurgeState),
+                Some(SyncResult::Reclaimed { .. })
+            ));
+            assert!(!root.exists());
+            assert_eq!(
+                fs::read(attempt.join("worker/evidence")).unwrap(),
+                b"receipt"
+            );
+        }
+    }
+
     fn sealed_generation(attempt: &Path) -> serde_json::Value {
         let generation = attempt.join("state/checkpoints/step-4");
         fs::create_dir_all(&generation).unwrap();

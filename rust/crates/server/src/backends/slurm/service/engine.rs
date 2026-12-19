@@ -301,6 +301,7 @@ mod history;
 mod journal;
 mod observation;
 mod preparation;
+mod retention;
 mod retry;
 mod scheduler;
 

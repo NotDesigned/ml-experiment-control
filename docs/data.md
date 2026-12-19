@@ -28,8 +28,8 @@ Snapshots, unpacked data and anything else in `STATE_DIR` that is not a register
 checkpoint are not copied and go with it; `outputs/` stays. A restore reads the
 original CPFS files while they exist and the OSS copy after. See
 [persistent checkpoints](persistent-checkpoints.md#object-store-copies-on-pai-dlc) and
-[the state purge](recovery.md#checkpoint-copies-and-the-state-purge). Slurm keeps all
-of this on its shared storage.
+[the state purge](recovery.md#checkpoint-copies-and-the-state-purge). For Slurm see
+[managed Slurm retention](persistent-checkpoints.md#managed-slurm-retention).
 
 A second location, if one is ever added, would map roles (runs, state, datasets) to
 paths on declared mounts in the backend configuration. Clients and training code would

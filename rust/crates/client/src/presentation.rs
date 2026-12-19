@@ -733,6 +733,22 @@ pub fn checkpoints(value: &Value, named: bool) -> String {
             show(&sync["failures"])
         ));
     }
+    let purge = &value["state_purge"];
+    if let Some(keep) = purge["keep_latest"].as_u64() {
+        let mut line = format!(
+            "Slurm state · {} · keep latest {keep} · {} pruned · {} bytes reclaimed by pruning",
+            show(&purge["status"]),
+            purge["pruned"].as_array().map_or(0, Vec::len),
+            show(&purge["removed_bytes"])
+        );
+        if let Some(at) = purge["purge_at"]
+            .as_str()
+            .filter(|_| purge["status"] == "SCHEDULED")
+        {
+            line.push_str(&format!(" · due {at}"));
+        }
+        lines.push(line);
+    }
     match get(value, "checkpoints").as_array() {
         // One exact checkpoint is its own document.
         None => lines.push(format!("Checkpoint: {}", row(value, false))),
@@ -742,12 +758,26 @@ pub fn checkpoints(value: &Value, named: bool) -> String {
             let archives = object(get(value, "archives"));
             for document in rows {
                 let id = get(document, "checkpoint_id").as_str().unwrap_or_default();
-                lines.push(format!("  {}", row(document, truth(get(archives, id)))));
+                let local_removed = purge["status"] == "PURGED"
+                    || purge["pruned"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|v| v == id));
+                lines.push(format!(
+                    "  {}{}",
+                    row(document, truth(get(archives, id))),
+                    if local_removed {
+                        " · local copy removed"
+                    } else {
+                        ""
+                    }
+                ));
             }
-            lines.push(
+            lines.push(if purge.get("keep_latest").is_some() {
+                "Use --resume-from on a new Run to restore a verified OSS checkpoint.".into()
+            } else {
                 "Resume from one: ml-exp retry --checkpoint ID (the Run continues as a new Attempt)"
-                    .into(),
-            );
+                    .into()
+            });
         }
     }
     lines.join("\n")
