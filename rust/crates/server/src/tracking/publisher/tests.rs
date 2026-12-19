@@ -166,6 +166,37 @@ fn settle(fixture: &mut Fixture, scope: &str) {
 }
 
 #[test]
+fn filtered_observations_stay_in_the_journal_only() {
+    let mut fixture = Fixture::new(json!({}));
+    let scope = {
+        let guard = fixture.store.guard("demo", "private").unwrap();
+        fixture
+            .store
+            .bind(
+                &guard,
+                &json!({"enabled":true,"entity":"fixture","project":"science"}),
+                &json!({"ml_expd":{"run_id":"private","display":{"loss":{"publish":false}}}}),
+            )
+            .unwrap();
+        fixture.store.scope(&guard, "attempt-001").unwrap()
+    };
+    fixture.append(&scope, 1..=2);
+    fixture.visit(&scope).unwrap();
+    let status = fixture.status(&scope);
+    assert_eq!(status["confirmed"], 2);
+    let id = status["wandb_id"].as_str().unwrap();
+    assert!(fixture.cloud()["runs"][id]["summary"].get("loss").is_none());
+    let rows = fixture.rows(&scope);
+    assert_eq!(rows.len(), 2);
+    assert!(!rows[0].to_string().contains("loss"));
+    let guard = fixture.store.guard("demo", "private").unwrap();
+    assert_eq!(
+        fixture.store.events(&guard, &scope, 0, 2).unwrap()[0].payload["observations"][0]["name"],
+        "loss"
+    );
+}
+
+#[test]
 fn rows_are_sent_once_in_order_and_the_run_finishes() {
     let mut fixture = Fixture::new(json!({}));
     let scope = fixture.scope("train");

@@ -108,6 +108,7 @@ pub(crate) fn handle(
                 .primary
                 .get_or_insert(true);
         }
+        let workspace_config = raw_repo_cfg.workspace.clone();
         let evaluation_config = raw_repo_cfg.periodic_eval.clone();
         let evaluation_catalog = if periodic_eval {
             if raw_repo_cfg.periodic_eval.is_empty() {
@@ -123,6 +124,10 @@ pub(crate) fn handle(
                     return Err(
                         "use [periodic_eval] and --periodic-eval to authorize a budget".into(),
                     );
+                }
+                if let Some(workspace) = &workspace_config {
+                    spec.extra
+                        .insert("workspace".into(), serde_json::json!(workspace));
                 }
                 if !rules.is_empty() {
                     spec.extra

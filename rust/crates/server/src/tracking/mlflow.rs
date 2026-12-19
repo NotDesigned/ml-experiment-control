@@ -623,6 +623,7 @@ pub(crate) fn publish_ended(
         state.skipped_params = skipped;
         save(store, &guard, scope, &state)?;
     }
+    let rules = super::publication_rules(&binding).map_err(why!(Error::Identity))?;
     for _ in 0..CHUNKS_PER_VISIT {
         if state.confirmed >= total {
             break;
@@ -630,7 +631,7 @@ pub(crate) fn publish_ended(
         if cancelled.load(Ordering::Relaxed) {
             return Err(Error::Unreachable);
         }
-        let events = store
+        let mut events = store
             .events_bounded(
                 &guard,
                 scope,
@@ -641,6 +642,11 @@ pub(crate) fn publish_ended(
             .map_err(why!(Error::Storage))?;
         if events.is_empty() {
             return Err(Error::Identity);
+        }
+        if rules.values().any(|r| r.publish == Some(false)) {
+            for event in &mut events {
+                ml_exp_core::metric_view::filter_payload(&rules, &mut event.payload);
+            }
         }
         let batch = mapping::next_batch(&events, state.confirmed, base);
         if let Some(header) = events

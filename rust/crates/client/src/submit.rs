@@ -3384,6 +3384,25 @@ pub fn preflight_with_seeds(
         "warnings": warnings,
         "backend": backend,
     });
+    doc["metrics_hint"] = if let Some(workspace) = spec.extra.get("workspace") {
+        doc["workspace"] = workspace.clone();
+        let filters = spec
+            .extra
+            .get("display")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter(|r| r["publish"] == false)
+            .count();
+        json!(format!(
+            "log_train / log_val / log_eval with absolute steps. {} private scalar rules. W&B auto workspace {}. Compare related Runs with --group.",
+            filters, workspace["auto_create"]
+        ))
+    } else {
+        json!(
+            "Use absolute steps and log_eval(tables=...) for detailed results. Try ml-exp init --template llm-training or ml-exp tracking suggest PROJECT/RUN."
+        )
+    };
     if !expanded_runs.is_empty() {
         doc["expanded_runs"] = json!(expanded_runs);
         doc["seeds"] = json!(seeds);

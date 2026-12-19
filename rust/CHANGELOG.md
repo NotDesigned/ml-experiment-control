@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.43.0 (2026-12-19)
+
+- Log training, validation and checkpoint scores with log_train, log_val and log_eval. Pass breakdowns as tables. Upgrade workers or export the new SDK with ml-exp sdk.
+- Keep selected scalars in ml-exp with publish = false. One rule applies to W&B and MLflow. Raw observations stay queryable.
+- Enable an automatically maintained W&B group workspace. Single evaluation scores become curves after the second measured step. Inspect the link with ml-exp run tracking.
+- Start with ml-exp init --template llm-training, inspect a Run with ml-exp tracking suggest PROJECT/RUN and queue an existing group with ml-exp workspace sync --group GROUP.
+
 ## 0.42.0 (2026-12-19)
 
 - Define metric display groups, priorities and goals in ml-exp.toml. Inspect point counts, latest, best and exact checkpoint values with `ml-exp run metrics RUN --overview`.

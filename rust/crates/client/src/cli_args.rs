@@ -55,6 +55,29 @@ pub(crate) struct Args {
 pub(crate) enum Command {
     /// Check for a verified update at an agent session boundary and emit new release notes.
     SessionStart,
+    /// Write an example and a new config or merge snippet. Existing files are preserved.
+    Init {
+        #[arg(long,value_parser=["llm-training"])]
+        template: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Inspect existing metrics and propose a project configuration.
+    Tracking {
+        #[arg(value_parser=["suggest"])]
+        action: String,
+        #[arg(value_name = "PROJECT/RUN")]
+        run: String,
+    },
+    /// Queue W&B workspace creation or refresh from a Run group.
+    Workspace {
+        #[arg(value_parser=["sync"])]
+        action: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        group: String,
+    },
     /// Send sanitized feedback to the configured server or list grouped reports.
     Feedback {
         #[arg(required_unless_present = "list", conflicts_with = "list")]

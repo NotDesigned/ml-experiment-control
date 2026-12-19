@@ -12,7 +12,48 @@ pub struct Rule {
     pub goal: Option<String>,
     pub visible: Option<bool>,
     pub primary: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish: Option<bool>,
 }
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub template: Template,
+    #[serde(default)]
+    pub auto_create: bool,
+    #[serde(default)]
+    pub group_by: GroupBy,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Template {
+    LlmTraining,
+}
+#[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupBy {
+    #[default]
+    Group,
+}
+
+/// Exclude observations before building either the external curves or the W&B audit payload.
+/// Keep the event envelope so the publication cursor still indexes journal sequences.
+pub fn filter_payload(rules: &Rules, payload: &mut Value) {
+    if rules.is_empty() {
+        return;
+    }
+    if let Some(items) = payload
+        .get_mut("observations")
+        .and_then(Value::as_array_mut)
+    {
+        items.retain(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|name| resolve(rules, name).publish != Some(false))
+        });
+    }
+}
+
 pub fn validate(rules: &Rules) -> bool {
     rules.len() <= 128
         && rules.iter().all(|(name, r)| {
@@ -66,6 +107,7 @@ pub fn resolve(rules: &Rules, name: &str) -> Rule {
         if r.goal.is_some() {
             rule.goal.clone_from(&r.goal);
         }
+        rule.publish = r.publish.or(rule.publish);
         rule.primary = r.primary.or(rule.primary);
         rule.visible = r.visible.or(rule.visible);
     }
@@ -156,6 +198,21 @@ pub fn overview(records: &[Value], rules: &Rules, final_step: Option<u64>, all: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publication_is_independent_from_visibility_and_tables() {
+        let rules: Rules = serde_json::from_value(json!({"eval/*":{"publish":false},
+            "eval/f1":{"publish":true,"visible":false}}))
+        .unwrap();
+        let mut row = json!({"kind":"derived_metrics","observations":[{"name":"eval/f1"},{"name":"eval/len8","value":7},{"name":"train/loss"}]});
+        filter_payload(&rules, &mut row);
+        assert_eq!(
+            row["observations"],
+            json!([{"name":"eval/f1"},{"name":"train/loss"}])
+        );
+        let mut table = json!({"kind":"metric_table","table":{"name":"eval/len8"}});
+        filter_payload(&rules, &mut table);
+        assert_eq!(table["table"]["name"], "eval/len8");
+    }
     #[test]
     fn score_keeps_history_and_late_results_do_not_rewind_progress() {
         let rules: Rules =

@@ -74,7 +74,12 @@ impl Sdk {
         let directory = tempfile::tempdir().map_err(why!(Error::Transport))?;
         let mut command = Command::new(python);
         command
-            .args(["-I", "-u", "-c", include_str!("sdk.py")])
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                concat!(include_str!("workspace.py"), "\n", include_str!("sdk.py")),
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

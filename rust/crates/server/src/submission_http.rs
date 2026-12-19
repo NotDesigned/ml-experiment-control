@@ -32,6 +32,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/projects/{project}/runs", post(create))
         .route("/api/observer", get(observer))
         .route("/api/runs/{project}/{run}/tracking", get(tracking))
+        .route(
+            "/api/runs/{project}/{run}/workspace-sync",
+            post(workspace_sync),
+        )
         .route("/api/submissions/{identity}/{operation}", post(change))
         .route(
             "/api/runs/{project}/{run}/checkpoints",
@@ -59,6 +63,39 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
+async fn workspace_sync(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Ok(Path((project, run))) = path else {
+        return http_effect::failure(invalid());
+    };
+    if ml_exp_core::identity::validate_id(&project).is_err()
+        || ml_exp_core::identity::validate_id(&run).is_err()
+        || api::no_parameters(raw.as_deref()).is_err()
+        || body
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            != Some(serde_json::json!({}))
+    {
+        return http_effect::failure(invalid());
+    }
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        let failure = || {
+            crate::error::error(
+                409,
+                "WORKSPACE_UNAVAILABLE",
+                "requires a W&B Run with confirmed, visible metrics",
+            )
+        };
+        let store = crate::tracking::Source::tracking_journal(api, &project, &run)
+            .map_err(|_| failure())?;
+        crate::tracking::workspace::sync(&store, &project, &run).map_err(|_| failure())
+    })
+    .await
+}
 async fn tracking(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -76,13 +113,23 @@ async fn tracking(
         return http_effect::failure(error);
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
-        if let Some(value) = api.local_tracking_status(&project, &run)? {
-            return Ok(value);
+        let mut value = if let Some(value) = api.local_tracking_status(&project, &run)? {
+            value
+        } else {
+            match api.run_owner(&project, &run)? {
+                Owner::Cloud(cloud) => cloud.tracking_status(&project, &run)?,
+                Owner::Slurm(slurm) => slurm.tracking_status(&project, &run)?,
+            }
+        };
+        let store = crate::records::Store::read_only(api.periodic_root());
+        if let Ok(guard) = store.guard(&project, &run) {
+            if let Ok(Some(binding)) = store.binding(&guard) {
+                if let Ok(Some(status)) = crate::tracking::workspace::status(&store, &binding) {
+                    value["workspace"] = status;
+                }
+            }
         }
-        match api.run_owner(&project, &run)? {
-            Owner::Cloud(cloud) => cloud.tracking_status(&project, &run).map_err(Into::into),
-            Owner::Slurm(slurm) => slurm.tracking_status(&project, &run).map_err(Into::into),
-        }
+        Ok(value)
     })
     .await
 }

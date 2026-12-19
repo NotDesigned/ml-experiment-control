@@ -50,6 +50,7 @@ struct Saved {
     wandb_rebuild: Option<String>,
 }
 pub struct Publisher {
+    _views: Option<Worker>,
     _worker: Worker,
 }
 /// Publication depends on frozen Run authority and a local journal, never on
@@ -136,6 +137,9 @@ impl Publisher {
         }
         let leader = service.publisher_leader().map_err(why!(Error::Storage))?;
         let store = service.publisher_store().map_err(why!(Error::Storage))?;
+        let views = super::workspace::start(&store, runtime.clone())
+            .map_err(|_| eprintln!("W&B workspace worker unavailable"))
+            .ok();
         let worker = Worker::spawn("native-wandb", move |stop| {
             let flag = stop.flag();
             // Moved in by name: the flock must live as long as this thread.
@@ -186,7 +190,10 @@ impl Publisher {
             session.shutdown();
         })
         .map_err(why!(Error::Transport))?;
-        Ok(Self { _worker: worker })
+        Ok(Self {
+            _views: views,
+            _worker: worker,
+        })
     }
 }
 fn candidate_scopes(store: &Store) -> Result<BTreeSet<String>> {
@@ -523,7 +530,7 @@ fn send(
         total,
         ..
     } = visit;
-    let events = store
+    let mut events = store
         .events_bounded(
             guard,
             scope,
@@ -533,9 +540,26 @@ fn send(
         )
         .map_err(why!(Error::Storage))?;
     let through = events.last().map_or(confirmed, |e| e.seq);
-    let display = session
+    let mut display = session
         .display(store, guard, scope, through)
         .map_err(why!(Error::Storage))?;
+    let binding = store
+        .binding(guard)
+        .map_err(why!(Error::Storage))?
+        .ok_or(Error::Identity)?;
+    let rules = super::publication_rules(&binding).map_err(why!(Error::Identity))?;
+    if rules.values().any(|r| r.publish == Some(false)) {
+        for event in &mut events {
+            ml_exp_core::metric_view::filter_payload(&rules, &mut event.payload);
+        }
+        if let Some(series) = display["series"].as_object_mut() {
+            series.retain(|_, row| {
+                row["name"].as_str().is_some_and(|n| {
+                    ml_exp_core::metric_view::resolve(&rules, n).publish != Some(false)
+                })
+            });
+        }
+    }
     let history = events
         .iter()
         .map(|event| tracking::history_record(&event.document(), &display).map_err(history_error))
@@ -550,13 +574,7 @@ fn send(
     let mut specs = tracking::definition_specs(&display).map_err(why!(Error::Publication(
         "JOURNAL_METRIC_DEFINITIONS_INVALID"
     )))?;
-    let binding = store
-        .binding(guard)
-        .map_err(why!(Error::Storage))?
-        .ok_or(Error::Identity)?;
-    if let Some(raw) = binding["config"]["ml_expd"].get("display") {
-        let rules: ml_exp_core::metric_view::Rules =
-            serde_json::from_value(raw.clone()).map_err(why!(Error::Identity))?;
+    if !rules.is_empty() {
         for spec in &mut specs {
             if !matches!(
                 spec.name.as_str(),
@@ -615,6 +633,9 @@ fn send(
             let phase = if cursor >= total { "SYNCED" } else { "PENDING" };
             save(visit, saved, phase, None)?;
         }
+    }
+    if super::workspace::automatic(store, &binding, &rules, &display, &events).is_err() {
+        eprintln!("W&B workspace update could not be queued");
     }
     Ok(Next::More)
 }

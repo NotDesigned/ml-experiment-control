@@ -46,6 +46,7 @@ pub struct RepoConfig {
     pub path_prepend: Vec<String>,
     pub metrics: Vec<String>,
     pub display: ml_exp_core::metric_view::Rules,
+    pub workspace: Option<ml_exp_core::metric_view::Workspace>,
     pub periodic_eval: serde_json::Map<String, serde_json::Value>,
     pub command: Vec<String>,
     pub args: Vec<String>,
@@ -311,6 +312,7 @@ fn read_bounded(path: &Path) -> Result<String, Error> {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Section {
+    Workspace,
     Display(String),
     Periodic,
     Root,
@@ -368,6 +370,7 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
         Section::Root
     };
     let mut found_tool = !pyproject;
+    let mut workspace = None;
 
     let mut lines = text.lines().enumerate().peekable();
     while let Some((lineno, raw_line)) = lines.next() {
@@ -388,6 +391,14 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             } else {
                 Some(norm.as_str())
             };
+            if ext == Some("workspace") {
+                if workspace.replace(serde_json::Map::new()).is_some() {
+                    return Err(parse_err(lineno + 1, "duplicate workspace"));
+                }
+                found_tool = true;
+                section = Section::Workspace;
+                continue;
+            }
             if ext == Some("periodic_eval") {
                 found_tool = true;
                 section = Section::Periodic;
@@ -505,6 +516,24 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             }
         }
         match &section {
+            Section::Workspace => {
+                let bad = || parse_err(lineno + 1, "invalid workspace option");
+                let value = match key.as_str() {
+                    "template" | "group_by" => {
+                        serde_json::json!(parse_string(&rhs).ok_or_else(bad)?)
+                    }
+                    "auto_create" => serde_json::json!(parse_bool(&rhs).ok_or_else(bad)?),
+                    _ => return Err(bad()),
+                };
+                if workspace
+                    .as_mut()
+                    .ok_or_else(bad)?
+                    .insert(key, value)
+                    .is_some()
+                {
+                    return Err(bad());
+                }
+            }
             Section::Periodic => {
                 let bad = || parse_err(lineno + 1, "invalid periodic_eval option");
                 let value = match key.as_str() {
@@ -532,6 +561,7 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
                     "group" => rule.group = Some(parse_string(&rhs).ok_or_else(bad)?),
                     "goal" => rule.goal = Some(parse_string(&rhs).ok_or_else(bad)?),
                     "primary" => rule.primary = Some(parse_bool(&rhs).ok_or_else(bad)?),
+                    "publish" => rule.publish = Some(parse_bool(&rhs).ok_or_else(bad)?),
                     "visible" => rule.visible = Some(parse_bool(&rhs).ok_or_else(bad)?),
                     _ => return Err(bad()),
                 }
@@ -597,6 +627,15 @@ fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Err
             Section::Ignored => {}
         }
     }
+    cfg.workspace = workspace
+        .map(|map| serde_json::from_value(serde_json::Value::Object(map)))
+        .transpose()
+        .map_err(|_| {
+            parse_err(
+                1,
+                "workspace requires template llm-training and group_by group",
+            )
+        })?;
     if !ml_exp_core::metric_view::validate(&cfg.display) {
         return Err(parse_err(1, "invalid metric display rules"));
     }

@@ -131,6 +131,8 @@ def session(sdk, api, job):
 
 def dispatch(job):
     operation = job["operation"]
+    if operation == "workspace":
+        return save_workspace(job)
     if operation == "shutdown":
         # One failure must not cost the other Runs their flush.
         for identity in list(sessions):

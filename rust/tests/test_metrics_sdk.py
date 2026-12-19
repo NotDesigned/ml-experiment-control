@@ -25,6 +25,38 @@ class Tests(unittest.TestCase):
         self.path = Path(temp.name, "metrics.jsonl")
         self.addCleanup(ml_exp.finish)
 
+    def test_workspace_panels(self):
+        import runpy
+        bridge = Path(__file__).resolve().parents[1] / "crates/server/src/tracking/workspace.py"
+        groups, pins = runpy.run_path(str(bridge))["panel_groups"]({
+            "train/loss": {"kind": "line", "primary": True, "goal": "minimize"},
+            "eval/f1": {"kind": "bar"}, "eval/repeated": {"kind": "line"},
+            "tables/eval/sweep": {"kind": "table"}, "optim/grad_norm": {"kind": "diagnostic"}})
+        self.assertEqual(pins, ["summary:train/loss"])
+        self.assertEqual([len(panels) for _, panels in groups], [1, 2, 1, 1])
+        self.assertEqual([p[1] for p in groups[1][1]], ["bar", "line"])
+
+    def test_high_level_metrics_are_validated_before_emission(self):
+        with ml_exp.init(path=self.path) as run:
+            run.log_train(step=3000, loss=Scalar(), lr=1e-3, grad_norm=1, tokens_per_sec=5)
+            ml_exp.log_val(step=3000, loss=1.5, units={"loss": "nat"})
+            for bad in ([], [{"x": 1}, {"z": 2}], {"columns": ["x"], "rows": [[float("nan")]]}):
+                with self.assertRaises(ValueError):
+                    run.log_eval(scores={"never": 1}, tables={"bad": bad}, step=3000)
+            with self.assertRaises(ValueError):
+                run.log_eval(scores={"f1": 1, "eval/f1": 2}, step=3000)
+            ml_exp.log_eval(step=1000, checkpoint_id="ck-1", scores={"f1": 0.7},
+                            tables={"eval/sweep": [{"n": 8, "value": 1}, {"value": 0, "n": 16}]})
+            run.log({"train/loss": 1})
+        rows = [json.loads(x) for x in self.path.read_text().splitlines()]
+        self.assertEqual([r.get("name") for r in rows], [
+            "train/loss", "train/lr", "optim/grad_norm", "perf/tokens_per_sec",
+            "val/loss", "eval/f1", None, "train/loss"])
+        self.assertEqual(rows[4]["unit"], "nat")
+        self.assertEqual(rows[6]["table"]["rows"], [[8, 1], [16, 0]])
+        self.assertEqual(rows[6]["table"]["checkpoint_id"], "ck-1")
+        self.assertEqual(rows[7]["step"], 3001)
+
     def test_checkpoint_table_is_atomic_and_does_not_move_the_step(self):
         with ml_exp.init(path=self.path) as run:
             run.log({"train/loss": 1}, step=3500)
