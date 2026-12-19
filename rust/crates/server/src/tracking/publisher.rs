@@ -36,6 +36,10 @@ struct Saved {
     remote_finished: bool,
     #[serde(default)]
     ever_opened: bool,
+    /// The last sequence skipped without opening an on-metric Run. A late
+    /// first metric can start that Run without reopening a real finished one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped_through: Option<i64>,
     /// W&B no longer has a Run this scope had opened: a person deleted it. It is
     /// never recreated, so the scope stops here and shows why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -156,6 +160,10 @@ impl Publisher {
                     }
                     continue;
                 };
+                if queue.can_defer(&scope, &*service) {
+                    queue.idle(&scope, clock());
+                    continue;
+                }
                 let outcome =
                     publish_scope(&*service, &store, &runtime, &mut session, &scope, flag);
                 let now = clock();
@@ -297,14 +305,19 @@ fn publish_ended(
     }
     let mut reopened = false;
     if saved.remote_finished {
-        // A finished W&B Run is resumed only for derived rows added after the Run
-        // ended. They are then sent and the Run finished again like any other.
-        if !store
-            .derived_after(&guard, scope, confirmed)
-            .map_err(why!(Error::Storage))?
+        // A real finished Run only resumes for derived results. A skipped
+        // journal has no remote Run and can still get its first training metric.
+        let grew_after_skip = !saved.ever_opened
+            && confirmed == 0
+            && saved.skipped_through.is_some_and(|last| total > last);
+        if !grew_after_skip
+            && !store
+                .derived_after(&guard, scope, confirmed)
+                .map_err(why!(Error::Storage))?
         {
             return Ok(Next::Idle);
         }
+        saved.skipped_through = None;
         saved.remote_finished = false;
         saved.state.finished = false;
         reopened = true;
@@ -336,9 +349,15 @@ fn publish_ended(
     }
     let display_current = status["display_version"] == tracking::DISPLAY_VERSION
         && status["display_confirmed"] == confirmed;
-    // Only the journal's end can be terminal, and this query walks back through
-    // every record since the last lifecycle event.
-    let lifecycle = if confirmed == total {
+    // An on-metric journal containing only lifecycle records never advances
+    // its SDK cursor. It can still have a conclusive METRICS_DRAINED record.
+    let waiting_for_metric = binding["route"]["mirror"].as_str() == Some("on_metric")
+        && !saved.ever_opened
+        && confirmed == 0
+        && !store
+            .has_metric_or_derived_events(&guard, scope)
+            .map_err(why!(Error::Storage))?;
+    let lifecycle = if confirmed == total || waiting_for_metric {
         store
             .latest_lifecycle(&guard, scope)
             .map_err(why!(Error::Storage))?
@@ -351,14 +370,9 @@ fn publish_ended(
             Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT")
         );
     let is_terminal = drained || ended.is_some();
-    if binding["route"]["mirror"].as_str() == Some("on_metric")
-        && !saved.ever_opened
-        && confirmed == 0
-        && !store
-            .has_metric_or_derived_events(&guard, scope)
-            .map_err(why!(Error::Storage))?
-    {
+    if waiting_for_metric {
         if is_terminal {
+            saved.skipped_through = Some(total);
             saved.remote_finished = true;
             saved.state.finished = true;
             save(&visit, &saved, "SKIPPED_NO_METRICS", None)?;

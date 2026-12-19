@@ -179,8 +179,14 @@ the cursor: how many rows the SDK accepted, and `pending` is the rest of `total`
 **Idle runs.** Every 30 seconds the publisher looks for new runs and late
 evaluation results in the local journal. For an idle run already in the queue,
 it checks the latest sequence and W&B run ID every two seconds. A change makes
-that run eligible for the next turn. Full checks for a job ending without new
-metrics slow from two seconds to 30 seconds while the journal stays quiet.
+that run eligible for the next turn. While the journal stays quiet, checks for the job
+ending slow from two seconds to 30 seconds. An unchanged run with no provider
+transition skips the full project scan.
+
+With `on_metric`, a job that drains without metrics is marked
+`SKIPPED_NO_METRICS`. Its SDK cursor stays at zero and no W&B run is created.
+Starting with 0.45.4, the publisher remembers how far it checked when skipping
+an empty run, so a late first metric or evaluation can still start publication.
 
 **Errors.** A failed send leaves the cursor where it was, and the same rows are
 sent again on the next attempt, with backoff up to five minutes. Rows the SDK took
