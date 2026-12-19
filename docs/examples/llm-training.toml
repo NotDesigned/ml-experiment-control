@@ -1,0 +1,28 @@
+# Merge these sections into ml-exp.toml. Use --group to compare related Runs.
+[workspace]
+template = "llm-training"
+auto_create = true
+group_by = "group"
+
+[display."train/loss"]
+goal = "minimize"
+primary = true
+
+[display."val/loss"]
+goal = "minimize"
+primary = true
+
+# Use log_eval(scores=...) for compact scores and tables=... for breakdowns.
+[display."eval/*"]
+kind = "score"
+visible = true
+
+[display."eval/detail/*"]
+kind = "detail"
+visible = false
+publish = false
+
+[display."debug/*"]
+kind = "detail"
+visible = false
+publish = false

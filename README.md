@@ -12,6 +12,10 @@ Backend credentials and image builds stay on the server side.
 
 ## Training metrics and source snapshots
 
+Use [ml-exp init --template llm-training](docs/metrics.md#quick-start-for-training-projects)
+to start a project with training curves, evaluation tables and a managed W&B group view.
+Run ml-exp tracking suggest PROJECT/RUN to review existing scalar breakdowns.
+
 Upgrade clients and workers to 0.39.0. Use the [bundled Python SDK](docs/metrics.md)
 for all new training and local attachment streams. Use `ml-exp status PROJECT/RUN`
 to inspect metric errors and both publication cursors.

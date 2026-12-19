@@ -3,6 +3,7 @@
 pub mod mlflow;
 mod publisher;
 mod transport;
+pub(crate) mod workspace;
 use ml_exp_core::tracking::{RoutingSettings, WandbOptions, WandbSettings};
 pub use publisher::Publisher;
 pub use publisher::Source;
@@ -12,6 +13,14 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
+fn publication_rules(binding: &Value) -> serde_json::Result<ml_exp_core::metric_view::Rules> {
+    Ok(binding["config"]["ml_expd"]
+        .get("display")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1110,6 +1110,7 @@ mod schema_tests {
                 || path == "/api/local-runs/{project}/{run}/metrics"
                 || path.ends_with("/derived-metrics")
                 || path.ends_with("/wandb-rebuilds")
+                || path.ends_with("/workspace-sync")
                 || path.ends_with("/purge-state")
                 || path.ends_with("/keep-state")
                 || path.ends_with("/continue-run")

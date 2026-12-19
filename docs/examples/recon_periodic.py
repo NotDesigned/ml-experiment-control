@@ -23,13 +23,13 @@ def publish(result, step, checkpoint_id):
     if not scores or any(type(x) not in (float, int) or not math.isfinite(x) for x in scores.values()):
         raise ValueError("expected finite evaluation scores")
     with ml_exp.init(units=units) as run:
-        run.log(scores, step=step, checkpoint_id=checkpoint_id)
+        tables = {}
         for key, table in result.get("tables", {}).items():
-            if not key.startswith("eval/"):
-                continue
-            rows = [[None if isinstance(x, float) and not math.isfinite(x) else x
-                     for x in row] for row in table["rows"]]
-            run.log_table(key, table["columns"], rows, step=step, checkpoint_id=checkpoint_id)
+            if key.startswith("eval/"):
+                rows = [[None if isinstance(x, float) and not math.isfinite(x) else x
+                         for x in row] for row in table["rows"]]
+                tables[key] = {"columns": table["columns"], "rows": rows}
+        run.log_eval(scores=scores, step=step, checkpoint_id=checkpoint_id, tables=tables)
 
 
 def main():

@@ -107,6 +107,8 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub display: crate::metric_view::Rules,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::metric_view::Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic_eval: Option<crate::periodic::Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<crate::checkpoints::Reference>,
@@ -611,6 +613,9 @@ pub fn plan_with_archive(
         "native_creation":{"format":"native-run-creation.v1","request_sha256":request.identity(project)?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,
             "backend_config_sha256":authority.backend_config_sha256}});
+    if let Some(view) = &request.workspace {
+        run["workspace"] = json!(view);
+    }
     if !request.display.is_empty() {
         run["display"] = json!(request.display);
     }

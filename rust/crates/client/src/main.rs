@@ -1,5 +1,6 @@
 mod cli_args;
 mod cli_submit;
+mod metric_tools;
 
 use clap::{CommandFactory, FromArgMatches};
 use cli_args::*;
@@ -683,6 +684,10 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
         }
         return Ok(());
     }
+    if let Command::Init { dir, .. } = &args.command {
+        write_stdout_line(&serde_json::to_string_pretty(&metric_tools::init(dir)?)?)?;
+        return Ok(());
+    }
     if let Command::Sdk = &args.command {
         write_stdout_line(ml_exp_core::records::PYTHON_SDK.trim_end())?;
         return Ok(());
@@ -744,7 +749,14 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        let value = ml_exp_client::update::session_start(dir, enabled, &policy)?;
+        let mut value = ml_exp_client::update::session_start(dir, enabled, &policy)?;
+        let notes = value["context"].as_str().unwrap_or("");
+        let tip = if cfg.workspace.as_ref().is_some_and(|w| w.auto_create) {
+            "Log absolute steps with log_train/log_val/log_eval. Use tables for breakdowns. Compare --group Runs via the workspace link in ml-exp run tracking."
+        } else {
+            "For training metrics use ml-exp init --template llm-training or ml-exp tracking suggest PROJECT/RUN. Log absolute steps and send evaluation breakdowns with log_eval(tables=...)."
+        };
+        value["context"] = serde_json::json!(format!("{notes}\n{tip}").trim());
         if args.json {
             write_stdout_line(&value.to_string())?;
         } else if let Some(notes) = value["context"].as_str().filter(|s| !s.is_empty()) {
@@ -819,6 +831,8 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
     let (ambient_repo_cfg, ambient_settings) = if matches!(
         args.command,
         Command::Feedback { .. }
+            | Command::Workspace { .. }
+            | Command::Tracking { .. }
             | Command::Environment { .. }
             | Command::Data { .. }
             | Command::Backend { .. }
@@ -1233,6 +1247,23 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                 *reporting = Some(client.clone());
             }
             match command {
+                Command::Tracking { run, .. } => metric_tools::suggest(
+                    &client,
+                    &run,
+                    ambient_repo_cfg
+                        .project
+                        .as_deref()
+                        .or(settings.project.as_deref()),
+                    args.json,
+                )?,
+                Command::Workspace { project, group, .. } => {
+                    let project = project
+                        .as_deref()
+                        .or(ambient_repo_cfg.project.as_deref())
+                        .or(settings.project.as_deref())
+                        .ok_or("set --project or a project default")?;
+                    Output::Json(metric_tools::sync(&client, project, &group)?)
+                }
                 Command::Feedback {
                     message,
                     kind,
@@ -5843,6 +5874,9 @@ Compute, Data & Setup:
   agent        Enroll and autoscale elastic & BYO compute (RunPod, Modal, Colab, local GPUs)
   data         Upload, alias, list or cross-cluster sync immutable & shared datasets
   config       Save URL-bound credentials, default project/executor, or proxy settings
+  init         Create an llm-training metric template and SDK example
+  tracking     Suggest evaluation scores and tables from a Run
+  workspace    Sync a W&B group workspace
   session-start  Check for updates and print agent context at session start
   feedback     Report a bug, friction or suggestion, or --list reports
   update       Install a checksum-verified release or view embedded release notes (--changelog)

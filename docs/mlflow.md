@@ -5,6 +5,10 @@ or instead of [W&B](wandb.md). The server does this itself over MLflow's REST AP
 training containers need no MLflow client, credential or network access to MLflow.
 Records stay stored and queryable in ML-Expd whether or not MLflow is reachable.
 
+The [metric display rules](metrics.md) apply to new Runs. A scalar with
+publish = false stays in the ml-exp journal. The visible setting affects
+presentation only. Evaluation tables use their own artifact path.
+
 ## Configure
 
 Add an `mlflow` block to the private `tracking_config` file the deployment points

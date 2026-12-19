@@ -7,6 +7,31 @@ authoritative record; use them when an exact count matters. The training contain
 Slurm workers write to shared storage and the server reads them. Metrics remain stored
 and queryable in ML-Expd without W&B.
 
+## Managed group views
+
+Install wandb-workspaces==0.5.0 in the server tracking interpreter. The optional
+workspace worker uses the same private W&B settings and its own bounded process.
+A failed workspace write can retry independently of metric delivery.
+
+Enable automatic views with the [llm-training template](examples/llm-training.toml).
+The frozen W&B entity, project and group select one saved view. Without a group
+each Run has its own view. Choose unique groups within a W&B project. The service
+sets the global_step axis and filters the view by group. It adds visible metrics,
+collapsed diagnostics and native tables, up to 128 panels. Scores start as bars
+and become curves when a single history contains two measured steps. Use distinct
+metric names for final and periodic protocols when needed. Tables remain available
+at their original steps in W&B history. The panel shows the latest table.
+
+Inspect the state and link with ml-exp run tracking PROJECT/RUN. A user edit
+detected by the remote revision puts the view in EDITED and stops further writes.
+Other saved views and personal defaults stay unchanged. If updates fail five
+times, resolve the dependency or access issue and run ml-exp workspace sync
+--project PROJECT --group GROUP. The same command creates views for older Runs
+with confirmed W&B metrics. It does not republish history. Manual discovery samples
+up to 64 Runs, four attempts each and 4096 recent events or 4 MiB per attempt.
+A partial flag indicates sampling. The asynchronous HTTP operation is POST
+/api/runs/{project}/{run}/workspace-sync with an empty JSON object.
+
 ## Enable the integration
 
 The operator points `tracking_config` in the deployment file at a private JSON file:

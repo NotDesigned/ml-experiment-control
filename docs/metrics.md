@@ -4,6 +4,52 @@ Use [periodic evaluation and metric views](periodic-evaluation.md) to select
 primary curves, compare latest, best and final values and run bounded
 checkpoint evaluations while training continues.
 
+## Quick start for training projects
+
+With 0.43 or newer clients and workers, run the following in your repository.
+
+```bash
+ml-exp init --template llm-training
+ml-exp submit trial --group lr-sweep --preflight -- python train.py
+ml-exp run tracking my-project/trial
+ml-exp tracking suggest my-project/trial
+ml-exp workspace sync --project my-project --group lr-sweep
+```
+
+The first command writes an [SDK example](examples/llm_training.py) and
+[a template](examples/llm-training.toml). If configuration already exists,
+merge the generated ml-exp.metrics.toml manually. In pyproject.toml use
+the tool.ml-exp prefix. Choose your project and executor before submitting.
+Preflight only previews the request. Use the same command without --preflight to launch.
+
+```python
+with ml_exp.init() as run:
+    run.log_train(step=step, loss=loss, lr=lr, grad_norm=grad_norm, tokens_per_sec=throughput)
+    run.log_val(step=step, loss=val_loss)
+    run.log_eval(step=step, checkpoint_id=checkpoint, scores={"accuracy": accuracy},
+                 tables={"by_length": [{"length": n, "accuracy": a} for n, a in results]})
+```
+
+These helpers also exist at module level. Common optimizer and performance
+keys get optim/ and perf/ prefixes. Other training keys get train/. Use val/
+and eval/ for validation and evaluation. Short keys in units follow the same
+rules. Pass tables as uniform lists of records or columns/rows dictionaries.
+Each table has the existing SDK limits of 1024 rows, 64 columns and 64 KiB.
+Store the complete raw report under OUTPUT_DIR for later retrieval.
+Provide at least one scalar score per evaluation. Use the measured absolute
+step on resumed jobs and delayed evaluations. A second distinct step turns
+a score panel into a history curve. For automatic checkpoint evaluation see
+[periodic evaluation](periodic-evaluation.md).
+
+Set publish = false on a display rule to keep matching scalar observations,
+including explicit summaries, out of W&B and MLflow. Exact names can override
+a prefix per property. This also filters W&B audit payloads. The ml-exp journal
+retains the observations. Tables, public config and artifacts are separate.
+Never put secrets in any of them. Existing Runs keep their original routes.
+The read-only suggest command groups repeated numeric dimensions and proposes
+exact keys for review. Its JSON includes unclassified keys and sampling flags.
+It never edits config or old Runs. See [W&B group views](wandb.md#managed-group-views).
+
 ## Record and query
 
 Starting in 0.39.0, upgrade the client and workers and migrate training code to

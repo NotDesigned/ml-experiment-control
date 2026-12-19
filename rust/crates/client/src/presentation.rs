@@ -748,6 +748,13 @@ pub fn checkpoints(value: &Value, named: bool) -> String {
 /// One line per W&B Run, named by its Attempt only when the Run has more than one.
 pub fn tracking(value: &Value) -> String {
     let mut lines = vec![heading(value, false)];
+    if let Some(view) = value.get("workspace") {
+        lines.push(format!(
+            "Workspace {}  {}",
+            show(&view["state"]),
+            view["url"].as_str().unwrap_or("")
+        ));
+    }
     let route = object(get(value, "wandb"));
     lines.push(if get(route, "enabled") == true {
         format!(
@@ -4193,6 +4200,9 @@ pub fn preflight_summary(value: &Value) -> String {
         text(get(value, "project"), "-"),
         text(get(value, "run_id"), "-")
     )];
+    if let Some(hint) = value["metrics_hint"].as_str() {
+        lines.push(hint.to_owned());
+    }
     let gpus = get(value, "gpus").as_u64().unwrap_or(0);
     let cpus = get(value, "cpus").as_u64().unwrap_or(0);
     let mem = get(value, "memory_gb").as_u64().unwrap_or(0);

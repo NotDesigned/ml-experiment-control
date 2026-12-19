@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 
-__version__ = "0.42.0"
+__version__ = "0.43.0"
 _active = None
 _lock = threading.RLock()
 _context = {"epoch", "timestamp", "dataset_id", "variant_id", "checkpoint_id",
@@ -83,6 +83,40 @@ class _Summary(dict):
         values = dict(*args, **kwargs)
         self._run.log(values, summary=True)
         super().update(values)
+
+
+def _qualified(name, prefix):
+    name = _label(name)
+    if name.startswith(prefix + "/"):
+        return name
+    if prefix == "train":
+        if name in ("grad_norm", "weight_norm", "loss_scale", "clip_fraction"):
+            prefix = "optim"
+        elif name in ("tokens_per_sec", "samples_per_sec", "peak_mem_gb", "step_time"):
+            prefix = "perf"
+        elif name.startswith(("optim/", "perf/")):
+            return name
+    return _label(prefix + "/" + name)
+
+
+def _names(data, prefix):
+    result = {}
+    for key, value in data.items():
+        name = _qualified(key, prefix)
+        if name in result:
+            raise ValueError("duplicate metric name: " + name)
+        result[name] = value
+    return result
+
+
+def _table_data(value):
+    if isinstance(value, dict) and "columns" in value and "rows" in value:
+        return value["columns"], value["rows"]
+    if isinstance(value, (list, tuple)) and value and isinstance(value[0], dict):
+        columns = list(value[0])
+        if all(isinstance(row, dict) and row.keys() == value[0].keys() for row in value):
+            return columns, [[row[k] for k in columns] for row in value]
+    raise ValueError("expected a columns/rows table or a list of records with matching keys")
 
 
 class Run:
@@ -176,6 +210,36 @@ class Run:
         self.units = {**units, **self.units}
         stream.seek(0, os.SEEK_END)
 
+    def log_train(self, *, step, units=None, **metrics):
+        """Record an absolute optimizer step, routing common optimizer and performance keys."""
+        self.log(_names(metrics, "train"), step=step, units=_names(units or {}, "train"))
+
+    def log_val(self, *, step, units=None, checkpoint_id=None, **metrics):
+        """Record validation curves at the measured training step."""
+        context = {} if checkpoint_id is None else {"checkpoint_id": _label(checkpoint_id)}
+        self.log(_names(metrics, "val"), step=step, units=_names(units or {}, "val"), **context)
+
+    def log_eval(self, *, step, scores, tables=None, checkpoint_id=None, units=None, **context):
+        """Validate all scores and bounded tables before appending any part of the evaluation."""
+        with _lock:
+            if self._rank != 0 or self._pid != os.getpid():
+                return
+            if self._closed:
+                raise RuntimeError("run has already finished")
+            if context.keys() - _context:
+                raise ValueError("unknown evaluation context")
+            step = _scalar(step)
+            if checkpoint_id is not None:
+                context["checkpoint_id"] = _label(checkpoint_id)
+            lines = []
+            for name, table in _names(tables or {}, "eval").items():
+                columns, rows = _table_data(table)
+                lines.append(_encode({"ml_exp": 1, "table": _table(
+                    name, columns, rows, step, checkpoint_id)}))
+            self.log(_names(scores, "eval"), step=step, units=_names(units or {}, "eval"), **context)
+            self._file.writelines(lines)
+            self._file.flush()
+
     def log_table(self, name, columns, rows, *, step, checkpoint_id=None):
         """Send a bounded public result table without advancing the training step."""
         with _lock:
@@ -257,6 +321,24 @@ def log(data, *, step=None, **options):
     if _active is None:
         raise RuntimeError("call ml_exp.init() before log()")
     _active.log(data, step=step, **options)
+
+
+def _current():
+    if _active is None:
+        raise RuntimeError("call ml_exp.init() before logging")
+    return _active
+
+
+def log_train(**kwargs):
+    _current().log_train(**kwargs)
+
+
+def log_val(**kwargs):
+    _current().log_val(**kwargs)
+
+
+def log_eval(**kwargs):
+    _current().log_eval(**kwargs)
 
 
 def log_table(name, columns, rows, *, step, checkpoint_id=None):
