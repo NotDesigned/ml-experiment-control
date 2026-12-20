@@ -78,26 +78,24 @@ def session(sdk, api, job):
     floor = 0
     remote_exists = False
     if job["resume"] == "must" or lineage_resume:
-        # One read per opened session: a Run this scope created before and a
+        # A Run this scope created before and a
         # person deleted is never recreated under the same name. For a lineage
         # continuation on its first open (resume == "allow"), tolerate a parent
         # Run that has not flushed its first row to W&B yet.
         try:
-            remote = request('REMOTE_READ', lambda: api.run(
-                f'{route["entity"]}/{route["project"]}/{identity}'))
+            remote = request('REMOTE_READ', lambda: remote_run(api, job))
         except RequestFailed as exc:
             if lineage_resume and job["resume"] == "allow" and exc.code == 'WANDB_REMOTE_RUN_MISSING':
                 remote = None
             else:
                 raise
         if remote is not None:
-            if (remote.id, remote.entity, remote.project) != (
-                    identity, route["entity"], route["project"]):
-                raise ValueError("remote identity differs")
             remote_exists = True
-            last = getattr(remote, "lastHistoryStep", None)
-            if isinstance(last, int) and last >= 0:
-                floor = last + 1
+            last = request("REMOTE_READ", lambda: remote.lastHistoryStep)
+            count = request("REMOTE_READ", lambda: remote.history_line_count)
+            if type(last) is not int or type(count) is not int or last + 1 != count:
+                raise RequestFailed("WANDB_HISTORY_NOT_READY")
+            floor = count
     cfg_ml_expd = (job.get("config") or {}).get("ml_expd") if isinstance(job.get("config"), dict) else None
     wandb_group = (
         cfg_ml_expd.get("group")
@@ -148,6 +146,12 @@ def dispatch(job):
                   overrides={"base_url": "https://api.wandb.ai"}, timeout=15)
     if operation == "default_entity":
         return {"entity": request('DEFAULT_ENTITY', lambda: api.default_entity)}
+    if operation == "history":
+        remote = request("REMOTE_READ", lambda: remote_run(api, job))
+        return request("REMOTE_READ", lambda: history_page(remote, job["physical"], job["scope_id"]))
+    if operation == "begin":
+        handle = session(sdk, api, job)
+        return {"physical": max(handle.step, floors[job["wandb_id"]])}
     if operation == "apply":
         handle = session(sdk, api, job)
         for definition in job["definitions"]:
@@ -158,9 +162,12 @@ def dispatch(job):
         if isinstance(transition_note, str) and transition_note:
             handle.summary["ml_expd/last_transition"] = transition_note
         step = start = max(handle.step, floors.get(job["wandb_id"], 0))
+        if job["history"] and job.get("physical") != start:
+            raise RequestFailed("WANDB_HISTORY_NOT_READY")
         note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
         for raw_record in job["history"]:
             record = dict(raw_record)
+            record["ml_expd/scope"] = job["scope"]["id"]
             if record.get("ml_expd/kind") == "metric_table":
                 table = json.loads(record["ml_expd/record"])["table"]
                 record["global_step"] = table["step"]
@@ -177,8 +184,8 @@ def dispatch(job):
                     del handle.summary[key]
             for key, value in patch["set"].items():
                 handle.summary[key] = value
-        # The SDK's own acknowledgement: wandb-core has taken every row above.
-        # It is not a read of W&B, which may still miss or repeat a row.
+        # Transport receipt only. The publisher checks the remote history
+        # independently, including after timeouts and partial writes.
         if job["history"] and handle.step != step:
             raise RequestFailed('WANDB_WRITE_FAILED')
         return {"applied": True, "rows": step - start}

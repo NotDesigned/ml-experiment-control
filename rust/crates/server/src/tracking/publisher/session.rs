@@ -3,9 +3,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// Rows one visit sends. W&B is not read back, so a batch costs one journal
-/// read, one summary and one SDK acknowledgement however large it is.
-const BATCH: i64 = 8192;
+/// Maximum unconfirmed journal rows per scope.
+pub(super) const BATCH: i64 = 8192;
 /// Journal payload one visit may load.
 pub(super) const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
@@ -13,6 +12,8 @@ pub(super) const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 pub(super) enum Next {
     /// More to do for this scope now: rows left, or a Run to finish.
     More,
+    /// W&B has yet to index this window. Yield to other journals.
+    Verify,
     /// Nothing to do until the journal grows.
     Idle,
 }
@@ -44,8 +45,7 @@ impl Session {
         }
         self.sdk.as_mut().ok_or(Error::Transport)
     }
-    /// Killing the child loses what wandb-core still holds; W&B may then miss
-    /// rows the SDK had accepted. That is the mirror's accepted cost.
+    /// In-flight rows remain unconfirmed until a fresh history read.
     pub(super) fn lost(&mut self) {
         self.sdk = None;
     }

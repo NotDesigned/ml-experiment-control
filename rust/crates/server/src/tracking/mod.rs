@@ -27,11 +27,11 @@ type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid private W&B publisher configuration")]
     Configuration,
-    #[error("W&B SDK communication unavailable; rows are resent from the cursor")]
+    #[error("W&B SDK communication unavailable; pending rows require verification")]
     Transport,
     #[error("W&B SDK is not installed in the configured interpreter")]
     SdkMissing,
-    #[error("W&B SDK request failed: {0}; rows are resent from the cursor")]
+    #[error("W&B SDK request failed: {0}; pending rows require verification")]
     SdkRequest(&'static str),
     #[error("W&B publication blocked: {0}; journal and cursor retained")]
     Publication(&'static str),

@@ -191,7 +191,7 @@ impl Store {
         self.require_scope(guard, scope)?;
         Ok(batches)
     }
-    /// Whether a derived row follows `after`: the one reason a finished W&B Run
+    /// Whether a derived row follows `after`: one reason a finished W&B Run
     /// is resumed.
     pub fn derived_after(&self, guard: &RecordGuard<'_>, scope: &str, after: i64) -> Result<bool> {
         self.require_scope(guard, scope)?;

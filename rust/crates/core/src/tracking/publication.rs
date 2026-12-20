@@ -1,9 +1,5 @@
-//! Pure W&B publication planning for a best-effort mirror.
-//!
-//! The journal, result archives and MLflow are the authoritative record. W&B is
-//! sent each journal row once, in order, and the cursor advances when the SDK
-//! accepted a batch; a failed send is retried from the cursor. Nothing here
-//! reads W&B back. The publisher shell owns the SDK, the store and clocks.
+//! Pure W&B publication planning. The publisher shell verifies the next
+//! window against remote history and owns the SDK, the store and clocks.
 
 use std::collections::BTreeMap;
 
@@ -40,7 +36,7 @@ pub enum Step {
 /// One scope as the shell observed it locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
-    /// Rows the SDK accepted.
+    /// Confirmed prefix of this journal.
     pub cursor: i64,
     /// Rows in the journal.
     pub total: i64,

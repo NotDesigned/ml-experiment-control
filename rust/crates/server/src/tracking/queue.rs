@@ -103,6 +103,13 @@ impl Queue {
             std::mem::take(&mut self.schedule).due_at(scope, now.saturating_add(idle.delay));
     }
 
+    // Verification still needs a turn with an unchanged journal. Reusing
+    // idle() would let can_defer skip that turn indefinitely.
+    pub(super) fn verify(&mut self, scope: &str, now: u64) {
+        self.idle.remove(scope);
+        self.schedule = std::mem::take(&mut self.schedule).due_at(scope, now.saturating_add(10));
+    }
+
     pub(super) fn backlog(&mut self, scope: &str, now: u64) {
         self.idle.remove(scope);
         self.schedule = std::mem::take(&mut self.schedule).due_at(scope, now);

@@ -1,9 +1,10 @@
 # Optional W&B publication
 
 ML-Expd mirrors accepted experiment records to W&B official Cloud from the
-server. The mirror is best effort: W&B may rarely miss or repeat a row. The
-platform's own journal, its result archives and [MLflow](mlflow.md) are the
-authoritative record; use them when an exact count matters. The training container needs no W&B SDK/key or W&B network access;
+server. Starting with 0.45.5, the publisher checks new history against W&B
+before advancing its cursor. The platform journal, its result archives and
+[MLflow](mlflow.md) remain authoritative. The training container needs no W&B
+SDK, key or network access.
 Slurm workers write to shared storage and the server reads them. Metrics remain stored
 and queryable in ML-Expd without W&B.
 
@@ -140,8 +141,10 @@ summary value instead of falling back to unrelated history. Unrelated
 client-owned summary keys are not removed. Failed Attempts can retain valid
 measurements; filter `ml_expd/state` when comparing successful runs.
 
-Finished W&B Runs are not reopened, with one exception: a
-[derived batch](#derived-metrics-after-a-run-ended) added after the Run ended.
+When worker records, archived results or a [derived batch](#derived-metrics-after-a-run-ended)
+arrive after a W&B Run closes, ML-Expd resumes the same ID and finishes it again.
+Replaying identical input does not create new journal rows. The upgrade does
+not automatically publish old unresolved tails from already closed Runs.
 To remove metric names from a finished W&B Run, publish a new one with
 [`run rebuild-wandb`](#rebuild-a-finished-wb-run-without-some-metrics).
 Publication does not rename accepted points or reset
@@ -169,15 +172,21 @@ ml-exp run tracking --project my-study --run trial-001
 The status API returns the frozen route, W&B URLs, sent/pending counts,
 timestamps and a fixed diagnostic. It makes no cloud request.
 
-**How rows are sent.** The publisher sends each Attempt's journal rows to its W&B
-Run in order through the official SDK, in batches of up to 8192 rows. A batch
-counts as sent when the SDK has logged every row and its own synchronous step
-acknowledgement shows them all taken. W&B is not read back. `confirmed` is then
-the cursor: how many rows the SDK accepted, and `pending` is the rest of `total`.
-`last_confirmed_at` is when the cursor last moved.
+**How rows are sent.** The publisher reserves one window of up to 8192 journal
+rows per Attempt before sending any history. The reservation records the W&B
+Run ID, the journal range and the first physical W&B step to check. The official
+SDK can accept a row before it reaches the cloud. The publisher checks every
+physical step on a bounded history page and matches `ml_expd/scope`,
+`ml_expd/sequence` and `ml_expd/event_id` against the journal. The scope
+distinguishes Attempts that share a W&B Run during a lineage resume.
+
+`confirmed` advances only after the entire new window is present. `pending`
+includes uploaded rows still awaiting verification. `last_confirmed_at` is
+when the cursor last moved. The summary watermark tracks SDK acceptance
+separately. Pre-upgrade confirmations retain their original meaning.
 
 **Idle runs.** Every 30 seconds the publisher looks for new runs and late
-evaluation results in the local journal. For an idle run already in the queue,
+training or evaluation results in the local journal. For an idle run already in the queue,
 it checks the latest sequence and W&B run ID every two seconds. A change makes
 that run eligible for the next turn. While the journal stays quiet, checks for the job
 ending slow from two seconds to 30 seconds. An unchanged run with no provider
@@ -188,30 +197,31 @@ With `on_metric`, a job that drains without metrics is marked
 Starting with 0.45.4, the publisher remembers how far it checked when skipping
 an empty run, so a late first metric or evaluation can still start publication.
 
-**Errors.** A failed send leaves the cursor where it was, and the same rows are
-sent again on the next attempt, with backoff up to five minutes. Rows the SDK took
-before the failure can then appear twice in W&B. `failures` counts consecutive
-errors and is reset by the next accepted batch.
+**Errors and restarts.** A pending window survives an interrupted write, a
+restart or an unavailable read. The publisher checks again after ten seconds
+while the W&B index catches up. Other Runs get their own turns. An incomplete
+page or a difference between the history count and index cannot authorize a
+retry. Failed requests back off for up to five minutes.
 
-**Restarts.** The cursor is saved with the journal, so after a restart publication
-continues from it and accepted rows are not sent again. Rows the SDK accepted but
-had not yet uploaded are lost if its process is killed. An orderly API stop
-flushes the SDK sessions. This needs `KillMode=mixed` in the service unit, as in
-[`ml-expd.service`](../rust/deploy/ml-expd.service): under systemd's default the
-SDK child and `wandb-core` also receive SIGTERM and die at once, losing what they
-hold. The deploy tool does not change units; add it to an existing one by hand.
+If rows are still missing after two minutes, the publisher flushes the SDK
+session. It requires a complete, stable read at least one minute later before
+sending only the absent identities. Already verified rows stay recorded across
+restarts. Repairs appear at later physical steps. Use the training axis on charts.
+W&B offers no atomic commit shared with the local journal. Extremely delayed
+external writes can still race a repair. Conflicting identities block progress.
+No periodic scan reconciles old confirmations or changes made to them later.
 
-Nothing compares W&B with the journal afterwards, and nothing repairs a missing
-or repeated W&B row. `ml-expd-rs --repair-tracking` is retired: it prints an
-explanation and changes nothing. To replace a W&B Run wholesale, use
-[`run rebuild-wandb`](#rebuild-a-finished-wb-run-without-some-metrics).
+An orderly API stop flushes SDK sessions. Use `KillMode=mixed` as in
+[`ml-expd.service`](../rust/deploy/ml-expd.service). The deploy tool leaves
+existing units unchanged. The retired `ml-expd-rs --repair-tracking` flag
+prints an explanation and changes nothing.
 
 | `status` | Meaning |
 |---|---|
 | `PENDING` | Rows are waiting to be sent |
-| `SYNCED` | Every row and the summary were accepted by the SDK; the W&B Run is open |
+| `SYNCED` | New history has been verified and the SDK accepted the summary |
 | `FINISHED` | The W&B Run was finished: `finished` for a Run that succeeded, `failed` otherwise |
-| `RETRY_PENDING` | The last attempt failed; `error` says why and the same rows are sent again |
+| `RETRY_PENDING` | The last attempt failed. Check `error` for the reason |
 | `REMOTE_RUN_MISSING` | A person deleted the W&B Run; it is never recreated and the scope stops |
 | `LOCAL_ONLY` | W&B publication is disabled for this Run |
 
@@ -220,6 +230,8 @@ explanation and changes nothing. To replace a W&B Run wholesale, use
 | `WANDB_SDK_NOT_INSTALLED` | Operator must install the optional SDK |
 | `WANDB_AUTHENTICATION_FAILED`, `WANDB_PERMISSION_DENIED` | The server's key cannot write to the route |
 | `WANDB_INIT_FAILED`, `WANDB_WRITE_FAILED`, `WANDB_REMOTE_READ_FAILED` | An SDK call failed; retried |
+| `WANDB_HISTORY_NOT_READY` | Wait for the physical index to agree with the resumed Run |
+| `WANDB_HISTORY_CONFLICT` | A sequence or event ID conflicts with the pending window. Inspect the Run before retrying |
 | `WANDB_REMOTE_RUN_MISSING` | See `REMOTE_RUN_MISSING` |
 | `DISPLAY_NAME_CONFLICT` | Two observations with one name in one row |
 | `JOURNAL_HISTORY_PROJECTION_INVALID`, `JOURNAL_METRIC_DEFINITIONS_INVALID`, `JOURNAL_AUTHORITY_UNAVAILABLE` | A journal record could not be published |
@@ -271,7 +283,7 @@ so the W&B Run is not reopened for it. Training rows are not resent or changed.
 W&B cannot delete one metric key from a Run. To remove metric names from an
 Attempt's finished W&B Run, the platform publishes a new W&B Run for the
 Attempt from its own records, leaving out every observation with a listed name,
-and binds the Attempt to the new W&B id. Rows are sent the same best-effort way. It never deletes or changes a W&B Run:
+and binds the Attempt to the new W&B id. New rows undergo the same verification. It never deletes or changes a W&B Run:
 check the new Run, then delete the old one yourself in W&B.
 
 ```bash

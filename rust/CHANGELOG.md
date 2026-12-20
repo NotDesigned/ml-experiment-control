@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.5 (2026-12-20)
+
+- Resume the same W&B Run when worker or result archive metrics arrive after it closed. Previously unresolved closed journals stay untouched on upgrade.
+- Verify new history by Attempt, sequence and event ID before advancing the W&B cursor. After partial writes and restarts, wait for indexing and retry only the missing rows.
+
 ## 0.45.4 (2026-12-19)
 
 - Stop revisiting drained W&B runs that never logged a metric. A late first metric or evaluation can still start publication for a newly skipped run.

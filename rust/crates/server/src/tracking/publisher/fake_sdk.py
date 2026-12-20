@@ -65,6 +65,26 @@ class Handle:
         return read()["runs"][self.id]["project"]
 
     @property
+    def history_line_count(self):
+        return len(read()["runs"][self.id]["history"])
+
+    def _exec(self, query, *, specs):
+        assert "sampledHistory" in query and "historyLineCount" in query
+        data = read()
+        if data.get("read_failure"):
+            raise RuntimeError("sensitive diagnostic must not be transported")
+        rows = data["runs"][self.id]["history"]
+        spec = json.loads(specs[0])
+        count = len(rows)
+        page = [{k: r[k] for k in spec["keys"]}
+                for r in rows[spec["minStep"]:spec["maxStep"]]]
+        if data.get("short_page"):
+            page = page[:-1]
+        last = count - 1 - int(data.get("index_lag", 0))
+        return {"project": {"run": {"name": self.id, "historyLineCount": count,
+                "historyKeys": {"lastStep": last}, "sampledHistory": [page]}}}
+
+    @property
     def lastHistoryStep(self):
         return max((row["_step"] for row in read()["runs"][self.id]["history"]), default=-1)
 
