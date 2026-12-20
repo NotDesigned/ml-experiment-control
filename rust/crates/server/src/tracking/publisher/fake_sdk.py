@@ -35,6 +35,9 @@ class Summary:
 
     def __setitem__(self, key, value):
         data = read()
+        if data.pop("fail_summary", False):
+            write(data)
+            raise RuntimeError("summary failed")
         data["runs"][self.identity]["summary"][key] = value
         write(data)
 
@@ -77,10 +80,10 @@ class Handle:
         spec = json.loads(specs[0])
         count = len(rows)
         page = [{k: r[k] for k in spec["keys"]}
-                for r in rows[spec["minStep"]:spec["maxStep"]]]
+                for r in rows if spec["minStep"] <= r["_step"] < spec["maxStep"]]
         if data.get("short_page"):
             page = page[:-1]
-        last = count - 1 - int(data.get("index_lag", 0))
+        last = self.lastHistoryStep - int(data.get("index_lag", 0))
         return {"project": {"run": {"name": self.id, "historyLineCount": count,
                 "historyKeys": {"lastStep": last}, "sampledHistory": [page]}}}
 

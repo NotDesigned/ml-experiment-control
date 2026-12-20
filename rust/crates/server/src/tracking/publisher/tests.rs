@@ -1521,8 +1521,15 @@ fn lagging_or_sampled_history_neither_advances_nor_repeats_the_window() {
         data["index_lag"] = json!(0);
         data["short_page"] = json!(true);
     });
-    change_saved(&f, &scope, |s| s["pending"]["issued"] = json!(0));
     assert_eq!(f.visit(&scope).unwrap(), Next::Verify);
+    change_saved(&f, &scope, |s| s["pending"]["issued"] = json!(0));
+    let error = f.visit(&scope).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Publication("WANDB_HISTORY_NOT_READY")
+    ));
+    record_failure(&f.store, &scope, &mut f.session, &error);
+    assert_eq!(f.status(&scope)["error"], "WANDB_HISTORY_NOT_READY");
     assert_eq!(f.status(&scope)["confirmed"], 0);
     assert_eq!(f.cloud()["logs"], 4);
     assert_eq!(f.cloud()["finishes"], 0);
@@ -1536,27 +1543,60 @@ fn lagging_or_sampled_history_neither_advances_nor_repeats_the_window() {
 
 #[test]
 fn accepted_batch_with_internal_loss_repairs_the_hole_and_keeps_the_suffix() {
+    for compact_steps in [true, false] {
+        let mut f = Fixture::new(json!({"index_lag":1}));
+        let scope = f.scope("train");
+        f.append(&scope, 1..=5);
+        assert_eq!(f.visit(&scope).unwrap(), Next::Verify);
+        f.restart();
+        let id = f.status(&scope)["wandb_id"].as_str().unwrap().to_owned();
+        f.edit_cloud(|data| {
+            data["index_lag"] = json!(0);
+            let history = data["runs"][&id]["history"].as_array_mut().unwrap();
+            history.remove(2);
+            if compact_steps {
+                for (i, row) in history.iter_mut().enumerate() {
+                    row["_step"] = json!(i);
+                }
+            }
+        });
+        expire_window(&mut f, &scope);
+        f.restart();
+        settle(&mut f, &scope);
+        assert_eq!(f.cloud()["logs"], 6);
+        assert_eq!(f.status(&scope)["confirmed"], 5);
+        assert_eq!(f.rows(&scope).last().unwrap()["ml_expd/sequence"], 3);
+        f.assert_each_record_once(&scope, 5);
+        // The next window after a restart must use the real physical step,
+        // including when the previous tail had a hole.
+        f.restart();
+        f.append(&scope, 6..=6);
+        settle(&mut f, &scope);
+        f.assert_each_record_once(&scope, 6);
+    }
+}
+
+#[test]
+fn another_scope_sharing_the_run_cannot_confirm_an_identical_event() {
     let mut f = Fixture::new(json!({"index_lag":1}));
     let scope = f.scope("train");
-    f.append(&scope, 1..=5);
+    f.append(&scope, 1..=2);
     assert_eq!(f.visit(&scope).unwrap(), Next::Verify);
-    f.restart();
     let id = f.status(&scope)["wandb_id"].as_str().unwrap().to_owned();
     f.edit_cloud(|data| {
         data["index_lag"] = json!(0);
-        let history = data["runs"][&id]["history"].as_array_mut().unwrap();
-        history.remove(2);
-        for (i, row) in history.iter_mut().enumerate() {
-            row["_step"] = json!(i);
-        }
+        data["runs"][&id]["history"][0]["ml_expd/scope"] = json!("sibling");
     });
+    assert_eq!(f.visit(&scope).unwrap(), Next::Verify);
+    assert_eq!(f.status(&scope)["confirmed"], 0);
+    assert_eq!(f.state(&scope)["pending"]["seen"], json!([2]));
     expire_window(&mut f, &scope);
-    f.restart();
     settle(&mut f, &scope);
-    assert_eq!(f.cloud()["logs"], 6);
-    assert_eq!(f.status(&scope)["confirmed"], 5);
-    assert_eq!(f.rows(&scope).last().unwrap()["ml_expd/sequence"], 3);
-    f.assert_each_record_once(&scope, 5);
+    assert_eq!(f.status(&scope)["confirmed"], 2);
+    assert_eq!(f.cloud()["logs"], 3);
+    let rows = f.rows(&scope);
+    assert_eq!(rows[2]["ml_expd/scope"], scope);
+    assert_eq!(rows[2]["ml_expd/sequence"], 1);
 }
 
 #[test]
@@ -1583,5 +1623,28 @@ fn an_unavailable_read_or_a_conflicting_identity_never_authorizes_replay() {
     f.edit_cloud(|data| data["runs"][&id]["history"][1]["ml_expd/event_id"] = json!("m2"));
     settle(&mut f, &scope);
     assert_eq!(f.cloud()["logs"], 3);
+    f.assert_each_record_once(&scope, 3);
+}
+
+#[test]
+fn summary_failure_after_the_last_row_recovers_without_repeating_history() {
+    let mut f = Fixture::new(json!({"fail_summary":true}));
+    let scope = f.scope("train");
+    f.append(&scope, 1..=3);
+    f.succeed(&scope);
+    assert!(matches!(
+        f.visit(&scope),
+        Err(Error::SdkRequest("WANDB_WRITE_FAILED"))
+    ));
+    assert_eq!(f.status(&scope)["confirmed"], 0);
+    f.restart();
+    assert_eq!(f.visit(&scope).unwrap(), Next::More);
+    assert_eq!(f.status(&scope)["confirmed"], 4);
+    assert_eq!(f.status(&scope)["display_confirmed"], 0);
+    until_finished(&mut f, &scope);
+    assert_eq!(f.status(&scope)["display_confirmed"], 4);
+    assert_eq!(f.cloud()["logs"], 4);
+    let id = f.status(&scope)["wandb_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.cloud()["runs"][&id]["summary"]["loss"], 0.75);
     f.assert_each_record_once(&scope, 3);
 }

@@ -21,6 +21,7 @@ pub(super) struct Window {
     // The first physical step we have not completely checked. Saved in the
     // same document as seen, so losing either update just repeats a read.
     physical: i64,
+    lines: i64,
     pub(super) seen: BTreeSet<i64>,
     pub(super) issued: u64,
     drained: Option<u64>,
@@ -30,6 +31,7 @@ pub(super) struct Window {
 #[derive(Deserialize)]
 struct Page {
     physical: i64,
+    lines: i64,
     more: bool,
     records: Vec<(i64, String)>,
 }
@@ -64,22 +66,29 @@ impl Delivery<'_, '_, '_> {
             || w.through <= confirmed
             || w.through > visit.total
             || w.through - confirmed > session::BATCH
-            || w.physical < 0
+            || !(0..=w.physical).contains(&w.lines)
             || w.seen.iter().any(|s| *s <= confirmed || *s > w.through)
         {
             return Err(Error::Identity);
         }
         let reply = self.call(&json!({
             "operation":"history", "api_key":job["api_key"], "route":job["route"],
-            "wandb_id":visit.wandb_id, "scope_id":visit.scope, "physical":w.physical
+            "wandb_id":visit.wandb_id, "scope_id":visit.scope, "physical":w.physical, "lines":w.lines
         }))?;
         if reply["index_pending"] == true {
+            if now()?.saturating_sub(w.issued) >= DRAIN_AFTER {
+                // Expose persistent coverage problems and use normal failure
+                // backoff without ever interpreting a short page as a gap.
+                return Err(Error::Publication("WANDB_HISTORY_NOT_READY"));
+            }
             return Ok(Some(Next::Verify));
         }
         let page: Page = serde_json::from_value(reply).map_err(why!(Error::Transport))?;
         if page.physical < w.physical
             || page.physical - w.physical > session::BATCH
-            || page.records.len() as i64 > page.physical - w.physical
+            || page.lines < w.lines
+            || page.lines - w.lines > page.physical - w.physical
+            || page.records.len() as i64 > page.lines - w.lines
         {
             return Err(Error::Transport);
         }
@@ -100,6 +109,7 @@ impl Delivery<'_, '_, '_> {
         }
         let changed = page.physical != w.physical;
         w.physical = page.physical;
+        w.lines = page.lines;
         if w.seen.len() as i64 == w.through - confirmed {
             let through = w.through;
             advance(visit, through, w.display_sent)?;
@@ -159,11 +169,16 @@ impl Delivery<'_, '_, '_> {
                 .as_i64()
                 .filter(|i| *i >= 0)
                 .ok_or(Error::Transport)?;
+            let lines = start["lines"]
+                .as_i64()
+                .filter(|i| (0..=physical).contains(i))
+                .ok_or(Error::Transport)?;
             let w = saved.pending.get_or_insert_with(|| Window {
                 wandb_id: visit.wandb_id.into(),
                 after: confirmed,
                 through,
                 physical,
+                lines,
                 seen: BTreeSet::new(),
                 issued: 0,
                 drained: None,
@@ -172,7 +187,7 @@ impl Delivery<'_, '_, '_> {
             if w.through != through || through > visit.total {
                 return Err(Error::Identity);
             }
-            if w.physical != physical {
+            if w.physical != physical || w.lines != lines {
                 // A shared Run grew between the read and the new session.
                 return Ok(Next::Verify);
             }

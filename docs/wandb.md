@@ -176,7 +176,8 @@ timestamps and a fixed diagnostic. It makes no cloud request.
 rows per Attempt before sending any history. The reservation records the W&B
 Run ID, the journal range and the first physical W&B step to check. The official
 SDK can accept a row before it reaches the cloud. The publisher checks every
-physical step on a bounded history page and matches `ml_expd/scope`,
+physical step on a bounded history page. If the step numbers skip positions,
+the tail must account for the entire increase in W&B's row count. It matches `ml_expd/scope`,
 `ml_expd/sequence` and `ml_expd/event_id` against the journal. The scope
 distinguishes Attempts that share a W&B Run during a lineage resume.
 
@@ -200,7 +201,7 @@ an empty run, so a late first metric or evaluation can still start publication.
 **Errors and restarts.** A pending window survives an interrupted write, a
 restart or an unavailable read. The publisher checks again after ten seconds
 while the W&B index catches up. Other Runs get their own turns. An incomplete
-page or a difference between the history count and index cannot authorize a
+page or an index lagging behind the reported row count cannot authorize a
 retry. Failed requests back off for up to five minutes.
 
 If rows are still missing after two minutes, the publisher flushes the SDK
@@ -230,7 +231,7 @@ prints an explanation and changes nothing.
 | `WANDB_SDK_NOT_INSTALLED` | Operator must install the optional SDK |
 | `WANDB_AUTHENTICATION_FAILED`, `WANDB_PERMISSION_DENIED` | The server's key cannot write to the route |
 | `WANDB_INIT_FAILED`, `WANDB_WRITE_FAILED`, `WANDB_REMOTE_READ_FAILED` | An SDK call failed; retried |
-| `WANDB_HISTORY_NOT_READY` | Wait for the physical index to agree with the resumed Run |
+| `WANDB_HISTORY_NOT_READY` | The index or history page lacks enough evidence to proceed safely |
 | `WANDB_HISTORY_CONFLICT` | A sequence or event ID conflicts with the pending window. Inspect the Run before retrying |
 | `WANDB_REMOTE_RUN_MISSING` | See `REMOTE_RUN_MISSING` |
 | `DISPLAY_NAME_CONFLICT` | Two observations with one name in one row |

@@ -1,7 +1,7 @@
 """Small, fresh history reads through the public SDK's GraphQL transport.
 
-Only request the identity columns. A sampled result is evidence only when
-every physical step in the requested interval is present exactly once.
+Only request identity columns. Prove coverage against the physical step
+interval or, for a sparse tail, the independently reported row count.
 """
 
 PAGE = 8192
@@ -24,7 +24,7 @@ def remote_run(api, job):
     return run
 
 
-def history_page(run, start, scope):
+def history_page(run, start, lines, scope):
     spec = {"keys": ["_step", "ml_expd/scope", "ml_expd/sequence", "ml_expd/event_id"],
             "minStep": start, "maxStep": start + PAGE, "samples": PAGE + 2}
     data = run._exec(HISTORY, specs=[json.dumps(spec)])["project"]["run"]
@@ -32,19 +32,29 @@ def history_page(run, start, scope):
         raise ValueError("unexpected run")
     count = data["historyLineCount"]
     last = (data["historyKeys"] or {}).get("lastStep", -1)
-    if type(count) is not int or type(last) is not int or count < start or last + 1 != count:
+    if (type(count) is not int or type(last) is not int or count < lines
+            or last + 1 - start < count - lines):
         return {"index_pending": True}
-    end = min(start + PAGE, count)
+    end = min(start + PAGE, last + 1)
+    more = end <= last
     page, = data["sampledHistory"]
     # Some W&B backends include the upper boundary as an extra sample.
-    if page and page[-1]["_step"] == end and end < count:
+    if page and page[-1]["_step"] == end and more:
         page = page[:-1]
-    if len(page) != end - start:
+    # A producer can skip a step. The entire tail must account for exactly
+    # the increase in historyLineCount, including rows from sibling scopes.
+    expected = end - start if more else count - lines
+    if len(page) != expected or lines + expected > count:
         return {"index_pending": True}
     records = []
-    for step, row in enumerate(page, start):
-        if row["_step"] != step or not isinstance(row["ml_expd/scope"], str):
+    previous = start - 1
+    for row in page:
+        step = row["_step"]
+        if type(step) is not int or not previous < step < end or not isinstance(row["ml_expd/scope"], str):
             raise ValueError("history coverage")
+        previous = step
         if row["ml_expd/scope"] == scope:
             records.append([row["ml_expd/sequence"], row["ml_expd/event_id"]])
-    return {"physical": end, "more": end < count, "records": records}
+    if previous != end - 1:
+        return {"index_pending": True}
+    return {"physical": end, "lines": lines + len(page), "more": more, "records": records}
