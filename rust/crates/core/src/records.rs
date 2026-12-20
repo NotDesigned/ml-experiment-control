@@ -662,9 +662,8 @@ pub struct CursorAdvance {
     pub display_version: Option<i64>,
 }
 
-/// Check a cursor advance the trusted publisher reports after the W&B SDK
-/// accepted rows through `through`. W&B is a best-effort mirror: this proves
-/// only that the advance belongs to this scope's frozen route and current W&B
+/// The trusted publisher verifies W&B history. Here we check only
+/// that the advance belongs to this scope's frozen route and current W&B
 /// id and stays inside its journal. The HTTP/public worker ingress must never
 /// expose a cursor advancement API.
 pub fn cursor_advance(

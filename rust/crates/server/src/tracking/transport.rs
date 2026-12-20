@@ -78,7 +78,13 @@ impl Sdk {
                 "-I",
                 "-u",
                 "-c",
-                concat!(include_str!("workspace.py"), "\n", include_str!("sdk.py")),
+                concat!(
+                    include_str!("workspace.py"),
+                    "\n",
+                    include_str!("history.py"),
+                    "\n",
+                    include_str!("sdk.py")
+                ),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -160,6 +166,7 @@ impl Sdk {
                 "WANDB_REMOTE_RUN_MISSING" => Err(Error::SdkRequest("WANDB_REMOTE_RUN_MISSING")),
                 "WANDB_INIT_FAILED" => Err(Error::SdkRequest("WANDB_INIT_FAILED")),
                 "WANDB_REMOTE_READ_FAILED" => Err(Error::SdkRequest("WANDB_REMOTE_READ_FAILED")),
+                "WANDB_HISTORY_NOT_READY" => Err(Error::SdkRequest("WANDB_HISTORY_NOT_READY")),
                 "WANDB_WRITE_FAILED" => Err(Error::SdkRequest("WANDB_WRITE_FAILED")),
                 "WANDB_DEFAULT_ENTITY_FAILED" => {
                     Err(Error::SdkRequest("WANDB_DEFAULT_ENTITY_FAILED"))

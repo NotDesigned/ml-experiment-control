@@ -13,10 +13,9 @@ BOUND = 8 * 1024 * 1024
 # Each open W&B Run is a stream inside wandb-core on a small shared host.
 SESSION_LIMIT = 16
 sessions = {}
-# The next history step W&B holds for a resumed Run. After a resume the SDK's
-# own `step` can trail it; W&B then drops every row logged below it, so a
-# publisher starting there never advances.
-floors = {}
+# Known next physical step and row count. They can differ after a gap.
+# A resumed handle's step can lag behind the actual W&B history.
+heads = {}
 
 
 class RequestFailed(Exception):
@@ -56,7 +55,7 @@ def exact(stream, length):
 def close(identity):
     """Flush and end one session. It is forgotten even if the SDK fails."""
     handle, directory = sessions.pop(identity)
-    floors.pop(identity, None)
+    heads.pop(identity, None)
     try:
         handle.finish(exit_code=0)
     finally:
@@ -75,29 +74,26 @@ def session(sdk, api, job):
     route = job["route"]
     scope = job["scope"]
     lineage_resume = bool(job.get("lineage_resume"))
-    floor = 0
+    floor = count = 0
     remote_exists = False
     if job["resume"] == "must" or lineage_resume:
-        # One read per opened session: a Run this scope created before and a
-        # person deleted is never recreated under the same name. For a lineage
+        # Never recreate a previously opened Run. For a lineage
         # continuation on its first open (resume == "allow"), tolerate a parent
         # Run that has not flushed its first row to W&B yet.
         try:
-            remote = request('REMOTE_READ', lambda: api.run(
-                f'{route["entity"]}/{route["project"]}/{identity}'))
+            remote = request('REMOTE_READ', lambda: remote_run(api, job))
         except RequestFailed as exc:
             if lineage_resume and job["resume"] == "allow" and exc.code == 'WANDB_REMOTE_RUN_MISSING':
                 remote = None
             else:
                 raise
         if remote is not None:
-            if (remote.id, remote.entity, remote.project) != (
-                    identity, route["entity"], route["project"]):
-                raise ValueError("remote identity differs")
             remote_exists = True
-            last = getattr(remote, "lastHistoryStep", None)
-            if isinstance(last, int) and last >= 0:
-                floor = last + 1
+            last = request("REMOTE_READ", lambda: remote.lastHistoryStep)
+            count = request("REMOTE_READ", lambda: remote.history_line_count)
+            if type(last) is not int or type(count) is not int or last + 1 < count or count < 0:
+                raise RequestFailed("WANDB_HISTORY_NOT_READY")
+            floor = last + 1
     cfg_ml_expd = (job.get("config") or {}).get("ml_expd") if isinstance(job.get("config"), dict) else None
     wandb_group = (
         cfg_ml_expd.get("group")
@@ -125,7 +121,7 @@ def session(sdk, api, job):
         directory.cleanup()
         raise
     sessions[identity] = (handle, directory)
-    floors[identity] = floor
+    heads[identity] = (floor, count)
     return handle
 
 
@@ -148,6 +144,20 @@ def dispatch(job):
                   overrides={"base_url": "https://api.wandb.ai"}, timeout=15)
     if operation == "default_entity":
         return {"entity": request('DEFAULT_ENTITY', lambda: api.default_entity)}
+    if operation == "history":
+        remote = request("REMOTE_READ", lambda: remote_run(api, job))
+        page = request("REMOTE_READ", lambda: history_page(
+            remote, job["physical"], job["lines"], job["scope_id"]))
+        if remote.id in heads and page.get("more") is False and page["physical"] >= heads[remote.id][0]:
+            heads[remote.id] = (page["physical"], page["lines"])
+        return page
+    if operation == "begin":
+        handle = session(sdk, api, job)
+        floor, lines = heads[job["wandb_id"]]
+        if handle.step > floor:
+            # A sibling scope or an interrupted writer has unverified rows.
+            raise RequestFailed("WANDB_HISTORY_NOT_READY")
+        return {"physical": floor, "lines": lines}
     if operation == "apply":
         handle = session(sdk, api, job)
         for definition in job["definitions"]:
@@ -157,10 +167,13 @@ def dispatch(job):
         transition_note = job.get("transition_note")
         if isinstance(transition_note, str) and transition_note:
             handle.summary["ml_expd/last_transition"] = transition_note
-        step = start = max(handle.step, floors.get(job["wandb_id"], 0))
+        step = start = max(handle.step, heads[job["wandb_id"]][0])
+        if job["history"] and job.get("physical") != start:
+            raise RequestFailed("WANDB_HISTORY_NOT_READY")
         note_pending = transition_note if isinstance(transition_note, str) and transition_note else None
         for raw_record in job["history"]:
             record = dict(raw_record)
+            record["ml_expd/scope"] = job["scope"]["id"]
             if record.get("ml_expd/kind") == "metric_table":
                 table = json.loads(record["ml_expd/record"])["table"]
                 record["global_step"] = table["step"]
@@ -177,8 +190,8 @@ def dispatch(job):
                     del handle.summary[key]
             for key, value in patch["set"].items():
                 handle.summary[key] = value
-        # The SDK's own acknowledgement: wandb-core has taken every row above.
-        # It is not a read of W&B, which may still miss or repeat a row.
+        # Transport receipt only. The publisher checks the remote history
+        # independently, including after timeouts and partial writes.
         if job["history"] and handle.step != step:
             raise RequestFailed('WANDB_WRITE_FAILED')
         return {"applied": True, "rows": step - start}
@@ -187,7 +200,7 @@ def dispatch(job):
         # Forget it first: a failed finish must not leave a dead handle that
         # every later request for this Run would be sent to.
         _, directory = sessions.pop(job["wandb_id"])
-        floors.pop(job["wandb_id"], None)
+        heads.pop(job["wandb_id"], None)
         try:
             request('WRITE', lambda: handle.finish(exit_code=job["exit_code"]))
         finally:

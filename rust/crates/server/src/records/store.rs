@@ -351,6 +351,19 @@ impl Store {
             )?;
         }
         health::advance(tx, &keyed, before, seq, &accepted)?;
+        // A pre-upgrade Run has no finish watermark. Only a new append to a
+        // previously complete Run arms it. Never replay old unresolved tails
+        // on upgrade, or wake a Run for an idempotent append.
+        if seq > before {
+            tx.execute(
+                "UPDATE native_publications SET state=json_set(state,'$.finished_through',?2)
+                 WHERE scope=?1 AND json_extract(state,'$.remote_finished')=1
+                 AND json_extract(state,'$.ever_opened')=1
+                 AND json_extract(state,'$.finished_through') IS NULL
+                 AND EXISTS(SELECT 1 FROM scopes WHERE id=?1 AND confirmed=?2)",
+                params![scope, before],
+            )?;
+        }
         tx.execute("UPDATE scopes SET status='PENDING' WHERE confirmed<? AND error IS NULL AND status NOT IN ('LOCAL_ONLY','PENDING') AND id=?",params![seq,scope])?;
         self.require_guard(guard)?;
             Ok(seq)
@@ -469,6 +482,32 @@ impl Store {
         self.require_scope(guard, scope)?;
         Ok(value)
     }
+    /// Identity-only read-back check, including derived rows. No decoding of
+    /// metric payloads and no second projection while verifying a window.
+    pub(crate) fn publication_ids(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        self.require_scope(guard, scope)?;
+        let sql = format!(
+            "SELECT seq,event_id FROM {} WHERE scope_key=? AND seq>? AND seq<=? ORDER BY seq",
+            self.published()
+        );
+        let ids = self.database.read_only(|connection| -> Result<_> {
+            let keyed = ScopeRow::find(connection, scope)?;
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params![keyed.key, after, through], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        self.require_scope(guard, scope)?;
+        Ok(ids)
+    }
+
     pub fn event_id(
         &self,
         guard: &RecordGuard<'_>,
@@ -959,9 +998,8 @@ impl Store {
         })
     }
 
-    /// Move the W&B cursor to `through` once the SDK accepted every row up to it,
-    /// and with `display` record that the summary for it was sent too. W&B is a
-    /// best-effort mirror, so no remote read-back is required.
+    /// Advance the trusted publisher's verified prefix. The display has a
+    /// separate watermark because a summary write can fail after history landed.
     pub fn advance_publication(
         &self,
         guard: &RecordGuard<'_>,

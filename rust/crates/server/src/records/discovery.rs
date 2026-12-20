@@ -13,6 +13,9 @@ impl Store {
                  OR (json_extract(w.state,'$.skipped_through') IS NOT NULL
                      AND EXISTS(SELECT 1 FROM events WHERE scope_key=k.scope_key
                          AND seq>json_extract(w.state,'$.skipped_through')))
+                 OR (json_extract(w.state,'$.finished_through') IS NOT NULL
+                     AND EXISTS(SELECT 1 FROM events WHERE scope_key=k.scope_key
+                         AND seq>json_extract(w.state,'$.finished_through')))
                  OR EXISTS(SELECT 1 FROM derived_events
                     WHERE scope_key=k.scope_key AND seq>s.confirmed))",
         )

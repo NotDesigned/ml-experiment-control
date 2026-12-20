@@ -1,7 +1,6 @@
-//! W&B as a best-effort mirror of the journal. Each Attempt's rows are sent to
-//! its one W&B Run in order, the cursor advances when the SDK accepted them,
-//! and a failed send is retried from the cursor. W&B is never read back: the
-//! journal, result archives and MLflow are the authoritative record.
+//! Mirror an Attempt's journal to its frozen W&B destination. Persist the
+//! pending range before logging and verify event identities in remote history
+//! before advancing. The journal remains authoritative.
 use super::{Error, Result, Runtime, transport::Sdk};
 use crate::background::Worker;
 use crate::records::{RecordGuard, Store};
@@ -22,6 +21,7 @@ use std::{
     },
     time::Instant,
 };
+mod delivery;
 mod session;
 use session::{Next, Session};
 
@@ -36,6 +36,14 @@ struct Saved {
     remote_finished: bool,
     #[serde(default)]
     ever_opened: bool,
+    /// High-water mark captured before the remote finish. Unlike the current
+    /// journal total this cannot include rows that raced with finish().
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_through: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<delivery::Window>,
     /// The last sequence skipped without opening an on-metric Run. A late
     /// first metric can start that Run without reopening a real finished one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +177,7 @@ impl Publisher {
                 let now = clock();
                 match &outcome {
                     Ok(Next::More) => queue.backlog(&scope, now),
+                    Ok(Next::Verify) => queue.verify(&scope, now),
                     Ok(Next::Idle) => queue.idle(&scope, now),
                     Err(_) => queue.failed(&scope, now),
                 }
@@ -193,7 +202,7 @@ fn candidate_scopes(store: &Store) -> Result<BTreeSet<String>> {
 }
 fn record_failure(store: &Store, scope: &str, session: &mut Session, error: &Error) {
     // A complete per-Run error frame leaves the pipe usable. A broken pipe does
-    // not: the child is dropped, and every scope resends from its cursor.
+    // not: the child is dropped. Pending windows survive and are checked first.
     if matches!(error, Error::Transport | Error::SdkMissing) {
         session.lost();
     }
@@ -305,12 +314,16 @@ fn publish_ended(
     }
     let mut reopened = false;
     if saved.remote_finished {
-        // A real finished Run only resumes for derived results. A skipped
-        // journal has no remote Run and can still get its first training metric.
+        // Worker and archive delivery can outlive the provider. A skipped
+        // journal can also receive its first metric after it was drained.
+        let grew_after_finish = saved.ever_opened
+            && total > confirmed
+            && saved.finished_through.is_some_and(|last| total > last);
         let grew_after_skip = !saved.ever_opened
             && confirmed == 0
             && saved.skipped_through.is_some_and(|last| total > last);
         if !grew_after_skip
+            && !grew_after_finish
             && !store
                 .derived_after(&guard, scope, confirmed)
                 .map_err(why!(Error::Storage))?
@@ -347,6 +360,16 @@ fn publish_ended(
         };
         save(&visit, &saved, phase, None)?;
     }
+    // A crash between cursor commit and clearing the window leaves only
+    // this bookkeeping write to finish.
+    if saved
+        .pending
+        .as_ref()
+        .is_some_and(|w| w.through == confirmed)
+    {
+        saved.pending = None;
+        save(&visit, &saved, "PENDING", None)?;
+    }
     let display_current = status["display_version"] == tracking::DISPLAY_VERSION
         && status["display_confirmed"] == confirmed;
     // An on-metric journal containing only lifecycle records never advances
@@ -369,7 +392,7 @@ fn publish_ended(
             lifecycle["state"].as_str(),
             Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT")
         );
-    let is_terminal = drained || ended.is_some();
+    let is_terminal = drained || ended.is_some() || saved.last_exit.is_some();
     if waiting_for_metric {
         if is_terminal {
             saved.skipped_through = Some(total);
@@ -449,7 +472,10 @@ fn publish_ended(
             &visit, runtime, session, &mut saved, job, confirmed, cancelled,
         ),
         Step::Finish => {
-            let exit_code = i32::from(!ml_exp_core::records::succeeded(&lifecycle, ended));
+            let exit_code = match saved.last_exit {
+                Some(code) if !drained && ended.is_none() => code,
+                _ => i32::from(!ml_exp_core::records::succeeded(&lifecycle, ended)),
+            };
             finish(
                 &visit, runtime, session, &mut saved, job, exit_code, cancelled,
             )
@@ -459,6 +485,12 @@ fn publish_ended(
         // A Run this scope opened before is gone. Recreating it would publish a
         // partial copy under the same name, so the scope stops and says why.
         Err(Error::SdkRequest(code @ "WANDB_REMOTE_RUN_MISSING")) => {
+            // A just-created Run may not be visible to the public API yet.
+            if let Some(w) = &saved.pending {
+                if delivery::now()?.saturating_sub(w.issued) < 120 {
+                    return Ok(Next::Verify);
+                }
+            }
             saved.remote_missing = true;
             save(&visit, &saved, "REMOTE_RUN_MISSING", Some(code))?;
             session.mark_idle(scope, total);
@@ -487,8 +519,8 @@ fn carry_legacy(visit: &Visit<'_, '_>, state: &PublicationState, confirmed: i64)
     }
     Ok(through)
 }
-/// Send the rows after `confirmed`, with the summary for their end, and move the
-/// cursor as each request is accepted. With no rows left it sends the summary.
+/// One bounded window per turn. Checking a pending window only reads
+/// history. Recompute the projection when there is actual work to send.
 fn send(
     visit: &Visit<'_, '_>,
     runtime: &Runtime,
@@ -502,20 +534,28 @@ fn send(
         store,
         guard,
         scope,
-        total,
         ..
     } = visit;
+    let mut delivery = delivery::Delivery {
+        visit,
+        session,
+        runtime,
+        cancelled,
+    };
+    let batch = if saved.pending.is_some() {
+        if let Some(next) = delivery.check(&job, saved, confirmed)? {
+            return Ok(next);
+        }
+        saved.pending.as_ref().ok_or(Error::Identity)?.through - confirmed
+    } else {
+        delivery.session.batch.min(visit.total - confirmed)
+    };
     let mut events = store
-        .events_bounded(
-            guard,
-            scope,
-            confirmed,
-            session.batch,
-            session::WINDOW_BYTES,
-        )
+        .events_bounded(guard, scope, confirmed, batch, session::WINDOW_BYTES)
         .map_err(why!(Error::Storage))?;
     let through = events.last().map_or(confirmed, |e| e.seq);
-    let mut display = session
+    let mut display = delivery
+        .session
         .display(store, guard, scope, through)
         .map_err(why!(Error::Storage))?;
     let binding = store
@@ -537,6 +577,12 @@ fn send(
     }
     let history = events
         .iter()
+        .filter(|event| {
+            !saved
+                .pending
+                .as_ref()
+                .is_some_and(|w| w.seen.contains(&event.seq))
+        })
         .map(|event| tracking::history_record(&event.document(), &display).map_err(history_error))
         .collect::<Result<Vec<_>>>()?;
     let mut patch = tracking::summary_patch(
@@ -588,31 +634,11 @@ fn send(
         job["sdk_config"] = event.payload["config"].clone();
     }
     let frames = Sdk::frames(&job, history, json!(patch))?;
-    let mut cursor = confirmed;
-    for mut frame in frames {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(Error::Transport);
-        }
-        let rows = frame["history"].as_array().map_or(0, Vec::len);
-        if saved.ever_opened {
-            frame["resume"] = json!("must");
-        }
-        let applied = session.call(runtime, &frame, cancelled)?;
-        if applied["applied"] != true || applied["rows"] != rows {
-            return Err(Error::Transport);
-        }
-        cursor += i64::try_from(rows).map_err(why!(Error::Identity))?;
-        advance(visit, cursor, !frame["display"].is_null())?;
-        if !saved.ever_opened {
-            saved.ever_opened = true;
-            let phase = if cursor >= total { "SYNCED" } else { "PENDING" };
-            save(visit, saved, phase, None)?;
-        }
-    }
+    let next = delivery.write(&job, saved, confirmed, through, frames)?;
     if super::workspace::automatic(store, &binding, &rules, &display, &events).is_err() {
         eprintln!("W&B workspace update could not be queued");
     }
-    Ok(Next::More)
+    Ok(next)
 }
 /// Finish the W&B Run: `finished` for a Run that succeeded, `failed` otherwise.
 fn finish(
@@ -631,6 +657,8 @@ fn finish(
         return Err(Error::Transport);
     }
     saved.ever_opened = true;
+    saved.finished_through = Some(visit.total);
+    saved.last_exit = Some(exit_code);
     saved.remote_finished = true;
     saved.state.finished = true;
     save(visit, saved, "FINISHED", None)?;

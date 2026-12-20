@@ -35,6 +35,9 @@ class Summary:
 
     def __setitem__(self, key, value):
         data = read()
+        if data.pop("fail_summary", False):
+            write(data)
+            raise RuntimeError("summary failed")
         data["runs"][self.identity]["summary"][key] = value
         write(data)
 
@@ -63,6 +66,26 @@ class Handle:
     @property
     def project(self):
         return read()["runs"][self.id]["project"]
+
+    @property
+    def history_line_count(self):
+        return len(read()["runs"][self.id]["history"])
+
+    def _exec(self, query, *, specs):
+        assert "sampledHistory" in query and "historyLineCount" in query
+        data = read()
+        if data.get("read_failure"):
+            raise RuntimeError("sensitive diagnostic must not be transported")
+        rows = data["runs"][self.id]["history"]
+        spec = json.loads(specs[0])
+        count = len(rows)
+        page = [{k: r[k] for k in spec["keys"]}
+                for r in rows if spec["minStep"] <= r["_step"] < spec["maxStep"]]
+        if data.get("short_page"):
+            page = page[:-1]
+        last = self.lastHistoryStep - int(data.get("index_lag", 0))
+        return {"project": {"run": {"name": self.id, "historyLineCount": count,
+                "historyKeys": {"lastStep": last}, "sampledHistory": [page]}}}
 
     @property
     def lastHistoryStep(self):

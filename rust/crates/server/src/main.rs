@@ -21,8 +21,7 @@ struct Args {
     /// Existing/partial registries are refused; no provider job is created.
     #[arg(long, requires = "config", conflicts_with = "check")]
     initialize: bool,
-    /// Retired: W&B publication is a best-effort mirror that resends from its
-    /// cursor by itself. Accepted so old scripts get an explanation, not an error.
+    /// Retired. The W&B publisher checks pending windows automatically.
     #[arg(long, num_args=3, hide=true, conflicts_with_all=["check","initialize"])]
     repair_tracking: Vec<String>,
     #[arg(long, default_value = "127.0.0.1:18765")]
@@ -140,8 +139,8 @@ async fn main() -> std::process::ExitCode {
     }
     if !args.repair_tracking.is_empty() {
         println!(
-            "--repair-tracking does nothing now: W&B is a best-effort mirror. The publisher \
-             resends unacknowledged rows from its cursor after a restart; the journal, \
+            "--repair-tracking does nothing now. The W&B publisher \
+             checks unconfirmed rows against remote history after a restart. The journal, \
              results and MLflow are the authoritative record."
         );
         return std::process::ExitCode::SUCCESS;
