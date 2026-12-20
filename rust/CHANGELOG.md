@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.7 (2026-12-20)
+
+- Process explicit Slurm checkpoint backfills independently of live training uploads. Repeated requests still share one queue entry.
+- Bound each 16 MiB Slurm checkpoint PUT to 45 seconds on the new gateway worker. A stalled part uses the existing write-once retry and archive verification protocol.
+
 ## 0.45.6 (2026-12-20)
 
 - Reject inaccessible --mount-run and --fork-state sources before preparing a new job. An existing unsubmitted request with an invalid mount stops with a reason. Ready runtimes waiting for submission now show AWAITING_SUBMISSION.

@@ -136,7 +136,7 @@ pub struct Service {
     tracking: ml_exp_core::tracking::RoutingSettings,
     runtime_builder: Option<Arc<dyn RuntimeBuilder>>,
     checkpoint_polling: AtomicBool,
-    checkpoint_queue: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    checkpoint_queue: std::sync::Mutex<checkpoint_sync::Queues>,
     /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
     /// Slurm background discovery passes.
     settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,

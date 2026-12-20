@@ -139,7 +139,7 @@ ml-exp checkpoints PROJECT/TRAIN --attempt 1 --archive-final
 ml-exp checkpoints PROJECT/TRAIN --attempt 1 --json
 ```
 
-The first command queues a scan of the original attempt. Repeating it uses
+The first command queues a scan of the original attempt. One dedicated worker processes manual backfills independently of automatic uploads. Repeating it uses
 the same queue entry and verified receipts. It does not schedule training,
 enable retention or delete local files. Check that the highest step has a
 verified receipt in `archives` before restoring. A scan can finish with no matches.

@@ -49,7 +49,11 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
     }
     let root = Directory::open(Path::new(&context.state_root), false)
         .map_err(crate::managed::storage_failure!())?;
-    let http = client()?;
+    // The gateway only sends individual 16 MiB parts. Do not use the
+    // four-hour completion timeout inside a twenty-minute SSH operation.
+    // put() retries the same immutable object. Existing bytes must still
+    // pass the server's size and CRC checks before an archive is recorded.
+    let http = client_with_timeout(Duration::from_secs(45))?;
     let mut part_crc64 = Vec::with_capacity(parts.len());
     let mut file_sha256 = Vec::with_capacity(manifest.files.len());
     let mut parts = parts.into_iter().peekable();
@@ -99,6 +103,50 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn interrupted_put_retries_the_same_write_once_object() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = reqwest::Url::parse(&format!("http://{}/part", listener.local_addr().unwrap()))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            for first in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                while !data.ends_with(b"\r\n\r\nabc") {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0 && data.len() < 8192);
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8(data).unwrap().to_ascii_lowercase();
+                assert!(request.starts_with("put /part "));
+                assert!(request.contains("x-oss-forbid-overwrite: true"));
+                if first {
+                    std::thread::sleep(Duration::from_millis(600));
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+        let http = client_with_timeout(Duration::from_millis(300)).unwrap();
+        assert!(
+            put(
+                &http,
+                &uri,
+                ObjectTicketKind::AlibabaOss,
+                b"abc",
+                archive::crc64(b"abc")
+            )
+            .unwrap()
+        );
+        server.join().unwrap();
+    }
     #[test]
     fn gateway_scans_each_stable_file_once_without_overwriting_an_explicit_marker() {
         let dir = tempfile::tempdir().unwrap();
