@@ -17,6 +17,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A long automatic upload must not block an explicitly requested backfill.
+/// One owner per action even if discovery and the HTTP caller race. Both
+/// workers use the same durable registrations and never hold the queue over I/O.
+#[derive(Default)]
+pub(super) struct Queues {
+    automatic: BTreeSet<String>,
+    backfill: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Automatic,
+    Backfill,
+}
+
+impl Queues {
+    fn actions(&mut self, kind: Kind) -> &mut BTreeSet<String> {
+        match kind {
+            Kind::Automatic => &mut self.automatic,
+            Kind::Backfill => &mut self.backfill,
+        }
+    }
+
+    fn schedule(&mut self, action: &str, status: Option<&Value>, has_glob: bool) {
+        if status.is_some_and(|v| v["complete"] == true && v["retention_pending"] != true)
+            || self.automatic.contains(action)
+            || self.backfill.contains(action)
+        {
+            return;
+        }
+        if status.is_some_and(|s| s["backfill"] == true) {
+            self.backfill.insert(action.to_owned());
+        } else if has_glob {
+            self.automatic.insert(action.to_owned());
+        }
+    }
+}
+
 enum Progress {
     Watching,
     More,
@@ -117,7 +155,7 @@ impl Service {
     }
 
     /// Opt into one final archive on an ended, pre-scanner managed attempt.
-    /// Only queue work here. SSH and OSS remain in the single background worker.
+    /// Only queue work here. SSH and OSS remain in the dedicated backfill worker.
     pub(crate) fn archive_final(&self, project: &str, run: &str, attempt: &str) -> Result<Value> {
         self.validate_workspace(project, run)?;
         let prepared = self
@@ -185,25 +223,32 @@ impl Service {
         let Ok(status) = self.checkpoint_status(prepared) else {
             return;
         };
-        if !manifest.contains("\"checkpoint_glob\"")
-            && !status.as_ref().is_some_and(|s| s["backfill"] == true)
-        {
-            return;
-        }
-        if status.is_some_and(|v| v["complete"] == true && v["retention_pending"] != true) {
-            return;
-        }
-        if let Ok(mut queue) = self.checkpoint_queue.lock() {
-            queue.insert(action.into());
+        if let Ok(mut queues) = self.checkpoint_queue.lock() {
+            queues.schedule(
+                action,
+                status.as_ref(),
+                manifest.contains("\"checkpoint_glob\""),
+            );
         }
     }
 
-    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<Worker> {
+    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 2]> {
+        let automatic = self.checkpoint_worker("slurm-checkpoints", Kind::Automatic)?;
+        let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill)?;
+        self.checkpoint_polling.store(true, Ordering::Relaxed);
+        Ok([automatic, backfill])
+    }
+
+    fn checkpoint_worker(self: &Arc<Self>, name: &str, kind: Kind) -> Result<Worker> {
         let service = Arc::clone(self);
-        let worker = Worker::spawn("slurm-checkpoints", move |stop| {
+        Worker::spawn(name, move |stop| {
             let mut next = BTreeMap::<String, Instant>::new();
             while !stop.requested() {
-                let Ok(actions) = service.checkpoint_queue.lock().map(|q| q.clone()) else {
+                let Ok(actions) = service
+                    .checkpoint_queue
+                    .lock()
+                    .map(|mut q| q.actions(kind).clone())
+                else {
                     break;
                 };
                 for action in actions {
@@ -218,7 +263,7 @@ impl Service {
                         Ok(Some(delay)) => delay,
                         Ok(None) | Err(Error::Missing) => {
                             if let Ok(mut queue) = service.checkpoint_queue.lock() {
-                                queue.remove(&action);
+                                queue.actions(kind).remove(&action);
                             }
                             next.remove(&action);
                             continue;
@@ -232,9 +277,7 @@ impl Service {
                 }
             }
         })
-        .map_err(|_| Error::Configuration)?;
-        self.checkpoint_polling.store(true, Ordering::Relaxed);
-        Ok(worker)
+        .map_err(|_| Error::Configuration)
     }
 
     fn checkpoint_tick(&self, action: &str, stop: &AtomicBool) -> Result<Option<u64>> {
@@ -498,6 +541,36 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_queues_restore_only_requested_backfills_and_never_double_dispatch() {
+        let mut queues = Queues::default();
+        let requested = json!({"backfill":true,"complete":false});
+        queues.schedule("auto", None, true);
+        queues.schedule("old", None, false);
+        queues.schedule(
+            "done",
+            Some(&json!({"backfill":true,"complete":true})),
+            false,
+        );
+        queues.schedule("manual", Some(&requested), false);
+        queues.schedule("manual", Some(&requested), false);
+        queues.schedule("manual", None, true);
+        queues.schedule(
+            "prune",
+            Some(&json!({"complete":true,"retention_pending":true})),
+            true,
+        );
+        assert_eq!(
+            *queues.actions(Kind::Backfill),
+            BTreeSet::from(["manual".to_owned()])
+        );
+        queues.actions(Kind::Backfill).remove("manual");
+        assert_eq!(
+            *queues.actions(Kind::Automatic),
+            BTreeSet::from(["auto".to_owned(), "prune".to_owned()])
+        );
+    }
+
     #[test]
     fn backfill_uses_only_the_original_legacy_glob_and_never_overrides_policy() {
         let mut request: Request = serde_json::from_value(json!({
