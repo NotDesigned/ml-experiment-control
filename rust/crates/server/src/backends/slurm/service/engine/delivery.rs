@@ -280,7 +280,7 @@ impl Service {
     }
     /// The exact worker on shared storage, sent from this server's store only when it is
     /// absent. With `helper`, the gateway's fixed helper path is also made this worker.
-    fn ensure_worker(
+    pub(super) fn ensure_worker(
         &self,
         backend: &Backend,
         frozen: &Frozen,

@@ -1347,7 +1347,12 @@ impl Api {
         let is_running = state == "RUNNING";
         let is_queued = matches!(
             state.as_str(),
-            "QUEUED" | "PENDING" | "STARTING" | "BUILDING" | "PREPARING_IMAGE"
+            "QUEUED"
+                | "PENDING"
+                | "STARTING"
+                | "BUILDING"
+                | "PREPARING_IMAGE"
+                | "AWAITING_SUBMISSION"
         );
         let is_terminal = matches!(
             state.as_str(),

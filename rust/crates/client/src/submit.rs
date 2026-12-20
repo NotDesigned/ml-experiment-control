@@ -3092,13 +3092,44 @@ fn evaluate_preflight_resume(
     }))
 }
 
+fn check_mount_backend(source: &str, target: &str, catalog: &[Value]) -> Result<(), Error> {
+    let storage_family = |id: &str| {
+        catalog
+            .iter()
+            .find(|row| row["executor_id"] == id)
+            .and_then(|row| row["kind"].as_str())
+            .map(|kind| matches!(kind, "slurm" | "baremetal"))
+    };
+    if matches!((storage_family(source),storage_family(target)),(Some(a),Some(b)) if a!=b) {
+        return Err(Error::Submit(format!(
+            "--mount-run and --fork-state cannot share state between {source} and {target}. Use --resume-from RUN:CHECKPOINT with a verified OSS archive and read RESUME_DIR"
+        )));
+    }
+    Ok(())
+}
+
 fn preflight_resume_check(
     client: &Client,
     spec: &Spec,
     target_executor: &str,
     target_exec_doc: &Value,
+    catalog: &[Value],
     warnings: &mut Vec<String>,
 ) -> Result<Option<Value>, Error> {
+    if let Some(mounts) = spec.extra.get("mount_runs").and_then(Value::as_array) {
+        for mount in mounts {
+            let project = mount["project"].as_str().unwrap_or(&spec.project);
+            let run = mount["run_id"].as_str().ok_or(Error::Response)?;
+            let doc = client.get(&format!(
+                "/api/runs/{}/{}",
+                observation::segment(project)?,
+                observation::segment(run)?
+            ))?;
+            if let Some(source) = run_executor_from_doc(&doc).filter(|id| *id != target_executor) {
+                check_mount_backend(source, target_executor, catalog)?;
+            }
+        }
+    }
     if let Some(rf) = spec.extra.get("resume_from") {
         let src_run = rf
             .get("run_id")
@@ -3191,6 +3222,7 @@ fn preflight_resume_check(
         return Ok(None);
     };
     if let Some(src_exec) = run_executor_from_doc(&run_doc).filter(|&src| src != target_executor) {
+        check_mount_backend(src_exec, target_executor, catalog)?;
         warnings.push(format!(
             "cross-executor --fork-state ({src_exec} -> {target_executor}): RESUME_STATE_DIR only reads local shared storage on `{src_exec}` and will not copy files to `{target_executor}`; use --resume-from <run>:<checkpoint_id> for cross-executor OSS restore"
         ));
@@ -3280,7 +3312,7 @@ pub fn preflight_with_seeds(
         })
         .unwrap_or_default();
     let resume_from_info =
-        preflight_resume_check(client, &spec, &chosen_id, chosen, &mut warnings)?;
+        preflight_resume_check(client, &spec, &chosen_id, chosen, rows, &mut warnings)?;
     let available_shared = chosen
         .pointer("/capabilities/shared_datasets")
         .and_then(Value::as_array)
@@ -3730,7 +3762,14 @@ fn run_with_archive(
                 executor,
             )?;
             let plan = resolve(spec, identity, executor)?;
-            preflight_resume_check(client, spec, &plan.executor, executor, &mut Vec::new())?;
+            preflight_resume_check(
+                client,
+                spec,
+                &plan.executor,
+                executor,
+                rows,
+                &mut Vec::new(),
+            )?;
             if executor["enabled"] != true || executor["run_creation"] != true {
                 return Err(Error::Submit(format!(
                     "{} is not accepting new Runs",
@@ -5347,6 +5386,18 @@ mod tests {
         assert!(validate_saved_glob(&s, "pool-small", None).is_err());
     }
 
+    #[test]
+    fn reject_only_known_cross_family_mounts_before_upload() {
+        let catalog = [
+            json!({"executor_id":"shared","kind":"slurm"}),
+            json!({"executor_id":"pai","kind":"cloud"}),
+            json!({"executor_id":"other","kind":"slurm"}),
+        ];
+        assert!(check_mount_backend("shared", "pai", &catalog).is_err());
+        assert!(check_mount_backend("pai", "shared", &catalog).is_err());
+        assert!(check_mount_backend("shared", "other", &catalog).is_ok());
+        assert!(check_mount_backend("missing", "pai", &catalog).is_ok());
+    }
     #[test]
     fn preflight_and_submit_input_guards() {
         let mut s = spec();

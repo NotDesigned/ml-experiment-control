@@ -180,6 +180,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                         run,
                         attempt: target.attempt,
                         checkpoint,
+                        archive_final: false,
                     },
                 });
             }
@@ -308,6 +309,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             mut project,
             attempt,
             checkpoint,
+            archive_final,
         } => {
             resolve_optional_project_run(
                 &mut project,
@@ -324,6 +326,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
                     run,
                     attempt,
                     checkpoint,
+                    archive_final,
                 },
             }
         }

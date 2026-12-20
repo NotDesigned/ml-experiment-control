@@ -153,7 +153,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Show only active Runs (`running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
         #[arg(long, conflicts_with = "state")]
         active: bool,
-        /// Put all active Runs first (`RUNNING > STARTING > PREPARING_IMAGE > QUEUED`), followed by 5 most recent terminal Runs.
+        /// Put all active Runs first (`RUNNING > STARTING > PREPARING_IMAGE / AWAITING_SUBMISSION > QUEUED`), followed by 5 most recent terminal Runs.
         #[arg(long, conflicts_with = "active")]
         active_first: bool,
         /// Pin specific metric column(s), e.g. `--cols val/loss,eval/recall6_f1_mean`.
@@ -351,6 +351,9 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Inspect one exact checkpoint ID (`checkpoint.<sha256>`).
         #[arg(long)]
         checkpoint: Option<String>,
+        /// Queue an OSS archive of the highest step on a terminal pre-scanner Slurm attempt.
+        #[arg(long, requires = "attempt", conflicts_with = "checkpoint")]
+        archive_final: bool,
     },
     /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, or `step>=N`).
     Wait {
@@ -2146,6 +2149,9 @@ pub(crate) enum Run {
         attempt: Option<String>,
         #[arg(long)]
         checkpoint: Option<String>,
+        /// Queue an OSS archive of the highest step on a terminal pre-scanner Slurm attempt.
+        #[arg(long, requires = "attempt", conflicts_with = "checkpoint")]
+        archive_final: bool,
     },
     /// Remove an ended Attempt's state/ on backend storage once every checkpoint it
     /// registered has a verified object-store copy; outputs/ and records stay.
@@ -2405,7 +2411,17 @@ impl Run {
             },
             _ => return Ok(None),
         };
-        submissions::plan(command).map(Some)
+        let plan = submissions::plan(command)?;
+        if matches!(
+            self,
+            Self::Checkpoints {
+                archive_final: true,
+                ..
+            }
+        ) {
+            return plan.archive_final().map(Some);
+        }
+        Ok(Some(plan))
     }
 }
 

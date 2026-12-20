@@ -1057,6 +1057,10 @@ pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> Strin
             truncate_cell(value["reason"].as_str().unwrap_or("preparation ended"), 240)
         );
     }
+    if value["availability"] == "NO_ATTEMPT" && value["state"] == "AWAITING_SUBMISSION" {
+        return "AWAITING_SUBMISSION: runtime ready, no scheduler submission or training logs yet."
+            .into();
+    }
     if value["availability"] == "NO_ATTEMPT" && value["state"] == "PREPARING_IMAGE" {
         return "PREPARING_IMAGE: no training Attempt yet; training logs are unavailable.".into();
     }
@@ -2387,7 +2391,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         .as_str()
         // Keep the preparation phase and elapsed time in the concise view.
         .filter(|state| {
-            *state != "PREPARING_IMAGE"
+            !matches!(*state, "PREPARING_IMAGE" | "AWAITING_SUBMISSION")
                 || get(scheduler, "state") != "NOT_SUBMITTED"
                 || !get(preparation, "status").is_string()
         })
@@ -2580,7 +2584,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     }
     let is_queued = matches!(
         state.as_str(),
-        "BUILDING" | "PREPARING_IMAGE" | "QUEUED" | "PENDING" | "STARTING"
+        "BUILDING" | "PREPARING_IMAGE" | "AWAITING_SUBMISSION" | "QUEUED" | "PENDING" | "STARTING"
     );
     let is_running = state == "RUNNING";
     let is_terminal = matches!(
@@ -3728,7 +3732,7 @@ fn format_progress_metric_cell(row: &Value, max_width: usize) -> String {
     let elapsed = get(row, "elapsed_seconds").as_u64();
     let is_active = matches!(
         get(row, "state").as_str().unwrap_or(""),
-        "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE"
+        "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE" | "AWAITING_SUBMISSION"
     );
     let step_part = match (step_num, total_steps) {
         (Some(s), Some(tot)) if tot >= s => {

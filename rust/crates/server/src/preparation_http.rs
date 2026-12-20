@@ -112,6 +112,16 @@ async fn prepare(
         });
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        if let Some(slurm) = api.submissions() {
+            let run = request
+                .resolve(&project, &format!("sha256:{}", "0".repeat(64)))
+                .map_err(|_| invalid())?;
+            if slurm.accepts(&run.executor) {
+                slurm
+                    .check_state_sources(&project, &run)
+                    .map_err(crate::submission_http::creation_failure)?;
+            }
+        }
         if let Some(cloud) = api.cloud() {
             return cloud
                 .experiment_prepare(&project, request, external(&api.submissions()).as_ref())

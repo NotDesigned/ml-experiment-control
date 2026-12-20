@@ -373,6 +373,16 @@ impl From<crate::backends::cloud::Error> for Error {
                     "RETRY_SOURCE_NOT_THIS_ATTEMPT",
                     "a retry continues the Attempt it retries, from a checkpoint that Attempt registered; this checkpoint or Attempt is another one",
                 ),
+                ("STATE_SOURCE_NOT_MOUNTABLE", _) => (
+                    422,
+                    "STATE_SOURCE_NOT_MOUNTABLE",
+                    "--mount-run and --fork-state require an existing attempt on the same storage. Check the source or use --resume-from RUN:CHECKPOINT with a verified OSS archive",
+                ),
+                ("STATE_SOURCE_PURGED", _) => (
+                    422,
+                    "STATE_SOURCE_PURGED",
+                    "the source state is purged or being purged. Use --resume-from RUN:CHECKPOINT with a verified OSS archive",
+                ),
                 ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", _) => (
                     409,
                     "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED",
@@ -599,6 +609,8 @@ mod tests {
             ("WANDB_REBUILD_NAMES_INVALID", 422),
             ("OSS_DATASET_READ_FAILED", 503),
             ("OSS_DATASET_VERIFICATION_FAILED", 422),
+            ("STATE_SOURCE_NOT_MOUNTABLE", 422),
+            ("STATE_SOURCE_PURGED", 422),
             ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", 409),
             ("RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE", 409),
             ("CLOUD_CHECKPOINT_SCOPE_MISMATCH", 409),

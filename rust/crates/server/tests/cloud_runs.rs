@@ -172,6 +172,27 @@ fn create_reuse_restart_and_frozen_guard_without_provider_effects() {
             .experiment_prepare("demo", changed_setup, None)
             .is_err()
     );
+    // A Slurm-only or absent source has no cloud attempt. Reject before
+    // reserving the setup, rather than retrying a generic 404 forever.
+    for field in ["mount_runs", "resume_state_from"] {
+        let mut invalid = setup.clone();
+        invalid.request_id = "8".repeat(32);
+        invalid.run.insert(
+            field.into(),
+            if field == "mount_runs" {
+                json!([{"name":"state","run_id":"slurm-only","attempt_id":"attempt-001"}])
+            } else {
+                json!({"run_id":"slurm-only","attempt_id":"attempt-001"})
+            },
+        );
+        let id = invalid.id("demo").unwrap();
+        let error = service
+            .experiment_prepare("demo", invalid, None)
+            .unwrap_err();
+        assert_eq!(error.code, "STATE_SOURCE_NOT_MOUNTABLE");
+        assert_eq!(error.http_status, Some(422));
+        assert!(service.experiment_status("demo", &id).is_err());
+    }
     let mut oversized = setup.clone();
     oversized.request_id = "b".repeat(32);
     oversized.run.insert(

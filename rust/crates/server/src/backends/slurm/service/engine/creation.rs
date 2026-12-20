@@ -4,6 +4,35 @@ use super::*;
 use ml_exp_core::first_submission::native::creation::{self, Request};
 
 impl Service {
+    pub(crate) fn check_state_sources(&self, project: &str, request: &Request) -> Result<()> {
+        let backend = self
+            .backends
+            .get(&request.executor)
+            .ok_or(Error::Configuration)?;
+        let check = |owner: Option<&str>, run: &str, attempt: &str| {
+            let refused = Error::Admission(native::Error(
+                "--mount-run and --fork-state require an existing attempt on the same storage. Check the source or use --resume-from RUN:CHECKPOINT with a verified OSS archive",
+            ));
+            let prepared = self
+                .saved_attempt(owner.unwrap_or(project), run, attempt)?
+                .ok_or(refused)?;
+            if prepared.request.intent().target.storage_scope
+                != backend.profile.target.storage_scope
+            {
+                return Err(Error::Admission(native::Error(
+                    "cross-storage state mounts require --resume-from RUN:CHECKPOINT with a verified OSS archive",
+                )));
+            }
+            self.check_mount(backend, &prepared)
+        };
+        for mount in &request.mount_runs {
+            check(mount.project.as_deref(), &mount.run_id, &mount.attempt_id)?;
+        }
+        if let Some(src) = &request.resume_state_from {
+            check(src.project.as_deref(), &src.run_id, &src.attempt_id)?;
+        }
+        Ok(())
+    }
     pub fn with_tracking(mut self, settings: ml_exp_core::tracking::RoutingSettings) -> Self {
         self.tracking = settings;
         self
@@ -353,14 +382,7 @@ impl Service {
                 manifest["native_creation"].get("state_retention").cloned(),
             )
         } else {
-            // Pin the requested attempt even if the source run has since advanced.
-            for mount in &request.mount_runs {
-                let owner = mount.project.as_deref().unwrap_or(project);
-                let prepared = self
-                    .saved_attempt(owner, &mount.run_id, &mount.attempt_id)?
-                    .ok_or(Error::Missing)?;
-                self.check_mount(backend, &prepared)?;
-            }
+            self.check_state_sources(project, &request)?;
             let resolved = crate::records::resolve_tracking_route(
                 &self.settings.registry_root,
                 &self.tracking,
