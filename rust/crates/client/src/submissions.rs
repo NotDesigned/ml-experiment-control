@@ -889,12 +889,20 @@ fn observe_polling(
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
-    let (mut initial, recovery_error) = match send(&plan(command)?) {
-        Ok(value) => (Some(value), None),
+    let (mut initial, recovery_error, delivery) = match send(&plan(command)?) {
+        Ok(value) => (Some(value), None, false),
+        Err(Error::Http(failure))
+            if executing
+                && current["status"] == "PREPARED"
+                && failure.status == 503
+                && failure.error_code == "SLURM_DELIVERY_UNCONFIRMED" =>
+        {
+            (None, Some(Error::Http(failure)), true)
+        }
         Err(Error::Http(failure))
             if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
         {
-            (None, Some(Error::Http(failure)))
+            (None, Some(Error::Http(failure)), false)
         }
         Err(error)
             if !executing
@@ -917,7 +925,13 @@ fn observe_polling(
     };
     // File delivery can outlast the execute response. Only poll the original
     // ledger entry. A reconciliation error gets one lookup and no further write.
-    let mut delays = [3, 6, 9].into_iter();
+    // Allow four ten-second auto-submit cycles for an overlapping Slurm delivery.
+    let schedule: &[u64] = if delivery {
+        &[3, 7, 10, 10, 10]
+    } else {
+        &[3, 6, 9]
+    };
+    let mut delays = schedule.iter().copied();
     let mut previous = revision(current)?;
     let mut prior_status = current["status"]
         .as_str()
@@ -953,7 +967,11 @@ fn observe_polling(
         {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
-        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+        if executing
+            && recovery_error.is_some()
+            && matches!(status, "PREPARED" | "EXECUTING")
+            && !(delivery && snapshot["next_action"] == "REPREPARE")
+        {
             if let Some(seconds) = delays.next() {
                 previous = observed;
                 prior_status = status.to_owned();
@@ -962,7 +980,9 @@ fn observe_polling(
             }
         }
         let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
-        if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
+        // A pending delivery must not send the caller on to a reconcile POST.
+        if (recovery_error.is_some() && status != "VERIFIED" && (!pending || delivery))
+            || (!executing && pending)
         {
             return Err(with_source(
                 format!("ledger status {status}, scheduler outcome unavailable"),
@@ -1232,8 +1252,84 @@ mod recovery_tests {
     }
 
     #[test]
+    fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
+        let poll = |reads: Vec<Value>, seconds: u64| {
+            let mut reads = reads.into_iter();
+            let mut elapsed = 0;
+            let mut writes = 0;
+            let result = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    if request.is_mutation() {
+                        writes += 1;
+                        return Err(Error::Http(Box::new(
+                            ml_exp_core::diagnostic::HttpFailure::from_response(
+                                503,
+                                Some("SLURM_DELIVERY_UNCONFIRMED"),
+                                None,
+                                b"{}",
+                                "",
+                                0,
+                            ),
+                        )));
+                    }
+                    assert_eq!(
+                        request.path(),
+                        plan(Command::Show { submission: ID }).unwrap().path()
+                    );
+                    response(request, reads.next().unwrap())
+                },
+                |delay| elapsed += delay.as_secs(),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(elapsed, seconds);
+            assert!(reads.next().is_none());
+            result
+        };
+        let mut prepared = snapshot("PREPARED", 1);
+        prepared["delivery_failure"] = json!("UNCONFIRMED");
+        let mut running = snapshot("VERIFIED", 3);
+        running["execution"]["result"] = json!({
+            "submission": {"backend_job_id": "123"},
+            "observation": {"status": {"state": "RUNNING"}}
+        });
+        let mut reads = vec![prepared.clone(); 4];
+        reads.push(snapshot("EXECUTING", 2));
+        reads.push(running.clone());
+        assert_eq!(poll(reads, 40).unwrap(), running);
+
+        for state in [prepared.clone(), snapshot("EXECUTING", 2)] {
+            let error = poll(vec![state; 6], 40).unwrap_err();
+            assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+            assert_eq!(error.code(), "SLURM_DELIVERY_UNCONFIRMED");
+        }
+        for key in ["project", "run_id", "attempt_id"] {
+            let mut other = running.clone();
+            other[key] = json!(if key == "attempt_id" {
+                "attempt-002"
+            } else {
+                "other"
+            });
+            assert!(matches!(
+                poll(vec![prepared.clone(), other], 3),
+                Err(Error::SubmissionUnconfirmed { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn other_execute_failures_do_not_trigger_recovery() {
-        for (status, code) in [(409, "SUBMISSION_STATE_CONFLICT"), (500, "OTHER_ERROR")] {
+        for (status, code) in [
+            (409, "SUBMISSION_STATE_CONFLICT"),
+            (500, "OTHER_ERROR"),
+            (503, "SUBMISSION_BUSY"),
+            (500, "SLURM_DELIVERY_UNCONFIRMED"),
+        ] {
             let mut calls = 0;
             let result = observe_with(
                 Command::Execute {
