@@ -42,6 +42,33 @@ fn mode_and_glob(manifest: &Value) -> Result<(&str, Mode)> {
     Ok((pattern, mode))
 }
 
+// Legacy managed attempts did not copy their checkpoint policy into the
+// manifest. Admit only the original, hash-bound pattern, never a client path.
+fn backfill_pattern(manifest: &Value, project: &str, request: &Request) -> Result<String> {
+    let creation = &manifest["native_creation"];
+    if !creation["checkpoint_glob"].is_null()
+        || !creation["state_retention"].is_null()
+        || creation["periodic_eval"] == true
+        || request.checkpoint_archive == Some(Mode::Off)
+        || request.no_checkpoints
+    {
+        return Err(Error::Admission(native::Error(
+            "backfill requires a legacy Slurm run without automatic scanning, opt-out or retention",
+        )));
+    }
+    if creation["request_sha256"] != request.identity(project)? {
+        return Err(Error::Authority);
+    }
+    let pattern = request
+        .checkpoint_glob
+        .clone()
+        .ok_or(Error::Admission(native::Error(
+            "the original request has no checkpoint glob",
+        )))?;
+    checkpoints::validate_glob(&pattern).map_err(|_| Error::Authority)?;
+    Ok(pattern)
+}
+
 fn pending(rows: &[(Value, Option<Receipt>)], mode: Mode, final_scan: bool) -> Option<&Value> {
     let step = |(doc, _): &&(Value, Option<Receipt>)| doc["step"].as_u64();
     let row = match mode {
@@ -72,6 +99,79 @@ impl Service {
         }
     }
 
+    fn legacy_pattern(&self, prepared: &Prepared, manifest: &Value) -> Result<String> {
+        let b = &prepared.binding;
+        let root = self
+            .creation_root(&b.project)?
+            .child(OsStr::new(&b.run_id), false)
+            .map_err(|_| Error::Authority)?;
+        let request: Request =
+            serde_json::from_value(super::creation::read_json(&root, "request.json")?)
+                .map_err(|_| Error::Authority)?;
+        if request.run_id != b.run_id
+            || request.executor != prepared.request.intent().target.backend_id
+        {
+            return Err(Error::Authority);
+        }
+        backfill_pattern(manifest, &b.project, &request)
+    }
+
+    /// Opt into one final archive on an ended, pre-scanner managed attempt.
+    /// Only queue work here. SSH and OSS remain in the single background worker.
+    pub(crate) fn archive_final(&self, project: &str, run: &str, attempt: &str) -> Result<Value> {
+        self.validate_workspace(project, run)?;
+        let prepared = self
+            .saved_attempt(project, run, attempt)?
+            .ok_or(Error::Missing)?;
+        let action = prepared.plan["action_id"]
+            .as_str()
+            .ok_or(Error::Authority)?;
+        let backend = self
+            .backends
+            .get(&prepared.request.intent().target.backend_id)
+            .ok_or(Error::Configuration)?;
+        if !self.supports_scanning(backend)
+            || !self.supports_archive_restore(backend)
+            || prepared.binding.attempt_id != attempt
+            || self.actions.observe(action)?["execution"]["status"] != "VERIFIED"
+            || !self
+                .scheduler_observation(&prepared)?
+                .is_some_and(|s| s.observation.status.state.is_terminal())
+        {
+            return Err(Error::Admission(native::Error(
+                "archive-final requires a terminal managed Slurm attempt with checkpoint scanning and OSS enabled",
+            )));
+        }
+        let (raw, _) = prepared
+            .request
+            .prepared_content()
+            .ok_or(Error::Authority)?;
+        let manifest: Value = serde_json::from_str(raw).map_err(|_| Error::Authority)?;
+        self.legacy_pattern(&prepared, &manifest)?;
+        let frozen = Frozen::from_document(&manifest)
+            .map_err(|_| Error::Authority)?
+            .ok_or(Error::Authority)?;
+        if backend
+            .delivery
+            .as_ref()
+            .is_none_or(|d| d.root != frozen.root)
+            || backend.profile.target != prepared.request.intent().target
+            || backend.profile.run_root != prepared.request.intent().staging.runs_root
+        {
+            return Err(Error::Authority);
+        }
+        {
+            let _lock = self.lock()?;
+            if self.checkpoint_status(&prepared)?.is_none() {
+                let (now, _) =
+                    crate::projects::transition_context().map_err(|_| Error::Configuration)?;
+                self.save_checkpoint_status(&prepared, &json!({"status":"PENDING","phase":"BACKFILL","backfill":true,"failures":0,"complete":false,"updated_at":now,"attempt_sha256":prepared.binding.attempt_sha256}))?;
+            }
+            self.schedule_checkpoint_sync(&prepared);
+        }
+        self.checkpoints(project, run, attempt, None)
+    }
+
     pub(super) fn schedule_checkpoint_sync(&self, prepared: &Prepared) {
         if !self.checkpoint_polling.load(Ordering::Relaxed) {
             return;
@@ -79,15 +179,18 @@ impl Service {
         let Some((manifest, _)) = prepared.request.prepared_content() else {
             return;
         };
-        if !manifest.contains("\"checkpoint_glob\"") {
-            return;
-        }
         let Some(action) = prepared.plan["action_id"].as_str() else {
             return;
         };
-        if self.checkpoint_status(prepared).is_ok_and(|s| {
-            s.is_some_and(|v| v["complete"] == true && v["retention_pending"] != true)
-        }) {
+        let Ok(status) = self.checkpoint_status(prepared) else {
+            return;
+        };
+        if !manifest.contains("\"checkpoint_glob\"")
+            && !status.as_ref().is_some_and(|s| s["backfill"] == true)
+        {
+            return;
+        }
+        if status.is_some_and(|v| v["complete"] == true && v["retention_pending"] != true) {
             return;
         }
         if let Ok(mut queue) = self.checkpoint_queue.lock() {
@@ -137,6 +240,7 @@ impl Service {
     fn checkpoint_tick(&self, action: &str, stop: &AtomicBool) -> Result<Option<u64>> {
         let prepared = self.load(action)?;
         let prev = self.checkpoint_status(&prepared)?;
+        let backfill = prev.as_ref().is_some_and(|s| s["backfill"] == true);
         let complete = prev.as_ref().is_some_and(|v| v["complete"] == true);
         if complete && prev.as_ref().is_none_or(|v| v["retention_pending"] != true) {
             return Ok(None);
@@ -148,11 +252,11 @@ impl Service {
         let result = if complete {
             Ok(Progress::Complete)
         } else {
-            self.sync_checkpoint(&prepared, stop, &mut phase)
+            self.sync_checkpoint(&prepared, stop, &mut phase, backfill)
         };
         // Save completion BEFORE the first destructive operation. A lost SSH
         // response can leave state absent and must never restart discovery.
-        if !complete && matches!(&result, Ok(Progress::Complete)) {
+        if !backfill && !complete && matches!(&result, Ok(Progress::Complete)) {
             let (now, _) =
                 crate::projects::transition_context().map_err(|_| Error::Configuration)?;
             self.save_checkpoint_status(&prepared,&json!({"status":"COMPLETE","phase":"SCAN","failures":0,"updated_at":now,"complete":true,"retention_pending":true,"attempt_sha256":prepared.binding.attempt_sha256}))?;
@@ -162,7 +266,7 @@ impl Service {
         }
         let mut failures = 0;
         let drained = matches!(&result, Ok(Progress::Complete));
-        let retention = if drained || matches!(&result, Ok(Progress::Watching)) {
+        let retention = if !backfill && (drained || matches!(&result, Ok(Progress::Watching))) {
             self.reconcile_retention(&prepared, drained, stop)
                 .unwrap_or_else(|error| {
                     eprintln!("Slurm retention {action}: {error}");
@@ -185,7 +289,7 @@ impl Service {
             }
         };
         let (now, _) = crate::projects::transition_context().map_err(|_| Error::Configuration)?;
-        let report = json!({"status":status,"phase":phase,"failures":failures,"updated_at":now,"complete":drained,"retention_pending":drained && retention.is_some(),"attempt_sha256":prepared.binding.attempt_sha256});
+        let report = json!({"status":status,"phase":phase,"backfill":backfill,"failures":failures,"updated_at":now,"complete":drained,"retention_pending":drained && retention.is_some(),"attempt_sha256":prepared.binding.attempt_sha256});
         self.save_checkpoint_status(&prepared, &report)?;
         Ok(delay)
     }
@@ -204,6 +308,7 @@ impl Service {
         prepared: &Prepared,
         stop: &AtomicBool,
         phase: &mut &'static str,
+        backfill: bool,
     ) -> Result<Progress> {
         let intent = prepared.request.intent();
         let backend = self
@@ -215,7 +320,14 @@ impl Service {
             .prepared_content()
             .ok_or(Error::Authority)?;
         let manifest: Value = serde_json::from_str(raw).map_err(|_| Error::Authority)?;
-        let (pattern, mode) = mode_and_glob(&manifest)?;
+        let legacy;
+        let (pattern, mode) = if backfill {
+            self.require_live(&prepared.binding.project, &prepared.binding.run_id)?;
+            legacy = self.legacy_pattern(prepared, &manifest)?;
+            (legacy.as_str(), Mode::Final)
+        } else {
+            mode_and_glob(&manifest)?
+        };
         let frozen = Frozen::from_document(&manifest)
             .map_err(|_| Error::Authority)?
             .ok_or(Error::Authority)?;
@@ -245,7 +357,26 @@ impl Service {
             next_step = next_step.max(m.step.saturating_add(1));
             registered.extend(m.files.into_iter().map(|file| file.path));
         }
-        let worker = frozen.worker_path();
+        let worker = if backfill {
+            if !terminal
+                || !self.supports_scanning(backend)
+                || !self.supports_archive_restore(backend)
+            {
+                return Err(Error::Authority);
+            }
+            // Old training workers predate the gateway scan protocol. Use
+            // the current verified helper without changing the training binding.
+            *phase = "WORKER";
+            let (settings, sha) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
+            let current = settings
+                .freeze(&sha, None)
+                .map_err(|_| Error::Configuration)?;
+            self.ensure_worker(backend, &current, false, stop)?;
+            *phase = "SCAN";
+            current.worker_path()
+        } else {
+            frozen.worker_path()
+        };
         let scan = CheckpointSync::Scan {
             state_root: context.state_root.clone(),
             pattern: pattern.into(),
@@ -367,6 +498,30 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backfill_uses_only_the_original_legacy_glob_and_never_overrides_policy() {
+        let mut request: Request = serde_json::from_value(json!({
+            "run_id":"train","runtime_id":format!("runtime.{}","1".repeat(64)),
+            "executor":"slurm-test","command":["train"],"resources":{"gpus":1,"cpus":2,"memory_gb":4},
+            "walltime_seconds":300,"seed":42,"checkpoint_glob":"work/step_*.pt"
+        })).unwrap();
+        let mut manifest =
+            json!({"native_creation":{"request_sha256":request.identity("demo").unwrap()}});
+        assert_eq!(
+            backfill_pattern(&manifest, "demo", &request).unwrap(),
+            "work/step_*.pt"
+        );
+        assert!(backfill_pattern(&manifest, "other", &request).is_err());
+        manifest["native_creation"]["checkpoint_glob"] = json!("work/step_*.pt");
+        assert!(backfill_pattern(&manifest, "demo", &request).is_err());
+        manifest["native_creation"]["checkpoint_glob"] = Value::Null;
+        request.checkpoint_glob = Some("other/*.pt".into());
+        assert!(backfill_pattern(&manifest, "demo", &request).is_err());
+        request.checkpoint_archive = Some(Mode::Off);
+        manifest["native_creation"]["request_sha256"] = json!(request.identity("demo").unwrap());
+        assert!(backfill_pattern(&manifest, "demo", &request).is_err());
+    }
+
     #[test]
     fn archive_policy_distinguishes_pending_receipts_and_final_drain() {
         let context = checkpoints::Context {

@@ -151,7 +151,7 @@ fn preparing_logs(reference: &Reference, preparation: &Value) -> Option<Step> {
             "state":stopped.state, "reason":stopped.note, "streams":{}, "availability":"NO_ATTEMPT"
         })));
     }
-    let state = observation::pending_image(reference, preparation)?;
+    let state = observation::pending_preparation(reference, preparation)?;
     Some(Step::Complete(json!({
         "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
         "state":state, "streams":{}, "availability":"NO_ATTEMPT",
@@ -508,11 +508,17 @@ mod pending_tests {
             let value = discovered_status(&prep);
             assert_eq!(value["scheduler"]["state"], "NOT_SUBMITTED");
             assert_eq!(value["preparation"]["auto_submit"], true);
-            assert_eq!(value["run_state"], "PREPARING_IMAGE");
+            let expected = if runtime == "READY" {
+                "AWAITING_SUBMISSION"
+            } else {
+                "PREPARING_IMAGE"
+            };
+            assert_eq!(value["run_state"], expected);
+            assert_eq!(value["preparation"]["pending_image"], runtime != "READY");
             assert!(
                 presentation::status_summary_for(&value, false)
                     .unwrap()
-                    .contains("State: PREPARING_IMAGE")
+                    .contains(&format!("State: {expected}"))
             );
             let concise = presentation::concise_status_for(&value, false).unwrap();
             assert!(concise.contains(if runtime == "READY" {
@@ -527,7 +533,7 @@ mod pending_tests {
             assert!(doc["attempt_id"].is_null());
             assert_eq!(doc["streams"], json!({}));
             let hint = presentation::empty_logs_hint(&doc, "both", None);
-            assert!(hint.contains("PREPARING_IMAGE"));
+            assert!(hint.contains(expected));
             assert_eq!(
                 presentation::logs_summary_structured("image-test", None, &doc, None, &[])["summary"],
                 hint

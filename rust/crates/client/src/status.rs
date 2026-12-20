@@ -725,10 +725,11 @@ impl Flow {
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
         if let Some(prep) = self.evidence.get("preparation") {
-            let pending = observation::pending_image(&self.reference, prep)
+            let pending = observation::pending_preparation(&self.reference, prep)
                 .filter(|_| !self.materialized && self.attempt.is_none() && !truth(&self.run));
             // Preserve the eligibility decision without exposing the Submission payload.
-            value["preparation"]["pending_image"] = json!(pending.is_some());
+            value["preparation"]["pending_preparation"] = json!(pending.is_some());
+            value["preparation"]["pending_image"] = json!(pending == Some("PREPARING_IMAGE"));
             if let Some(state) = pending {
                 value["run_state"] = json!(state);
             } else if let Some(stopped) = observation::stopped_preparation(&self.reference, prep)

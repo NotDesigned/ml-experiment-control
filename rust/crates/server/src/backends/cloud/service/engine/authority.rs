@@ -246,6 +246,56 @@ impl Service {
         }
         Ok(())
     }
+    // A mount (including --fork-state) uses the target's local state path.
+    // Only a verified archive restore can cross a storage boundary. Recheck
+    // when authoring, under the same lock as pinning the mounted source.
+    pub(super) fn check_state_sources(
+        &self,
+        project: &str,
+        request: &run::Create,
+    ) -> cloud::Result<()> {
+        if request.mount_runs.is_empty() && request.resume_state_from.is_none() {
+            return Ok(());
+        }
+        let backend = self.backend(&request.executor)?;
+        let target = backend.definition.target()?;
+        let check = |owner: Option<&str>, run: &str, attempt: &str| -> cloud::Result<()> {
+            let owner = owner.unwrap_or(project);
+            let refused = || cloud::Error {
+                code: "STATE_SOURCE_NOT_MOUNTABLE".into(),
+                http_status: Some(422),
+                uncertain: false,
+            };
+            let source = self
+                .saved_attempt(owner, run, attempt)?
+                .ok_or_else(refused)?;
+            let context = self.checkpoint_context(&source)?;
+            let expected = format!(
+                "{}/{owner}/{run}/{attempt}/state",
+                backend.definition.run_root
+            );
+            if context.storage_scope != target.storage_scope || context.state_root != expected {
+                return Err(refused());
+            }
+            if matches!(
+                self.purge_summary(&source)?["status"].as_str(),
+                Some("PURGING" | "PURGED")
+            ) {
+                return Err(cloud::Error {
+                    code: "STATE_SOURCE_PURGED".into(),
+                    ..refused()
+                });
+            }
+            Ok(())
+        };
+        for m in &request.mount_runs {
+            check(m.project.as_deref(), &m.run_id, &m.attempt_id)?;
+        }
+        if let Some(src) = &request.resume_state_from {
+            check(src.project.as_deref(), &src.run_id, &src.attempt_id)?;
+        }
+        Ok(())
+    }
     pub(super) fn documents(
         &self,
         project: &str,
@@ -343,23 +393,8 @@ impl Service {
         } else {
             (None, None)
         };
-        if let Some(src) = &request.resume_state_from {
-            let src_proj = src.project.as_deref().unwrap_or(project);
-            if self
-                .saved_attempt(src_proj, &src.run_id, &src.attempt_id)?
-                .is_none()
-            {
-                return Err(missing());
-            }
-        }
-        for m in &request.mount_runs {
-            let src_proj = m.project.as_deref().unwrap_or(project);
-            if self
-                .saved_attempt(src_proj, &m.run_id, &m.attempt_id)?
-                .is_none()
-            {
-                return Err(missing());
-            }
+        if existing.is_none() {
+            self.check_state_sources(project, request)?;
         }
         let mut documents = run::documents(
             project,
@@ -447,9 +482,8 @@ impl Service {
         // whose local filesystem is unreachable; it must copy via OSS archive as well.
         if let Some(reference) = &request.resume_from {
             let source_archived = self.checkpoint_source_archives(project, reference)?;
-            let cross_executor = self
-                .saved_attempt(project, &reference.run_id, &reference.attempt_id)?
-                .is_some_and(|p| p.execution.backend_id != request.executor);
+            // A Slurm source has no cloud slot and can only be read via OSS.
+            let cross_executor = checkpoint_source_scope.is_some();
             if super::state_purge::resume_refused(
                 existing.is_none(),
                 archive.is_some(),

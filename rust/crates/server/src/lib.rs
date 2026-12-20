@@ -482,6 +482,11 @@ fn schema_document() -> serde_json::Value {
         json!({"name":"attempt","in":"path","required":true,"schema":{"type":"string","pattern":"^attempt-[0-9]{3,}$"}}),
     ];
     paths.insert(
+        "/api/runs/{project}/{run}/attempts/{attempt}/archive-final".into(),
+        post("Queue final checkpoint archival for a terminal legacy managed Slurm attempt",
+        json!({"type":"object","additionalProperties":false,"required":["confirmation"],"properties":{"confirmation":{"type":"string"}}}),checkpoint_parameters.clone()),
+    );
+    paths.insert(
         "/api/runs/{project}/{run}/attempts/{attempt}/checkpoints".into(),
         operation(
             "Read registered backend checkpoint metadata; no remote file access",

@@ -325,9 +325,12 @@ pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus
         };
     }
 
-    if prep["auto_submit"] == true && prep["auto_submitted"] != true {
+    if prep["auto_submit"] == true
+        && prep["auto_submitted"] != true
+        && matches!(rt_status, "READY" | "EXISTING")
+    {
         return PendingStatus {
-            state: "PREPARING_IMAGE",
+            state: "AWAITING_SUBMISSION",
             note: "awaiting auto-submit".to_owned(),
             phase_label: Some("awaiting auto-submit"),
             image_error_code: None,
@@ -335,7 +338,9 @@ pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus
         };
     }
 
-    if age_seconds.is_some_and(|age| age <= IDLE_PREPARATION_GRACE_SECONDS) {
+    if (prep["auto_submit"] == true && prep["auto_submitted"] != true)
+        || age_seconds.is_some_and(|age| age <= IDLE_PREPARATION_GRACE_SECONDS)
+    {
         return PendingStatus {
             state: "PREPARING_IMAGE",
             note: "preparing environment".to_owned(),
@@ -510,7 +515,7 @@ mod tests {
         assert_eq!(nd.state, "NOT_SUBMITTED");
         assert_eq!(nd.note, "build not dispatched");
 
-        // Server-side auto_submit armed stays PREPARING_IMAGE until settled.
+        // A ready runtime waiting for submission is not an image build.
         let armed = json!({
             "status": "PREPARING",
             "phase": "ENVIRONMENT_PREPARATION",
@@ -519,7 +524,16 @@ mod tests {
             "runtime": {"status": "READY"}
         });
         let armed_s = classify_pending(&armed, Some(3600));
-        assert_eq!(armed_s.state, "PREPARING_IMAGE");
+        assert_eq!(armed_s.state, "AWAITING_SUBMISSION");
+        for (runtime, expected) in [
+            ("EXISTING", "AWAITING_SUBMISSION"),
+            ("EXECUTING", "PREPARING_IMAGE"),
+            ("PREPARED", "PREPARING_IMAGE"),
+        ] {
+            let mut prep = armed.clone();
+            prep["runtime"]["status"] = json!(runtime);
+            assert_eq!(classify_pending(&prep, Some(3600)).state, expected);
+        }
         assert_eq!(armed_s.note, "awaiting auto-submit");
     }
 }

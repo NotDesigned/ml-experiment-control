@@ -94,6 +94,7 @@ impl Service {
             .resolve(project, frozen)
             .map_err(why!(cloud::Error::configuration()))?;
         if let Some(backend) = self.try_backend(&run.executor) {
+            self.check_state_sources(project, &run)?;
             self.enforce_checkpoint_policy(project, &run)?;
             if let Some(code) = &run.code_source_id {
                 self.check_code(project, code)?;

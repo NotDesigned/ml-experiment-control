@@ -83,7 +83,7 @@ pub(crate) fn stopped_preparation(
     (unbound(reference, value) && value["status"] == "ABANDONED")
         .then(|| ml_exp_core::preparation::classify_pending(value, None))
 }
-pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'static str> {
+pub(crate) fn pending_preparation(reference: &Reference, value: &Value) -> Option<&'static str> {
     if !unbound(reference, value)
         || value["auto_submitted"] == true
         || !matches!(value["status"].as_str(), Some("PREPARED" | "PREPARING"))
@@ -91,7 +91,8 @@ pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'st
         return None;
     }
     let classified = ml_exp_core::preparation::classify_pending(value, None);
-    (classified.state == "PREPARING_IMAGE").then_some(classified.state)
+    matches!(classified.state, "PREPARING_IMAGE" | "AWAITING_SUBMISSION")
+        .then_some(classified.state)
 }
 
 /// Older status documents can lack the eligibility flag. Keep their phase details
@@ -99,17 +100,20 @@ pub(crate) fn pending_image(reference: &Reference, value: &Value) -> Option<&'st
 pub(crate) fn pending_status(value: &Value) -> Option<ml_exp_core::preparation::PendingStatus> {
     let prep = &value["preparation"];
     let classified = ml_exp_core::preparation::classify_pending(prep, None);
-    if classified.state != "PREPARING_IMAGE" {
+    if !matches!(classified.state, "PREPARING_IMAGE" | "AWAITING_SUBMISSION") {
         return Some(classified);
     }
-    let eligible = prep["pending_image"].as_bool().unwrap_or_else(|| {
-        value["attempt_id"].is_null()
-            && prep["attempt_id"].is_null()
-            && prep["submission"].is_null()
-            && prep["scheduler_submitted"] != true
-            && prep["auto_submitted"] != true
-            && prep["phase"] != "SUBMISSION_PREPARED"
-    });
+    let eligible = prep["pending_preparation"]
+        .as_bool()
+        .or_else(|| prep["pending_image"].as_bool())
+        .unwrap_or_else(|| {
+            value["attempt_id"].is_null()
+                && prep["attempt_id"].is_null()
+                && prep["submission"].is_null()
+                && prep["scheduler_submitted"] != true
+                && prep["auto_submitted"] != true
+                && prep["phase"] != "SUBMISSION_PREPARED"
+        });
     eligible.then_some(classified)
 }
 

@@ -474,7 +474,7 @@ impl Api {
                 match state {
                     "RUNNING" | "FINALIZING" => 0,
                     "STARTING" => 1,
-                    "PREPARING_IMAGE" => 2,
+                    "PREPARING_IMAGE" | "AWAITING_SUBMISSION" => 2,
                     "BUILDING" => 3,
                     "QUEUED" | "UNCONFIRMED" => 4,
                     _ => 5,
@@ -567,7 +567,12 @@ impl Api {
             };
             let is_active = matches!(
                 row_meta.state.as_str(),
-                "RUNNING" | "STARTING" | "QUEUED" | "BUILDING" | "PREPARING_IMAGE"
+                "RUNNING"
+                    | "STARTING"
+                    | "QUEUED"
+                    | "BUILDING"
+                    | "PREPARING_IMAGE"
+                    | "AWAITING_SUBMISSION"
             );
             let elapsed_seconds = row_meta.slurm_elapsed.or_else(|| {
                 parse_ts(

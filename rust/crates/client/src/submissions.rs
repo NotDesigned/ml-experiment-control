@@ -141,6 +141,26 @@ pub struct Plan {
     checkpoint: bool,
 }
 impl Plan {
+    /// Turn an exact attempt inventory query into an explicit archival request.
+    pub fn archive_final(mut self) -> Result<Self, Error> {
+        let Expected::Checkpoints {
+            project,
+            run,
+            attempt: Some(attempt),
+            checkpoint: None,
+        } = &self.expected
+        else {
+            return Err(invalid());
+        };
+        self.path = format!("/api/runs/{project}/{run}/attempts/{attempt}/archive-final");
+        self.body = Some(
+            serde_json::to_vec(
+                &json!({"confirmation":format!("ARCHIVE FINAL {project}/{run}/{attempt}")}),
+            )
+            .map_err(|_| invalid())?,
+        );
+        Ok(self)
+    }
     pub(crate) fn path(&self) -> &str {
         &self.path
     }
@@ -1042,6 +1062,32 @@ pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Er
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn final_archive_requires_explicit_attempt_and_is_never_a_read() {
+        let inventory = |attempt| {
+            plan(Command::Checkpoints {
+                project: "demo",
+                run: "train",
+                attempt,
+                checkpoint: None,
+            })
+            .unwrap()
+        };
+        assert!(inventory(None).archive_final().is_err());
+        let query = inventory(Some("attempt-001"));
+        assert!(!query.is_mutation());
+        let write = query.archive_final().unwrap();
+        assert!(write.is_mutation());
+        assert_eq!(
+            write.path(),
+            "/api/runs/demo/train/attempts/attempt-001/archive-final"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(write.body().unwrap()).unwrap()["confirmation"],
+            "ARCHIVE FINAL demo/train/attempt-001"
+        );
+    }
 
     const ID: &str = "action-0123456789abcdef";
 

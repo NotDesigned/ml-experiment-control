@@ -128,6 +128,28 @@ appear in `archives` with a verified receipt before treating it as backed up.
 A completed scan can have zero matches. Registration, scan completion and
 training success alone do not prove an OSS copy.
 
+### Backfill a legacy Slurm checkpoint
+
+For an ended managed Slurm attempt created before automatic scanning,
+request a final archive explicitly. The original training request must have
+specified a checkpoint glob and must not have disabled archiving.
+
+```bash
+ml-exp checkpoints PROJECT/TRAIN --attempt 1 --archive-final
+ml-exp checkpoints PROJECT/TRAIN --attempt 1 --json
+```
+
+The first command queues a scan of the original attempt. Repeating it uses
+the same queue entry and verified receipts. It does not schedule training,
+enable retention or delete local files. Check that the highest step has a
+verified receipt in `archives` before restoring. A scan can finish with no matches.
+
+A local `--mount-run` or `--fork-state` needs the same storage.
+To evaluate a Polaris checkpoint on PAI, use `--resume-from TRAIN:CHECKPOINT`
+and read the selected file from `RESUME_DIR`. No source state directory
+is mounted. A request waiting for automatic submission after its runtime
+is ready appears as `AWAITING_SUBMISSION`.
+
 ### Managed Slurm retention
 
 Starting with 0.45, new managed Slurm Runs with a glob and archive mode

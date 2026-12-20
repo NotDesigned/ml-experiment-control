@@ -46,6 +46,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             get(run_checkpoint_read),
         )
         .route(
+            "/api/runs/{project}/{run}/attempts/{attempt}/archive-final",
+            post(archive_final),
+        )
+        .route(
             "/api/runs/{project}/{run}/attempts/{attempt}/checkpoints",
             get(checkpoint_list),
         )
@@ -139,6 +143,39 @@ async fn observer(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.slurm_only()?.background_status().map_err(Into::into)
+    })
+    .await
+}
+async fn archive_final(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Response {
+    let Ok(Path((project, run, attempt))) = path else {
+        return http_effect::failure(invalid());
+    };
+    if identities(&project, &run).is_err()
+        || ml_exp_core::identity::validate_attempt(&attempt).is_err()
+        || api::no_parameters(raw.as_deref()).is_err()
+        || ml_exp_core::json::mapping(&body).ok().map(Value::Object)
+            != Some(
+                serde_json::json!({"confirmation":format!("ARCHIVE FINAL {project}/{run}/{attempt}")}),
+            )
+    {
+        return http_effect::failure(invalid());
+    }
+    http_effect::execute(state, OnTimeout::Effect, move |api, _| {
+        match api.run_owner(&project, &run)? {
+            Owner::Slurm(slurm) => slurm
+                .archive_final(&project, &run, &attempt)
+                .map_err(Into::into),
+            Owner::Cloud(_) => Err(crate::error::error(
+                422,
+                "SLURM_BACKFILL_ONLY",
+                "archive-final is only available for legacy managed Slurm attempts",
+            )),
+        }
     })
     .await
 }

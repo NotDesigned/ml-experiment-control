@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.6 (2026-12-20)
+
+- Reject inaccessible --mount-run and --fork-state sources before preparing a new job. An existing unsubmitted request with an invalid mount stops with a reason. Ready runtimes waiting for submission now show AWAITING_SUBMISSION.
+- Run ml-exp checkpoints PROJECT/RUN --attempt 1 --archive-final to queue a verified OSS copy of the highest step on a terminal managed Slurm attempt that predates automatic scanning. This uses the original checkpoint glob and leaves local state intact.
+
 ## 0.45.5 (2026-12-20)
 
 - Resume the same W&B Run when worker or result archive metrics arrive after it closed. Previously unresolved closed journals stay untouched on upgrade.
