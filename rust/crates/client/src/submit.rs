@@ -3113,6 +3113,7 @@ fn preflight_resume_check(
     spec: &Spec,
     target_executor: &str,
     target_exec_doc: &Value,
+    catalog: &[Value],
     warnings: &mut Vec<String>,
 ) -> Result<Option<Value>, Error> {
     if let Some(mounts) = spec.extra.get("mount_runs").and_then(Value::as_array) {
@@ -3125,12 +3126,7 @@ fn preflight_resume_check(
                 observation::segment(run)?
             ))?;
             if let Some(source) = run_executor_from_doc(&doc).filter(|id| *id != target_executor) {
-                let catalog = client.get("/api/executors")?;
-                check_mount_backend(
-                    source,
-                    target_executor,
-                    catalog["executors"].as_array().ok_or(Error::Response)?,
-                )?;
+                check_mount_backend(source, target_executor, catalog)?;
             }
         }
     }
@@ -3226,12 +3222,7 @@ fn preflight_resume_check(
         return Ok(None);
     };
     if let Some(src_exec) = run_executor_from_doc(&run_doc).filter(|&src| src != target_executor) {
-        let catalog = client.get("/api/executors")?;
-        check_mount_backend(
-            src_exec,
-            target_executor,
-            catalog["executors"].as_array().ok_or(Error::Response)?,
-        )?;
+        check_mount_backend(src_exec, target_executor, catalog)?;
         warnings.push(format!(
             "cross-executor --fork-state ({src_exec} -> {target_executor}): RESUME_STATE_DIR only reads local shared storage on `{src_exec}` and will not copy files to `{target_executor}`; use --resume-from <run>:<checkpoint_id> for cross-executor OSS restore"
         ));
@@ -3321,7 +3312,7 @@ pub fn preflight_with_seeds(
         })
         .unwrap_or_default();
     let resume_from_info =
-        preflight_resume_check(client, &spec, &chosen_id, chosen, &mut warnings)?;
+        preflight_resume_check(client, &spec, &chosen_id, chosen, rows, &mut warnings)?;
     let available_shared = chosen
         .pointer("/capabilities/shared_datasets")
         .and_then(Value::as_array)
@@ -3771,7 +3762,14 @@ fn run_with_archive(
                 executor,
             )?;
             let plan = resolve(spec, identity, executor)?;
-            preflight_resume_check(client, spec, &plan.executor, executor, &mut Vec::new())?;
+            preflight_resume_check(
+                client,
+                spec,
+                &plan.executor,
+                executor,
+                rows,
+                &mut Vec::new(),
+            )?;
             if executor["enabled"] != true || executor["run_creation"] != true {
                 return Err(Error::Submit(format!(
                     "{} is not accepting new Runs",
