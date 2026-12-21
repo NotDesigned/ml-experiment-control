@@ -355,7 +355,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         #[arg(long, requires = "attempt", conflicts_with = "checkpoint")]
         archive_final: bool,
     },
-    /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, or `step>=N`).
+    /// Wait until one or more Runs reach a condition (`running`, `terminal`, `succeeded`, `results-ready`, or `step>=N`).
     Wait {
         /// Run(s) to wait on (`RUN`, `A,B`, or `PROJECT/RUN`).
         #[arg(required = true, value_delimiter = ',')]
@@ -363,7 +363,8 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         /// Uses `ml-exp.toml` or saved project unless given.
         #[arg(long)]
         project: Option<String>,
-        /// Condition to wait for: `running`, `terminal`, `succeeded`, or `step>=N`.
+        /// Condition to wait for: `running`, `terminal`, `succeeded`, `results-ready`, or `step>=N`.
+        /// `results-ready` waits for success and a verified, downloadable archive for the same Attempt.
         #[arg(long, default_value = "terminal")]
         until: String,
         /// Return as soon as ANY Run satisfies `--until` (default waits for all).

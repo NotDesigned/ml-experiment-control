@@ -1163,7 +1163,22 @@ fn completed_slurm_attempt_keeps_publication_recovery_separate() {
     collection["verification"] = json!("SHA256_VERIFIED");
     collection["download_available"] = json!(true);
     collection["diagnostic"] = Value::Null;
+    use crate::wait::{RunOutcome, WaitUntil, evaluate_run};
+    let until = WaitUntil::parse("results-ready").unwrap();
+    assert_eq!(until.label(), "results-ready");
+    assert_eq!(
+        evaluate_run(&v, WaitUntil::Succeeded),
+        RunOutcome::Satisfied
+    );
+    assert_eq!(evaluate_run(&v, until), RunOutcome::Pending);
+    let mut unverified = collection.clone();
+    unverified["verification"] = json!("PENDING");
+    assert_eq!(
+        evaluate_run(&finish(unverified), until),
+        RunOutcome::Pending
+    );
     let ready = finish(collection);
+    assert_eq!(evaluate_run(&ready, until), RunOutcome::Satisfied);
     assert!(ready["publication"]["recovery"].is_null());
     assert_eq!(ready["publication"]["download_available"], true);
 }

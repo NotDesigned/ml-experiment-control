@@ -1,4 +1,4 @@
-//! Multi-run condition waiting (`ml-exp wait <RUN>... --until running|terminal|step>=N`).
+//! Multi-run condition waiting (`ml-exp wait <RUN>... --until running|terminal|succeeded|results-ready|step>=N`).
 //! Pure read-only polling using `status::observe` and `read::observe`; never mutates or retries.
 use crate::{Client, Error, observation::Selection, presentation, read, status, submissions};
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ pub enum WaitUntil {
     Running,
     Terminal,
     Succeeded,
+    ResultsReady,
     StepAtLeast(i64),
 }
 
@@ -19,6 +20,7 @@ impl WaitUntil {
             "running" => Ok(Self::Running),
             "terminal" | "done" | "finished" => Ok(Self::Terminal),
             "succeeded" | "success" | "ok" => Ok(Self::Succeeded),
+            "results-ready" => Ok(Self::ResultsReady),
             _ => {
                 if let Some(rest) = s
                     .strip_prefix("step>=")
@@ -27,7 +29,7 @@ impl WaitUntil {
                 {
                     let n: i64 = rest.trim().parse().map_err(|_| {
                         Error::Submit(format!(
-                            "invalid --until '{raw}': expected running, terminal, succeeded, or step>=N"
+                            "invalid --until '{raw}': expected running, terminal, succeeded, results-ready, or step>=N"
                         ))
                     })?;
                     if n < 0 {
@@ -38,7 +40,7 @@ impl WaitUntil {
                     Ok(Self::StepAtLeast(n))
                 } else {
                     Err(Error::Submit(format!(
-                        "invalid --until '{raw}': expected running, terminal, succeeded, or step>=N"
+                        "invalid --until '{raw}': expected running, terminal, succeeded, results-ready, or step>=N"
                     )))
                 }
             }
@@ -50,6 +52,7 @@ impl WaitUntil {
             Self::Running => "running".into(),
             Self::Terminal => "terminal".into(),
             Self::Succeeded => "succeeded".into(),
+            Self::ResultsReady => "results-ready".into(),
             Self::StepAtLeast(n) => format!("step>={n}"),
         }
     }
@@ -154,6 +157,20 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
                 RunOutcome::Satisfied
             } else if is_failure(state) {
                 RunOutcome::FailedEarly
+            } else {
+                RunOutcome::Pending
+            }
+        }
+        WaitUntil::ResultsReady => {
+            if is_failure(state)
+                || matches!(
+                    val["publication"]["status"].as_str(),
+                    Some("RELEASING" | "RELEASED")
+                )
+            {
+                RunOutcome::FailedEarly
+            } else if state == "SUCCEEDED" && val["publication"]["download_available"] == true {
+                RunOutcome::Satisfied
             } else {
                 RunOutcome::Pending
             }
@@ -275,6 +292,7 @@ pub fn run(
             "specify at least one Run: `ml-exp wait <RUN>...`".into(),
         ));
     }
+    let mut targets = targets.to_vec();
     let started = Instant::now();
     let interval = options.interval.max(Duration::from_secs(2));
     let mut last_line: Vec<String> = vec![String::new(); targets.len()];
@@ -290,7 +308,7 @@ pub fn run(
     let mut consecutive_transient_errors: u32 = 0;
 
     let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
-        if !can_refresh {
+        if !can_refresh || (options.until == WaitUntil::ResultsReady && target.attempt.is_none()) {
             return false;
         }
         let Some(id) =
@@ -306,7 +324,7 @@ pub fn run(
 
     loop {
         let mut transient_retry_scheduled = false;
-        for (idx, target) in targets.iter().enumerate() {
+        for (idx, target) in targets.iter_mut().enumerate() {
             if outcomes[idx] != RunOutcome::Pending {
                 continue;
             }
@@ -358,6 +376,10 @@ pub fn run(
                     return Err(err);
                 }
             };
+            // Keep subsequent polls and failure logs on the first observed Attempt.
+            if options.until == WaitUntil::ResultsReady && target.attempt.is_none() {
+                target.attempt = val["attempt_id"].as_str().map(str::to_owned);
+            }
             // If cached status is UNKNOWN on the first poll (e.g. immediately
             // after cancel while the backend was still Stopping), trigger one
             // read-only scheduler refresh and re-read before printing/waiting.
@@ -376,7 +398,16 @@ pub fn run(
             let step_str = current_step(&val)
                 .map(|s| format!(" step={s}"))
                 .unwrap_or_default();
-            let summary_line = format!("[wait] {} -> {state}{step_str}", target.run_id);
+            let publication = if options.until == WaitUntil::ResultsReady {
+                format!(
+                    " download_available={}",
+                    val["publication"]["download_available"] == true
+                )
+            } else {
+                String::new()
+            };
+            let summary_line =
+                format!("[wait] {} -> {state}{step_str}{publication}", target.run_id);
             if summary_line != last_line[idx] {
                 on_event(&summary_line);
                 last_line[idx] = summary_line;
@@ -539,6 +570,22 @@ mod tests {
         );
         assert!(WaitUntil::parse("step>=-1").is_err());
         assert!(WaitUntil::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn results_ready_respects_run_and_retention_state() {
+        let until = WaitUntil::parse("results-ready").unwrap();
+        let mut status = json!({"run_state":"SUCCEEDED"});
+        assert_eq!(evaluate_run(&status, until), RunOutcome::Pending);
+        for phase in ["RELEASING", "RELEASED"] {
+            status["publication"] = json!({"status":phase,"download_available":false});
+            assert_eq!(evaluate_run(&status, until), RunOutcome::FailedEarly);
+        }
+        status["publication"] = json!({"status":"AVAILABLE","download_available":true});
+        status["run_state"] = json!("FINALIZING");
+        assert_eq!(evaluate_run(&status, until), RunOutcome::Pending);
+        status["run_state"] = json!("FAILED");
+        assert_eq!(evaluate_run(&status, until), RunOutcome::FailedEarly);
     }
 
     #[test]
