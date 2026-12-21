@@ -5,6 +5,14 @@ use super::*;
 use ml_exp_core::slurm::staging::{CheckpointSync, SyncResult, TRANSFER_LIMIT};
 
 pub fn sync_slurm(reader: impl Read, writer: impl Write) -> Result<()> {
+    sync_slurm_guarded(reader, writer, || Ok(()))
+}
+
+pub fn sync_slurm_guarded<G>(
+    reader: impl Read,
+    writer: impl Write,
+    watch_upload: impl FnOnce() -> std::io::Result<G>,
+) -> Result<()> {
     let mut bytes = Vec::new();
     reader
         .take(TRANSFER_LIMIT + 1)
@@ -35,7 +43,10 @@ pub fn sync_slurm(reader: impl Read, writer: impl Write) -> Result<()> {
             document,
             urls,
             headers,
-        } => upload_slurm(&document, &urls, &headers)?,
+        } => {
+            let _guard = watch_upload().map_err(|_| Error::Uncertain)?;
+            upload_slurm(&document, &urls, &headers)?
+        }
     };
     serde_json::to_writer(writer, &reply).map_err(|_| Error::Binding)
 }
@@ -147,6 +158,22 @@ mod tests {
         );
         server.join().unwrap();
     }
+    #[test]
+    fn disconnected_upload_fails_before_accessing_the_checkpoint() {
+        let input = serde_json::to_vec(&CheckpointSync::Upload {
+            document: Value::Null,
+            urls: Vec::new(),
+            headers: serde_json::json!({}),
+        })
+        .unwrap();
+        let mut reply = Vec::new();
+        let result = sync_slurm_guarded(input.as_slice(), &mut reply, || {
+            Err::<(), _>(std::io::ErrorKind::BrokenPipe.into())
+        });
+        assert!(matches!(result, Err(Error::Uncertain)));
+        assert!(reply.is_empty());
+    }
+
     #[test]
     fn gateway_scans_each_stable_file_once_without_overwriting_an_explicit_marker() {
         let dir = tempfile::tempdir().unwrap();
