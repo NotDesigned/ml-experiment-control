@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.11 (2026-12-21)
+
+- Fix read-side behavior and input checks in transport with regression coverage. FB-8933d3c4dac6202f.
+
 ## 0.45.10 (2026-12-21)
 
 - Read requested list columns from the newest journal entries and stop when all values are found. This avoids rebuilding each run's entire history for large pages (FB-b846840a701a5e0c, FB-e3d88f8ce2f9bbb6).
