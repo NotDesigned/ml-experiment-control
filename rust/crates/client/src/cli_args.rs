@@ -493,6 +493,7 @@ Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
         )]
         mount_runs: Vec<String>,
         /// Optional local script file to upload inline (up to 512 KiB) and run (`$ML_EXP_SCRIPT`).
+        /// On PAI the full launcher configuration must fit in 64 KiB after script compression.
         #[arg(long)]
         script: Option<PathBuf>,
         /// Incrementally bundle & deliver local workspace code (`--with-code` or `--with-code <DIR>`; sets `SOURCE_DIR` & `PYTHONPATH` so 0-GPU X-Ray scripts can `import src...` directly).

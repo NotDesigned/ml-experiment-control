@@ -308,6 +308,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "INPUT_NOT_READY",
                     "the original input asset has not reached verified READY; inspect its delivery record",
                 ),
+                ("EXEC_CONFIG_TOO_LARGE", _) => (
+                    422,
+                    "EXEC_CONFIG_TOO_LARGE",
+                    "exec configuration exceeds 64 KiB after script compression. Reduce inline script, command or environment size, or move code into --with-code",
+                ),
                 ("LAUNCH_METADATA_TOO_LARGE", _) => (
                     422,
                     "LAUNCH_METADATA_TOO_LARGE",

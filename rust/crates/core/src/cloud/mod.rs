@@ -181,10 +181,14 @@ pub(super) fn absolute_path(value: &str) -> Result<&str> {
 pub(super) fn digest(value: &Value) -> Result<String> {
     canonical::protocol_identity(value).map_err(|_| Error("identity"))
 }
+pub const MAX_COMMAND_ARG_BYTES: usize = 65536;
+
 pub fn shell_join(args: &[String]) -> Result<String> {
     if args.is_empty()
         || args.len() > 256
-        || args.iter().any(|s| s.len() > 65536 || s.contains('\0'))
+        || args
+            .iter()
+            .any(|s| s.len() > MAX_COMMAND_ARG_BYTES || s.contains('\0'))
         || args[0].is_empty()
     {
         return Err(Error("command"));
