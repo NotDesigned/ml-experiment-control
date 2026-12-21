@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.15 (2026-12-21)
+
+- Show the Run name alone on W&B for the first Attempt and append `/a2`, `/a3` and so on for independent retries. Keep existing W&B names on resume and when publishing late metrics. Run IDs, groups, metric history and MLflow names are unchanged.
+
 ## 0.45.14 (2026-12-21)
 
 - Correct CLI help or output formatting. FB-03ad1871fb6fbbbb.

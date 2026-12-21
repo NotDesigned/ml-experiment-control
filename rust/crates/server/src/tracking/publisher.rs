@@ -454,7 +454,9 @@ fn publish_ended(
     } else {
         None
     };
+    let attempt = status["attempt"].as_str().ok_or(Error::Identity)?;
     let job = json!({"api_key":runtime.key,"route":binding["route"],"wandb_id":wandb_id,
+        "run_name":tracking::wandb_run_name(&parsed.run, attempt),
         "scope":status,"config":binding["config"],
         "lineage_resume":lineage_resume,
         "transition_note":transition_note,
