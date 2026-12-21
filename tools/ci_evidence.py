@@ -36,7 +36,7 @@ def api(path):
 
 
 REQUIRED = {
-    "native (lint)", "native (server)", "native (workspace)", "image-effects", "test",
+    "native (lint)", "native (server)", "native (workspace)", "image-effects", "formal-models", "test",
     "client-platforms (ubuntu-24.04-arm, aarch64-unknown-linux-musl)",
     "client-platforms (windows-latest, x86_64-pc-windows-msvc)",
 }

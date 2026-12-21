@@ -1,0 +1,39 @@
+name: Check formal models
+description: Explore TLA+ specifications, verify known counterexamples and keep the charts
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: cursor/plugins
+        ref: cd723e5561f09a2732b36ff3c667cb1c66090360
+        path: .ops/pstack
+        sparse-checkout: pstack/skills/statechart/scripts
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22.20.0'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Verify TLC and run the model suite
+      shell: bash
+      env:
+        STATECHART: ${{ github.workspace }}/.ops/pstack/pstack/skills/statechart/scripts/statechart
+        TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
+        JAVA_TOOL_OPTIONS: -Xms32m -Xmx192m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -XX:TieredStopAtLevel=1
+      run: |
+        set -euo pipefail
+        python3 -m unittest discover -s tests -p test_formal.py -v
+        curl --fail --silent --show-error --location --retry 3 --max-time 40 \
+          https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$TLA2TOOLS"
+        echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $TLA2TOOLS" | sha256sum --check
+        python3 tools/check_formal.py "$RUNNER_TEMP/formal-results"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: formal-models-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/formal-results
+        if-no-files-found: error
+        retention-days: 14
