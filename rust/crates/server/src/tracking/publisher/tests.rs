@@ -1751,10 +1751,19 @@ fn model_publish_replays() {
             settle(&mut f, &scope);
             f.assert_each_record_once(&scope, total);
             assert_eq!(f.cloud()["logs"], total + u64::from(flush));
-            if idle.allows("LateEval") {
-                let late = idle.step(&graph, "LateEval");
+            let caught_up = graph
+                .iter()
+                .find(|c| {
+                    c.state["state"] == "Idle" && c.state["last"] == total && c.state["wb"] == total
+                })
+                .unwrap();
+            assert_eq!(f.status(&scope)["confirmed"], caught_up.state["wb"]);
+            if caught_up.allows("LateEval") {
+                let late = caught_up.step(&graph, "LateEval");
                 let last = late.state["last"].as_u64().unwrap();
                 f.append(&scope, total + 1..=last);
+                assert_eq!(f.status(&scope)["confirmed"], late.state["wb"]);
+                assert!(late.allows("Reserve"));
                 settle(&mut f, &scope);
                 f.assert_each_record_once(&scope, last);
                 assert_eq!(f.cloud()["logs"], last + u64::from(flush));

@@ -20,7 +20,10 @@ impl Case {
         let Some([id]) = self.next.get(action).map(Vec::as_slice) else {
             panic!("expected one {action} edge from {self:?}");
         };
-        &graph[*id]
+        let target = &graph[*id];
+        // libtest retains the trace only on failure.
+        eprintln!("{} --{action}--> {}", self.state, target.state);
+        target
     }
 }
 

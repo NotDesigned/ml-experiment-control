@@ -428,6 +428,23 @@ fn model_dispatch_replays() {
             let confirmation = format!("EXECUTE {action}");
             let files = files(&prepare);
             let cancelled = AtomicBool::new(false);
+            if start.state["phase"] == "Delayed" {
+                let unavailable = Runner {
+                    actions: &store,
+                    ssh: &ssh,
+                }
+                .execute(
+                    &prepare,
+                    command(action, &confirmation, &files),
+                    &|| Err(super::super::action::Error::Guard),
+                    &cancelled,
+                );
+                assert!(unavailable.is_err());
+                let delayed = start.step(&graph, "Busy");
+                let status = &store.observe(action).unwrap()["execution"]["status"];
+                assert_eq!(delayed.allows("Acquire"), status == "PREPARED");
+                assert!(!root.path().join("sbatch-calls").exists());
+            }
             let run = |store: &Store| {
                 Runner {
                     actions: store,

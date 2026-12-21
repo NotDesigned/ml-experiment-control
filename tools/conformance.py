@@ -1,6 +1,5 @@
 """Map production changes to models and require concrete libtest evidence."""
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import re
@@ -22,32 +21,37 @@ SLURM = "backends::slurm::"
 PUBLISHER = "tracking::publisher::tests::"
 FLOWS = {
     "Dispatch": Flow(
-        ("core/src/{preparation,operations,submission}.rs", "core/src/first_submission*",
-         "core/src/slurm/action.rs", "server/src/preparation_http.rs", "server/src/operations/*",
-         "server/src/backends/cloud/{outbox,adapter}*", "server/src/backends/cloud/service/engine/preparations.rs",
-         "server/src/backends/slurm/action.rs", ENGINE + ".rs", ENGINE + "/{creation,preparation}.rs",
-         "worker/src/slurm/ledger*"),
+        ("core/src/preparation.rs", "core/src/operations.rs", "core/src/submission.rs",
+         "core/src/first_submission",
+         "core/src/slurm/action.rs", "server/src/preparation_http.rs", "server/src/operations/",
+         "server/src/backends/cloud/outbox", "server/src/backends/cloud/adapter",
+         "server/src/backends/cloud/service/engine/preparations.rs",
+         "server/src/backends/slurm/action.rs", ENGINE + ".rs", ENGINE + "/creation.rs",
+         ENGINE + "/preparation.rs",
+         "worker/src/slurm/ledger"),
         ("preparation_http::model_dispatch_admission",
          SLURM + "tests::action_tests::model_dispatch_replays",
          SLURM + "tests::submission_tests::lost_response_reopens_same_slot_and_reconciles_without_second_sbatch"),
     ),
     "Publish": Flow(
-        ("core/src/tracking/*", "server/src/tracking/*", "server/src/records/*"),
+        ("core/src/tracking/", "server/src/tracking/", "server/src/records/"),
         (PUBLISHER + "model_publish_decisions", PUBLISHER + "model_publish_replays",
          PUBLISHER + "accepted_batch_with_internal_loss_repairs_the_hole_and_keeps_the_suffix",
          PUBLISHER + "archive_metrics_after_provider_finish_resume_only_the_same_run_and_finish_again"),
     ),
     "Retention": Flow(
-        (ENGINE + "/{retention,maintenance,checkpoint_sync}.rs", "core/src/maintenance.rs",
-         "server/src/checkpoints.rs", "worker/src/maintenance.rs", "worker/src/cloud_checkpoints/slurm_sync*"),
+        (ENGINE + "/retention.rs", ENGINE + "/maintenance.rs", ENGINE + "/checkpoint_sync.rs",
+         "core/src/maintenance.rs", "core/src/checkpoints", "server/src/objects.rs",
+         "server/src/checkpoints.rs", "worker/src/maintenance.rs", "worker/src/cloud_checkpoints/slurm_sync"),
         (SLURM + "service::engine::retention::model_retention_decisions",
          SLURM + "service::engine::retention::model_retention_reader_restart"),
         ("maintenance::tests::model_retention_worker_replay",),
     ),
     "Restore": Flow(
-        ("core/src/checkpoints*", "core/src/slurm/staging.rs", "io/src/checkpoints.rs",
-         "server/src/{objects,checkpoints}.rs", ENGINE + ".rs", ENGINE + "/{creation,delivery,checkpoint_sync}.rs",
-         "worker/src/cloud_checkpoints*", "worker/src/slurm/ledger/staging.rs"),
+        ("core/src/checkpoints", "core/src/slurm/staging.rs", "io/src/checkpoints.rs",
+         "server/src/objects.rs", "server/src/checkpoints.rs", ENGINE + ".rs", ENGINE + "/creation.rs",
+         ENGINE + "/delivery.rs", ENGINE + "/checkpoint_sync.rs",
+         "worker/src/cloud_checkpoints", "worker/src/slurm/ledger/staging.rs"),
         (SLURM + "service::engine::checkpoint_sync::model_restore_archive_restart",),
         ("slurm::tests::staging_tests::model_restore_target_replay",
          "cloud_checkpoints::slurm_sync::tests::interrupted_put_retries_the_same_write_once_object"),
@@ -55,16 +59,10 @@ FLOWS = {
 }
 
 
-def matches(path, pattern):
-    # A single group of file names is allowed in a path.
-    group = re.search(r"\{([^}]+)\}", pattern)
-    names = (pattern.replace(group[0], n) for n in group[1].split(",")) if group else [pattern]
-    return any(fnmatchcase(path, "rust/crates/" + name) for name in names)
-
-
 def affected(paths):
-    return {name for name, flow in FLOWS.items()
-            if any(matches(path, pattern) for path in paths for pattern in flow.paths)}
+    # Path prefixes are advisory. Both native suites always require every replay.
+    rust = [p.removeprefix("rust/crates/") for p in paths if p.startswith("rust/crates/")]
+    return {name for name, flow in FLOWS.items() if any(p.startswith(flow.paths) for p in rust)}
 
 
 def report(lines):
@@ -107,7 +105,7 @@ def require(suite, output):
             if results.get(test) != ["ok"]:
                 raise ValueError(f"{name} requires one passing {test}, got {results.get(test)}")
         if required:
-            lines.append(f"* **{name}** · {len(required)} required tests passed")
+            lines.append(f"* **{name}** · passed {len(required)} of {len(required)} required checks")
     report(lines)
 
 

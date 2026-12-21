@@ -40,7 +40,50 @@ with the corresponding model change. A smaller reachable set needs an
 explanation of which paths disappeared. Keep new models and configs in this
 directory and register them in the gate.
 
-## Implementation checks
+## How TLC reaches the implementation
+
+For the four flows below, [the generator](../tools/model_cases.py) records
+each transition supplied to the statechart view before rendering. It checks
+the raw state and edge counts against TLC, then writes a deterministic graph.
+Each entry in [cases](cases) contains an input state and the indexes of its
+permitted successors by action. Multiple successors stay distinct. Publish
+combines states that differ only in MLflow progress and rejects any MLflow
+action that changes a W&B field.
+
+The Rust suites read these graphs directly. CI independently regenerates
+them and requires byte equality. This lets the native suites start immediately
+and keeps Java and Node out of the Rust build. A missing or stale graph blocks
+both quality and packaging. Unknown fields and actions fail in the
+[Rust adapter](../rust/tests/support/model.rs).
+
+| Model | Decisions compared with the graph | Isolated replay |
+|---|---|---|
+| Publish | Plan a window, verify event identity, advance the cursor, repair a proven gap | Fake SDK and a real journal encounter read failure, lost visibility, conflict, session restart and late metrics. Check log counts and event identities. |
+| Retention | Check readers, delay, results, archive availability and deletion claims | Reopen serialized state with an active reader. A worker inspects a temporary tree, preserves unknown files and repeats a completed cleanup. |
+| Restore | Check file digests and part evidence, persist a receipt and select across storage scopes | Reopen the checkpoint registry after interrupted verification. The worker rechecks staged files, including same-length corrupt bytes, before a fake scheduler accepts work. |
+| Dispatch | Reject permanent errors, keep transient errors eligible and bind the original job | Exercise the SQLite action store and real helper with fake SSH and scheduler programs. Drop a reply, restart, repeat the request and count actual fake sbatch calls. |
+
+The adapters test selected decisions and fault paths. One Rust call can cover
+several model actions, such as matching history and advancing the cursor.
+The counts in the report measure the model graph. They do not measure Rust
+branch coverage or verify the behavior of live providers. Queue and Completion
+still use independent model checks and their existing Rust tests.
+
+## Changing a flow
+
+1. Check the affected flows in the PR summary. [The mapping](../tools/conformance.py)
+   reports changes by path prefix. Review new branches that have no modeled action.
+   All four flows run even for unmatched paths. Each required Rust test must
+   produce exactly one passing result in its own suite.
+2. When the intended behavior stays the same, keep the model and generated
+   graphs unchanged. For intentional changes, edit the model, its view and
+   its Rust adapter together. Run `python3 tools/check_formal.py --update-cases`
+   with the dependencies below, review the generated diff and commit it.
+   The workflow artifact also contains the regenerated files on a mismatch.
+3. Inspect the failing test's captured transitions and the model report.
+   Add a regression case for any newly exposed decision or effect.
+
+## Other implementation checks
 
 The workspace tests compare the [attempt matrix](../rust/crates/core/tests/fixtures/attempts.csv)
 with both `RunState::allows` and `transition` for all 144 ordered pairs.

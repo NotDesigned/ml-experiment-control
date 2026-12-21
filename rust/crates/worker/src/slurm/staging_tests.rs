@@ -679,8 +679,10 @@ fn model_restore_target_replay() {
             urls: vec![String::new(); 2],
         })
         .unwrap();
-        for _ in 0..2 {
-            let result = crate::cloud_checkpoints::receive_slurm(input.as_slice());
+        let receive = || crate::cloud_checkpoints::receive_slurm(input.as_slice());
+        let first = receive();
+        let replay = receive();
+        for result in [&first, &replay] {
             assert_eq!(
                 outcome.state["targetOK"],
                 result.is_ok(),
@@ -689,7 +691,8 @@ fn model_restore_target_replay() {
             assert!(!path.exists());
             assert_eq!(calls(root.path()), 0);
         }
-        if outcome.allows("Launch") {
+        assert_eq!(replay.is_ok(), outcome.allows("Launch"));
+        if replay.is_ok() {
             let req = Request::prepare(intent.clone(), manifest, script.into()).unwrap();
             assert_eq!(handle(&helper, &req).outcome, ReplyOutcome::Prepared);
             assert_eq!(calls(root.path()), 0);
