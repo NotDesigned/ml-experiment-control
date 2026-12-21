@@ -240,9 +240,15 @@ child is preserved; no further child is automatically allocated.
 ### Collect and download
 
 Training exit, checkpoint persistence and archive publication are independent.
-Use `ml-exp wait PROJECT/RUN --until results-ready --timeout 10m` to wait
-for a verified download on the first observed Attempt. The command reports
-the Attempt ID and leaves collection and download to the existing commands.
+To download the first Attempt observed by `wait` even if another starts,
+use the matching `runs[].attempt_id` from the JSON output as `ATTEMPT`.
+
+```bash
+ml-exp --json wait PROJECT/RUN --until results-ready --timeout 10m
+ml-exp results PROJECT/RUN --attempt ATTEMPT
+```
+
+`results-ready` waits for a verified download without starting collection.
 With several Runs, `wait` watches all of them through failures unless you use
 `--any` or the timeout expires.
 
