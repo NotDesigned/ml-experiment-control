@@ -1,0 +1,12 @@
+[
+{"next":{"Release":[5],"Request":[2]},"state":{"auto":"Busy","durable":false,"manual":"Absent","owned":false}},
+{"next":{"End":[1],"Release":[6],"Repeat":[1]},"state":{"auto":"Busy","durable":true,"manual":"Done","owned":false}},
+{"next":{"Release":[7],"Repeat":[2],"Restart":[8],"Take":[4]},"state":{"auto":"Busy","durable":true,"manual":"Queued","owned":false}},
+{"next":{"Discover":[2],"Release":[8],"Repeat":[2]},"state":{"auto":"Busy","durable":true,"manual":"Unseen","owned":false}},
+{"next":{"Finish":[1],"Release":[9],"Repeat":[4],"Restart":[8],"Retry":[2]},"state":{"auto":"Busy","durable":true,"manual":"Working","owned":true}},
+{"next":{"AutoBusy":[0],"Request":[7]},"state":{"auto":"Free","durable":false,"manual":"Absent","owned":false}},
+{"next":{"AutoBusy":[1],"End":[6],"Repeat":[6]},"state":{"auto":"Free","durable":true,"manual":"Done","owned":false}},
+{"next":{"AutoBusy":[2],"Repeat":[7],"Restart":[8],"Take":[9]},"state":{"auto":"Free","durable":true,"manual":"Queued","owned":false}},
+{"next":{"AutoBusy":[3],"Discover":[7],"Repeat":[7]},"state":{"auto":"Free","durable":true,"manual":"Unseen","owned":false}},
+{"next":{"AutoBusy":[4],"Finish":[6],"Repeat":[9],"Restart":[8],"Retry":[7]},"state":{"auto":"Free","durable":true,"manual":"Working","owned":true}}
+]

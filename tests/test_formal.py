@@ -11,12 +11,12 @@ from tools.model_cases import cases
 
 QUEUE = """# Queue
 
-TLC reached 10 states and 32 steps. The chart draws 7 states and 13 arrows.
+TLC reached 10 states and 34 steps. The chart draws 7 states and 16 arrows.
 
 ## Rules that hold
 ManualCanStart, OnlyWorkingOwns, IntentSurvivesRestart, DurableUntilDone, NoDeadlock
 """
-SERIAL = QUEUE.replace("ManualCanStart, ", "").replace(
+SERIAL = QUEUE.replace("34 steps", "33 steps").replace("ManualCanStart, ", "").replace(
     "## Rules that hold", "## ManualCanStart breaks\nThe shortest path has 2 steps.\n\n## Rules that hold"
 )
 
@@ -59,8 +59,8 @@ class FormalGate(unittest.TestCase):
                 cases("Publish", file, (2, 1))
 
     def test_expected_outcomes(self):
-        self.assertEqual(verify("Queue", 0, QUEUE), ("10", "32"))
-        self.assertEqual(verify("Serial", 1, SERIAL), ("10", "32"))
+        self.assertEqual(verify("Queue", 0, QUEUE), ("10", "34"))
+        self.assertEqual(verify("Serial", 1, SERIAL), ("10", "33"))
 
     def test_missing_or_unexpected_evidence(self):
         for config, code, report in [

@@ -4,7 +4,7 @@ use super::*;
 use crate::backends::slurm::{CallOutcome, call};
 use crate::experiments::Snapshot;
 use ml_exp_core::managed::{
-    evidence::{Phase as WorkerPhase, Training},
+    evidence::{Phase as WorkerPhase, Receipt, Training},
     remote::Evidence,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,25 @@ fn completion(
     }
 }
 
+fn receipt_completion(finished: bool, receipt: Option<&Receipt>, exhausted: bool) -> &'static str {
+    completion(
+        finished,
+        receipt.map(|r| r.training),
+        receipt.is_some_and(|r| r.succeeded() && r.process.exit_code == Some(0)),
+        exhausted,
+    )
+}
+
+fn listed_state(
+    state: Option<&str>,
+    worker: impl FnOnce() -> Result<&'static str>,
+) -> Option<&str> {
+    match state {
+        Some("SUCCEEDED") => Some(worker().unwrap_or("UNVERIFIED")),
+        _ => state,
+    }
+}
+
 fn elapsed_seconds(raw: &str) -> Option<u64> {
     if raw == "00:00:00" {
         return Some(0);
@@ -65,10 +84,9 @@ impl Service {
         let worker = saved.as_ref().map(|s| &s.evidence.worker);
         let finished = worker.is_some_and(|w| w.phase == WorkerPhase::Finished);
         let receipt = worker.and_then(|w| w.receipt.as_ref());
-        Ok(completion(
+        Ok(receipt_completion(
             finished,
-            receipt.map(|r| r.training),
-            receipt.is_some_and(|r| r.succeeded() && r.process.exit_code == Some(0)),
+            receipt,
             !finished && self.receipt_exhausted(prepared)?,
         ))
     }
@@ -464,13 +482,10 @@ impl Service {
         // Keep scheduler state separate from a claim with no scheduler receipt.
         let run_state = if unconfirmed && status_val.is_none() {
             Some("UNCONFIRMED")
-        } else if state.as_deref() == Some("SUCCEEDED") {
-            Some(
-                self.completion_with_action(&prepared, action_doc.as_ref())
-                    .unwrap_or("UNVERIFIED"),
-            )
         } else {
-            state.as_deref()
+            listed_state(state.as_deref(), || {
+                self.completion_with_action(&prepared, action_doc.as_ref())
+            })
         };
 
         Ok(Some(json!({
@@ -492,6 +507,66 @@ impl Service {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[test]
+    fn model_completion_decisions() {
+        use ml_exp_core::managed::evidence::{self, ProcessEvidence};
+        for case in crate::model::graph("Completion") {
+            let succeeded = case.state["schedulerOK"].as_bool().unwrap();
+            let scheduler = if succeeded { "SUCCEEDED" } else { "RUNNING" };
+            let misses = serde_json::from_value(case.state["misses"].clone()).unwrap();
+            let exhausted = background::model_receipt_exhausted(misses);
+            let worker = case.state["worker"].as_str().unwrap();
+            if worker == "Missing" {
+                assert_eq!(case.allows("WorkerMiss"), !exhausted, "{case:?}");
+            }
+            let mut receipt = Receipt {
+                contract: evidence::CONTRACT.into(),
+                identity: ml_exp_core::launch::Identity {
+                    project: "demo".into(),
+                    run_id: "train".into(),
+                    attempt_id: "attempt-001".into(),
+                },
+                manifest_sha256: "a".repeat(64),
+                process: ProcessEvidence {
+                    exit_code: Some(0),
+                    termination_signal: None,
+                    timed_out: false,
+                    cancelled: false,
+                    error: None,
+                    stdout_sha256: Some("b".repeat(64)),
+                    stderr_sha256: Some("c".repeat(64)),
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
+                },
+                training: Training::Completed,
+                download_available: false,
+                runtime_environment_sha256: None,
+            };
+            match worker {
+                "Missing" | "Clean" => (),
+                "Failed" => receipt.process.exit_code = Some(7),
+                "TimedOut" => receipt.process.timed_out = true,
+                "Cancelled" => receipt.process.cancelled = true,
+                "Invalid" => receipt.process.stdout_sha256 = None,
+                _ => panic!("unknown worker evidence {worker}"),
+            }
+            receipt.training = evidence::training(&receipt.process);
+            let check = |r: Option<&Receipt>| {
+                let actual = listed_state(Some(scheduler), || {
+                    Ok(receipt_completion(r.is_some(), r, exhausted))
+                });
+                assert_eq!(actual, case.state["display"].as_str(), "{case:?}");
+            };
+            check((worker != "Missing").then_some(&receipt));
+            if worker == "Invalid" {
+                // A nominally completed receipt with both logs still needs exit 0.
+                receipt.process.stdout_sha256 = Some("b".repeat(64));
+                receipt.process.exit_code = Some(7);
+                check(Some(&receipt));
+            }
+        }
+    }
 
     #[test]
     fn scheduler_success_requires_verified_training_and_preserves_failures() {

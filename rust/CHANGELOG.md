@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.9 (2026-12-21)
+
+- Check Slurm checkpoint backfill scheduling and training completion against TLA+ cases in quality and release CI. All six modeled flows now require Rust test results.
+- Replay concurrent and repeated backfills, restart after an upload error, worker receipts arriving in either order, polling exhaustion and late recovery with isolated fixtures. No change to archive policies or the receipt retry limit.
+
 ## 0.45.8 (2026-12-21)
 
 - Check submission, W&B publication, Slurm checkpoint cleanup and cross-storage restore decisions against TLA+ cases in quality and release CI. Require isolated fault replays and report affected flows on pull requests.

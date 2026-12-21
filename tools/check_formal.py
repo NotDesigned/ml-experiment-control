@@ -26,7 +26,7 @@ CONTROLS = {
 }
 # Guard against making whole paths unreachable while leaving all rules green.
 MIN_STATES = {"Dispatch": 9, "Queue": 10, "Restore": 23, "Completion": 17,
-              "Retention": 12, "Publish": 152, "Legacy": 8, "Serial": 8}
+              "Retention": 12, "Publish": 152, "Legacy": 8, "Serial": 10}
 
 
 def verify(config, code, report):
