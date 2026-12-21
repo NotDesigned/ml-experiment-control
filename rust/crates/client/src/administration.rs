@@ -28,6 +28,7 @@ pub enum Command {
         project: String,
         #[arg(long)]
         run: String,
+        /// Pass 'DELETE <project>/<run>' as one argument using the exact --project and --run values.
         #[arg(long)]
         confirmation: String,
     },
@@ -91,7 +92,9 @@ impl Command {
                     .and_then(|_| ml_exp_core::identity::validate_id(run))
                     .map_err(|_| invalid())?;
                 if confirmation != &format!("DELETE {project}/{run}") {
-                    return Err(invalid());
+                    return Err(Error::Observation(
+                        "invalid retirement confirmation. Use --confirmation 'DELETE <project>/<run>' with the exact --project and --run values; no request sent.",
+                    ));
                 }
                 (
                     format!("/api/admin/runs/{project}/{run}/retire"),
@@ -115,5 +118,60 @@ pub fn execute(client: &Client, plan: Plan, health: &Value) -> Result<Value, Err
         client.post(&plan.path, &body)
     } else {
         client.get(&plan.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retire_help_and_validation_agree_on_exact_confirmation() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Admin {
+            #[command(subcommand)]
+            command: Command,
+        }
+
+        let Err(help) = Admin::try_parse_from(["admin", "retire", "--help"]) else {
+            panic!("expected retirement help");
+        };
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let rendered = help
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered.contains("'DELETE <project>/<run>'"));
+
+        let retire = |confirmation: &str| {
+            Admin::try_parse_from([
+                "admin",
+                "retire",
+                "--project",
+                "demo",
+                "--run",
+                "run-a",
+                "--confirmation",
+                confirmation,
+            ])
+            .unwrap()
+            .command
+        };
+        let Err(error) = retire("DELETE demo/run-b").plan() else {
+            panic!("confirmation for another run was accepted");
+        };
+        let message = error.to_string();
+        assert!(message.contains("--confirmation 'DELETE <project>/<run>'"));
+        assert!(message.contains("no request sent"));
+        assert!(!message.contains("run-b"));
+
+        let plan = retire("DELETE demo/run-a").plan().unwrap();
+        assert_eq!(
+            plan.body,
+            Some(json!({"confirmation": "DELETE demo/run-a"}))
+        );
     }
 }
