@@ -53,8 +53,12 @@ fn model_queue_decisions() {
             queues.actions(Kind::Backfill).contains("manual") && case.state["owned"] == false;
         assert_eq!(available, case.allows("Take"), "{case:?}");
         if case.allows("Discover") {
-            queues.schedule("manual", status.as_ref(), false);
-            check_queues(&queues, "manual", case.step(&graph, "Discover"));
+            let mut recovered = Queues {
+                automatic: queues.automatic.clone(),
+                ..Queues::default()
+            };
+            recovered.schedule("manual", status.as_ref(), false);
+            check_queues(&recovered, "manual", case.step(&graph, "Discover"));
         }
         let event = if status.is_some() {
             "Repeat"
@@ -127,7 +131,7 @@ fn model_queue_restart() {
         case = case.step(&graph, "Restart");
         check_persisted(&service, &attempt, case);
         if event == "Discover" {
-            service.schedule_checkpoint_sync(&attempt.prepared);
+            service.background_candidates().unwrap();
         } else {
             service.request_backfill(&attempt.prepared).unwrap();
         }

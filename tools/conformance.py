@@ -126,11 +126,11 @@ def require(suite, output):
                 raise ValueError(f"{name} requires one passing {test}, got {results.get(test)}")
         if required:
             lines.append(f"* **{name}** · passed {len(required)} of {len(required)} required checks")
-    report(lines)
+    return lines
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "changes":
         changes(os.environ.get("PR_BASE"))
     else:
-        require(sys.argv[1], Path(sys.argv[2]).read_text(errors="replace"))
+        report(require(sys.argv[1], Path(sys.argv[2]).read_text(errors="replace")))

@@ -349,7 +349,7 @@ impl Service {
             ml_exp_core::json::own_mapping(&bytes).map_err(why!(Error::Authority))?,
         ))
     }
-    fn background_candidates(&self) -> Result<BTreeSet<String>> {
+    pub(super) fn background_candidates(&self) -> Result<BTreeSet<String>> {
         let mut actions = BTreeSet::new();
         for project in self
             .settings

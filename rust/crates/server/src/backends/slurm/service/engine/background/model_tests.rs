@@ -11,6 +11,14 @@ fn model_completion_budget_replay() {
         assert_eq!(case.state["misses"], samples.receipt_misses, "{case:?}");
         if case.state["worker"] == "Missing" {
             assert_eq!(
+                service
+                    .background_candidates()
+                    .unwrap()
+                    .contains(attempt.action()),
+                case.allows("WorkerMiss"),
+                "{case:?}"
+            );
+            assert_eq!(
                 service.receipt_exhausted(&attempt.prepared).unwrap(),
                 !case.allows("WorkerMiss"),
                 "{case:?}"
@@ -38,7 +46,10 @@ fn model_completion_budget_replay() {
     attempt.complete_job(&service);
     case = case.step(&graph, "JobCompleted");
     check(&service, case);
-    while case.allows("WorkerMiss") {
+    for _ in 0..graph.len() {
+        if !case.allows("WorkerMiss") {
+            break;
+        }
         for event in ["Busy", "HistoryError", "WorkerMiss"] {
             probe(&service, event);
             case = case.step(&graph, event);

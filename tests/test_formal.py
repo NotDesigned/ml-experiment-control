@@ -26,10 +26,12 @@ class FormalGate(unittest.TestCase):
         for suite in ("server", "workspace"):
             tests = [test for flow in FLOWS.values() for test in getattr(flow, suite)]
             lines = [f"test {test} ... ok" for test in tests]
-            require(suite, "\n".join(lines))
-            for invalid in (lines[:-1], lines + [lines[-1]], [line[:-2] + "ignored" for line in lines]):
-                with self.assertRaises(ValueError):
-                    require(suite, "\n".join(invalid))
+            summary = require(suite, "\n".join(lines))
+            self.assertIn(f"## Rust conformance · {suite}", summary)
+            for i, line in enumerate(lines):
+                for replacement in ([], [line, line], [line[:-2] + "ignored"]):
+                    with self.subTest(test=tests[i], result=replacement), self.assertRaises(ValueError):
+                        require(suite, "\n".join(lines[:i] + replacement + lines[i+1:]))
 
     def test_changes_reach_all_affected_flows(self):
         for path, expected in [
