@@ -303,6 +303,52 @@ fn a_send_error_retries_only_the_rows_absent_from_the_cloud() {
 }
 
 #[test]
+fn independent_attempts_have_short_names_and_distinct_wandb_ids() {
+    let mut f = Fixture::new(json!({}));
+    let first = f.scope("train");
+    let second = {
+        let guard = f.store.guard("demo", "train").unwrap();
+        f.store.scope(&guard, "attempt-002").unwrap()
+    };
+    for scope in [&first, &second] {
+        f.append(scope, 1..=1);
+        settle(&mut f, scope);
+    }
+    let first_id = f.status(&first)["wandb_id"].as_str().unwrap().to_owned();
+    let second_id = f.status(&second)["wandb_id"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    let cloud = f.cloud();
+    assert_eq!(cloud["runs"][&first_id]["name"], "train");
+    assert_eq!(cloud["runs"][&second_id]["name"], "train/a2");
+}
+
+#[test]
+fn a_lineage_continuation_preserves_the_existing_wandb_name() {
+    let mut f = Fixture::new(json!({}));
+    let first = f.scope("train");
+    f.append(&first, 1..=1);
+    settle(&mut f, &first);
+    let id = f.status(&first)["wandb_id"].as_str().unwrap().to_owned();
+    f.restart();
+    let next = {
+        let guard = f.store.guard("demo", "continued").unwrap();
+        f.store
+            .bind(
+                &guard,
+                &json!({"enabled":true,"entity":"fixture","project":"science",
+                    "resume_wandb_id":id,"resume_from_run":"train"}),
+                &json!({"ml_expd":{"run_id":"continued"}}),
+            )
+            .unwrap();
+        f.store.scope(&guard, "attempt-001").unwrap()
+    };
+    f.append(&next, 2..=2);
+    settle(&mut f, &next);
+    assert_eq!(f.status(&next)["wandb_id"], id);
+    assert_eq!(f.cloud()["runs"][&id]["name"], "train");
+}
+
+#[test]
 fn a_restart_continues_from_the_cursor_without_resending_accepted_rows() {
     let mut fixture = Fixture::new(json!({}));
     let scope = fixture.scope("train");
@@ -311,6 +357,8 @@ fn a_restart_continues_from_the_cursor_without_resending_accepted_rows() {
     assert_eq!(fixture.visit(&scope).unwrap(), Next::More);
     assert_eq!(fixture.status(&scope)["confirmed"], 4);
     assert_eq!(fixture.status(&scope)["status"], "PENDING");
+    let id = fixture.status(&scope)["wandb_id"].clone();
+    fixture.edit_cloud(|data| data["runs"][id.as_str().unwrap()]["name"] = json!("custom"));
     // The server restarts: the SDK child dies and nothing in memory survives.
     fixture.restart();
     fixture.succeed(&scope);
@@ -318,6 +366,7 @@ fn a_restart_continues_from_the_cursor_without_resending_accepted_rows() {
     let cloud = fixture.cloud();
     assert_eq!(cloud["logs"], 11, "no accepted row is sent again");
     assert_eq!(cloud["inits"], 2, "the same W&B Run, resumed");
+    assert_eq!(cloud["runs"][id.as_str().unwrap()]["name"], "custom");
     assert_eq!(cloud["runs"].as_object().unwrap().len(), 1);
     assert_eq!(fixture.status(&scope)["status"], "FINISHED");
     fixture.assert_each_record_once(&scope, 10);
@@ -953,8 +1002,8 @@ fn exercise_rebuild(state: &str, remote_state: &str) {
     let after = fixture.cloud();
     let new = &after["runs"][&rebuild.wandb_id];
     assert_eq!(new["state"], remote_state);
-    assert_eq!(new["name"], "train/attempt-001");
-    assert_eq!(after["runs"][&old]["name"], "train/attempt-001");
+    assert_eq!(new["name"], "train");
+    assert_eq!(after["runs"][&old]["name"], "train");
     assert_eq!(after["runs"].as_object().unwrap().len(), 2);
     // The old W&B Run was not opened, written or finished again.
     assert_eq!(after["runs"][&old], before["runs"][&old]);

@@ -100,15 +100,16 @@ def session(sdk, api, job):
         if isinstance(cfg_ml_expd, dict) and isinstance(cfg_ml_expd.get("group"), str) and cfg_ml_expd.get("group")
         else scope["project"] + "/" + scope["run"]
     )
-    preserve_remote = lineage_resume and remote_exists
+    preserve_config = lineage_resume and remote_exists
     directory = tempfile.TemporaryDirectory(prefix="ml-exp-wandb-")
     try:
         handle = request('INIT', lambda: sdk.init(
             entity=route["entity"], project=route["project"], id=identity,
-            name=None if preserve_remote else scope["run"] + "/" + scope["attempt"],
+            # Reopening for a retry, continuation or late metrics must keep user edits.
+            name=None if remote_exists else job["run_name"],
             group=wandb_group,
             job_type="attempt", resume=job["resume"], reinit="create_new",
-            config=None if preserve_remote else job["config"], settings=sdk.Settings(
+            config=None if preserve_config else job["config"], settings=sdk.Settings(
                 api_key=job["api_key"], base_url="https://api.wandb.ai",
                 root_dir=directory.name, disable_git=True, disable_code=True,
                 x_disable_stats=True, x_disable_meta=True,

@@ -109,7 +109,12 @@ use the [ml_exp SDK](metrics.md#record-and-query):
 - Records without `summary` are history points. Multiple measured steps/epochs form a curve.
 - `summary:true` declares the result selected by experiment code. It does not add a curve point or select the best checkpoint.
 
-Each Attempt has a stable W&B run grouped by ML-Expd project/Run.
+Each independent Attempt has a stable W&B ID. The default display name is
+`RUN` for `attempt-001`, then `RUN/a2`, `RUN/a3` and so on. Custom observation
+labels keep their full suffix. A continuation sharing a W&B ID or a publisher
+reopening an existing Run keeps its current name, including manual edits.
+Grouping and full Attempt IDs in ML-Expd are unchanged.
+
 **The client owns metric names**:
 
 | W&B field | Content |
@@ -314,8 +319,8 @@ not ended. This is available for cloud Runs.
 **What the new Run holds.** Every row of the training journal and the Attempt's
 derived batches, in sequence order, as the publisher always publishes them, minus
 the listed observations: the same `ml_expd/sequence`, `ml_expd/event_id`, steps,
-summary rules and configuration, and the same display name `RUN/attempt-NNN` and
-group, so name filters find it. The old Run keeps its name. A row whose only
+summary rules, configuration and group. The rebuilt Run uses the default display
+name for the Attempt. The old Run keeps its name. A row whose only
 metrics were all excluded is still published, with only its `ml_expd/*` metadata
 and its `ml_expd/record` showing no observation, so every sequence is sent to the
 new Run. Excluded names get no chart, no

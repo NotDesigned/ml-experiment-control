@@ -7,6 +7,21 @@ fn literal(text: &str) -> Value {
 }
 
 #[test]
+fn wandb_run_names_only_shorten_canonical_attempt_numbers() {
+    for (attempt, name) in [
+        ("attempt-001", "train"),
+        ("attempt-002", "train/a2"),
+        ("attempt-010", "train/a10"),
+        ("attempt-1000", "train/a1000"),
+        ("attempt-000", "train/attempt-000"),
+        ("attempt-0001", "train/attempt-0001"),
+        ("attempt-repair", "train/attempt-repair"),
+    ] {
+        assert_eq!(tracking::wandb_run_name("train", attempt), name);
+    }
+}
+
+#[test]
 fn wandb_options_fill_defaults_and_refuse_invalid_documents() {
     for case in [
         literal(

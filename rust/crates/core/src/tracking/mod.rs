@@ -26,6 +26,15 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Only shorten managed Attempts. Observation scopes can have custom labels.
+pub fn wandb_run_name(run: &str, attempt: &str) -> String {
+    match crate::first_submission::native::retry::number(attempt) {
+        Ok(1) => run.to_owned(),
+        Ok(n) => format!("{run}/a{n}"),
+        Err(_) => format!("{run}/{attempt}"),
+    }
+}
+
 /// Audit payload and display coordinates are derived from the same accepted
 /// event. Journal sequence remains transport order, never a training x-axis.
 pub fn history_record(

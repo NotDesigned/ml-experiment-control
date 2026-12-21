@@ -164,6 +164,8 @@ def init(**kwargs):
     data["runs"].setdefault(identity, {"entity": kwargs["entity"], "name": kwargs["name"],
         "project": kwargs["project"], "config": visible(kwargs["config"]),
         "history": [], "definitions": {}, "summary": {}})
+    if kwargs["name"] is not None:
+        data["runs"][identity]["name"] = kwargs["name"]
     data["runs"][identity]["state"] = "running"
     write(data)
     lag = data.get("resume_step_lag", 0) if kwargs["resume"] == "must" else 0
