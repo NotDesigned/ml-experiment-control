@@ -30,6 +30,7 @@ struct Pending {
 pub(super) struct Lane {
     pending: Mutex<VecDeque<Pending>>,
     wake: SyncSender<()>,
+    warming: AtomicBool,
     file: String,
     _owner: FileLock,
 }
@@ -62,6 +63,7 @@ impl Service {
         }
         let mut lanes = BTreeMap::new();
         let mut workers = Vec::new();
+        let mut destinations = std::collections::BTreeSet::new();
         for (id, backend) in &self.backends {
             if backend.profile.kind.is_baremetal() || backend.delivery.is_none() {
                 continue;
@@ -94,22 +96,35 @@ impl Service {
             if pending.len() > LIMIT {
                 return Err(Error::Authority);
             }
+            // Several partitions may share the same gateway and worker cache.
+            let warm = pending.is_empty()
+                && self
+                    .delivery_offer(backend)
+                    .is_some_and(|(settings, hash)| {
+                        destinations.insert((
+                            backend.ssh.config_file.clone(),
+                            backend.ssh.target_alias.clone(),
+                            settings.root,
+                            hash,
+                        ))
+                    });
             let (wake, rx) = mpsc::sync_channel(1);
             lanes.insert(
                 id.clone(),
                 Lane {
                     pending: Mutex::new(pending),
                     wake,
+                    warming: AtomicBool::new(warm),
                     file,
                     _owner: owner,
                 },
             );
-            workers.push((id.clone(), rx));
+            workers.push((id.clone(), rx, warm));
         }
         self.dispatchers
             .set(lanes)
             .map_err(|_| Error::Configuration)?;
-        for (id, rx) in workers {
+        for (id, rx, warm) in workers {
             let service = Arc::downgrade(self);
             std::thread::Builder::new()
                 .name("slurm-dispatch".into())
@@ -117,8 +132,15 @@ impl Service {
                     let Some(s) = service.upgrade() else { return };
                     // Warm only the immutable, checksummed worker. The active helper
                     // is still selected and verified by the normal delivery path.
-                    if s.front(&id).is_none() {
-                        s.warm_worker(&id);
+                    if warm {
+                        if s.front(&id).is_none() {
+                            s.warm_worker(&id);
+                        }
+                        if let Some(lanes) = s.dispatchers.get() {
+                            lanes[&id]
+                                .warming
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        }
                     }
                     drop(s);
                     loop {
@@ -260,7 +282,13 @@ impl Service {
                         .as_str()
                         .ok_or(Error::Authority)?
                         .into(),
-                    phase: DispatchPhase::WaitingForDelivery,
+                    phase: if queue.is_empty()
+                        && lane.warming.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        DispatchPhase::DeliveringWorker
+                    } else {
+                        DispatchPhase::WaitingForDelivery
+                    },
                 });
                 lane.save(&self.slots, &next)?;
                 *queue = next;

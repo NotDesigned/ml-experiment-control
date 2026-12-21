@@ -2976,6 +2976,10 @@ fn capacity_is_offline(doc: &Value) -> bool {
 
 /// Human-readable summary for `ml-exp backend [executor]`.
 pub fn backend_summary(value: &Value) -> String {
+    backend_details(value, true)
+}
+
+fn backend_details(value: &Value, show_backfill: bool) -> String {
     if let Some(executors) = get(value, "executors")
         .as_array()
         .or_else(|| value.as_array())
@@ -3133,7 +3137,7 @@ pub fn backend_summary(value: &Value) -> String {
         .unwrap_or_default();
     let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
     let backfill = &data["queue_summary"]["backfill"];
-    if !offline && backfill["scheduler_type"] == "sched/backfill" {
+    if show_backfill && !offline && backfill["scheduler_type"] == "sched/backfill" {
         let interval = backfill["interval_seconds"]
             .as_u64()
             .map(|s| format!(" ({}s interval)", s))
@@ -4408,7 +4412,10 @@ pub fn preflight_summary(value: &Value) -> String {
         }
     }
     if let Some(backend) = value.get("backend").filter(|v| v.is_object()) {
-        lines.push(backend_summary(backend));
+        lines.push(backend_details(
+            backend,
+            !value["backfill_hint"].is_string(),
+        ));
     }
     lines.join("\n")
 }

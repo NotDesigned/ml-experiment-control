@@ -3029,6 +3029,12 @@ fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
         assert_eq!(view["next_action"], "WAIT");
         assert_eq!(view["ready"], false);
         assert!(view["dispatch_phase"].is_string());
+        let row = service
+            .run_list_meta("demo", "queued", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["run_state"], "SUBMITTING");
+        assert!(row["queue_reason"].is_string());
         assert_eq!(d.sbatch_calls(), 0);
     }
     let queue =
@@ -3054,6 +3060,29 @@ fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
     assert_eq!(send()["status"], "VERIFIED");
     assert_eq!(d.sbatch_calls(), 1);
     assert_eq!(d.sent(), 1);
+
+    // A crash after the scheduler receipt but before removing the queue
+    // entry must not cause a second sbatch when the service reopens.
+    while Arc::strong_count(&service) > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatch thread did not go idle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(service);
+    fs::write(&queue, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let reopened = Arc::new(d.service());
+    reopened.start_dispatchers().unwrap();
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "saved queue was not drained"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(reopened.get(id, &now).unwrap()["status"], "VERIFIED");
+    assert_eq!(d.sbatch_calls(), 1);
 }
 
 #[test]
