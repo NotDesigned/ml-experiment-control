@@ -56,6 +56,29 @@ pub struct Tracking {
     pub wandb: bool,
 }
 
+/// Checkpoint scanning and archiving come from the same configuration layer.
+/// State retention stays independent so an opt-out cannot silently remove a pin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointSettings {
+    pub disabled: Option<bool>,
+    pub glob: Option<String>,
+    pub archive: Option<String>,
+}
+
+impl CheckpointSettings {
+    pub fn overlay(self, higher: Self) -> Self {
+        if higher.disabled == Some(true) {
+            // Keep conflicting fields supplied together for spec validation.
+            return higher;
+        }
+        Self {
+            disabled: higher.disabled.or(self.disabled),
+            glob: higher.glob.or(self.glob),
+            archive: higher.archive.or(self.archive),
+        }
+    }
+}
+
 /// What the command line gave. Anything it leaves out can come from a file or the
 /// saved settings, and the command line wins.
 #[derive(Default)]
@@ -90,10 +113,9 @@ pub struct Options {
     pub new_wandb_run: bool,
     pub keep_state: bool,
     pub auto_purge_state_on_success: bool,
-    pub checkpoint_glob: Option<String>,
-    pub checkpoint_archive: Option<String>,
+    pub checkpoint_defaults: CheckpointSettings,
+    pub checkpoints: CheckpointSettings,
     pub exclude: Vec<String>,
-    pub no_checkpoints: bool,
     pub retry_on_preempt: Option<u32>,
     pub max_continuations: Option<u32>,
     pub drain_grace_seconds: Option<u64>,
@@ -133,6 +155,9 @@ struct FileApproval {
 }
 #[derive(Default, Deserialize)]
 struct FileRun {
+    checkpoint_glob: Option<String>,
+    checkpoint_archive: Option<String>,
+    no_checkpoints: Option<bool>,
     executor: Option<String>,
     command: Option<Vec<String>>,
     #[serde(default)]
@@ -348,7 +373,20 @@ pub fn spec(
             .ok_or_else(|| Error::Submit("run.wandb in the file is not an object".into()))?
             .insert("new_run".into(), json!(true));
     }
-    if options.no_checkpoints && (options.keep_state || options.checkpoint_glob.is_some()) {
+    let checkpoints = options
+        .checkpoint_defaults
+        .overlay(CheckpointSettings {
+            disabled: file.run.no_checkpoints,
+            glob: file.run.checkpoint_glob,
+            archive: file.run.checkpoint_archive,
+        })
+        .overlay(options.checkpoints);
+    let disabled = checkpoints.disabled == Some(true);
+    if disabled
+        && (options.keep_state
+            || extra.get("keep_state") == Some(&Value::Bool(true))
+            || checkpoints.glob.is_some())
+    {
         return Err(Error::Submit(
             "--no-checkpoints cannot be combined with --keep-state or --checkpoint-glob".into(),
         ));
@@ -364,10 +402,10 @@ pub fn spec(
     if options.auto_purge_state_on_success {
         extra.insert("auto_purge_state_on_success".into(), json!(true));
     }
-    if options.no_checkpoints {
-        extra.insert("no_checkpoints".into(), json!(true));
+    if disabled || file.run.no_checkpoints.is_some() {
+        extra.insert("no_checkpoints".into(), json!(disabled));
     }
-    if let Some(mode_raw) = options.checkpoint_archive {
+    if let Some(mode_raw) = checkpoints.archive {
         let trimmed = mode_raw.trim();
         if !trimmed.is_empty() {
             let mode = ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::parse_flexible(trimmed)
@@ -376,7 +414,7 @@ pub fn spec(
                         "--checkpoint-archive must be `all`, `final`, or `off`".into(),
                     )
                 })?;
-            if options.no_checkpoints
+            if disabled
                 && matches!(
                     mode,
                     ml_exp_core::first_submission::native::creation::CheckpointArchiveMode::All
@@ -391,7 +429,7 @@ pub fn spec(
             extra.insert("checkpoint_archive".into(), json!(mode));
         }
     }
-    if let Some(glob) = options.checkpoint_glob {
+    if let Some(glob) = checkpoints.glob {
         let trimmed = glob.trim();
         if !trimmed.is_empty() {
             ml_exp_core::checkpoints::validate_glob(trimmed).map_err(|_| {
@@ -5405,7 +5443,10 @@ mod tests {
             br#"{"run":{"checkpoint_glob":"weights/step-*.pt","checkpoint_archive":"final"}}"#;
         let merged = spec_of(
             Options {
-                no_checkpoints: true,
+                checkpoints: CheckpointSettings {
+                    disabled: Some(true),
+                    ..Default::default()
+                },
                 ..complete()
             },
             Some(file),
@@ -5414,6 +5455,37 @@ mod tests {
         assert_eq!(merged.extra["no_checkpoints"], true);
         assert!(!merged.extra.contains_key("checkpoint_glob"));
         assert!(!merged.extra.contains_key("checkpoint_archive"));
+    }
+
+    #[test]
+    fn disabling_scans_clears_inherited_settings_but_preserves_validation_and_pins() {
+        let submit = |pin, glob, archive| {
+            spec_of(
+                Options {
+                    checkpoint_defaults: CheckpointSettings {
+                        glob: Some("steps/*.pt".into()),
+                        archive: Some("all".into()),
+                        ..Default::default()
+                    },
+                    checkpoints: CheckpointSettings {
+                        disabled: Some(true),
+                        glob,
+                        archive,
+                    },
+                    keep_state: pin,
+                    ..complete()
+                },
+                None,
+            )
+        };
+        let eval = submit(false, None, None).unwrap();
+        assert_eq!(eval.extra["no_checkpoints"], true);
+        assert!(!eval.extra.contains_key("checkpoint_glob"));
+        assert!(!eval.extra.contains_key("checkpoint_archive"));
+        assert!(submit(true, None, None).is_err());
+        assert!(submit(false, Some("steps/*.pt".into()), None).is_err());
+        assert!(submit(false, None, Some("all".into())).is_err());
+        assert!(submit(false, None, Some("off".into())).is_ok());
     }
 
     #[test]

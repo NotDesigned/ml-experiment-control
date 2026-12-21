@@ -4,7 +4,7 @@
 //! settings and `[[runs]]` entries so an agent or researcher can launch an ablation
 //! sweep in a single command without shell loops or per-run boilerplate.
 
-use crate::Error;
+use crate::{Error, submit::CheckpointSettings};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -105,6 +105,26 @@ pub struct BatchSpec {
     pub defaults: BatchDefaults,
     #[serde(default)]
     pub runs: Vec<BatchRun>,
+}
+
+impl BatchRun {
+    pub fn checkpoints(
+        &self,
+        defaults: &BatchDefaults,
+        cli: &CheckpointSettings,
+    ) -> CheckpointSettings {
+        cli.clone()
+            .overlay(CheckpointSettings {
+                disabled: defaults.no_checkpoints,
+                glob: defaults.checkpoint_glob.clone(),
+                archive: defaults.checkpoint_archive.clone(),
+            })
+            .overlay(CheckpointSettings {
+                disabled: self.no_checkpoints,
+                glob: self.checkpoint_glob.clone(),
+                archive: self.checkpoint_archive.clone(),
+            })
+    }
 }
 
 impl BatchSpec {
@@ -229,6 +249,7 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
         "keep_state" => d.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => d.auto_purge_state_on_success = Some(parse_bool(val)?),
         "checkpoint_glob" => d.checkpoint_glob = Some(parse_string(val)?),
+        "checkpoint_archive" => d.checkpoint_archive = Some(parse_string(val)?),
         "no_checkpoints" => d.no_checkpoints = Some(parse_bool(val)?),
         "retry_on_preempt" => d.retry_on_preempt = Some(parse_u32(val, key)?),
         "max_continuations" => d.max_continuations = Some(parse_u32(val, key)?),
@@ -291,6 +312,7 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
         "keep_state" => r.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => r.auto_purge_state_on_success = Some(parse_bool(val)?),
         "checkpoint_glob" => r.checkpoint_glob = Some(parse_string(val)?),
+        "checkpoint_archive" => r.checkpoint_archive = Some(parse_string(val)?),
         "no_checkpoints" => r.no_checkpoints = Some(parse_bool(val)?),
         "retry_on_preempt" => r.retry_on_preempt = Some(parse_u32(val, key)?),
         "max_continuations" => r.max_continuations = Some(parse_u32(val, key)?),
@@ -477,6 +499,39 @@ TAG = "lr3"
         assert_eq!(spec.runs[1].gpus, Some(4));
         assert_eq!(spec.runs[1].fork_state.as_deref(), Some("base-run"));
         assert_eq!(spec.runs[1].env.get("TAG").map(String::as_str), Some("lr3"));
+    }
+
+    #[test]
+    fn one_evaluation_can_opt_out_without_changing_the_training_runs() {
+        for raw in [
+            r#"
+[defaults]
+checkpoint_glob = "steps/*.pt"
+checkpoint_archive = "all"
+[[runs]]
+name = "eval"
+no_checkpoints = true
+[[runs]]
+name = "train"
+checkpoint_archive = "final"
+"#,
+            r#"{"defaults":{"checkpoint_glob":"steps/*.pt","checkpoint_archive":"all"},
+"runs":[{"name":"eval","no_checkpoints":true},{"name":"train","checkpoint_archive":"final"}]}"#,
+        ] {
+            let batch = BatchSpec::parse(raw).unwrap();
+            let cli = CheckpointSettings::default();
+            let eval = batch.runs[0].checkpoints(&batch.defaults, &cli);
+            let train = batch.runs[1].checkpoints(&batch.defaults, &cli);
+            assert_eq!(
+                eval,
+                CheckpointSettings {
+                    disabled: Some(true),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(train.glob.as_deref(), Some("steps/*.pt"));
+            assert_eq!(train.archive.as_deref(), Some("final"));
+        }
     }
 
     #[test]
