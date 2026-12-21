@@ -1,0 +1,24 @@
+disallowed-types = [
+    { path = "std::fs::File", reason = "Pass file contents or a receipt into core." },
+    { path = "std::fs::OpenOptions", reason = "Open files in ml-exp-io." },
+    { path = "std::net::TcpStream", reason = "Keep transport in the calling crate." },
+    { path = "std::net::TcpListener", reason = "Keep transport in the calling crate." },
+    { path = "std::net::UdpSocket", reason = "Keep transport in the calling crate." },
+    { path = "std::process::Command", reason = "Run processes outside core and pass in their results." },
+]
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "Pass settings into core explicitly." },
+    { path = "std::env::var_os", reason = "Pass settings into core explicitly." },
+    { path = "std::env::current_dir", reason = "Pass the location into core explicitly." },
+    { path = "std::time::SystemTime::now", reason = "Pass the timestamp into core." },
+    { path = "std::time::Instant::now", reason = "Pass elapsed time into core." },
+    { path = "time::OffsetDateTime::now_utc", reason = "Pass the timestamp into core." },
+    { path = "std::fs::read", reason = "Pass file contents into core." },
+    { path = "std::fs::read_to_string", reason = "Pass file contents into core." },
+    { path = "std::fs::read_dir", reason = "Pass the directory listing into core." },
+    { path = "std::fs::write", reason = "Return a write plan to ml-exp-io." },
+    { path = "std::fs::remove_file", reason = "Return a removal plan to ml-exp-io." },
+    { path = "std::fs::remove_dir_all", reason = "Return a removal plan to ml-exp-io." },
+    { path = "std::thread::sleep", reason = "Return the retry delay to the caller." },
+]

@@ -95,11 +95,11 @@ ml-exp list --metric val/loss                    # list Runs with pinned north-s
 ml-exp status exp-baseline                       # stage-folded status of one Run (-w to watch, -v for details)
 ml-exp logs exp-baseline -n 50 --grep "val/loss" # plain-text log tail with substring filtering
 ml-exp metrics exp-baseline,exp-v2               # step-aligned multi-Run metric table
-ml-exp results exp-baseline                      # verify & unpack files to ./results/exp-baseline/ (read-only)
-ml-exp cancel exp-baseline -y                    # cancel a Run (always requires explicit <RUN>)
-ml-exp retry exp-baseline --gpus 4 --time 6h     # resume ended/failed Run (inherits previous STATE_DIR)
-ml-exp purge exp-baseline -y                     # explicitly free remote CPFS state/ early
+ml-exp results exp-baseline                      # verify & unpack files to ./results/exp-baseline/
 ```
+
+To stop, retry or remove an Attempt's state, follow the
+[recovery guide](recovery.md#cancel-or-retry-an-exact-attempt).
 
 If a job ended before its result archive was published, `ml-exp results exp-baseline --collect` publishes it via a zero-GPU collector job without rerunning training.
 
