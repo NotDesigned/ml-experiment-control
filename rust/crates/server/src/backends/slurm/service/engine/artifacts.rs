@@ -13,6 +13,60 @@ struct Saved {
     request_sha256: String,
     state: State,
 }
+// A background collection can hold the shared submission namespace across SSH.
+// Allow one more 25s lock window within the 120s HTTP budget. Never repeat
+// an ACK intent, helper call or publication after acquiring the lock.
+fn artifact_lock<T>(cancelled: &AtomicBool, mut acquire: impl FnMut() -> Result<T>) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(Error::Busy);
+    }
+    let lock = match acquire() {
+        Err(Error::Busy) if !cancelled.load(Ordering::Relaxed) => acquire(),
+        outcome => outcome,
+    }?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(Error::Busy);
+    }
+    Ok(lock)
+}
+
+#[test]
+fn result_lock_retries_only_pre_effect_contention() {
+    use std::sync::atomic::Ordering;
+    let stop = AtomicBool::new(false);
+    let mut attempts = [Err(Error::Busy), Ok(7)].into_iter();
+    assert_eq!(
+        artifact_lock(&stop, || attempts.next().unwrap()).unwrap(),
+        7
+    );
+
+    let mut busy = [Err::<(), _>(Error::Busy), Err(Error::Busy)].into_iter();
+    assert!(matches!(
+        artifact_lock(&stop, || busy.next().unwrap()),
+        Err(Error::Busy)
+    ));
+    assert_eq!(busy.len(), 0);
+
+    let mut invalid = Some(Err::<(), _>(Error::Authority));
+    assert!(matches!(
+        artifact_lock(&stop, || invalid.take().unwrap()),
+        Err(Error::Authority)
+    ));
+
+    for outcome in [Err(Error::Busy), Ok(())] {
+        stop.store(false, Ordering::Relaxed);
+        let mut once = Some(outcome);
+        assert!(matches!(
+            artifact_lock(&stop, || {
+                stop.store(true, Ordering::Relaxed);
+                once.take().unwrap()
+            }),
+            Err(Error::Busy)
+        ));
+    }
+}
+
 impl Service {
     fn artifact_name(prepared: &Prepared) -> Result<String> {
         Ok(format!(
@@ -148,7 +202,7 @@ impl Service {
         command: Command,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        let _lock = self.lock()?;
+        let _lock = artifact_lock(cancelled, || self.lock_cancellable(Some(cancelled)))?;
         let prepared = self.load(action)?;
         let guard = self
             .fence
