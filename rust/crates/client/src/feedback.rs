@@ -43,6 +43,7 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
+            Error::Submit(_) if command == "cat" => ("friction", "CAT_ERROR".into()),
             Error::Submit(_) if command == "results" => ("friction", "RESULTS_ERROR".into()),
             Error::Submit(s) => (
                 "friction",
@@ -231,6 +232,23 @@ mod tests {
         assert_eq!(
             classify("exec", None, Some(&specific)).unwrap().1,
             "SUBMIT_ENV_INVALID"
+        );
+    }
+
+    #[test]
+    fn cat_errors_hide_paths_and_preserve_prior_events() {
+        let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
+        assert_eq!(
+            classify("cat", None, Some(&invalid)),
+            Some(("friction", "CAT_ERROR".into()))
+        );
+
+        let missing = Error::Submit(
+            "file '--resume-from' not found in verified archive. Available: sample.txt".into(),
+        );
+        assert_eq!(
+            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
+            Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
         );
     }
 
