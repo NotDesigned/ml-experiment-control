@@ -35,9 +35,8 @@ per-user/project RBAC. The client supports `ML_EXPD_API_TOKEN_FILE` or
 The daemon binds loopback only and has no native TLS. A TLS proxy fronts it, and
 remote clients use HTTPS.
 
-Retrieve the schema from `/api/v2/openapi.json` with `ml-exp get /api/v2/openapi.json`
-or an authenticated HTTP client. It may not list every native route.
-Use the [quickstart](api-quickstart.md) for the workflow.
+Use the [API resource reference](#api-resource-reference) for the deployed
+schema and the [quickstart](api-quickstart.md) for the workflow.
 
 ## Async state and retries
 
@@ -144,47 +143,26 @@ For a known cloud Submission whose archive is not published, `GET /api/submissio
 
 ## API resource reference
 
-For a complete install-to-results example use the [client quickstart](api-quickstart.md).
-This section is a lookup table for custom clients, Runtime reuse and diagnosis;
-request/response bodies are defined by the installed `GET /api/v2/openapi.json`.
-Paths are relative to the API base. `P`, `R`, `A`, `S` denote returned project,
-Run, Attempt and Submission IDs, not filesystem paths.
+Read the deployed service's method and path list from the `paths` object.
+The sections below also cover routes that some releases omit from the schema.
+
+```sh
+ml-exp --json get /api/v2/openapi.json
+```
 
 ### Discover, import and build
 
-| Method/path | Resource or purpose |
-|---|---|
-| `GET /api/health` | Installed version, capabilities and policy |
-| `GET /api/readiness` | Per-backend submission availability and evidence; no provider request |
-| `GET /api/executors` | Configured resource/backend choices |
-| `GET /api/backends/EXECUTOR_ID/capacity` | Cached capacity with its original observation time |
-| `POST /api/backends/EXECUTOR_ID/capacity/refresh` | Read provider evidence into the cache |
-| `GET /api/projects` | Registered projects |
-| `POST /api/source-imports/archive` | Raw source archive |
-| `GET /api/projects/P/source-imports/ARCHIVE_SHA256` | Reconcile a lost publication response |
-| `GET /api/projects/P/sources/SOURCE_ID` | Immutable source identity |
-| `POST /api/projects/P/runtimes` / `GET` | Freeze source and Dockerfile; list Runtimes |
-| `GET /api/projects/P/runtimes/RUNTIME_ID` | Runtime state/receipt |
-| `POST …/runtimes/RUNTIME_ID/execute` | Build using returned confirmation |
-| `GET …/runtimes/RUNTIME_ID/logs` / `/progress` | Build diagnostics |
-| `POST …/runtimes/RUNTIME_ID/reconcile` / `/materialize` | Observe publication without rebuilding; produce a Slurm SIF |
+For [source imports](../rust/crates/server/src/sources/http.rs), send the
+archive to `POST /api/source-imports/archive`. After a lost response, query
+`GET /api/projects/{project}/source-imports/{archive_sha256}` before proceeding.
+Read the frozen source at `GET /api/projects/{project}/sources/{source_id}`.
 
-Builds use Dockerfile only, with pinned external bases. A READY image keeps its
-worker; an unbuilt recipe that no longer matches the builder requires new preparation.
-Source admission rejects links, unsafe paths and credential-looking filenames;
-it is not proof that file contents contain no secrets. See [builds](builds.md).
+Keep secrets out of the archive. Admission can accept files named `.env.local`
+or `keys/model.bin`. See the [source path tests](../rust/crates/core/src/sources.rs).
+A READY image keeps its worker. An unbuilt recipe that no longer matches the
+builder needs [new preparation](builds.md).
 
 ### Data and server preparation
-
-| Method/path | Resource or purpose |
-|---|---|
-| `GET /api/projects/P/datasets/E` | Retained dataset identities and readiness |
-| `POST /api/projects/P/datasets/E` | Begin one target-backed upload |
-| `GET /api/projects/P/datasets/E/A` | Read one asset's status |
-| `POST /api/projects/P/datasets/E/import-oss` | Start or reconcile one in-region CPU OSS import; returns retained progress |
-| `POST /api/projects/P/experiment-preparations` | Combined Runtime/data/Run/Submission preparation |
-| `GET /api/projects/P/experiment-preparations/PREPARATION_ID` | Dependencies, phase and next action |
-| `POST …/experiment-preparations/PREPARATION_ID/continue` | Explicitly advance inspected dependencies |
 
 Use the exact [multipart paths and resume rules](data.md#native-http-endpoints),
 including zero-based part numbers. Completion establishes destination durability,
@@ -195,44 +173,22 @@ routes to retrieve datasets.
 
 ### Freeze, review and submit
 
-| Method/path | Resource or purpose |
-|---|---|
-| `POST /api/projects/P/runs` | Freeze a Run referencing a READY Runtime |
-| `POST /api/runs/P/R/submissions` | Preflight and GPU-hour budget review |
-| `GET /api/runs/P/R/preparation` | Find the original preparation after a lost reply |
-| `GET /api/runs/P/R/submission` | Find the original Submission after a lost reply |
-| `POST /api/submissions/S/execute` | Submit using returned confirmation and optional reason |
-| `GET /api/submissions/S` | Durable state and next action |
-| `POST /api/submissions/S/reconcile` | Resolve an uncertain original submission |
-| `POST /api/submissions/S/refresh` / `/history` | Sample evidence; ingest the next metrics page |
-| `POST /api/submissions/S/cancel` / `/retry` / `/renew` | Explicit cancel, new Attempt or replacement gate |
-
-Prepare/build/execute may return HTTP 202: poll the returned identity. An expired
-review requires reprepare, not bypassing gates. Unknown effects require
-reconciliation, not resubmission. Retry creates a new Attempt of the same Run;
-changing source, parameters or restore reference requires a new Run.
+After HTTP 202, poll the returned identity. Prepare again when review expires.
+Reconcile uncertain effects before any new submission. A retry creates another
+Attempt of the same Run. Use a new Run to change the source or parameters.
 
 ### Read evidence and retrieve results
 
-| Method/path | Resource or purpose |
-|---|---|
-| `GET /api/runs/P/R` / `/attempts` | Run evidence and exact executions |
-| `GET /api/attempts/P/R::A/logs` | Stored bounded stdout/stderr |
-| `GET /api/attempts/P/R::A/metrics?name=loss` | Compact normalized [metrics](metrics.md); repeat `name` |
-| `GET /api/runs/P/R/checkpoints` / `/checkpoints/CHECKPOINT_ID` | As below, for the Run's current Attempt, or the Attempt that registered `CHECKPOINT_ID`; `attempt_id` names it |
-| `GET /api/runs/P/R/attempts/A/checkpoints` / `/checkpoints/CHECKPOINT_ID` | Registered checkpoint metadata; the list adds verified OSS copies as `archives` and the `state_purge` record |
-| `POST /api/runs/P/R/attempts/A/purge-state` | Remove an ended PAI Attempt's `state/` under the [purge conditions](recovery.md#checkpoint-copies-and-the-state-purge) |
-| `POST /api/submissions/S/checkpoint` | Verify and register a complete backend checkpoint |
-| `GET /api/runs/P/R/attempts/A/collection` | Training, collection and verification states |
-| `POST /api/submissions/S/collect` / `/sync` | Explicit collection; a cloud sync may use a zero-GPU job |
-| `GET /api/submissions/S/artifacts` / `/artifacts/SHA256` | Result bundle metadata and download |
-| `POST /api/submissions/S/download-ticket` | Short-lived signed part URL |
-| `POST /api/submissions/S/acknowledge` | Confirm verified local files and release |
-| `GET /api/runs/P/R/tracking` | Frozen [W&B](wandb.md) and [MLflow](mlflow.md) destinations and publication status; each scope's MLflow state is under `mlflow` |
-| `POST /api/runs/P/R/attempts/A/derived-metrics` | Add one post-hoc JSONL file to an ended Attempt as a separate [derived batch](metrics.md#add-derived-metrics-to-an-ended-run) |
-| `POST /api/runs/P/R/attempts/A/wandb-rebuilds` | Publish a finished Attempt again to a new W&B Run without the metric names of one [exclusion list](wandb.md#rebuild-a-finished-wb-run-without-some-metrics) |
+Use the exact Attempt ID for logs, metrics and checkpoint receipts.
+The log and metric routes use `RUN::ATTEMPT` as the identity. Repeat the
+`name` parameter to select multiple [metrics](metrics.md).
+Check the [archive and retention rules](recovery.md#checkpoint-copies-and-the-state-purge)
+before removing any state.
 
-The signed object GET carries no API token. A download ticket may carry `crc64`, the
+`POST /api/submissions/{action}/sync` can start a zero-GPU collector.
+For a lost reply follow [CPU sync recovery](recovery.md#native-cpu-sync-recovery).
+`POST /api/submissions/{action}/download-ticket` returns a short-lived signed
+part URL. Send no API token on the signed object GET. A download ticket may carry `crc64`, the
 CRC-64/XZ (OSS's `x-oss-hash-crc64ecma`) of that part as its uploader computed it; check
 each part against it when present. Then validate archive and file hashes, and follow
 the ticket's acknowledgement contract. The server publishes a result archive, or marks

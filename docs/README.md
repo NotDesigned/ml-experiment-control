@@ -11,7 +11,7 @@ records.
 
 1. [Client quickstart](api-quickstart.md): install, then run a repository with one command.
 2. [Native usage guide](../rust/README.md): further commands, configuration shapes and batches.
-3. [Client commands](cli_reference.md): command groups and recovery examples.
+3. Use `ml-exp --help-all` for the full CLI and [configuration](configuration.md) for defaults.
 4. [Data](data.md): target-backed uploads, resume, download scripts and limits.
 5. [Persistent checkpoints](persistent-checkpoints.md): complete state and explicit restore.
 6. [Metrics](metrics.md): curves, comparison results, units and protocol identity.

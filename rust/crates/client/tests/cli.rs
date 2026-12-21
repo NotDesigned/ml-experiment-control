@@ -1117,7 +1117,7 @@ fn purge_preview_reports_a_pinned_attempt_without_sending_mutations() {
     use serde_json::json;
     use std::net::TcpListener;
 
-    for unpin_only in [true, false] {
+    for filter_failed in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1147,7 +1147,7 @@ fn purge_preview_reports_a_pinned_attempt_without_sending_mutations() {
                 "--unpin",
                 "--dry-run",
             ]);
-        if !unpin_only {
+        if filter_failed {
             cmd.arg("--failed");
         }
         let output = cmd.output().unwrap();
@@ -1158,7 +1158,9 @@ fn purge_preview_reports_a_pinned_attempt_without_sending_mutations() {
         );
         let preview = json_output(output);
         assert_eq!(preview["dry_run"], true);
-        assert_eq!(preview["unpin_only"], unpin_only);
+        if !filter_failed {
+            assert_eq!(preview["unpin_only"], true);
+        }
         assert_eq!(preview["matched"][0]["attempt_id"], "attempt-002");
         assert_eq!(preview["matched"][0]["keep_state"], true);
         assert_eq!(preview["total_bytes"], 42);

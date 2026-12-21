@@ -49,9 +49,13 @@ fn documented_commands_parse_without_running_them() {
             let caught = check(stale, &cli);
             assert_eq!(caught.len(), 2);
             assert!(caught.iter().all(|e| e.contains("-y")));
+            let missing_asset = "```bash\nml-exp data alias eval-v1\n```";
+            assert_eq!(check(missing_asset, &cli).len(), 1);
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
             let mut paths = vec![
+                root.join("CONTRIBUTING.md"),
                 root.join("README.md"),
+                root.join("formal/README.md"),
                 root.join("rust/README.md"),
                 root.join("tools/storage_probe/README.md"),
                 root.join("docs"),

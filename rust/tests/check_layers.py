@@ -58,6 +58,9 @@ if __name__ == "__main__":
         "--manifest-path", str(ROOT / "Cargo.toml")
     ]))
     packages = metadata["packages"]
+    missing = {p["name"] for p in packages} - set().union(*LAYERS)
+    if missing:
+        raise SystemExit(f"Assign new crates to LAYERS in {__file__}: {sorted(missing)}")
     invalid = list(violations(packages))
     if invalid:
         raise SystemExit("\n".join(invalid))

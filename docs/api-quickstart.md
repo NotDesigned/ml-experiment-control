@@ -109,19 +109,15 @@ If a job ended before its result archive was published, `ml-exp results exp-base
 
 ### Key `submit` options
 
-| Need | Option |
-| --- | --- |
-| Explicit Run name | Positional `ml-exp submit <RUN> ...` or `--run <RUN>` (`<PROJECT>/<RUN>` also supported) |
-| Elastic GPU step-down | `--gpus 8 --min-gpus 4 --queue-timeout 3m` (auto-falls back to 4 GPUs if 8-GPU slot is fragmented) |
-| Idle preemption auto-retry | `--allocation allow_idle --retry-on-preempt 5` (server auto-creates new Attempts with `$RESUME_STATE_DIR`) |
-| Multi-GPU PyTorch launcher | `--torchrun` (wraps script in `torch.distributed.run --standalone --nproc_per_node=$GPUS`) |
-| Multi-seed single upload | `--seeds 0,1,2` (packs source once and dispatches `<run>-s0`, `<run>-s1`, `<run>-s2`) |
-| Read-only checkpoint mount | `--mount-run train-2p5b` or `--mount-run base=train-2p5b` (exposes `./mounted_runs/<alias>` & `$MOUNTED_RUNS_JSON`, and pins source `state/` from auto-purge while active) |
-| Resume into a new Run | `--resume-from <SOURCE_RUN>` or `--resume-from <RUN>:<CHECKPOINT_ID>` |
-| Uploaded dataset | `--data train=@my-alias` or `--data train=asset.HASH` (auto-symlinked at `./data/train` + `$DATASETS_JSON`) |
-| Retain `state/` beyond TTL | `--keep-state` (exempts Run from automatic `purge_delay_seconds` CPFS cleanup) |
-| Tracking overrides | `--tracking mlflow,wandb`, `--wandb-project NAME`, `--mlflow-experiment NAME` |
-| Advanced schema JSON | `--file experiment.json` |
+Use the options available in your installed client.
+
+```sh
+ml-exp submit --help
+```
+
+See [configuration](configuration.md) for scheduling profiles and tracking,
+and [checkpoints](persistent-checkpoints.md) for choosing between a read-only
+mount and a new Run with restored state.
 
 `--file` takes the experiment file below, with everything `submit` derives left out, for
 metrics, W&B, scheduling and required files. Options win over the file, and the file over
