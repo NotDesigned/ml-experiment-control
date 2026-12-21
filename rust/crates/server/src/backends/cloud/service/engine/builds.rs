@@ -425,7 +425,7 @@ impl Service {
     }
 
     /// Only local projects with identical sealed inputs can share PAI images.
-    /// Validate both records again after registry I/O, outside the metadata lock.
+    /// Perform registry I/O outside the lock, then recheck both records under it.
     fn reuse_image(&self, target: &Record) -> cloud::Result<Option<Value>> {
         let executor = &target.definition.executor;
         if !self.enabled
@@ -433,9 +433,9 @@ impl Service {
             || target.runtime.is_some()
             || !bootstraps(target)
             || self.bootstrap_identity(executor) != Some(BOOTSTRAP)
-            || !self
+            || self
                 .try_backend(executor)
-                .is_some_and(|b| b.adapter.profile.try_pai().is_some())
+                .is_none_or(|b| b.adapter.profile.try_pai().is_none())
             || self
                 .active_builds
                 .lock()

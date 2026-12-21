@@ -4772,7 +4772,7 @@ fn deliver(
                 format!("reused; {files} code files go with the job")
             } else {
                 format!(
-                    "will be built from {} files; {files} code files go with the job",
+                    "will be built if needed from {} files; {files} code files go with the job",
                     paths.len()
                 )
             };
@@ -4792,7 +4792,7 @@ fn deliver(
             } else if worker.is_none() {
                 format!("built with the code, {files} files, because {why}")
             } else {
-                format!("will be built with the code, {files} files, because {why}")
+                format!("will be built if needed with the code, {files} files, because {why}")
             },
         },
     })
@@ -4948,6 +4948,11 @@ fn prepared(
             match preparations::advance(client, &spec.project, id, &confirmation) {
                 Ok(view) => {
                     lost_replies = 0;
+                    if first_view && view["runtime"]["image_reused"] == true {
+                        (hooks.progress)(
+                            "Reused a verified PAI image from an identical build in this workspace.",
+                        );
+                    }
                     if let Some(submission) = view["submission"]["submission_id"].as_str() {
                         // The automatic worker already owns delivery. Poll its ledger
                         // instead of starting a competing long-running execute request.
@@ -4967,6 +4972,7 @@ fn prepared(
                                     return Err(Error::Response);
                                 }
                                 if !unsent(&current["status"])
+                                    || submissions::dispatch_phase(&current).is_some()
                                     || current["next_action"] == "REPREPARE"
                                 {
                                     break;
