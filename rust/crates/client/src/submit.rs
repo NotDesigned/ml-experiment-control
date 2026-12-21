@@ -5398,6 +5398,24 @@ mod tests {
             ..Options::default()
         }
     }
+
+    #[test]
+    fn explicit_checkpoint_opt_out_does_not_send_inherited_scan_settings() {
+        let file =
+            br#"{"run":{"checkpoint_glob":"weights/step-*.pt","checkpoint_archive":"final"}}"#;
+        let merged = spec_of(
+            Options {
+                no_checkpoints: true,
+                ..complete()
+            },
+            Some(file),
+        )
+        .unwrap();
+        assert_eq!(merged.extra["no_checkpoints"], true);
+        assert!(!merged.extra.contains_key("checkpoint_glob"));
+        assert!(!merged.extra.contains_key("checkpoint_archive"));
+    }
+
     #[test]
     fn saved_settings_fill_what_is_left_and_defaults_are_stated() {
         let merged = spec_of(complete(), None).unwrap();

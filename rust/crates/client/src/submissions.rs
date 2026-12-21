@@ -1245,6 +1245,126 @@ mod recovery_tests {
     }
 
     #[test]
+    fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
+        let poll = |reads: Vec<Value>, seconds: u64| {
+            let mut reads = reads.into_iter();
+            let mut elapsed = 0;
+            let mut writes = 0;
+            let result = observe_polling(
+                Command::Execute {
+                    submission: ID,
+                    confirmation: &format!("EXECUTE {ID}"),
+                    reason: "test",
+                },
+                &snapshot("PREPARED", 1),
+                |request| {
+                    if request.is_mutation() {
+                        writes += 1;
+                        return Err(Error::Http(Box::new(
+                            ml_exp_core::diagnostic::HttpFailure::from_response(
+                                503,
+                                Some("SLURM_DELIVERY_UNCONFIRMED"),
+                                None,
+                                b"{}",
+                                "",
+                                0,
+                            ),
+                        )));
+                    }
+                    assert_eq!(
+                        request.path(),
+                        plan(Command::Show { submission: ID }).unwrap().path()
+                    );
+                    response(request, reads.next().unwrap())
+                },
+                |delay| elapsed += delay.as_secs(),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(elapsed, seconds);
+            assert!(reads.next().is_none());
+            result
+        };
+        let mut prepared = snapshot("PREPARED", 1);
+        prepared["delivery_failure"] = json!("UNCONFIRMED");
+        let mut running = snapshot("VERIFIED", 3);
+        running["execution"]["result"] = json!({
+            "submission": {"backend_job_id": "123"},
+            "observation": {"status": {"state": "RUNNING"}}
+        });
+        let mut reads = vec![prepared.clone(); 4];
+        reads.push(snapshot("EXECUTING", 2));
+        reads.push(running.clone());
+        assert_eq!(poll(reads, 40).unwrap(), running);
+
+        for state in [prepared.clone(), snapshot("EXECUTING", 2)] {
+            let error = poll(vec![state; 6], 40).unwrap_err();
+            assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+            assert_eq!(error.code(), "SLURM_DELIVERY_UNCONFIRMED");
+        }
+        for key in ["project", "run_id", "attempt_id"] {
+            let mut other = running.clone();
+            other[key] = json!(if key == "attempt_id" {
+                "attempt-002"
+            } else {
+                "other"
+            });
+            assert!(matches!(
+                poll(vec![prepared.clone(), other], 3),
+                Err(Error::SubmissionUnconfirmed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
+        let poll = |reads: Vec<Value>, expected: &[u64]| {
+            let mut reads = reads.into_iter();
+            let mut delays = Vec::new();
+            let mut writes = 0;
+            let result = observe_polling(
+                Command::Reconcile { submission: ID },
+                &snapshot("EXECUTING", 2),
+                |request| {
+                    if request.is_mutation() {
+                        assert!(request.path().ends_with("/reconcile"));
+                        writes += 1;
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(request, reads.next().unwrap())
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(delays, expected);
+            assert!(reads.next().is_none());
+            result
+        };
+        let executing = snapshot("EXECUTING", 2);
+        let pending = snapshot("RECONCILE_REQUIRED", 3);
+        let verified = snapshot("VERIFIED", 4);
+        assert_eq!(
+            poll(
+                vec![executing.clone(), pending.clone(), verified.clone()],
+                &[3, 6]
+            )
+            .unwrap(),
+            verified
+        );
+        let error = poll(vec![executing; 4], &[3, 6, 9]).unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        let mut other = verified;
+        other["attempt_id"] = json!("attempt-002");
+        for invalid in [other, snapshot("VERIFIED", 3), snapshot("EXECUTING", 4)] {
+            assert!(matches!(
+                poll(vec![pending.clone(), invalid], &[3]),
+                Err(Error::SubmissionUnconfirmed { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn other_execute_failures_do_not_trigger_recovery() {
         for (status, code) in [(409, "SUBMISSION_STATE_CONFLICT"), (500, "OTHER_ERROR")] {
             let mut calls = 0;

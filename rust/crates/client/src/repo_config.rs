@@ -1016,6 +1016,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evaluation_profile_overrides_inherited_checkpoint_management() {
+        let cfg = RepoConfig::parse_ml_exp_toml(
+            r#"
+checkpoint_glob = "weights/step-*.pt"
+checkpoint_archive = "all"
+[profiles.eval]
+no_checkpoints = true
+"#,
+        )
+        .unwrap();
+        let eval = cfg.with_profile("eval").unwrap();
+        assert_eq!(eval.no_checkpoints, Some(true));
+        assert_eq!(eval.checkpoint_glob, None);
+        assert_eq!(eval.checkpoint_archive, None);
+        assert_eq!(cfg.checkpoint_glob.as_deref(), Some("weights/step-*.pt"));
+    }
+
+    #[test]
     fn parses_ml_exp_toml_and_pyproject_tool_section() {
         let toml_src = r#"
 # R-GDN repo defaults

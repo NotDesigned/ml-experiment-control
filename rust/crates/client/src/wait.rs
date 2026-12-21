@@ -625,6 +625,37 @@ mod tests {
     }
 
     #[test]
+    fn results_ready_respects_run_and_retention_state() {
+        let until = WaitUntil::parse("results-ready").unwrap();
+        let mut status = json!({"run_state":"SUCCEEDED"});
+        assert_eq!(evaluate_run(&status, until), RunOutcome::Pending);
+        for phase in ["RELEASING", "RELEASED"] {
+            status["publication"] = json!({"status":phase,"download_available":false});
+            assert_eq!(evaluate_run(&status, until), RunOutcome::FailedEarly);
+        }
+        status["publication"] = json!({"status":"AVAILABLE","download_available":true});
+        status["run_state"] = json!("FINALIZING");
+        assert_eq!(evaluate_run(&status, until), RunOutcome::Pending);
+        status["run_state"] = json!("FAILED");
+        assert_eq!(evaluate_run(&status, until), RunOutcome::FailedEarly);
+    }
+
+    #[test]
+    fn waiting_for_all_keeps_unfinished_siblings_after_a_failure() {
+        use RunOutcome::{FailedEarly, Pending, Satisfied};
+        for until in [WaitUntil::Terminal, WaitUntil::Succeeded] {
+            assert_eq!(
+                decide_batch(until, false, &[FailedEarly, Pending]),
+                (false, false)
+            );
+            assert_eq!(
+                decide_batch(until, false, &[FailedEarly, Satisfied]),
+                (false, true)
+            );
+        }
+    }
+
+    #[test]
     fn any_until_terminal_returns_immediately_when_a_subtask_fails() {
         // One sub-task FAILED while two long training jobs remain RUNNING:
         // `--any --until terminal` must wake up immediately with `done_fail = true`.

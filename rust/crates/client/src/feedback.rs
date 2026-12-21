@@ -235,6 +235,38 @@ mod tests {
     }
 
     #[test]
+    fn cat_errors_hide_paths_and_preserve_prior_events() {
+        let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
+        assert_eq!(
+            classify("cat", None, Some(&invalid)),
+            Some(("friction", "CAT_ERROR".into()))
+        );
+
+        let missing = Error::Submit(
+            "file '--resume-from' not found in verified archive. Available: sample.txt".into(),
+        );
+        assert_eq!(
+            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
+            Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
+        );
+    }
+
+    #[test]
+    fn non_submit_validation_keeps_the_originating_command() {
+        for (command, label) in [
+            ("reconcile", "RECONCILE_ERROR"),
+            ("attach-eval", "ATTACH_EVAL_ERROR"),
+            ("data", "DATA_ERROR"),
+        ] {
+            let err = Error::Submit("private path /tmp/data/--resume-from".into());
+            assert_eq!(
+                classify(command, None, Some(&err)),
+                Some(("friction", label.into()))
+            );
+        }
+    }
+
+    #[test]
     fn classify_results_errors_by_command() {
         let sample = Error::Submit("sample".into());
         assert_eq!(
