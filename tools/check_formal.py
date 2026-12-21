@@ -1,10 +1,14 @@
 """Check each statechart verdict, including the expected failures of old designs."""
+import argparse
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.model_cases import LINKED, capture, cases
 
 SPECS = Path(__file__).resolve().parents[1] / "formal"
 # Keep an independent list so that dropping a rule in a config fails CI.
@@ -42,22 +46,32 @@ def verify(config, code, report):
     return coverage[1], coverage[2]
 
 
-def check(config, out):
+def check(config, out, update):
     model, expected = CONTROLS.get(config, (config, set()))
     renderer = os.environ.get("STATECHART", Path.home() / ".codex/skills/statechart/scripts/statechart")
-    result = subprocess.run([renderer, SPECS / f"{model}.tla", "--config", SPECS / f"{config}.cfg",
-                             "--view", SPECS / f"{model}.mjs", "--out", out], timeout=60)
-    if result.returncode not in (0, 1):
-        raise ValueError(f"statechart failed with exit {result.returncode}")
-    report = (out / "report.md").read_text()
-    states, steps = verify(config, result.returncode, report)
+    with capture(SPECS / f"{model}.mjs", config in LINKED) as (view, edges):
+        result = subprocess.run([renderer, SPECS / f"{model}.tla", "--config", SPECS / f"{config}.cfg",
+                                 "--view", view, "--out", out], timeout=60)
+        if result.returncode not in (0, 1):
+            raise ValueError(f"statechart failed with exit {result.returncode}")
+        report = (out / "report.md").read_text()
+        states, steps = verify(config, result.returncode, report)
+        if edges is not None:
+            generated = cases(config, edges, (states, steps))
+            target = SPECS / "cases" / f"{config}.json"
+            (out / target.name).write_text(generated)
+            if update:
+                target.parent.mkdir(exist_ok=True)
+                target.write_text(generated)
+            if not target.exists() or target.read_bytes() != generated.encode():
+                raise ValueError(f"stale {target.name} · regenerate with --update-cases")
     if not (out / "chart.mmd").stat().st_size or not (out / "tlc.out").stat().st_size:
         raise ValueError("empty diagram or TLC log")
     verdict = "Reproduced " + ", ".join(sorted(expected)) if expected else "Passed"
     return f"| {config} | {states} | {steps} | {verdict} |"
 
 
-def main(out):
+def main(out, update=False):
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ValueError("use an empty output directory")
@@ -70,7 +84,7 @@ def main(out):
     failed = False
     for config in configs:
         try:
-            lines.append(check(config, out / config))
+            lines.append(check(config, out / config, update))
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             failed = True
             print(f"{config}: {exc}", file=sys.stderr)
@@ -86,5 +100,9 @@ def main(out):
 
 
 if __name__ == "__main__":
-    directory = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="ml-exp-formal-")
-    sys.exit(main(Path(directory).resolve()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path)
+    parser.add_argument("--update-cases", action="store_true")
+    args = parser.parse_args()
+    output = args.directory or Path(tempfile.mkdtemp(prefix="ml-exp-formal-"))
+    sys.exit(main(output.resolve(), args.update_cases))
