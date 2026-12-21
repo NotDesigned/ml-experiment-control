@@ -848,6 +848,16 @@ pub fn response(plan: &Plan, value: Value) -> Result<Value, Error> {
     }
     Ok(value)
 }
+pub(crate) fn dispatch_phase(value: &Value) -> Option<ml_exp_core::slurm::delivery::DispatchPhase> {
+    if value["next_action"] != "WAIT"
+        || value["ready"] != false
+        || !matches!(value["status"].as_str(), Some("PREPARED" | "EXECUTING"))
+        || value["status"] != value["execution"]["status"]
+    {
+        return None;
+    }
+    serde_json::from_value(value.get("dispatch_phase")?.clone()).ok()
+}
 /// Bind both the operation response and any recovery read to the original Attempt.
 pub(crate) fn observe_operation(
     client: &Client,
@@ -952,6 +962,9 @@ fn observe_polling(
             || (prior_status == "EXECUTING" && status == "PREPARED")
         {
             return Err(unconfirmed("ledger revision conflict".into()));
+        }
+        if executing && dispatch_phase(&snapshot).is_some() {
+            return Ok(snapshot);
         }
         if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
             if let Some(seconds) = delays.next() {

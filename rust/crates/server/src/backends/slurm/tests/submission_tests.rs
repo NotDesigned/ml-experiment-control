@@ -2973,6 +2973,119 @@ async fn attach_eval_exec_delivers_only_owned_code_and_mounts_the_requested_atte
 }
 
 #[test]
+fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
+    let d = Delivering::new();
+    let service = Arc::new(d.service());
+    let (now, transition_id) = crate::projects::transition_context().unwrap();
+    let expires = crate::renewal::expiry(&now).unwrap();
+    let clock = || Context {
+        now: &now,
+        expires: &expires,
+        transition_id: &transition_id,
+    };
+    let mut request = creation_request(&d.f);
+    request.run_id = "queued".into();
+    request.code_source_id = Some(d.f.runtime.source_id.clone());
+    service.create_run("demo", request, &now).unwrap();
+    let value = service
+        .prepare("demo", "queued", approval(), clock())
+        .unwrap();
+    let id = value["submission_id"].as_str().unwrap();
+    let prepared = d.slot("queued");
+    d.f.tools(&prepared);
+    d.observed(&prepared, "24827");
+    // Hold the synthetic SSH process until the HTTP path has returned twice.
+    let hold = d.f.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let script = d.f.root.path().join("fake-ssh");
+    let original = fs::read_to_string(&script).unwrap();
+    fs::write(
+        &script,
+        original.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\nwhile test -f {}; do sleep 0.02; done\n",
+                quote(&hold)
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    service.start_dispatchers().unwrap();
+    let send = || {
+        service
+            .dispatch(
+                id,
+                &format!("EXECUTE {id}"),
+                "",
+                clock(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let view = send();
+        assert_eq!(view["status"], "PREPARED");
+        assert_eq!(view["next_action"], "WAIT");
+        assert_eq!(view["ready"], false);
+        assert!(view["dispatch_phase"].is_string());
+        let row = service
+            .run_list_meta("demo", "queued", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["run_state"], "SUBMITTING");
+        assert!(row["queue_reason"].is_string());
+        assert_eq!(d.sbatch_calls(), 0);
+    }
+    let queue =
+        d.f.settings
+            .registry_root
+            .join("submissions/slots")
+            .join(format!(
+                "dispatch-{}.json",
+                prepared.request.intent().target.backend_id
+            ));
+    let entries: Value = serde_json::from_slice(&fs::read(&queue).unwrap()).unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["action"], id);
+    fs::remove_file(hold).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "delivery did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(send()["status"], "VERIFIED");
+    assert_eq!(d.sbatch_calls(), 1);
+    assert_eq!(d.sent(), 1);
+
+    // A crash after the scheduler receipt but before removing the queue
+    // entry must not cause a second sbatch when the service reopens.
+    while Arc::strong_count(&service) > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatch thread did not go idle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(service);
+    fs::write(&queue, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let reopened = Arc::new(d.service());
+    reopened.start_dispatchers().unwrap();
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "saved queue was not drained"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(reopened.get(id, &now).unwrap()["status"], "VERIFIED");
+    assert_eq!(d.sbatch_calls(), 1);
+}
+
+#[test]
 fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them() {
     let d = Delivering::new();
     let service = d.service();

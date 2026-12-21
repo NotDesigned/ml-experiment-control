@@ -17,6 +17,24 @@ partition set `"launcher": "ht-run", "gpu_request": "gpus-per-node"` inside
 jump host in deployment configuration. Use a partition dedicated to that model
 when requesting GPUs by count.
 
+## Submission and scheduling
+
+On Slurm executors with code delivery, the daemon pre-stages the versioned
+worker at startup. An accepted submission returns `SUBMITTING` while the
+daemon delivers the worker and source, restores any checkpoints and calls
+`sbatch`. Use `ml-exp status PROJECT/RUN` to see the phase. A scheduler job
+ID confirms that Slurm accepted the job. `--wait` follows both delivery and
+the job. Repeating the same request during delivery returns its progress.
+The per-executor queue survives restarts. An uncertain scheduler submission
+still requires reconciliation before another attempt.
+
+When a capacity probe observes `SchedulerType=sched/backfill`, `ml-exp backend`
+shows the policy and `submit` and `submit --preflight` report the requested
+time limit. Short jobs with fewer GPUs can fit gaps in the schedule.
+Use an upper bound based on comparable runs plus startup, checkpointing and
+a safety margin, for example `--time 200m` for 3 hours 20 minutes. Slurm can
+terminate a job at this limit. ml-exp never shortens the request for backfill.
+
 ## Background status checks
 
 When a fresh scheduler query reports `PENDING` and there is no worker evidence,

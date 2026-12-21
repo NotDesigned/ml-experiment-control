@@ -143,6 +143,7 @@ pub struct Service {
     /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
     /// per cluster without holding the global `.submissions.lock` across slow transfers.
     delivery_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+    dispatchers: std::sync::OnceLock<BTreeMap<String, dispatch::Lane>>,
     /// Deduplicated SSH gateway health state (`ONLINE` / `OFFLINE` / `UNKNOWN`).
     gateway_health: Arc<std::sync::RwLock<BTreeMap<String, health::GatewayHealth>>>,
 }
@@ -296,6 +297,7 @@ mod checkpoints;
 mod creation;
 mod datasets;
 mod delivery;
+mod dispatch;
 mod experiment_preparations;
 mod history;
 mod journal;
@@ -459,6 +461,7 @@ impl Service {
             checkpoint_queue: Default::default(),
             settled_attempts: Default::default(),
             delivery_locks: Default::default(),
+            dispatchers: Default::default(),
             gateway_health: Default::default(),
         })
     }
@@ -484,9 +487,16 @@ impl Service {
     }
     pub fn get(&self, action: &str, now: &str) -> Result<Value> {
         let prepared = self.load(action)?;
+        let phase = self.dispatch_phase(action);
         let snapshot = self.actions.observe(action)?;
         let mut result = self.public(snapshot, now)?;
-        if result["status"] == "PREPARED" {
+        if let Some(phase) =
+            phase.filter(|_| matches!(result["status"].as_str(), Some("PREPARED" | "EXECUTING")))
+        {
+            result["dispatch_phase"] = json!(phase);
+            result["ready"] = json!(false);
+            result["next_action"] = json!("WAIT");
+        } else if result["status"] == "PREPARED" {
             if let Some(reason) = self.delivery_failure(&prepared) {
                 result["delivery_failure"] = json!(reason);
             }
@@ -553,9 +563,23 @@ impl Service {
             let lock = self.delivery_lock(&backend.profile.target.backend_id);
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
+                self.set_phase(
+                    action,
+                    ml_exp_core::slurm::delivery::DispatchPhase::DeliveringWorker,
+                );
                 let delivery = self.deliver(backend, &prepared, cancelled);
                 drop(_delivery_guard);
                 let delivery = delivery.and_then(|_| {
+                    if facts
+                        .attempt
+                        .get(ml_exp_core::slurm::staging::ARCHIVE)
+                        .is_some()
+                    {
+                        self.set_phase(
+                            action,
+                            ml_exp_core::slurm::delivery::DispatchPhase::RestoringCheckpoints,
+                        );
+                    }
                     self.deliver_restore(backend, &prepared, &facts.attempt, cancelled)
                 });
                 if let Err(cause) = self.note_delivery(&prepared, &delivery) {
@@ -569,6 +593,10 @@ impl Service {
                 delivery?;
             }
         }
+        self.set_phase(
+            action,
+            ml_exp_core::slurm::delivery::DispatchPhase::Submitting,
+        );
         // Held through the provider call and durable finish. A later explicit
         // reconcile can distinguish a dead claimant from an executor in flight.
         let _execution_lock = self.lock()?;
@@ -600,6 +628,19 @@ impl Service {
             self.still_live(&guard, &prepared.binding.project, &prepared.binding.run_id)
                 .map_err(why!(crate::backends::slurm::action::Error::Guard))
         };
+        // A queued transfer may have crossed the approval deadline. Claim using
+        // the actual clock, never the time at which delivery was accepted.
+        let at_claim;
+        let context = if self.dispatch_phase(action).is_some() {
+            at_claim = projects::transition_context().map_err(why!(Error::Configuration))?;
+            Context {
+                now: &at_claim.0,
+                transition_id: &at_claim.1,
+                ..context
+            }
+        } else {
+            context
+        };
         let snapshot = Runner {
             actions: &self.actions,
             ssh: &backend.ssh,
@@ -626,6 +667,9 @@ impl Service {
     pub fn reconcile(&self, action: &str, now: &str, cancelled: &AtomicBool) -> Result<Value> {
         let _execution_lock = self.lock()?;
         let prepared = self.load(action)?;
+        if self.dispatch_phase(action).is_some() {
+            return self.get(action, now);
+        }
         if self.actions.observe(action)?["execution"]["status"] == "EXECUTING" {
             let mut identity = [0u8; 16];
             getrandom::fill(&mut identity).map_err(why!(Error::Configuration))?;

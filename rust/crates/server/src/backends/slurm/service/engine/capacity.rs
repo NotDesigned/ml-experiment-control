@@ -18,6 +18,30 @@ impl Service {
             .cloned()
             .collect()
     }
+    // Policy changes less often than free GPU counts. Keep the last observed
+    // scheduler type for up to one day, never blocking catalogue reads on SSH.
+    fn cached_backfill(&self, id: &str) -> Option<Value> {
+        let bytes = self
+            .slots
+            .read_regular(OsStr::new(&format!("capacity-{id}.json")), 2 * 1024 * 1024)
+            .ok()?;
+        let saved: Observation = serde_json::from_slice(&bytes).ok()?;
+        let observed = time::OffsetDateTime::parse(
+            saved.observed_at.as_deref()?,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok()?;
+        let age = time::OffsetDateTime::now_utc() - observed;
+        if saved.executor_id != id || age.is_negative() || age > time::Duration::days(1) {
+            return None;
+        }
+        let mut info = saved.data?.pointer("/queue_summary/backfill")?.clone();
+        if info["scheduler_type"] != "sched/backfill" {
+            return None;
+        }
+        info["observed_at"] = json!(saved.observed_at);
+        Some(info)
+    }
     pub fn catalogue(&self) -> Vec<Value> {
         self.backends.iter().map(|(id,b)|{
             let baremetal = b.profile.kind.is_baremetal();
@@ -25,6 +49,9 @@ impl Service {
             let mut value = json!({"executor_id":id,"kind":b.profile.kind.as_str(),"enabled":self.enabled,"online":!gw_health.is_offline(),"health":gw_health,"run_creation":self.can_create_runs(),"limits":{"gpus":b.profile.max_gpus,"cpus":b.profile.max_cpus,"memory_gb":b.profile.max_memory_gb,"walltime_seconds":b.profile.max_walltime_seconds},"partition":b.profile.partition,
             "capabilities":{"oci_to_sif":!baremetal && b.profile.launcher.is_apptainer(),"persistent_checkpoints":true,"dataset_upload":b.data_helper_config.is_some(),"data_preparation":if b.script_preparation{serde_json::json!("before_job")}else{serde_json::Value::Null},"metrics":true,"backend_result_stream":true,"capacity_query":true},"live_availability_checked":gw_health.last_checked_at.is_some()});
             if !baremetal {
+                if let Some(info)=self.cached_backfill(id){
+                    value["capabilities"]["backfill"]=info;
+                }
                 value["capabilities"]["checkpoint_retention"]=json!(self.supports_scanning(b) && self.supports_archive_restore(b));
                 value["capabilities"]["checkpoint_glob"]=json!(self.supports_scanning(b));
                 value["capabilities"]["oss_checkpoint_archive"]=json!(self.supports_scanning(b)&&self.supports_archive_restore(b));

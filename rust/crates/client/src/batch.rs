@@ -176,7 +176,7 @@ pub fn dispatch(
             break;
         }
         let s = &row["submission"];
-        if s["status"] != "PREPARED" {
+        if s["status"] != "PREPARED" || s["next_action"] == "WAIT" {
             continue;
         }
         let expired = s["next_action"] == "REPREPARE";

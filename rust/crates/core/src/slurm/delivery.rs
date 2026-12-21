@@ -11,6 +11,30 @@ use serde_json::Value;
 
 pub const FORMAT: &str = "slurm-delivery.v1";
 
+/// Progress of an authorized request, distinct from the scheduler receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DispatchPhase {
+    #[default]
+    WaitingForDelivery,
+    DeliveringWorker,
+    DeliveringCode,
+    RestoringCheckpoints,
+    Submitting,
+}
+
+impl DispatchPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WaitingForDelivery => "Waiting for Slurm delivery",
+            Self::DeliveringWorker => "Checking or uploading worker",
+            Self::DeliveringCode => "Checking or uploading source",
+            Self::RestoringCheckpoints => "Restoring checkpoints",
+            Self::Submitting => "Submitting to Slurm",
+        }
+    }
+}
+
 /// Only fixed categories may cross the gateway diagnostic boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

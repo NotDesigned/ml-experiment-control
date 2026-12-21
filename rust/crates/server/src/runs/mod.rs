@@ -393,7 +393,7 @@ pub fn apply(
                 Operation::Execute {
                     confirmation,
                     reason,
-                } => slurm.execute(action, &confirmation, &reason, context, &cancelled),
+                } => slurm.dispatch(action, &confirmation, &reason, context, &cancelled),
                 Operation::Cancel(confirmation) => {
                     slurm.cancel(action, &confirmation, now, &cancelled)
                 }

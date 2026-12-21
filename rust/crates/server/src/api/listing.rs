@@ -478,7 +478,7 @@ impl Api {
                 match state {
                     "RUNNING" | "FINALIZING" => 0,
                     "STARTING" => 1,
-                    "PREPARING_IMAGE" | "AWAITING_SUBMISSION" => 2,
+                    "PREPARING_IMAGE" | "AWAITING_SUBMISSION" | "SUBMITTING" => 2,
                     "BUILDING" => 3,
                     "QUEUED" | "UNCONFIRMED" => 4,
                     _ => 5,
@@ -577,6 +577,7 @@ impl Api {
                     | "BUILDING"
                     | "PREPARING_IMAGE"
                     | "AWAITING_SUBMISSION"
+                    | "SUBMITTING"
             );
             let elapsed_seconds = row_meta.slurm_elapsed.or_else(|| {
                 parse_ts(
@@ -738,6 +739,7 @@ impl Api {
                     "running",
                     "finalizing",
                     "unconfirmed",
+                    "submitting",
                     "starting",
                     "queued",
                     "building",

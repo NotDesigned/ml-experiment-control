@@ -354,7 +354,8 @@ pub fn allocation_plan(
     fi"#;
     let script = format!(
         "nodes=$(scontrol show nodes --oneliner) && printf '%s\\n' \"$nodes\" && {reservations} && printf '\\nML_EXPD_QUEUE\\n' && squeue -h -p {} -t PENDING -o '%i' && \
-         if extra=$(timeout -k 1 5 bash -c {} _ {} {}); then printf '\\nML_EXPD_QOS\\n%s\\n' \"$extra\"; fi",
+         if extra=$(timeout -k 1 5 bash -c {} _ {} {}); then printf '\\nML_EXPD_QOS\\n%s\\n' \"$extra\"; \
+         elif [[ \"$extra\" == ML_EXPD_BACKFILL\\ * ]]; then printf '\\nML_EXPD_QOS\\n%s\\n' \"${{extra%%$'\\n'*}}\"; fi",
         shell_quote(partition)?,
         shell_quote(include_str!("qos.sh"))?,
         shell_quote(partition)?,
