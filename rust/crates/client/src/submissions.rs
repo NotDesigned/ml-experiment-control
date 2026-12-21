@@ -915,8 +915,10 @@ fn observe_polling(
             .as_u64()
             .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
     };
-    // File delivery can outlast the execute response. Only poll the original
-    // ledger entry. A reconciliation error gets one lookup and no further write.
+    // A timed-out reconciliation of an executing claim may still be moving
+    // through RECONCILE_REQUIRED before the provider observation is committed.
+    // Only poll the original submission, never repeat either operation.
+    let recovering_claim = !executing && current["status"] == "EXECUTING";
     let mut delays = [3, 6, 9].into_iter();
     let mut previous = revision(current)?;
     let mut prior_status = current["status"]
@@ -950,10 +952,17 @@ fn observe_polling(
         if observed < previous
             || (observed == previous && status != prior_status)
             || (prior_status == "EXECUTING" && status == "PREPARED")
+            || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
         {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
-        if executing && recovery_error.is_some() && matches!(status, "PREPARED" | "EXECUTING") {
+        let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
+        let awaiting_commit = if executing {
+            matches!(status, "PREPARED" | "EXECUTING")
+        } else {
+            recovering_claim && pending
+        };
+        if recovery_error.is_some() && awaiting_commit {
             if let Some(seconds) = delays.next() {
                 previous = observed;
                 prior_status = status.to_owned();
@@ -961,7 +970,6 @@ fn observe_polling(
                 continue;
             }
         }
-        let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
         if (recovery_error.is_some() && status != "VERIFIED" && !pending) || (!executing && pending)
         {
             return Err(with_source(
@@ -1372,6 +1380,55 @@ mod recovery_tests {
             assert_eq!(diagnostic["http_code"], code);
             assert_eq!(diagnostic["http_status"], status);
             assert_eq!(diagnostic["retry_after_seconds"], json!(retry));
+        }
+    }
+
+    #[test]
+    fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
+        let poll = |reads: Vec<Value>, expected: &[u64]| {
+            let mut reads = reads.into_iter();
+            let mut delays = Vec::new();
+            let mut writes = 0;
+            let result = observe_polling(
+                Command::Reconcile { submission: ID },
+                &snapshot("EXECUTING", 2),
+                |request| {
+                    if request.is_mutation() {
+                        assert!(request.path().ends_with("/reconcile"));
+                        writes += 1;
+                        return Err(uncertain());
+                    }
+                    assert!(request.path().ends_with(ID));
+                    response(request, reads.next().unwrap())
+                },
+                |delay| delays.push(delay.as_secs()),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(delays, expected);
+            assert!(reads.next().is_none());
+            result
+        };
+        let executing = snapshot("EXECUTING", 2);
+        let pending = snapshot("RECONCILE_REQUIRED", 3);
+        let verified = snapshot("VERIFIED", 4);
+        assert_eq!(
+            poll(
+                vec![executing.clone(), pending.clone(), verified.clone()],
+                &[3, 6]
+            )
+            .unwrap(),
+            verified
+        );
+        let error = poll(vec![executing; 4], &[3, 6, 9]).unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+        let mut other = verified;
+        other["attempt_id"] = json!("attempt-002");
+        for invalid in [other, snapshot("VERIFIED", 3), snapshot("EXECUTING", 4)] {
+            assert!(matches!(
+                poll(vec![pending.clone(), invalid], &[3]),
+                Err(Error::SubmissionUnconfirmed { .. })
+            ));
         }
     }
 
