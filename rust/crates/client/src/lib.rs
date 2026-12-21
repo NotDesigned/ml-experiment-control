@@ -101,6 +101,10 @@ pub enum Error {
     )]
     ArtifactAcknowledgementUnconfirmed(Box<Error>),
     #[error(
+        "results extracted but acknowledgement or release is unconfirmed. Retry the same submission and release settings with --output pointing to {archive} inside the output directory to reverify the saved archive: {source}"
+    )]
+    ExtractedArchiveUnconfirmed { archive: String, source: Box<Error> },
+    #[error(
         "Run creation outcome is unknown; query the same Project/Run before retrying; no automatic replay was attempted: {0}"
     )]
     RunCreationOutcomeUnknown(Box<Error>),
@@ -134,7 +138,8 @@ impl Error {
                 }
                 "SUBMISSION_OPERATION_UNCERTAIN"
             }
-            Self::ArtifactAcknowledgementUnconfirmed(_) => "ARTIFACT_ACKNOWLEDGEMENT_UNCONFIRMED",
+            Self::ArtifactAcknowledgementUnconfirmed(_)
+            | Self::ExtractedArchiveUnconfirmed { .. } => "ARTIFACT_ACKNOWLEDGEMENT_UNCONFIRMED",
             Self::RunCreationOutcomeUnknown(_) => "RUN_CREATION_OUTCOME_UNKNOWN",
             Self::Observation(_) | Self::Submit(_) => "CLIENT_ERROR",
         }
@@ -153,6 +158,7 @@ impl Error {
             | Self::SourceOutcomeUnknown(inner)
             | Self::SubmissionOutcomeUnknown(inner)
             | Self::ArtifactAcknowledgementUnconfirmed(inner)
+            | Self::ExtractedArchiveUnconfirmed { source: inner, .. }
             | Self::RunCreationOutcomeUnknown(inner) => inner.http(),
             _ => None,
         }

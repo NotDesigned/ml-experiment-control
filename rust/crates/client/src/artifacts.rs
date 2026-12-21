@@ -6,6 +6,7 @@ use ml_exp_core::{
     multipart,
     operations::validate_action_id,
 };
+use ml_exp_io::directory::Directory;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -351,12 +352,59 @@ pub fn download(
     release: bool,
     health: &Value,
 ) -> Result<Value, Error> {
+    download_verified(client, action, output, release, health, None)
+}
+
+fn verify_existing_archive(
+    output: &Path,
+    receipt: &artifacts::ArchiveReceipt,
+) -> Result<artifacts::DownloadProof, Error> {
+    let name = output.file_name().ok_or_else(invalid)?;
+    let mut file = Directory::open(output.parent().ok_or_else(invalid)?, false)
+        .and_then(|parent| parent.open_regular_read(name))
+        .map_err(|_| invalid())?;
+    ml_exp_io::artifacts::verify(&mut file, receipt).map_err(|_| {
+        Error::Observation(
+            "existing local archive differs; it was not overwritten and no ACK was sent",
+        )
+    })
+}
+
+type Extraction<'a> = &'a mut dyn FnMut(&mut File) -> Result<(), Error>;
+
+trait ArchiveTransport {
+    fn send_artifact(&self, plan: &Plan) -> Result<Value, Error>;
+    fn download_artifact(&self, plan: &DownloadPlan, file: &mut File) -> Result<(), Error>;
+    fn download_object(&self, url: &str, bytes: u64, file: &mut File) -> Result<u64, Error>;
+}
+
+impl ArchiveTransport for Client {
+    fn send_artifact(&self, plan: &Plan) -> Result<Value, Error> {
+        Client::send_artifact(self, plan)
+    }
+
+    fn download_artifact(&self, plan: &DownloadPlan, file: &mut File) -> Result<(), Error> {
+        Client::download_artifact(self, plan, file)
+    }
+
+    fn download_object(&self, url: &str, bytes: u64, file: &mut File) -> Result<u64, Error> {
+        Client::download_object(self, url, bytes, file)
+    }
+}
+
+fn download_verified(
+    client: &impl ArchiveTransport,
+    action: &str,
+    output: &Path,
+    release: bool,
+    health: &Value,
+    extract: Option<Extraction<'_>>,
+) -> Result<Value, Error> {
     enabled(health)?;
     let output = destination(output)?;
-    let metadata = observe(client, action, false, health)?;
     let metadata_plan = plan(action, "artifacts", None)?;
+    let (metadata, state) = validate(&metadata_plan, client.send_artifact(&metadata_plan)?)?;
     let direct = metadata["download"]["kind"] == "oss-parts";
-    let (_, state) = validate(&metadata_plan, metadata.clone())?;
     let receipt = &state.bundle.archive;
     let reused = match std::fs::symlink_metadata(&output) {
         Ok(m) => {
@@ -371,12 +419,12 @@ pub fn download(
         Err(_) => return Err(invalid()),
     };
     let proof = if reused {
-        let mut file = File::open(&output).map_err(|_| invalid())?;
-        ml_exp_io::artifacts::verify(&mut file, receipt).map_err(|_| {
-            Error::Observation(
-                "existing local archive differs; it was not overwritten and no ACK was sent",
-            )
-        })?
+        if extract.is_some() {
+            return Err(Error::Observation(
+                "temporary archive destination changed before download",
+            ));
+        }
+        verify_existing_archive(&output, receipt)?
     } else {
         if !state.available().map_err(|_| invalid())? {
             return Err(Error::Observation(
@@ -427,10 +475,17 @@ pub fn download(
             ml_exp_io::artifacts::verify(temporary.as_file_mut(), receipt).map_err(|_| {
                 Error::Observation("download hash or file manifest differs; no ACK was sent")
             })?;
-        temporary.persist_noclobber(&output).map_err(|_| {
+        let mut saved = temporary.persist_noclobber(&output).map_err(|_| {
             Error::Observation("destination changed; no existing file was overwritten or ACK sent")
         })?;
         ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if let Some(unpack) = extract {
+            if let Err(error) = unpack(&mut saved) {
+                drop(saved);
+                let _ = std::fs::remove_file(&output);
+                return Err(error);
+            }
+        }
         proof
     };
     artifacts::proof_matches(receipt, &proof).map_err(|_| invalid())?;
@@ -439,35 +494,41 @@ pub fn download(
         "acknowledge",
         Some(json!({"proof":proof,"release":release})),
     )?;
-    let reply = client
-        .send_artifact(&ack)
-        .map_err(|error| Error::ArtifactAcknowledgementUnconfirmed(Box::new(error)))?;
-    let (_, mut after) = validate(&ack, reply)?;
-    if after.bundle != state.bundle
-        || after.acknowledgement.as_ref().map(|a| &a.proof) != Some(&proof)
-    {
-        return Err(Error::Response);
-    }
-    if direct && release {
-        for _ in 0..1024 {
-            if after.retention.status == artifacts::RetentionStatus::Released {
-                break;
-            }
-            let reply = client
-                .send_artifact(&ack)
-                .map_err(|error| Error::ArtifactAcknowledgementUnconfirmed(Box::new(error)))?;
-            let (_, next) = validate(&ack, reply)?;
-            after
+    let acknowledge = || -> Result<State, Error> {
+        use artifacts::RetentionStatus;
+        let advance = |previous: &State| -> Result<State, Error> {
+            let (_, next) = validate(&ack, client.send_artifact(&ack)?)?;
+            previous
                 .validate_successor(&next)
                 .map_err(|_| Error::Response)?;
-            after = next;
+            if next.acknowledgement.as_ref().map(|a| &a.proof) != Some(&proof)
+                || (release && next.retention.status == RetentionStatus::Keep)
+                || (!release
+                    && previous.retention.status == RetentionStatus::Keep
+                    && next.retention.status != RetentionStatus::Keep)
+            {
+                return Err(Error::Response);
+            }
+            Ok(next)
+        };
+        let mut after = advance(&state)?;
+        if direct && release {
+            for _ in 0..1024 {
+                if after.retention.status == RetentionStatus::Released {
+                    break;
+                }
+                after = advance(&after)?;
+            }
+            if after.retention.status != RetentionStatus::Released {
+                return Err(Error::Observation(
+                    "archive verified locally; release remains pending",
+                ));
+            }
         }
-        if after.retention.status != artifacts::RetentionStatus::Released {
-            return Err(Error::Observation(
-                "archive verified locally; release remains pending",
-            ));
-        }
-    }
+        Ok(after)
+    };
+    let after = acknowledge()
+        .map_err(|error| Error::ArtifactAcknowledgementUnconfirmed(Box::new(error)))?;
     Ok(
         json!({"submission_id":action,"local_archive":output,"local_archive_verified":true,"reused_existing_archive":reused,"skipped":after.bundle.skipped,"release_requested":release,"retention":after.retention,"scheduler_mutation_performed":false}),
     )
@@ -541,7 +602,7 @@ pub fn download_and_extract_filtered(
         }
     }
 
-    std::fs::create_dir_all(&dir).map_err(|_| invalid())?;
+    Directory::open(&dir, true).map_err(local_output)?;
     if matched_paths.is_empty() {
         return Ok(json!({
             "submission_id": action,
@@ -579,14 +640,8 @@ pub fn download_and_extract_filtered(
         }));
     }
 
-    let temp_tar = tempfile::NamedTempFile::new_in(&dir).map_err(|_| invalid())?;
-    let tar_path = temp_tar.path().to_path_buf();
-    drop(temp_tar);
-
-    let mut result = download(client, action, &tar_path, false, health)?;
-    let extract_res = unpack_tar_into_filtered(&tar_path, &dir, globs);
-    let _ = std::fs::remove_file(&tar_path);
-    let extracted_count = extract_res?;
+    let (mut result, extracted_count) =
+        unpack_download(client, action, &dir, false, health, globs)?;
 
     if let Some(obj) = result.as_object_mut() {
         obj.remove("local_archive");
@@ -599,8 +654,7 @@ pub fn download_and_extract_filtered(
     Ok(result)
 }
 
-/// Download, SHA256-verify, acknowledge (read-only unless `release`), and unpack
-/// regular files directly into `output_dir` (stripping the archive's `outputs/` prefix).
+/// Extract verified members before sending the archive acknowledgement.
 pub fn download_and_extract(
     client: &Client,
     action: &str,
@@ -621,15 +675,8 @@ pub fn download_and_extract(
     {
         return Err(invalid());
     }
-    std::fs::create_dir_all(&dir).map_err(|_| invalid())?;
-    let temp_tar = tempfile::NamedTempFile::new_in(&dir).map_err(|_| invalid())?;
-    let tar_path = temp_tar.path().to_path_buf();
-    drop(temp_tar);
-
-    let mut result = download(client, action, &tar_path, release, health)?;
-    let extract_res = unpack_tar_into_filtered(&tar_path, &dir, &[]);
-    let _ = std::fs::remove_file(&tar_path);
-    let extracted_count = extract_res?;
+    let (mut result, extracted_count) =
+        unpack_download(client, action, &dir, release, health, &[])?;
 
     if let Some(obj) = result.as_object_mut() {
         obj.remove("local_archive");
@@ -639,58 +686,379 @@ pub fn download_and_extract(
     Ok(result)
 }
 
-fn unpack_tar_into_filtered(
-    tar_path: &Path,
-    dest_dir: &Path,
+fn local_output(_: std::io::Error) -> Error {
+    Error::Observation(
+        "cannot unpack verified results locally; check directory permissions, file conflicts and free space; no acknowledgement sent",
+    )
+}
+
+fn unpack_download(
+    client: &impl ArchiveTransport,
+    action: &str,
+    dir: &Path,
+    release: bool,
+    health: &Value,
     globs: &[String],
+) -> Result<(Value, usize), Error> {
+    let root = Directory::open(dir, true).map_err(local_output)?;
+    let temporary = tempfile::Builder::new()
+        .suffix(".tar")
+        .tempfile_in(dir)
+        .map_err(local_output)?;
+    let path = temporary.path().to_owned();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    temporary.close().map_err(local_output)?;
+    let mut count = 0;
+    let mut extract = |file: &mut File| {
+        count = unpack_tar_into_filtered(file, &root, globs, name)?;
+        Ok(())
+    };
+    let result = download_verified(client, action, &path, release, health, Some(&mut extract))
+        .map_err(|error| extraction_error(error, name))?;
+    let _ = std::fs::remove_file(path);
+    Ok((result, count))
+}
+
+fn extraction_error(error: Error, name: &str) -> Error {
+    match error {
+        Error::ArtifactAcknowledgementUnconfirmed(source) => Error::ExtractedArchiveUnconfirmed {
+            archive: name.to_owned(),
+            source,
+        },
+        other => other,
+    }
+}
+
+fn unpack_tar_into_filtered(
+    file: &mut File,
+    root: &Directory,
+    globs: &[String],
+    reserved: &str,
 ) -> Result<usize, Error> {
-    let file = File::open(tar_path).map_err(|_| invalid())?;
+    use std::io::Seek;
+    file.rewind().map_err(local_output)?;
     let mut archive = tar::Archive::new(file);
-    let mut count = 0usize;
+    let mut count = 0;
     for entry in archive.entries().map_err(|_| Error::Response)? {
         let mut entry = entry.map_err(|_| Error::Response)?;
-        let entry_type = entry.header().entry_type();
-        if !entry_type.is_file() && !entry_type.is_dir() {
-            continue;
-        }
-        let raw_path = entry.path().map_err(|_| Error::Response)?.into_owned();
-        if raw_path.is_absolute()
-            || raw_path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                )
-            })
+        let path = entry.path_bytes().into_owned();
+        let rel = std::str::from_utf8(&path)
+            .ok()
+            .and_then(|p| p.strip_prefix("outputs/"))
+            .filter(|p| artifacts::publication::export_path(p))
+            .ok_or_else(invalid)?;
+        if !entry.header().entry_type().is_file()
+            || rel
+                .split('/')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(reserved))
         {
             return Err(invalid());
         }
-        let rel = raw_path
-            .strip_prefix("outputs")
-            .unwrap_or(raw_path.as_path());
-        if rel.as_os_str().is_empty() || rel == Path::new(".") {
+        if !matches_any_result_glob(rel, globs) {
             continue;
         }
-        if entry_type.is_dir() {
-            if globs.is_empty() {
-                std::fs::create_dir_all(dest_dir.join(rel)).map_err(|_| invalid())?;
-            }
-            continue;
+        let mut parts = rel.split('/');
+        let name = parts.next_back().ok_or_else(invalid)?;
+        let mut parent = root.clone();
+        for part in parts {
+            parent = parent.child(part.as_ref(), true).map_err(local_output)?;
         }
-        if entry_type.is_file() {
-            let rel_str = rel.to_string_lossy();
-            if !matches_any_result_glob(&rel_str, globs) {
-                continue;
-            }
-            let dst = dest_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| invalid())?;
-            }
-            let mut out = File::create(&dst).map_err(|_| invalid())?;
-            std::io::copy(&mut entry, &mut out).map_err(|_| Error::Response)?;
-            count += 1;
-        }
+        write_member(&parent, name.as_ref(), &mut entry).map_err(local_output)?;
+        count += 1;
     }
     Ok(count)
+}
+
+#[cfg(unix)]
+fn write_member(
+    parent: &Directory,
+    name: &std::ffi::OsStr,
+    entry: &mut impl std::io::Read,
+) -> std::io::Result<()> {
+    use ml_exp_io::directory::LockOptions;
+    use std::os::unix::fs::MetadataExt;
+    let mut output = parent.lock(
+        name,
+        LockOptions {
+            create: true,
+            write: true,
+            ..Default::default()
+        },
+    )?;
+    if output.metadata()?.nlink() != 1 {
+        return Err(std::io::Error::other("shared output file"));
+    }
+    output.set_len(0)?;
+    std::io::copy(entry, &mut *output)?;
+    output.sync_all()
+}
+
+#[cfg(windows)]
+fn write_member(
+    parent: &Directory,
+    name: &std::ffi::OsStr,
+    entry: &mut impl std::io::Read,
+) -> std::io::Result<()> {
+    use ml_exp_io::directory::EntryType;
+    let existing = match parent.entry_type(name)? {
+        Some(EntryType::Regular) => true,
+        None => false,
+        _ => return Err(std::io::Error::other("invalid result file")),
+    };
+    // Replace the directory entry without truncating any other hard link.
+    let mut temporary = tempfile::NamedTempFile::new_in(parent.path())?;
+    std::io::copy(entry, temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
+    let path = parent.path().join(name);
+    if existing {
+        temporary.persist(path).map_err(|e| e.error)?;
+    } else {
+        temporary.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod extraction_tests {
+    use super::*;
+
+    fn archive(dir: &Directory, relative: &str) -> (File, artifacts::ArchiveReceipt) {
+        let source = tempfile::tempdir().unwrap();
+        let root = Directory::open(source.path(), false).unwrap();
+        let mut parent = root.clone();
+        let mut parts = relative.split('/');
+        let leaf = parts.next_back().unwrap();
+        for part in parts {
+            parent = parent.child(part.as_ref(), true).unwrap();
+        }
+        parent.publish_new(leaf.as_ref(), b"verified").unwrap();
+        let mut file = File::create_new(dir.path().join("saved.tar")).unwrap();
+        let (sha256, bytes, files, _) =
+            ml_exp_io::artifacts::pack(&root, &mut file, &Default::default()).unwrap();
+        let receipt = artifacts::ArchiveReceipt {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            object_key: format!("demo/train/attempt-001/{sha256}.tar"),
+            sha256,
+            bytes,
+            files,
+        };
+        ml_exp_io::artifacts::verify(&mut file, &receipt).unwrap();
+        (file, receipt)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpack_verified_member_beyond_absolute_path_limit_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open(temp.path(), false).unwrap();
+        let prefix = format!("{}/", "a".repeat(239)).repeat(17);
+        let relative = format!("{prefix}metrics.json");
+        assert!(relative.len() <= artifacts::MAX_PATH);
+        assert!(temp.path().join(&relative).as_os_str().len() > 4096);
+        let (mut file, _) = archive(&root, &relative);
+        for _ in 0..2 {
+            assert_eq!(
+                unpack_tar_into_filtered(&mut file, &root, &[], "saved.tar").unwrap(),
+                1
+            );
+            let mut parent = root.clone();
+            for part in prefix.split_terminator('/') {
+                parent = parent.child(part.as_ref(), false).unwrap();
+            }
+            assert_eq!(
+                parent.read_regular("metrics.json".as_ref(), 16).unwrap(),
+                b"verified"
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_never_truncates_a_shared_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open(temp.path(), false).unwrap();
+        let (mut file, _) = archive(&root, "result");
+        let other = temp.path().join("other");
+        std::fs::write(&other, b"unchanged").unwrap();
+        std::fs::hard_link(&other, temp.path().join("result")).unwrap();
+        let result = unpack_tar_into_filtered(&mut file, &root, &[], "saved.tar");
+        #[cfg(unix)]
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no acknowledgement sent")
+        );
+        #[cfg(windows)]
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(std::fs::read(other).unwrap(), b"unchanged");
+    }
+
+    const ACTION: &str = "action-0123456789abcdef";
+
+    struct Stream {
+        state: State,
+        bytes: Vec<u8>,
+        downloads: std::cell::Cell<usize>,
+        acknowledgements: std::cell::Cell<usize>,
+        fault: &'static str,
+    }
+
+    impl ArchiveTransport for Stream {
+        fn send_artifact(&self, plan: &Plan) -> Result<Value, Error> {
+            let mut state = self.state.clone();
+            if let Some(body) = plan.body() {
+                assert_eq!(
+                    plan.path(),
+                    format!("/api/submissions/{ACTION}/acknowledge")
+                );
+                let count = self.acknowledgements.get() + 1;
+                self.acknowledgements.set(count);
+                let request: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(request["release"], false);
+                let proof = serde_json::from_value(request["proof"].clone()).unwrap();
+                state = state
+                    .acknowledge(
+                        proof,
+                        "2026-01-01T00:00:00Z",
+                        count == 1 && self.fault == "release",
+                    )
+                    .unwrap();
+                if count == 1 {
+                    match self.fault {
+                        "invalid" => return Ok(Value::Null),
+                        "missing proof" => state = self.state.clone(),
+                        "wrong proof" => {
+                            state.acknowledgement.as_mut().unwrap().proof.archive_bytes += 1;
+                            return Ok(json!({"submission_id":ACTION,"download_available":true,
+                                "scheduler_mutation_performed":false,"state":state}));
+                        }
+                        "wrong bundle" => {
+                            state.bundle.config_sha256 = format!("sha256:{}", "3".repeat(64))
+                        }
+                        "release" => {}
+                        _ => panic!("unexpected acknowledgement"),
+                    }
+                }
+            } else {
+                assert_eq!(plan.path(), format!("/api/submissions/{ACTION}/artifacts"));
+            }
+            Ok(
+                json!({"submission_id":ACTION,"download_available":state.available().unwrap(),
+                "scheduler_mutation_performed":false,"state":state}),
+            )
+        }
+
+        fn download_artifact(&self, plan: &DownloadPlan, file: &mut File) -> Result<(), Error> {
+            use std::io::Write;
+            assert!(plan.path().ends_with(&self.state.bundle.archive.sha256));
+            assert_eq!(plan.bytes(), self.bytes.len() as u64);
+            self.downloads.set(self.downloads.get() + 1);
+            file.write_all(&self.bytes).unwrap();
+            Ok(())
+        }
+
+        fn download_object(&self, _: &str, _: u64, _: &mut File) -> Result<u64, Error> {
+            panic!("unexpected direct download")
+        }
+    }
+
+    #[test]
+    fn streamed_extraction_gates_ack_and_recovers_after_invalid_replies() {
+        use artifacts::publication::{Bundle, CONTRACT};
+        let source = tempfile::tempdir().unwrap();
+        let root = Directory::open(source.path(), false).unwrap();
+        let (file, receipt) = archive(&root, "result");
+        drop(file);
+        let state = State::new(Bundle {
+            contract: CONTRACT.into(),
+            intent_sha256: format!("sha256:{}", "1".repeat(64)),
+            config_sha256: format!("sha256:{}", "2".repeat(64)),
+            archive: receipt,
+            skipped: Default::default(),
+        })
+        .unwrap();
+        let health = json!({"capabilities":["native-artifacts.v1"]});
+        for fault in [
+            "conflict",
+            "invalid",
+            "missing proof",
+            "wrong proof",
+            "wrong bundle",
+            "release",
+        ] {
+            let stream = Stream {
+                state: state.clone(),
+                bytes: std::fs::read(source.path().join("saved.tar")).unwrap(),
+                downloads: Default::default(),
+                acknowledgements: Default::default(),
+                fault,
+            };
+            let output = tempfile::tempdir().unwrap();
+            let member = output.path().join("result");
+            if fault == "conflict" {
+                std::fs::create_dir(&member).unwrap();
+            }
+            let error =
+                unpack_download(&stream, ACTION, output.path(), false, &health, &[]).unwrap_err();
+            assert_eq!(stream.downloads.get(), 1);
+            if fault == "conflict" {
+                assert!(error.to_string().contains("no acknowledgement sent"));
+                assert_eq!(stream.acknowledgements.get(), 0);
+                continue;
+            }
+            assert_eq!(std::fs::read(member).unwrap(), b"verified");
+            assert_eq!(stream.acknowledgements.get(), 1);
+            assert_eq!(error.code(), "ARTIFACT_ACKNOWLEDGEMENT_UNCONFIRMED");
+            let Error::ExtractedArchiveUnconfirmed {
+                ref archive,
+                ref source,
+            } = error
+            else {
+                panic!("missing recovery information");
+            };
+            assert!(matches!(**source, Error::Response));
+            assert!(error.to_string().contains(&Error::Response.to_string()));
+            assert!(error.to_string().contains(archive));
+            assert!(error.to_string().contains("--output"));
+            assert!(archive.ends_with(".tar"));
+            let saved = output.path().join(archive);
+            assert_eq!(std::fs::read(&saved).unwrap(), stream.bytes);
+            let retry = || download_verified(&stream, ACTION, &saved, false, &health, None);
+            std::fs::write(&saved, b"changed").unwrap();
+            assert!(retry().unwrap_err().to_string().contains("no ACK was sent"));
+            assert_eq!(stream.acknowledgements.get(), 1);
+            assert_eq!(std::fs::read(&saved).unwrap(), b"changed");
+            std::fs::write(&saved, &stream.bytes).unwrap();
+            assert_eq!(retry().unwrap()["reused_existing_archive"], true);
+            assert_eq!(stream.acknowledgements.get(), 2);
+            assert_eq!(stream.downloads.get(), 1);
+        }
+    }
+
+    #[test]
+    fn lost_ack_identifies_reusable_tar_and_rejects_changed_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open(temp.path(), false).unwrap();
+        let (mut file, receipt) = archive(&root, "result");
+        unpack_tar_into_filtered(&mut file, &root, &[], "saved.tar").unwrap();
+        drop(file);
+        let err = extraction_error(
+            Error::ArtifactAcknowledgementUnconfirmed(Box::new(Error::Transport)),
+            "saved.tar",
+        );
+        assert_eq!(err.code(), "ARTIFACT_ACKNOWLEDGEMENT_UNCONFIRMED");
+        assert!(err.to_string().contains("saved.tar"));
+        let path = temp.path().join("saved.tar");
+        verify_existing_archive(&path, &receipt).unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(verify_existing_archive(&path, &receipt).is_err());
+    }
 }
 
 #[cfg(test)]
