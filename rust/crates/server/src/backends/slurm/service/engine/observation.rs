@@ -64,6 +64,23 @@ fn listed_state(
 }
 
 fn elapsed_seconds(raw: &str) -> Option<u64> {
+    // squeue %M omits the hour for short jobs.
+    if let Some((minutes, seconds)) = raw.split_once(':') {
+        if !seconds.contains(':') {
+            if !(1..=2).contains(&minutes.len())
+                || seconds.len() != 2
+                || !minutes
+                    .bytes()
+                    .chain(seconds.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let minutes = minutes.parse::<u64>().ok()?;
+            let seconds = seconds.parse::<u64>().ok()?;
+            return (minutes < 60 && seconds < 60).then_some(minutes * 60 + seconds);
+        }
+    }
     if raw == "00:00:00" {
         return Some(0);
     }
@@ -598,6 +615,12 @@ mod completion_tests {
     #[test]
     fn slurm_elapsed_excludes_observer_lag() {
         assert_eq!(elapsed_seconds("00:00:54"), Some(54));
+        assert_eq!(elapsed_seconds("00:00:47"), Some(47));
+        assert_eq!(elapsed_seconds("0:47"), Some(47));
+        assert_eq!(elapsed_seconds("00:00"), Some(0));
+        assert_eq!(elapsed_seconds("14:13"), Some(853));
+        assert_eq!(elapsed_seconds("00:60"), None);
+        assert_eq!(elapsed_seconds("0:7"), None);
         assert_eq!(elapsed_seconds("1-01:02:03"), Some(90123));
         assert_eq!(elapsed_seconds("00:00:00"), Some(0));
         assert_eq!(elapsed_seconds("Unknown"), None);

@@ -1290,14 +1290,50 @@ impl Api {
         run_id: &str,
         now_unix: f64,
     ) -> Option<Value> {
+        let attempt_id = snapshot.current_attempt_id.as_deref();
+        let state = read_model::run_summary(snapshot, now_unix)
+            .ok()
+            .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "UNKNOWN".into());
+        let meta = if kind == RunKind::Cloud {
+            self.cloud.as_ref().and_then(|cloud| {
+                cloud
+                    .run_list_meta(project, run_id, attempt_id)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            self.submissions.as_ref().and_then(|slurm| {
+                slurm
+                    .run_list_meta(project, run_id, attempt_id)
+                    .ok()
+                    .flatten()
+            })
+        };
+        Self::timing_from_meta(
+            &snapshot.run.metadata,
+            kind,
+            attempt_id,
+            state,
+            meta.as_ref(),
+            now_unix as i64,
+        )
+    }
+
+    fn timing_from_meta(
+        run_meta: &serde_json::Map<String, Value>,
+        kind: RunKind,
+        attempt_id: Option<&str>,
+        mut state: String,
+        meta: Option<&Value>,
+        now_i: i64,
+    ) -> Option<Value> {
         let parse_rfc3339 = |raw: Option<&str>| -> Option<i64> {
             let s = raw?;
             time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
                 .ok()
                 .map(|dt| dt.unix_timestamp())
         };
-        let run_meta = &snapshot.run.metadata;
-        let attempt_id = snapshot.current_attempt_id.as_deref();
         let mut created_at = run_meta
             .get("created_at")
             .and_then(Value::as_str)
@@ -1309,53 +1345,38 @@ impl Api {
         let mut attempt_created = None;
         let mut started_at: Option<String> = None;
         let mut finished_at: Option<String> = None;
-        let mut state = read_model::run_summary(snapshot, now_unix)
-            .ok()
-            .and_then(|v| v["scheduler_state"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "UNKNOWN".into());
-
-        if kind == RunKind::Cloud {
-            if let Some(cloud) = &self.cloud {
-                if let Ok(Some(meta)) = cloud.run_list_meta(project, run_id, attempt_id) {
-                    if let Some(st) = meta["state"].as_str() {
-                        state = st.to_uppercase();
-                    }
-                    if created_at.is_none() {
-                        created_at = meta["created_at"].as_str().map(str::to_owned);
-                    }
-                    agent_timing = meta["agent_timing"].clone();
-                    attempt_created = meta["created_at"].as_str().map(str::to_owned);
-                    started_at = meta["started_at"].as_str().map(str::to_owned);
-                    finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
-                }
+        // A Slurm submission can start well before scheduler allocation.
+        let scheduler_clock = kind == RunKind::Slurm || (kind != RunKind::Cloud && meta.is_some());
+        let mut submission_started_at = None;
+        if let Some(meta) = meta.filter(|m| {
+            kind == RunKind::Cloud
+                || attempt_id.is_some_and(|id| m["attempt_id"].as_str() == Some(id))
+        }) {
+            if let Some(st) = meta["state"].as_str() {
+                state = st.to_uppercase();
             }
-        } else if let Some(slurm) = &self.submissions {
-            if let Ok(Some(meta)) = slurm.run_list_meta(project, run_id, attempt_id) {
-                if let Some(st) = meta["state"].as_str() {
-                    state = st.to_uppercase();
-                }
-                if created_at.is_none() {
-                    created_at = meta["created_at"].as_str().map(str::to_owned);
-                }
+            if created_at.is_none() {
+                created_at = meta["created_at"].as_str().map(str::to_owned);
+            }
+            if kind == RunKind::Cloud {
+                agent_timing = meta["agent_timing"].clone();
+                attempt_created = meta["created_at"].as_str().map(str::to_owned);
+                started_at = meta["started_at"].as_str().map(str::to_owned);
+                finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+            } else {
+                submission_started_at = meta["started_at"].as_str();
                 if meta["run_state"] == "UNCONFIRMED"
                     && matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
                 {
                     confirmation_reason = meta["confirmation_reason"].clone();
                     let start = parse_rfc3339(meta["started_at"].as_str())?;
-                    confirmation_wait = (now_unix as i64)
-                        .checked_sub(start)
-                        .and_then(|s| u64::try_from(s).ok());
-                } else if matches!(
-                    state.as_str(),
-                    "SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELLED" | "PREEMPTED"
-                ) {
-                    slurm_elapsed = meta["elapsed_seconds"].as_u64();
+                    confirmation_wait =
+                        now_i.checked_sub(start).and_then(|s| u64::try_from(s).ok());
                 } else {
-                    started_at = meta["started_at"].as_str().map(str::to_owned);
+                    slurm_elapsed = meta["elapsed_seconds"].as_u64();
                 }
             }
         }
-
         let walltime_seconds = run_meta
             .get("walltime_seconds")
             .and_then(Value::as_u64)
@@ -1374,12 +1395,12 @@ impl Api {
         if created_at.is_none()
             && started_at.is_none()
             && walltime_seconds.is_none()
+            && slurm_elapsed.is_none()
             && confirmation_wait.is_none()
         {
             return None;
         }
 
-        let now_i = now_unix as i64;
         let created_ts = parse_rfc3339(attempt_created.as_deref().or(created_at.as_deref()));
         let started_ts = parse_rfc3339(started_at.as_deref());
         let finished_ts = parse_rfc3339(finished_at.as_deref());
@@ -1420,6 +1441,8 @@ impl Api {
         };
         let running_seconds = if agent_timing.is_object() && claimed.is_none() {
             None
+        } else if is_running && scheduler_clock {
+            slurm_elapsed
         } else if is_running {
             started_ts
                 .or(created_ts)
@@ -1439,7 +1462,7 @@ impl Api {
             _ => None,
         };
 
-        Some(serde_json::json!({
+        let mut timing = serde_json::json!({
             "created_at": created_at,
             "started_at": started_at,
             "finished_at": if is_terminal { finished_at } else { None },
@@ -1452,7 +1475,11 @@ impl Api {
             "queued_seconds": queued_seconds,
             "running_seconds": running_seconds,
             "remaining_seconds": remaining_seconds,
-        }))
+        });
+        if let Some(start) = submission_started_at {
+            timing["submission_started_at"] = Value::from(start);
+        }
+        Some(timing)
     }
 }
 
@@ -1476,6 +1503,52 @@ impl Api {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn slurm_running_time_excludes_submission_and_delivery() {
+        let run = json!({"created_at":"1970-01-01T00:00:00Z","backend":{"time":"00:15:00"}});
+        let timing = |meta: Option<&Value>| {
+            Api::timing_from_meta(
+                run.as_object().unwrap(),
+                RunKind::Slurm,
+                Some("attempt-002"),
+                "RUNNING".into(),
+                meta,
+                810,
+            )
+            .unwrap()
+        };
+        let mut meta = json!({
+            "attempt_id":"attempt-002","state":"RUNNING",
+            "started_at":"1970-01-01T00:00:10Z","elapsed_seconds":47
+        });
+        let active = timing(Some(&meta));
+        assert_eq!(active["running_seconds"], 47);
+        assert_eq!(active["remaining_seconds"], 853);
+        assert_eq!(active["submission_started_at"], meta["started_at"]);
+        assert!(active["started_at"].is_null());
+        assert!(active["queued_seconds"].is_null());
+
+        meta["elapsed_seconds"] = json!(0);
+        assert_eq!(timing(Some(&meta))["remaining_seconds"], 900);
+        meta["elapsed_seconds"] = json!(901);
+        assert_eq!(timing(Some(&meta))["remaining_seconds"], 0);
+        meta["state"] = json!("SUCCEEDED");
+        let finished = timing(Some(&meta));
+        assert_eq!(finished["running_seconds"], 901);
+        assert!(finished["remaining_seconds"].is_null());
+
+        meta["state"] = json!("RUNNING");
+        meta["attempt_id"] = json!("attempt-001");
+        let foreign = timing(Some(&meta));
+        assert!(foreign["submission_started_at"].is_null());
+        meta["attempt_id"] = json!("attempt-002");
+        meta["elapsed_seconds"] = Value::Null;
+        for unknown in [foreign, timing(Some(&meta)), timing(None)] {
+            assert!(unknown["running_seconds"].is_null());
+            assert!(unknown["remaining_seconds"].is_null());
+        }
+    }
+
     #[test]
     fn query_decoding_preserves_unicode_and_rejects_ambiguous_or_lossy_inputs() {
         let q = metric_query(Some(
