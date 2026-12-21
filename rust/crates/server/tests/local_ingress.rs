@@ -266,6 +266,83 @@ fn multiple_packets_lost_ack_restart_exact_replay_finish_and_public_reads() {
     assert!(f.attach(&client, None).is_err());
 }
 #[test]
+fn named_history_and_columns_survive_an_oversized_compact_journal() {
+    use ml_exp_core::records::{Event, normalized_metric};
+    use ml_exp_server::api::{Query, View, metric_query, project_runs_query};
+    let fixture = Fixture::new();
+    let api = fixture.api();
+    api.register_local("demo", fixture.request(), "initial")
+        .unwrap();
+    let store = api.local_journal("demo", "train").unwrap().unwrap();
+    let guard = store.guard("demo", "train").unwrap();
+    let scope = store.scope(&guard, "attempt-001").unwrap();
+    let binding = store.binding(&guard).unwrap().unwrap();
+    let template = normalized_metric(
+        &json!({"name":"train/loss","unit":"nats/token",
+        "variant_id":"v".repeat(100),"step":0,"value":1.0}),
+        &binding["config"],
+    )
+    .unwrap();
+    // Spread the records across many compact batches. Even the final 16
+    // batches cannot recover the first two validation measurements.
+    for batch in 0..64 {
+        let items: Vec<_> = (0..512)
+            .map(|offset| {
+                let step = batch * 512 + offset;
+                let mut item = template["observations"][0].clone();
+                if matches!(step, 10 | 20 | 32000) {
+                    item["name"] = json!("val/loss");
+                    item["value"] = json!(step);
+                }
+                item["step"] = json!(step);
+                item
+            })
+            .collect();
+        store
+            .append(
+                &guard,
+                &scope,
+                &[Event {
+                    event_id: format!("batch-{batch}"),
+                    payload: json!({"kind":"metrics","observations":items}),
+                }],
+            )
+            .unwrap();
+    }
+    drop(guard);
+    let read = |params| {
+        api.query(
+            Query {
+                project: "demo".into(),
+                run: "train".into(),
+                view: View::Metrics {
+                    attempt: "attempt-001".into(),
+                    query: metric_query(params).unwrap(),
+                },
+            },
+            1_793_059_440.0,
+        )
+    };
+    assert_eq!(read(None).unwrap_err().code, "METRIC_HISTORY_LIMIT");
+    let reply = read(Some("name=val%2Floss&name=absent")).unwrap();
+    assert_eq!(reply["total_records"], 3);
+    assert_eq!(reply["records"][0]["step"], 10);
+    assert_eq!(reply["records"][2]["step"], 32000);
+    assert_eq!(reply["missing_names"], json!(["absent"]));
+    assert_eq!(reply["validation"]["complete_history"], false);
+    assert_eq!(reply["validation"]["coverage"], "selected_metric_history");
+    let page = api
+        .project_runs(
+            "demo",
+            &project_runs_query(Some("metric=val%2Floss&limit=500")).unwrap(),
+            1_793_059_440.0,
+        )
+        .unwrap();
+    assert_eq!(page["runs"][0]["metrics"]["val/loss"], 32000);
+    assert_eq!(page["runs"][0]["step"], 32767);
+}
+
+#[test]
 fn journal_receipt_cursor_crash_windows_and_pending_packet_conflict() {
     let f = Fixture::new();
     let api = f.api();

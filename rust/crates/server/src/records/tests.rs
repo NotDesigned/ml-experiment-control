@@ -1549,6 +1549,38 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
         store.metric_records(&guard, "attempt-001").unwrap().len(),
         2
     );
+    let names = [
+        "custom/loss".to_owned(),
+        "eval/short/f1".into(),
+        "missing".into(),
+    ];
+    let columns = store
+        .selected_metrics(
+            &guard,
+            "attempt-001",
+            super::Selection::Columns {
+                names: &names,
+                throughput: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[0]["step"], 3600);
+    assert_eq!(columns[0]["unit"], "nats/token");
+    assert_eq!(columns[1]["name"], "eval/short/f1");
+    assert_eq!(columns[1]["value"], 0.4);
+    let history = store
+        .selected_metrics(&guard, "attempt-001", super::Selection::History(&names))
+        .unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["step"], 3500);
+    assert_eq!(&history[1..], columns.as_slice());
+    assert!(
+        store
+            .selected_metrics(&guard, "attempt-002", super::Selection::History(&names))
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store.tracking_scopes(&guard).unwrap()[0]["metrics"]["latest_step"],
         3600

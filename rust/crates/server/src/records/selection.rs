@@ -45,7 +45,8 @@ impl Store {
                 let mut rows = stmt.query([keyed.key])?;
                 while let Some(row) = rows.next()? {
                     scan_rows = scan_rows.checked_sub(1).ok_or(LIMIT)?;
-                    scan_bytes = scan_bytes.checked_sub(row.get(0)?).ok_or(LIMIT)?;
+                    let length=usize::try_from(row.get::<_,i64>(0)?).map_err(|_| LIMIT)?;
+                    scan_bytes = scan_bytes.checked_sub(length).ok_or(LIMIT)?;
                     let payload: String = row.get(2)?;
                     // The name is never templated. Escaped strings require
                     // decoding before we can rule out a match.
