@@ -2593,7 +2593,7 @@ pub(crate) struct SubmitArgs {
     #[arg(long, hide = true)]
     pub(crate) yes: bool,
     /// Accepted for backwards compatibility (async return is now default).
-    #[arg(long, hide = true)]
+    #[arg(long, short = 'd', hide = true)]
     pub(crate) detach: bool,
     /// The command to run in the image, after `--`.
     #[arg(last = true)]
@@ -2604,6 +2604,43 @@ pub(crate) struct SubmitArgs {
 mod v025_cli_alias_tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn submit_detach_aliases_preserve_async_defaults_and_payload() {
+        std::thread::Builder::new()
+            .stack_size(crate::STACK_BYTES)
+            .spawn(|| {
+                for flag in [None, Some("-d"), Some("--detach")] {
+                    let mut args = vec![
+                        "ml-exp",
+                        "submit",
+                        "sample-run",
+                        "--profile",
+                        "sample",
+                        "--gpus",
+                        "1",
+                        "--time",
+                        "210m",
+                    ];
+                    args.extend(flag);
+                    args.extend(["--", "payload", "-d", "--detach"]);
+                    let Command::Submit(submit) = Args::try_parse_from(args).unwrap().command
+                    else {
+                        panic!("expected submit");
+                    };
+                    assert_eq!(submit.detach, flag.is_some());
+                    assert!(!submit.wait);
+                    assert!(!submit.confirm);
+                    assert_eq!(submit.target.as_deref(), Some("sample-run"));
+                    assert_eq!(submit.profile.as_deref(), Some("sample"));
+                    assert_eq!(submit.gpus, Some(1));
+                    assert_eq!(submit.command, ["payload", "-d", "--detach"]);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn submit_help_identifies_reserved_sdk_metrics_file() {
