@@ -1,7 +1,12 @@
 """The model gate must distinguish a counterexample from a tooling failure."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from tools.check_formal import verify
+from tools.conformance import FLOWS, affected, require
+from tools.model_cases import cases
 
 
 QUEUE = """# Queue
@@ -17,6 +22,39 @@ SERIAL = QUEUE.replace("ManualCanStart, ", "").replace(
 
 
 class FormalGate(unittest.TestCase):
+    def test_replay_evidence_must_be_unique_and_complete(self):
+        for suite in ("server", "workspace"):
+            tests = [test for flow in FLOWS.values() for test in getattr(flow, suite)]
+            lines = [f"test {test} ... ok" for test in tests]
+            require(suite, "\n".join(lines))
+            for invalid in (lines[:-1], lines + [lines[-1]], [line[:-2] + "ignored" for line in lines]):
+                with self.assertRaises(ValueError):
+                    require(suite, "\n".join(invalid))
+
+    def test_changes_reach_all_affected_flows(self):
+        for path, expected in [
+            ("server/src/tracking/publisher/delivery.rs", {"Publish"}),
+            ("server/src/preparation_http.rs", {"Dispatch"}),
+            ("server/src/backends/slurm/service/engine/checkpoint_sync.rs", {"Restore", "Retention"}),
+            ("worker/src/cloud_checkpoints/slurm_sync/reclaim.rs", {"Restore", "Retention"}),
+            ("worker/src/slurm/ledger/staging.rs", {"Restore", "Dispatch"}),
+        ]:
+            self.assertEqual(affected(["rust/crates/" + path]), expected)
+
+    def test_projection_preserves_nondeterminism_and_checks_completeness(self):
+        with TemporaryDirectory() as directory:
+            file = Path(directory) / "steps"
+            a, b = {"x": 1}, {"x": 2}
+            edges = [[b, "Reset", a], [a, "Choose", b], [a, "Choose", a]]
+            file.write_text("\n".join(map(json.dumps, edges)))
+            self.assertEqual(json.loads(cases("Dispatch", file, (2, 3)))[0]["next"]["Choose"], [0, 1])
+            with self.assertRaises(ValueError):
+                cases("Dispatch", file, (2, 4))
+            wb = dict(mf=0, committed=0, transit=False, wb=0)
+            file.write_text(json.dumps([wb, "Acknowledge", dict(wb, wb=1)]))
+            with self.assertRaises(ValueError):
+                cases("Publish", file, (2, 1))
+
     def test_expected_outcomes(self):
         self.assertEqual(verify("Queue", 0, QUEUE), ("9", "26"))
         self.assertEqual(verify("Serial", 1, SERIAL), ("9", "26"))

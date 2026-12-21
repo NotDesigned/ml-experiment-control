@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 #[cfg(all(test, unix))]
-#[path = "../../../tests/model.rs"]
+#[path = "../../../tests/support/model.rs"]
 mod model;
 
 #[cfg(unix)]

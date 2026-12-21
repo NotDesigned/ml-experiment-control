@@ -3,7 +3,7 @@
 mod why;
 
 #[cfg(test)]
-#[path = "../../../tests/model.rs"]
+#[path = "../../../tests/support/model.rs"]
 mod model;
 
 pub mod administration;

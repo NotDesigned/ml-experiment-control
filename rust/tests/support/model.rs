@@ -27,22 +27,22 @@ impl Case {
 pub fn graph(name: &str) -> Vec<Case> {
     let (text, fields, actions) = match name {
         "Dispatch" => (
-            include_str!("../../formal/cases/Dispatch.json"),
+            include_str!("../../../formal/cases/Dispatch.json"),
             "armed claim invalid job phase ready sends",
             "PreflightReject ImageReady Busy BadSource Acquire Send LostReply Confirmed WaitEvidence End",
         ),
         "Publish" => (
-            include_str!("../../formal/cases/Publish.json"),
+            include_str!("../../../formal/cases/Publish.json"),
             "last seen state wb",
             "Reserve Send Unreadable ReadMatching Conflict Advance Flush StableMissing LateEval Stay",
         ),
         "Retention" => (
-            include_str!("../../formal/cases/Retention.json"),
+            include_str!("../../../formal/cases/Retention.json"),
             "checked eligible phase reader removed",
             "OpenReader CloseReader Ready WaitElapsed Claim OSSFail OSSOK RemoveExact UnknownFile Observe",
         ),
         "Restore" => (
-            include_str!("../../formal/cases/Restore.json"),
+            include_str!("../../../formal/cases/Restore.json"),
             "confirmed fileOK parts phase receipt selected started targetOK",
             "Register Begin Write Interrupt Check ComparePart CompareFile Seal Choose RestoreOK Corrupt Launch End",
         ),
