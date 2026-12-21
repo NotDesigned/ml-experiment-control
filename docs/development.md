@@ -40,11 +40,16 @@ builder rollout, verify a real daemon build and receipt. See the native guide.
 
 ## CI and publication
 
-`native-quality` checks PRs on Linux x86_64 only: Rust fmt, clippy, all workspace
-tests, executable smoke and the optional image bridge. A problem specific to another
-platform therefore shows up after merging, or at release.
+`native-quality` checks Rust formatting, Clippy, workspace tests, executable
+smoke tests and the optional image bridge on Linux x86_64. Same-repository
+PRs also run Linux ARM64 and Windows x86_64 client tests.
 
-The quality and release workflows run three Linux jobs in parallel. One runs
+Both workflows run the [formal models](../formal/README.md) in parallel with
+the Rust suites. The quality gate and release packaging require the current
+models to pass and the historical controls to reproduce their expected failures.
+The `formal-models` artifact contains the reports, charts and TLC logs.
+
+The quality and release workflows run three Rust jobs in parallel. One runs
 formatting and Clippy, one tests the server package and one tests the remaining
 workspace packages, including any new members. Quality also builds every binary
 and runs the SDK and CLI smoke tests. Each job caches dependencies separately.
@@ -54,11 +59,11 @@ bump can reuse dependencies. Cargo still checks the complete lockfile.
 Successive pushes to `main` supersede older test jobs for the same platform.
 Tag creation and release dispatch remain separate from cancellation.
 
-On `main`, client tests on Linux ARM64 and Windows x86_64 always run, because a PR's evidence does not cover them. The Linux checks reuse a
-successful PR run only after verifying its exact Git tree and matching run-attempt
-evidence; missing evidence or an API failure causes full checks, and direct changes to
-`main` receive full checks. The final `test` job fails if a required job is skipped or
-unsuccessful without verified reuse evidence.
+On `main`, CI reuses a successful PR run only after verifying its exact Git
+tree and matching run-attempt evidence for every required job, including the
+formal models and both client platforms. Missing evidence, API errors and
+direct pushes trigger full checks. The final `test` job fails if a required
+job is skipped or unsuccessful without verified reuse evidence.
 
 `native-release` builds and tests the exact release executables, including a
 static musl worker. The Apple Silicon client is the only macOS build. It is optional

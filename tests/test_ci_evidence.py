@@ -45,6 +45,18 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.reuse(), "verified")
         self.assertIsNone(self.reuse("c" * 40))
 
+    def test_requires_one_successful_formal_check(self):
+        job = next(j for j in self.jobs if j["name"] == "formal-models")
+        for result in ("skipped", "failure", "cancelled"):
+            job["conclusion"] = result
+            self.assertIsNone(self.reuse())
+        job["conclusion"] = "success"
+        self.jobs.append(job.copy())
+        self.assertIsNone(self.reuse())
+        self.jobs.pop()
+        self.jobs.remove(job)
+        self.assertIsNone(self.reuse())
+
     def test_incomplete_platform_coverage_is_not_reused(self):
         targets = [j for j in self.jobs if j["name"].startswith("client-platforms (")]
         self.assertEqual(len(targets), 2)

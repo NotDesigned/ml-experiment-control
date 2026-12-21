@@ -53,6 +53,22 @@ jobs:
           suite: ${{ matrix.suite }}
           smoke: 'true'
 
+  formal-models:
+    concurrency:
+      group: check-${{ github.event_name == 'push' && github.ref || github.run_id }}-formal
+      cancel-in-progress: true
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.plan.outputs.full == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/formal-models
+
   image-effects:
     concurrency:
       group: check-${{ github.event_name == 'push' && github.ref || github.run_id }}-image
@@ -138,7 +154,7 @@ jobs:
         run: bash rust/tests/ci-cache.sh clean --target ${{ matrix.target }}
 
   test:
-    needs: [plan, native, image-effects, client-platforms]
+    needs: [plan, native, image-effects, client-platforms, formal-models]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -146,12 +162,14 @@ jobs:
         env:
           REUSED: ${{ needs.plan.result == 'success' && needs.plan.outputs.full == 'false' }}
           NATIVE_RESULT: ${{ needs.native.result }}
+          FORMAL_RESULT: ${{ needs.formal-models.result }}
           IMAGE_RESULT: ${{ needs.image-effects.result }}
           PLATFORMS_RESULT: ${{ needs.client-platforms.result }}
           EXTERNAL_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ "$REUSED" != true ]]; then
             test "$NATIVE_RESULT" = success
+            test "$FORMAL_RESULT" = success
             test "$IMAGE_RESULT" = success
             if [[ "$EXTERNAL_PR" != true ]]; then
               test "$PLATFORMS_RESULT" = success

@@ -73,6 +73,34 @@ pub fn transition(current: RunState, observed: RunState) -> Result<RunState, Inv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempt_transitions_match_the_reviewed_matrix() {
+        let mut lines = include_str!("../tests/fixtures/attempts.csv").lines();
+        let header = lines.next().unwrap().strip_prefix("from,").unwrap();
+        let states: Vec<RunState> = header
+            .split(',')
+            .map(|name| serde_json::from_value(name.into()).unwrap())
+            .collect();
+        assert_eq!(states.len(), 12);
+        for (index, &from) in states.iter().enumerate() {
+            assert!(!states[..index].contains(&from));
+            let mut row = lines.next().unwrap().split(',');
+            assert_eq!(serde_json::to_value(from).unwrap(), row.next().unwrap());
+            for &to in &states {
+                let expected = match row.next() {
+                    Some("1") => Ok(to),
+                    Some("0") => Err(InvalidTransition { from, to }),
+                    _ => panic!("missing or invalid cell for {from:?} -> {to:?}"),
+                };
+                assert_eq!(from.allows(to), expected.is_ok(), "{from:?} -> {to:?}");
+                assert_eq!(transition(from, to), expected, "{from:?} -> {to:?}");
+            }
+            assert_eq!(row.next(), None);
+        }
+        assert_eq!(lines.next(), None);
+    }
+
     #[test]
     fn reducer_is_deterministic_and_never_reopens_a_terminal_attempt() {
         let original = RunState::Succeeded;
