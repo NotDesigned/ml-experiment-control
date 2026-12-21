@@ -242,9 +242,22 @@ separator. Responses contain identity fields, `protocol_id`, `records`,
 `validation`, `total_records`, `downsampled`, `missing_names` and
 `source_attempt_id`. They omit server paths.
 
-`total_records` counts matching normalized records. `validation` checks complete
-history before name filtering/downsampling, including required metrics, failed
-records and conflicts. Use full exported JSONL for analysis of every point.
+`total_records` counts matching normalized records. Normally, `validation`
+checks the entire history before filtering and downsampling. If the full
+journal exceeds the read budget, a query with `--name` can still return the
+matching series. In that case, `validation.coverage` is
+`selected_metric_history` and `validation.complete_history` is false. Check
+`downsampled` to see whether the response sampled the matching points.
+The server cannot certify required metrics or conflicts outside the selection.
+The scan and the selected results have separate limits. A request exceeding
+either can still return `METRIC_HISTORY_LIMIT`. Use the exported JSONL for a
+complete audit. A periodic evaluation window marked `bounded_partial_history`
+can also omit older matching points.
+
+`ml-exp list --metric NAME` reads the latest value for each requested column
+in reverse journal order. Attached runs show the state reported by the client
+even when the server cannot observe the training process.
+
 `summary:true` is distinct from history even at the same step. Missing observations
 are `NOT_OBSERVED`; incomplete contexts are `PARTIAL`; invalid values, units,
 protocols or conflicting rewrites are `FAILED`. Identical observations deduplicate.

@@ -977,22 +977,17 @@ impl Api {
                         complete,
                     }),
                 )?;
-                if selected_only && complete {
+                if selected_only || !complete {
                     // A name filter cannot certify omitted sibling metrics or
                     // the completeness of their evaluation contexts.
-                    if response["truncated"] != true {
+                    if !complete {
+                        response["truncated"] = serde_json::json!(true);
+                        response["validation"]["coverage"] =
+                            serde_json::json!("bounded_partial_history");
+                    } else if response["truncated"] != true {
                         response["validation"]["coverage"] =
                             serde_json::json!("selected_metric_history");
                     }
-                    response["validation"]["complete_history"] = serde_json::json!(false);
-                    if response["validation"]["state"] != "FAILED" {
-                        response["validation"]["state"] = serde_json::json!("PARTIAL");
-                    }
-                }
-                if !complete {
-                    response["truncated"] = serde_json::json!(true);
-                    response["validation"]["coverage"] =
-                        serde_json::json!("bounded_partial_history");
                     response["validation"]["complete_history"] = serde_json::json!(false);
                     if response["validation"]["state"] != "FAILED" {
                         response["validation"]["state"] = serde_json::json!("PARTIAL");
