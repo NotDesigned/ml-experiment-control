@@ -4,8 +4,17 @@ use crate::{
     Output, Reported, confirm, env_group, hooks, printed, report, submissions_directory,
     write_stdout_line,
 };
-use ml_exp_client::{Client, config, presentation};
+use ml_exp_client::{Client, config, presentation, repo_config::RepoConfig};
 use std::path::{Path, PathBuf};
+
+fn submit_defaults(mut config: RepoConfig, disable_checkpoints: bool) -> RepoConfig {
+    // Only suppress inherited defaults. Explicit conflicting options still reach spec validation.
+    if disable_checkpoints {
+        config.checkpoint_glob = None;
+        config.checkpoint_archive = None;
+    }
+    config
+}
 
 pub(crate) fn handle(
     submit_args: SubmitArgs,
@@ -198,7 +207,11 @@ pub(crate) fn handle(
                     .as_deref()
                     .or(profiled.executor.as_deref())
                     .or(settings.executor.as_deref());
-                let repo_cfg = profiled.for_executor(target_exec);
+                let batch_no_checkpoints = item.no_checkpoints.or(defs.no_checkpoints);
+                let repo_cfg = submit_defaults(
+                    profiled.for_executor(target_exec),
+                    batch_no_checkpoints.unwrap_or(no_checkpoints),
+                );
                 let (inline_proj, bare_run) = ml_exp_client::submit::split_project_run(
                     item.project
                         .as_deref()
@@ -400,9 +413,7 @@ pub(crate) fn handle(
                             }
                             ex
                         },
-                        no_checkpoints: item
-                            .no_checkpoints
-                            .or(defs.no_checkpoints)
+                        no_checkpoints: batch_no_checkpoints
                             .unwrap_or(no_checkpoints || repo_cfg.no_checkpoints == Some(true)),
                         retry_on_preempt: item
                             .retry_on_preempt
@@ -606,7 +617,8 @@ pub(crate) fn handle(
                 .as_deref()
                 .or(profiled_cfg.executor.as_deref())
                 .or(settings.executor.as_deref());
-            let repo_cfg = profiled_cfg.for_executor(target_executor);
+            let repo_cfg =
+                submit_defaults(profiled_cfg.for_executor(target_executor), no_checkpoints);
             let allocation_from_config = allocation.is_none() && repo_cfg.allocation.is_some();
             let mut merged_env: Vec<(String, String)> = repo_cfg.env.clone().into_iter().collect();
             for (k, v) in env {
@@ -826,4 +838,28 @@ fn resolve_max_continuations(
         return Ok(Some(needed as u32));
     }
     Ok(repo_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_checkpoints_overrides_project_checkpoint_defaults() {
+        let project = RepoConfig::parse_ml_exp_toml(
+            r#"checkpoint_glob = "work/model/step_*.pt"
+checkpoint_archive = "all""#,
+        )
+        .unwrap();
+        let defaults = project.for_executor(Some("compute"));
+        assert_eq!(
+            defaults.checkpoint_glob.as_deref(),
+            Some("work/model/step_*.pt")
+        );
+        assert_eq!(submit_defaults(defaults.clone(), false), defaults);
+
+        let disabled = submit_defaults(defaults, true);
+        assert!(disabled.checkpoint_glob.is_none());
+        assert!(disabled.checkpoint_archive.is_none());
+    }
 }
