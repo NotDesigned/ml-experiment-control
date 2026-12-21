@@ -12,6 +12,18 @@ use std::collections::BTreeSet;
 
 const COLLECT_TRIES: u32 = 5;
 
+#[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
+pub(super) fn model_receipt_exhausted(receipt_misses: u32) -> bool {
+    Samples {
+        receipt_misses,
+        ..Samples::default()
+    }
+    .stop_without_receipt(true)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Work {
     Probe,
@@ -337,7 +349,7 @@ impl Service {
             ml_exp_core::json::own_mapping(&bytes).map_err(why!(Error::Authority))?,
         ))
     }
-    fn background_candidates(&self) -> Result<BTreeSet<String>> {
+    pub(super) fn background_candidates(&self) -> Result<BTreeSet<String>> {
         let mut actions = BTreeSet::new();
         for project in self
             .settings

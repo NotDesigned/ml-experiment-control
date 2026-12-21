@@ -7,5 +7,5 @@ export function state(v) {
 export const step = action => ({
   AutoBusy: "Start automatic upload", Release: "Free uploader", Request: "Persist request",
   Take: "Claim request", Repeat: "Repeat request", Restart: "Restart", Discover: "Recover request",
-  Finish: "Record receipt", End: "End",
+  Finish: "Record receipt", Retry: "Retry after backoff", End: "End",
 })[action]

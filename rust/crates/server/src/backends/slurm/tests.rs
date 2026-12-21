@@ -18,6 +18,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub(super) use submission_tests::ModelAttempt;
 
 const CHILD_ROOT: &str = "ML_EXPD_SYNTHETIC_SSH_ROOT";
 const SECRET: &str = "SYNTHETIC_CAPABILITY_DO_NOT_LOG";

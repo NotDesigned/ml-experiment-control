@@ -11,12 +11,12 @@ from tools.model_cases import cases
 
 QUEUE = """# Queue
 
-TLC reached 9 states and 26 steps. The chart draws 7 states and 13 arrows.
+TLC reached 10 states and 34 steps. The chart draws 7 states and 16 arrows.
 
 ## Rules that hold
-ManualCanStart, OnlyWorkingOwns, IntentSurvivesRestart, NoDeadlock
+ManualCanStart, OnlyWorkingOwns, IntentSurvivesRestart, DurableUntilDone, NoDeadlock
 """
-SERIAL = QUEUE.replace("ManualCanStart, ", "").replace(
+SERIAL = QUEUE.replace("34 steps", "33 steps").replace("ManualCanStart, ", "").replace(
     "## Rules that hold", "## ManualCanStart breaks\nThe shortest path has 2 steps.\n\n## Rules that hold"
 )
 
@@ -26,17 +26,22 @@ class FormalGate(unittest.TestCase):
         for suite in ("server", "workspace"):
             tests = [test for flow in FLOWS.values() for test in getattr(flow, suite)]
             lines = [f"test {test} ... ok" for test in tests]
-            require(suite, "\n".join(lines))
-            for invalid in (lines[:-1], lines + [lines[-1]], [line[:-2] + "ignored" for line in lines]):
-                with self.assertRaises(ValueError):
-                    require(suite, "\n".join(invalid))
+            summary = require(suite, "\n".join(lines))
+            self.assertIn(f"## Rust conformance · {suite}", summary)
+            for i, line in enumerate(lines):
+                for replacement in ([], [line, line], [line[:-2] + "ignored"]):
+                    with self.subTest(test=tests[i], result=replacement), self.assertRaises(ValueError):
+                        require(suite, "\n".join(lines[:i] + replacement + lines[i+1:]))
 
     def test_changes_reach_all_affected_flows(self):
         for path, expected in [
             ("server/src/tracking/publisher/delivery.rs", {"Publish"}),
             ("server/src/preparation_http.rs", {"Dispatch"}),
-            ("server/src/backends/slurm/service/engine/checkpoint_sync.rs", {"Restore", "Retention"}),
-            ("worker/src/cloud_checkpoints/slurm_sync/reclaim.rs", {"Restore", "Retention"}),
+            ("server/src/backends/slurm/service/engine/checkpoint_sync.rs", {"Restore", "Retention", "Queue"}),
+            ("worker/src/cloud_checkpoints/slurm_sync/reclaim.rs", {"Restore", "Retention", "Queue"}),
+            ("server/src/backends/slurm/service/engine/background.rs", {"Completion", "Queue"}),
+            ("server/src/backends/slurm/service/engine/observation.rs", {"Completion"}),
+            ("core/src/managed/evidence.rs", {"Completion"}),
             ("worker/src/slurm/ledger/staging.rs", {"Restore", "Dispatch"}),
         ]:
             self.assertEqual(affected(["rust/crates/" + path]), expected)
@@ -56,8 +61,8 @@ class FormalGate(unittest.TestCase):
                 cases("Publish", file, (2, 1))
 
     def test_expected_outcomes(self):
-        self.assertEqual(verify("Queue", 0, QUEUE), ("9", "26"))
-        self.assertEqual(verify("Serial", 1, SERIAL), ("9", "26"))
+        self.assertEqual(verify("Queue", 0, QUEUE), ("10", "34"))
+        self.assertEqual(verify("Serial", 1, SERIAL), ("10", "33"))
 
     def test_missing_or_unexpected_evidence(self):
         for config, code, report in [
@@ -65,7 +70,7 @@ class FormalGate(unittest.TestCase):
             ("Queue", 0, QUEUE.replace(", NoDeadlock", "")),
             ("Queue", 0, QUEUE.replace("ManualCanStart, ", "")),
             ("Queue", 0, QUEUE.replace("OnlyWorkingOwns", "ManualCanStart")),
-            ("Queue", 0, QUEUE.replace("9 states", "1 states")),
+            ("Queue", 0, QUEUE.replace("10 states", "1 states")),
             ("Serial", 0, QUEUE),
             ("Serial", 1, SERIAL.replace("ManualCanStart", "OtherRule")),
             ("Serial", 1, SERIAL + "\n## Rules not checked\nExtraRule\n"),

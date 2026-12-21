@@ -18,8 +18,28 @@ class Flow:
 
 ENGINE = "server/src/backends/slurm/service/engine"
 SLURM = "backends::slurm::"
+SERVICE = SLURM + "service::engine::"
 PUBLISHER = "tracking::publisher::tests::"
 FLOWS = {
+    "Queue": Flow(
+        (ENGINE + ".rs", ENGINE + "/checkpoint_sync", ENGINE + "/background.rs",
+         ENGINE + "/delivery.rs", "server/src/background.rs", "server/src/checkpoints.rs",
+         "worker/src/cloud_checkpoints/slurm_sync"),
+        (SERVICE + "checkpoint_sync::model_tests::model_queue_decisions",
+         SERVICE + "checkpoint_sync::model_tests::model_queue_parallel_backfill",
+         SERVICE + "checkpoint_sync::model_tests::model_queue_restart",
+         SERVICE + "checkpoint_sync::tests::independent_queues_restore_only_requested_backfills_and_never_double_dispatch"),
+    ),
+    "Completion": Flow(
+        (ENGINE + ".rs", ENGINE + "/observation.rs", ENGINE + "/background",
+         ENGINE + "/scheduler.rs", ENGINE + "/retention.rs", "core/src/managed/evidence.rs",
+         "core/src/managed/remote.rs", "core/src/polling.rs", "server/src/read_model/remote.rs",
+         "worker/src/managed/", "server/src/background.rs"),
+        (SERVICE + "observation::completion_tests::model_completion_decisions",
+         SERVICE + "background::model_tests::model_completion_budget_replay",
+         SLURM + "tests::submission_tests::model_completion_receipt_order",
+         SLURM + "tests::submission_tests::exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrains"),
+    ),
     "Dispatch": Flow(
         ("core/src/preparation.rs", "core/src/operations.rs", "core/src/submission.rs",
          "core/src/first_submission",
@@ -81,7 +101,7 @@ def changes(base):
     paths = set(subprocess.check_output(
         ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"]
     ).decode(errors="replace").split("\0"))
-    lines = ["## Affected model checks", "", "All four adapters run even when no path matches.", ""]
+    lines = ["## Affected model checks", "", "All adapters run even when no path matches.", ""]
     for name in sorted(affected(paths)):
         updated = paths.intersection({f"formal/{name}.tla", f"formal/{name}.cfg"})
         detail = "model changed" if updated else "model unchanged"
@@ -106,11 +126,11 @@ def require(suite, output):
                 raise ValueError(f"{name} requires one passing {test}, got {results.get(test)}")
         if required:
             lines.append(f"* **{name}** · passed {len(required)} of {len(required)} required checks")
-    report(lines)
+    return lines
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "changes":
         changes(os.environ.get("PR_BASE"))
     else:
-        require(sys.argv[1], Path(sys.argv[2]).read_text(errors="replace"))
+        report(require(sys.argv[1], Path(sys.argv[2]).read_text(errors="replace")))

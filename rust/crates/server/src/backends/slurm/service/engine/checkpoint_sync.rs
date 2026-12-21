@@ -217,16 +217,26 @@ impl Service {
         {
             return Err(Error::Authority);
         }
-        {
-            let _lock = self.lock()?;
-            if self.checkpoint_status(&prepared)?.is_none() {
-                let (now, _) =
-                    crate::projects::transition_context().map_err(|_| Error::Configuration)?;
-                self.save_checkpoint_status(&prepared, &json!({"status":"PENDING","phase":"BACKFILL","backfill":true,"failures":0,"complete":false,"updated_at":now,"attempt_sha256":prepared.binding.attempt_sha256}))?;
-            }
-            self.schedule_checkpoint_sync(&prepared);
-        }
+        self.request_backfill(&prepared)?;
         self.checkpoints(project, run, attempt, None)
+    }
+
+    fn request_backfill(&self, prepared: &Prepared) -> Result<()> {
+        let _lock = self.lock()?;
+        if self.checkpoint_status(prepared)?.is_none() {
+            let (now, _) =
+                crate::projects::transition_context().map_err(|_| Error::Configuration)?;
+            self.save_checkpoint_status(
+                prepared,
+                &json!({
+                    "status":"PENDING", "phase":"BACKFILL", "backfill":true,
+                    "failures":0, "complete":false, "updated_at":now,
+                    "attempt_sha256":prepared.binding.attempt_sha256
+                }),
+            )?;
+        }
+        self.schedule_checkpoint_sync(prepared);
+        Ok(())
     }
 
     pub(super) fn schedule_checkpoint_sync(&self, prepared: &Prepared) {
@@ -252,13 +262,26 @@ impl Service {
     }
 
     pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 2]> {
-        let automatic = self.checkpoint_worker("slurm-checkpoints", Kind::Automatic)?;
-        let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill)?;
+        self.start_checkpoint_workers(Self::checkpoint_tick)
+    }
+
+    fn start_checkpoint_workers<F>(self: &Arc<Self>, tick: F) -> Result<[Worker; 2]>
+    where
+        F: Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Clone + Send + 'static,
+    {
+        let automatic =
+            self.checkpoint_worker("slurm-checkpoints", Kind::Automatic, tick.clone())?;
+        let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill, tick)?;
         self.checkpoint_polling.store(true, Ordering::Relaxed);
         Ok([automatic, backfill])
     }
 
-    fn checkpoint_worker(self: &Arc<Self>, name: &str, kind: Kind) -> Result<Worker> {
+    fn checkpoint_worker(
+        self: &Arc<Self>,
+        name: &str,
+        kind: Kind,
+        tick: impl Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Send + 'static,
+    ) -> Result<Worker> {
         let service = Arc::clone(self);
         Worker::spawn(name, move |stop| {
             let mut next = BTreeMap::<String, Instant>::new();
@@ -277,7 +300,7 @@ impl Service {
                     if next.get(&action).is_some_and(|due| *due > Instant::now()) {
                         continue;
                     }
-                    let result = service.checkpoint_tick(&action, stop.flag());
+                    let result = tick(&service, &action, stop.flag());
                     let delay = match result {
                         Ok(Some(delay)) => delay,
                         Ok(None) | Err(Error::Missing) => {
@@ -549,6 +572,9 @@ impl Service {
         }
     }
 }
+
+#[cfg(test)]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {

@@ -29,6 +29,16 @@ impl Case {
 
 pub fn graph(name: &str) -> Vec<Case> {
     let (text, fields, actions) = match name {
+        "Queue" => (
+            include_str!("../../../formal/cases/Queue.json"),
+            "auto durable manual owned",
+            "AutoBusy Release Request Take Repeat Restart Discover Finish Retry End",
+        ),
+        "Completion" => (
+            include_str!("../../../formal/cases/Completion.json"),
+            "display misses schedulerOK worker",
+            "JobCompleted Receive WorkerMiss Busy HistoryError End",
+        ),
         "Dispatch" => (
             include_str!("../../../formal/cases/Dispatch.json"),
             "armed claim invalid job phase ready sends",
