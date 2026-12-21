@@ -71,10 +71,158 @@ fn default_timeout_secs() -> u64 {
     600
 }
 
+const RECOVERY_HEADER: &str = "x-ml-exp-exec-request";
+
+fn recovery_key(headers: &axum::http::HeaderMap) -> Result<Option<String>, Error> {
+    let all = headers.get_all(RECOVERY_HEADER);
+    let mut values = all.iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let key = first.to_str().unwrap_or_default();
+    if values.next().is_some() || key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid exec request identifier"));
+    }
+    Ok(Some(key.to_owned()))
+}
+
+// Scoped to one authenticated router. Never keep the command or environment.
+// Retain claims even when a result cannot be exposed or exceeds the cache budget.
+enum Receipt {
+    Running,
+    Finished(std::time::Instant, Option<Bytes>),
+}
+
+#[derive(Default)]
+struct Receipts(BTreeMap<String, Receipt>);
+
+type SharedReceipts = Arc<std::sync::Mutex<Receipts>>;
+
+impl Receipts {
+    fn prune(&mut self) {
+        self.0.retain(|_, entry| match entry {
+            Receipt::Running => true,
+            Receipt::Finished(at, _) => at.elapsed() < Duration::from_secs(300),
+        });
+    }
+
+    fn claim(&mut self, key: &str) -> Result<(), Error> {
+        self.prune();
+        if self.0.contains_key(key) {
+            return Err(error(
+                409,
+                "EXEC_ALREADY_STARTED",
+                "exec request already claimed",
+            ));
+        }
+        if self.0.len() >= 1024 {
+            return Err(error(
+                429,
+                "EXEC_RECEIPTS_FULL",
+                "exec recovery capacity reached",
+            ));
+        }
+        self.0.insert(key.to_owned(), Receipt::Running);
+        Ok(())
+    }
+
+    fn finish(&mut self, key: &str, result: Option<Bytes>) {
+        self.prune();
+        let used: usize = self
+            .0
+            .values()
+            .map(|entry| match entry {
+                Receipt::Finished(_, Some(bytes)) => bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        let result =
+            result.filter(|bytes| bytes.len() <= (32 * 1024 * 1024usize).saturating_sub(used));
+        if let Some(entry @ Receipt::Running) = self.0.get_mut(key) {
+            *entry = Receipt::Finished(std::time::Instant::now(), result);
+        }
+    }
+
+    fn lookup(&mut self, key: &str) -> Result<Option<Bytes>, Error> {
+        self.prune();
+        match self.0.get(key) {
+            Some(Receipt::Running) => Ok(None),
+            Some(Receipt::Finished(_, Some(bytes))) => Ok(Some(bytes.clone())),
+            _ => Err(error(
+                404,
+                "EXEC_RESULT_UNAVAILABLE",
+                "exec result unavailable",
+            )),
+        }
+    }
+}
+
+fn locked(receipts: &SharedReceipts) -> Result<std::sync::MutexGuard<'_, Receipts>, Error> {
+    receipts.lock().map_err(|_| {
+        error(
+            500,
+            "EXEC_RECOVERY_UNAVAILABLE",
+            "exec recovery unavailable",
+        )
+    })
+}
+
+// Owned by the blocking worker, independent of the HTTP future. Unwinding
+// leaves an expiring claim without a result, never a permanent Running entry.
+struct ExecClaim<'a> {
+    receipts: &'a SharedReceipts,
+    key: &'a str,
+    result: Option<Bytes>,
+}
+
+impl<'a> ExecClaim<'a> {
+    fn acquire(receipts: &'a SharedReceipts, key: &'a str) -> Result<Self, Error> {
+        locked(receipts)?.claim(key)?;
+        Ok(Self {
+            receipts,
+            key,
+            result: None,
+        })
+    }
+}
+
+impl Drop for ExecClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = locked(self.receipts) {
+            cache.finish(self.key, self.result.take());
+        }
+    }
+}
+
+async fn recover_exec(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(receipts): axum::Extension<SharedReceipts>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Ok(Some(key)) = recovery_key(&headers) else {
+        return http_effect::failure(invalid("missing or invalid exec request identifier"));
+    };
+    let mut response = http_effect::execute(state, OnTimeout::NoEffect, move |_, _| {
+        let bytes = locked(&receipts)?.lookup(&key)?;
+        let result = bytes
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes))
+            .transpose()
+            .map_err(|_| error(500, "EXEC_RESULT_INVALID", "invalid exec result"))?;
+        Ok(serde_json::json!({"request_id":key, "result":result}))
+    })
+    .await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/exec", post(start_exec))
+        .route("/api/exec", post(start_exec).get(recover_exec))
         .route("/api/exec/{exec_id}", get(poll_exec))
+        .layer(axum::Extension(SharedReceipts::default()))
         .layer(DefaultBodyLimit::max(768 * 1024))
 }
 
@@ -84,8 +232,15 @@ fn invalid(msg: &'static str) -> Error {
 
 async fn start_exec(
     State(state): State<Arc<AppState>>,
+    axum::Extension(receipts): axum::Extension<SharedReceipts>,
+    headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let recovery = match recovery_key(&headers) {
+        Ok(key) => key,
+        Err(err) => return http_effect::failure(err),
+    };
+    let auth = state.clone();
     let bytes = match body {
         Ok(b) => b,
         Err(_) => return http_effect::failure(invalid("invalid or oversized exec request body")),
@@ -159,9 +314,26 @@ async fn start_exec(
                 env: req.env,
                 code_source_id: req.code_source_id,
             };
-            return slurm
+            let claim = recovery
+                .as_deref()
+                .map(|key| ExecClaim::acquire(&receipts, key))
+                .transpose()?;
+            // The blocking task outlives a dropped HTTP connection or effect timeout.
+            let result = slurm
                 .run_ephemeral_exec(sreq, &cancelled)
                 .map_err(Error::from);
+            if let Some(mut claim) = claim {
+                claim.result = result
+                    .as_ref()
+                    .ok()
+                    .filter(|value| {
+                        crate::read_model::encoded_size(value).is_ok()
+                            && !crate::api::contains_secret(value, &auth.auth.token)
+                    })
+                    .and_then(|value| serde_json::to_vec(value).ok())
+                    .map(Bytes::from);
+            }
+            return result;
         }
         Err(error(
             404,
@@ -207,4 +379,71 @@ async fn poll_exec(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slurm_worker_unwind_preserves_claim_only_until_expiry() {
+        let receipts = SharedReceipts::default();
+        let key = "a".repeat(32);
+        let failure = std::panic::catch_unwind(|| {
+            let _claim = ExecClaim::acquire(&receipts, &key).unwrap();
+            panic!("synthetic worker failure");
+        });
+        assert!(failure.is_err());
+        let mut cache = locked(&receipts).unwrap();
+        assert_eq!(
+            cache.lookup(&key).unwrap_err().code,
+            "EXEC_RESULT_UNAVAILABLE"
+        );
+        assert_eq!(cache.claim(&key).unwrap_err().code, "EXEC_ALREADY_STARTED");
+        let Some(Receipt::Finished(at, None)) = cache.0.get_mut(&key) else {
+            panic!("missing failed claim")
+        };
+        *at -= Duration::from_secs(301);
+        cache.claim(&key).unwrap();
+    }
+
+    #[test]
+    fn completed_worker_releases_the_lock_and_publishes_its_result() {
+        let receipts = SharedReceipts::default();
+        let key = "c".repeat(32);
+        let bytes = Bytes::from_static(br#"{"state":"SUCCEEDED","exit_code":0}"#);
+        {
+            let mut claim = ExecClaim::acquire(&receipts, &key).unwrap();
+            let mut cache = receipts.try_lock().unwrap();
+            assert!(cache.lookup(&key).unwrap().is_none());
+            assert_eq!(cache.claim(&key).unwrap_err().code, "EXEC_ALREADY_STARTED");
+            claim.result = Some(bytes.clone());
+        }
+        let mut cache = locked(&receipts).unwrap();
+        assert_eq!(cache.lookup(&key).unwrap(), Some(bytes));
+        assert_eq!(cache.claim(&key).unwrap_err().code, "EXEC_ALREADY_STARTED");
+    }
+
+    #[test]
+    fn slurm_receipts_are_single_claim_scoped_and_expire() {
+        let mut cache = Receipts::default();
+        let key = "a".repeat(32);
+        cache.claim(&key).unwrap();
+        assert!(cache.lookup(&key).unwrap().is_none());
+        assert_eq!(cache.claim(&key).unwrap_err().code, "EXEC_ALREADY_STARTED");
+        let bytes = Bytes::from_static(br#"{"state":"FAILED","exit_code":7}"#);
+        cache.finish(&key, Some(bytes.clone()));
+        assert!(cache.lookup(&"b".repeat(32)).is_err());
+        assert_eq!(cache.lookup(&key).unwrap(), Some(bytes));
+        assert!(cache.claim(&key).is_err());
+        let Some(Receipt::Finished(at, _)) = cache.0.get_mut(&key) else {
+            panic!("missing receipt")
+        };
+        *at -= Duration::from_secs(301);
+        assert!(cache.lookup(&key).is_err());
+        cache.claim(&key).unwrap();
+        cache.finish(&key, None);
+        assert!(cache.lookup(&key).is_err());
+        assert!(cache.claim(&key).is_err());
+    }
 }
