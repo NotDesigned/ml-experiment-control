@@ -39,6 +39,20 @@ from ..pai_storage import PaiStorage
 TRANSFER_DELAYS = (5, 10, 20, 40, 60)
 
 
+def verify_network(expected, reported):
+    """PAI can return an empty route for either requested interface."""
+    actual = reported if isinstance(reported, dict) else {}
+    mismatches = sorted(k for k, v in expected.items() if actual.get(k) != v)
+    route = actual.get("DefaultRoute")
+    if route not in ("", "eth0", "eth1"):
+        mismatches.append("DefaultRoute")
+    if mismatches:
+        raise BuildTransportError("PAI_DSW_NETWORK_MISMATCH", {
+            "publication_uncertain": True, "scheduler_submitted": False,
+            "mismatched_fields": mismatches,
+            "actual_route": route if route in ("", "eth0", "eth1") else "unknown"})
+
+
 def file_sha(path):
     value = hashlib.sha256()
     with Path(path).open("rb") as f:
@@ -332,11 +346,7 @@ class DswPublisher:
                     self.startup_failure(value)
                 time.sleep(5)
             if 'user_vpc' in self.config:
-                expected = {**self.config['user_vpc'], 'DefaultRoute': route}
-                if any(value.get('UserVpc', {}).get(k) != v for k, v in expected.items()):
-                    raise BuildTransportError('PAI_DSW_NETWORK_MISMATCH', {
-                        'publication_uncertain': True, 'scheduler_submitted': False,
-                        'expected_route': route, 'actual_route': value.get('UserVpc', {}).get('DefaultRoute')})
+                verify_network(self.config["user_vpc"], value.get("UserVpc"))
             with tempfile.TemporaryDirectory(prefix="dsw-context-", dir=self.builder.root) as directory:
                 local = Path(directory)
                 private = local / "cli"

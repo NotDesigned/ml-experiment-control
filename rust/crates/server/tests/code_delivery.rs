@@ -590,6 +590,7 @@ fn fake_builder(socket: &std::path::Path) -> Arc<std::sync::Mutex<Vec<Value>>> {
             reader.read_exact(&mut body).unwrap();
             let request: Value = serde_json::from_slice(&body).unwrap();
             let reply = json!({"project":request["project"],"runtime_id":request["runtime_id"],
+                "available":request["operation"]=="native-verify",
                 "source_id":request["source_id"],"recipe":ml_exp_core::cloud::build::CONTRACT,
                 "runtime":{"runtime_id":request["runtime_id"],"source_id":request["source_id"],
                     "image":request["base_image"],"source_dir":"/workspace",
@@ -616,7 +617,22 @@ fn digest_of(bytes: &[u8]) -> String {
 #[test]
 fn an_upgrade_needs_no_rebuild_and_an_attempt_fetches_only_the_worker_it_froze() {
     use ml_exp_core::cloud::build::{BOOTSTRAP, Definition};
-    let world = world();
+    let mut world = world();
+    let peer = world.temp.path().join("peer");
+    fs::create_dir(&peer).unwrap();
+    fs::create_dir(peer.join("runs")).unwrap();
+    private(
+        &peer.join("project.json"),
+        &json!({"schema_version":1,"project":"peer","title":"Peer","run_roots":["runs"]}),
+    );
+    world.settings.projects.push(read_config::Project {
+        project: "peer".into(),
+        project_file: peer.join("project.json"),
+        run_roots: vec![peer.join("runs")],
+        runs: Vec::new(),
+        discover_runs: None,
+    });
+    world.sources = Arc::new(sources::Service::open(&world.settings, None).unwrap());
     let temp = world.temp.path().to_path_buf();
     let environment = world.publish(&[("Dockerfile", &b"FROM x\n"[..])]);
     let code_id = world.publish(&[("train.py", &b"print('code')\n"[..])]);
@@ -741,6 +757,45 @@ fn an_upgrade_needs_no_rebuild_and_an_attempt_fetches_only_the_worker_it_froze()
         legacy_id.as_str()
     );
 
+    // A second project cannot name the original runtime or skip proving its source.
+    assert!(later.runtime_status("peer", &id).is_err());
+    assert!(later.prepare_runtime("peer", definition.clone()).is_err());
+    let bytes = archive_of(&[("Dockerfile", &b"FROM x\n"[..])]);
+    world
+        .sources
+        .publish(
+            "peer",
+            &mut Cursor::new(&bytes),
+            &ml_exp_core::slurm::helper::sha256_bytes(&bytes)[7..],
+            NOW,
+        )
+        .unwrap();
+    let mut different = definition.clone();
+    different.dockerfile = "other/Dockerfile".into();
+    assert_eq!(
+        later.prepare_runtime("peer", different).unwrap()["status"],
+        "PREPARED"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let shared = later.prepare_runtime("peer", definition.clone()).unwrap();
+    let peer_id = definition.id("peer", BOOTSTRAP).unwrap();
+    assert_eq!(shared["runtime_id"], peer_id);
+    assert_eq!(shared["runtime"]["runtime_id"], peer_id);
+    assert_eq!(shared["runtime"]["image"], again["runtime"]["image"]);
+    assert_eq!(shared["runtime"]["worker_sha256"], second);
+    assert_eq!(shared["image_reused"], true);
+    assert_eq!(shared["status"], "READY");
+    assert!(!shared.to_string().contains(&id));
+    assert_eq!(
+        later.runtime_logs("peer", &peer_id, true).unwrap()["progress"]["status"],
+        "READY"
+    );
+    assert_eq!(
+        later.prepare_runtime("peer", definition.clone()).unwrap(),
+        shared
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap()[1]["operation"], "native-verify");
     // A Run freezes the worker of the server that creates it, and may carry code at once.
     let request = |run: &str, runtime: &str, code: bool| -> Request {
         let mut value = json!({"run_id":run,"runtime_id":runtime,"executor":"pai-h200",

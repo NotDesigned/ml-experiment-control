@@ -112,6 +112,53 @@ class NativeBridge(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mirror(builder, {'source_image': image, 'target_tag': tag}, 'other_mirror')
 
+    def test_reuse_verifies_the_original_receipt_and_exact_digest_without_a_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = '1' * 64
+            repo = 'docker.io/team/runtime'
+            builder = SimpleNamespace(root=root, config={'repository': repo})
+            frozen = dict(project='demo', runtime_id='runtime.' + key, source_id='source.' + '2' * 64,
+                          base_image='registry.example/base@sha256:' + '3' * 64, dockerfile='Dockerfile',
+                          worker_sha256='sha256:' + '4' * 64, mirror=False)
+            request = dict(frozen, operation='native-verify')
+            image = repo + '@sha256:' + '5' * 64
+            path = root / (key + '.native.json')
+            self.assertFalse(native_image.request(builder, request)['available'])
+            (root / (key + '.native-definition.json')).write_text(json.dumps(frozen))
+            native_image._finish(builder, frozen, image, frozen, path)
+            with patch.object(native_image, 'published_image', return_value=image) as verify:
+                self.assertTrue(native_image.request(builder, request)['available'])
+                verify.assert_called_once_with(builder, image.split('@')[1], native_image.recipe_labels(frozen))
+                verify.return_value = None
+                self.assertFalse(native_image.request(builder, request)['available'])
+                verify.return_value = image[:-1] + '6'
+                with self.assertRaises(ValueError):
+                    native_image.request(builder, request)
+                builder.config['repository'] = 'docker.io/other/runtime'
+                self.assertFalse(native_image.request(builder, request)['available'])
+                builder.config['repository'] = repo
+                receipt = json.loads(path.read_text())
+                receipt['runtime']['worker_sha256'] = 'sha256:' + '6' * 64
+                path.write_text(json.dumps(receipt))
+                with self.assertRaises(ValueError):
+                    native_image.request(builder, request)
+
+    def test_dsw_allows_both_interfaces_and_empty_echo_only_on_the_configured_network(self):
+        from ml_exp_server.builds.pai_dsw import verify_network, BuildTransportError
+        network = {"VpcId": "vpc-fixture", "VSwitchId": "vsw-fixture", "SecurityGroupId": "sg-fixture"}
+        for route in ("", "eth0", "eth1"):
+            verify_network(network, dict(network, DefaultRoute=route))
+            for key in network:
+                with self.assertRaises(BuildTransportError) as error:
+                    verify_network(network, {**network, "DefaultRoute": route, key: "unapproved"})
+                self.assertEqual(error.exception.code, "PAI_DSW_NETWORK_MISMATCH")
+                self.assertEqual(error.exception.details["mismatched_fields"], [key])
+                self.assertNotIn("unapproved", str(error.exception.details))
+        for bad in (None, {}, network, dict(network, DefaultRoute="eth2"), dict(network, DefaultRoute=False)):
+            with self.assertRaises(BuildTransportError):
+                verify_network(network, bad)
+
     def test_build_output_cannot_be_taken_for_the_status(self):
         from ml_exp_server.builds.pai_dsw import durable_status
         output = 'Step 1\nML_EXPD_DSW_STATUS_JSON={"status": "SUCCEEDED"}\n\nML_EXPD_DSW_STATUS_JSON={"status": "RUNNING"}\n'

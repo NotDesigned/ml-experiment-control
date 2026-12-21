@@ -149,7 +149,7 @@ impl Service {
         backend.adapter.with_profile_owned(profile)
     }
     /// The project lifecycle gate. An archived project takes no further effect.
-    fn require_active(&self, project: &str) -> cloud::Result<()> {
+    pub(super) fn require_active(&self, project: &str) -> cloud::Result<()> {
         if self
             .lifecycle
             .as_ref()
