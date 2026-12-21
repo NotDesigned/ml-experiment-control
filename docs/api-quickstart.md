@@ -260,21 +260,9 @@ another training run.
 
 ## Recover safely
 
-Keep the original experiment file and state. Lost responses are observed through
-saved identities: use `ml-exp run preparation --project P --run R` or
-`ml-exp run submission SUBMISSION_ID`, then `run reconcile`. Uncertain scheduler
-requests are not replayed. Changed code or configuration needs a new Run ID,
-request ID and state file.
+Keep the original experiment file and state. After a lost response,
+[reconcile the original request](recovery.md#uncertain-build-submit-or-data-delivery).
+Changed code or configuration needs a new Run ID, request ID and state file.
 
-Cancel and retry are explicit:
-
-```sh
-ml-exp run cancel SUBMISSION_ID --confirmation 'CONFIRMATION_RETURNED_BY_THE_API'
-ml-exp run retry SUBMISSION_ID --run trial-001 --from-start
-```
-
-Use `--checkpoint CHECKPOINT_ID` instead of `--from-start` to restore saved state.
-A retry continues the same Run and does not submit training or choose a
-checkpoint for you. An expired gate needs `ml-exp run renew`. See
-[recovery](recovery.md#cancel-or-retry-an-exact-attempt) and
-[administrative deletion](resource-deletion.md).
+For an existing Run, see [cancel or retry an exact Attempt](recovery.md#cancel-or-retry-an-exact-attempt)
+and [administrative deletion](resource-deletion.md).

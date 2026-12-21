@@ -64,7 +64,8 @@ fn documented_commands_parse_without_running_them() {
                 if path.is_dir() {
                     paths.extend(path.read_dir().unwrap().map(|e| e.unwrap().path()));
                 } else if path.extension().is_some_and(|s| s == "md") {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                     for error in check(&text, &cli) {
                         failures.push(format!(
                             "{}:{error}",

@@ -9,6 +9,7 @@ binaries and need no compiler. The optional image bridge uses Python 3.12 in CI.
 ```sh
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+python3 rust/tests/check_layers.py
 cargo test --locked --manifest-path rust/Cargo.toml --workspace
 cargo build --locked --manifest-path rust/Cargo.toml --workspace --bins
 bash rust/tests/smoke.sh
@@ -20,9 +21,8 @@ process control, archives, checkpoint recovery and metric publication. They do
 not prove that a cloud GPU or multi-node network is usable. Keep provider
 acceptance separate and inspect the [recorded limits](acceptance-status.md).
 
-The core receives values and returns decisions. Put filesystem, network, clock,
-randomness and process effects in the outer packages. Never replace uncertain
-submission evidence with a fresh submission identity or clear publication cursors.
+Never replace uncertain submission evidence with a fresh submission identity
+or clear publication cursors.
 
 ## Optional Python image bridge
 
@@ -40,43 +40,15 @@ builder rollout, verify a real daemon build and receipt. See the native guide.
 
 ## CI and publication
 
-`native-quality` checks Rust formatting, Clippy, workspace tests, executable
-smoke tests and the optional image bridge on Linux x86_64. Same-repository
-PRs also run Linux ARM64 and Windows x86_64 client tests.
+Use the [quality workflow](../.github/workflows/rust-rewrite.yml),
+[native checks](../.github/actions/native-checks/action.yml) and
+[release matrix](../.github/workflows/native-release.yml) for the exact jobs and targets.
+For a reused check, inspect the [evidence verifier](../tools/ci_evidence.py).
+For model changes, follow [changing a flow](../formal/README.md#changing-a-flow)
+and inspect the `formal-models` artifact.
 
-Both workflows run the [formal models](../formal/README.md) in parallel with
-the Rust suites. The quality gate and release packaging require the current
-models to pass and the historical controls to reproduce their expected failures.
-The `formal-models` artifact contains the reports, charts and TLC logs.
-All six models produce checked-in graphs, including Slurm backfill scheduling
-and completion with a delayed worker receipt.
-Both native suites must run their required Rust conformance and fault tests.
-See [changing a flow](../formal/README.md#changing-a-flow) for regeneration
-instructions and the scope of the checks.
-
-The quality and release workflows run three Rust jobs in parallel. One runs
-formatting and Clippy, one tests the server package and one tests the remaining
-workspace packages, including any new members. Quality also builds every binary
-and runs the SDK and CLI smoke tests. Each job caches dependencies separately.
-The cache key follows third-party sources and checksums so a workspace version
-bump can reuse dependencies. Cargo still checks the complete lockfile.
-
-Successive pushes to `main` supersede older test jobs for the same platform.
-Tag creation and release dispatch remain separate from cancellation.
-
-On `main`, CI reuses a successful PR run only after verifying its exact Git
-tree and matching run-attempt evidence for every required job, including the
-formal models and both client platforms. Missing evidence, API errors and
-direct pushes trigger full checks. The final `test` job fails if a required
-job is skipped or unsuccessful without verified reuse evidence.
-
-`native-release` builds and tests the exact release executables, including a
-static musl worker. The Apple Silicon client is the only macOS build. It is optional
-because macOS runners may be unavailable. A manual run packages candidates without publication. After
-acceptance, an immutable `native-vX.Y.Z` tag publishes the binaries, manifest,
-installer, deployment bundle and SHA256SUMS. Never replace an existing tag or
-asset. Version changes update the workspace and its six owned lockfile entries;
-third-party dependencies remain locked.
+Never replace a published tag or asset. For version bumps, keep third-party
+dependencies locked and follow the [release procedure](../rust/README.md#automatic-native-releases).
 
 A tag's cache is readable only by that tag, so tag runs restore caches saved on
 `main` and save none. Refresh them after a release with
@@ -88,10 +60,3 @@ checking active builds, submissions, transfers and publisher send boundaries. Pr
 operations and existing worker hashes. A release does not require rebuilding old
 experiment images or restarting training. Retain small verification records,
 not duplicate build environments or unused installation archives.
-
-The canonical client binary is `ml-exp` (`ml-exp.exe` on Windows). Release jobs
-run client tests on each target OS, validate every platform binary, and require
-all five client targets before assembling the manifest. Tag publication also
-installs and self-updates the public client on all five runner platforms. Linux
-ARM64 uses static musl; Windows uses the static MSVC runtime. Server and worker
-packaging remains Linux x86_64. The former client name is not a second entrypoint.

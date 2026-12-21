@@ -1,10 +1,9 @@
 # Native client commands
 
-Use the installed CLI for the commands and flags in your release.
+Use `ml-exp --help-all` for the complete command list in your release.
 
 ```sh
 ml-exp --help
-ml-exp --help-all
 ml-exp submit --help
 ml-exp run --help
 ```
