@@ -131,6 +131,7 @@ class Run:
         self._closed = False
         self._file = None
         managed = os.environ.get("ML_EXP_METRICS_FILE")
+        self._history_lock = None
         if managed and path is not None:
             raise ValueError("the worker sets the metrics destination")
         self.path = Path(managed or path or "metrics.jsonl")
@@ -158,15 +159,39 @@ class Run:
             else:
                 import fcntl
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_path = os.environ.get("ML_EXP_METRICS_LOCK") if managed else None
+                if lock_path:
+                    self._history_lock = open(lock_path, "r+b", opener=opener)
+                    if not stat.S_ISREG(os.fstat(self._history_lock.fileno()).st_mode):
+                        raise ValueError("metrics lock must be a regular file")
             if append:
                 self._restore(stream, config is not None)
             elif header:
-                stream.write(header)
-                stream.flush()
+                self._append(stream, [header])
             self._file = stream
         except BaseException:
+            if self._history_lock is not None:
+                self._history_lock.close()
             stream.close()
             raise
+
+    def _append(self, stream, lines):
+        # A history reader may need longer than one polling interval to
+        # hash the prefix. Never flush through its shared lock.
+        if self._history_lock is not None:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(self._history_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.005)
+        try:
+            stream.writelines(lines)
+            stream.flush()
+        finally:
+            if self._history_lock is not None:
+                fcntl.flock(self._history_lock, fcntl.LOCK_UN)
 
     def _restore(self, stream, supplied_config):
         stream.seek(0)
@@ -237,8 +262,7 @@ class Run:
                 lines.append(_encode({"ml_exp": 1, "table": _table(
                     name, columns, rows, step, checkpoint_id)}))
             self.log(_names(scores, "eval"), step=step, units=_names(units or {}, "eval"), **context)
-            self._file.writelines(lines)
-            self._file.flush()
+            self._append(self._file, lines)
 
     def log_table(self, name, columns, rows, *, step, checkpoint_id=None):
         """Send a bounded public result table without advancing the training step."""
@@ -248,8 +272,7 @@ class Run:
             if self._closed:
                 raise RuntimeError("run has already finished")
             table = _table(name, columns, rows, step, checkpoint_id)
-            self._file.write(_encode({"ml_exp": 1, "table": table}))
-            self._file.flush()
+            self._append(self._file, [_encode({"ml_exp": 1, "table": table})])
 
     def log(self, data, *, step=None, units=None, summary=False, **context):
         with _lock:
@@ -285,8 +308,7 @@ class Run:
                     else:
                         record.update(value=None, status="FAILED", error="NONFINITE_OR_MISSING_VALUE")
                 lines.append(_encode(record))
-            self._file.writelines(lines)
-            self._file.flush()
+            self._append(self._file, lines)
             if not summary:
                 self._last, self._next = step, max(self._next, step + 1)
 
@@ -294,7 +316,11 @@ class Run:
         global _active
         with _lock:
             if self._file is not None and self._pid == os.getpid():
-                self._file.close()
+                try:
+                    self._file.close()
+                finally:
+                    if self._history_lock is not None:
+                        self._history_lock.close()
             self._closed = True
             if _active is self:
                 _active = None
