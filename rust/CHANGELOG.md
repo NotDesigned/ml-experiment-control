@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.13 (2026-12-21)
+
+- Accept either DSW interface or an empty route string after checking the configured VPC, switch and security group. Report which fields differ on a mismatch (FB-b43f7def9361ef99, FB-816fc007037d457c, FB-b54eb96d7be7fadd, FB-046dda0648950841).
+- Reuse verified PAI images across active projects in the same workspace with identical sealed sources, executor, Dockerfile, base image and worker bootstrap contract. Each project retains its own runtime ID and logs. Use `ml-exp env reconcile` to check a previously prepared environment without starting a new build (FB-cb4e28d6fd09262b).
+
 ## 0.45.12 (2026-12-21)
 
 - Queue Slurm delivery durably and show its progress in submit, status and list. A slow worker upload can now outlive the HTTP request. Repeated requests join the same submission. The daemon stages the versioned worker at startup (FB-110536cf91b0c748, FB-95956ff6636ff025).

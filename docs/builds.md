@@ -152,6 +152,20 @@ with a delivery root, the delivered shared copy; it is never overlaid by a secon
 
 ## Publication and reuse
 
+PAI projects in one workspace can reuse a verified image when the executor,
+sealed build source, Dockerfile, pinned base and worker bootstrap contract
+match. Each active project must first supply its own source. The builder
+checks the original receipt and reads the manifest by digest from the configured
+registry, including the platform and recipe labels. An image that cannot be
+verified due to a registry error stops the request before a new build starts.
+
+The receiving project keeps its own Runtime ID and source receipt. Its
+`ml-exp env show` reports `image_reused` in JSON. The original project's logs
+stay private. New Runs still freeze the current worker. For an existing
+prepared Runtime, `ml-exp env reconcile RUNTIME --project PROJECT` can find
+an already built image without launching a builder or training. An uncertain
+previous publication still requires proof that no build remains first.
+
 The private image builder checks the caller's Unix peer UID. The daemon itself
 has no Docker socket permission. BuildKit or the DSW Docker engine publishes images;
 Skopeo verifies remote manifest/config digests against build metadata. Runs use
@@ -258,8 +272,10 @@ execution and pushes are not blindly replayed. Docker cache is temporary.
 
 Optional CPFS workspace/role configuration follows [PAI personal storage](pai.md#approved-cpfs-personal-workspace).
 Keep native OSS mounts unset: they remain provider-blocked. With a configured VPC,
-`pai_dsw.default_route` selects shared `eth0` or approved private `eth1`; the actual
-instance must match before credentials are uploaded. The builder does not
+`pai_dsw.default_route` requests shared `eth0` or private `eth1`.
+Before uploading credentials the builder verifies the VPC, switch and security
+group IDs. Both interfaces and an empty route string are accepted when these
+IDs match. A missing or unknown route field still stops the build. The builder does not
 create a NAT, EIP, security group or quota.
 
 The daemon asks for a same-digest copy of every Runtime built for a Slurm executor,

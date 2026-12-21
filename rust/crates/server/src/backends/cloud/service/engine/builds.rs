@@ -88,6 +88,9 @@ struct Record {
     slurm_runtime: Option<ml_exp_core::first_submission::native::Runtime>,
     runtime: Option<Runtime>,
     diagnostic: Option<Value>,
+    /// Original image identity for provenance. Never forward another project's logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reused_from: Option<String>,
 }
 struct Activity {
     active: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
@@ -245,6 +248,17 @@ impl Service {
                 return Err(cloud::Error::evidence());
             }
         }
+        if let Some(origin) = &record.reused_from {
+            if origin == id
+                || name(origin).is_err()
+                || !bootstraps(&record)
+                || record.runtime.is_none()
+                || record.slurm_runtime.is_some()
+                || record.diagnostic.is_some()
+            {
+                return Err(cloud::Error::evidence());
+            }
+        }
         Ok(record)
     }
     fn build_view(&self, record: &Record) -> Value {
@@ -317,6 +331,9 @@ impl Service {
             "scheduler_submitted": false,
             "confirmation": format!("BUILD {}", record.runtime_id)
         });
+        if record.reused_from.is_some() {
+            view["image_reused"] = json!(true);
+        }
         // An upgrade gave a stuck build a new identity. This one keeps its identity, and
         // nothing here can prove that a build left nothing behind, so a person must.
         if view["status"] == "RECONCILE_REQUIRED" && bootstraps(record) {
@@ -379,7 +396,9 @@ impl Service {
             .entry_exists(OsStr::new(&name(&id)?))
             .map_err(io)?
         {
-            return self.runtime_status(project, &id);
+            let record = self.build_record(project, &id)?;
+            drop(_lock);
+            return self.reuse_or_view(&record);
         }
         let record = Record {
             project: project.into(),
@@ -392,9 +411,119 @@ impl Service {
             slurm_runtime: None,
             runtime: None,
             diagnostic: None,
+            reused_from: None,
         };
         write(&self.slots, &name(&record.runtime_id)?, &record)?;
-        Ok(self.build_view(&record))
+        drop(_lock);
+        self.reuse_or_view(&record)
+    }
+
+    fn reuse_or_view(&self, record: &Record) -> cloud::Result<Value> {
+        Ok(self
+            .reuse_image(record)?
+            .unwrap_or_else(|| self.build_view(record)))
+    }
+
+    /// Only local projects with identical sealed inputs can share PAI images.
+    /// Perform registry I/O outside the lock, then recheck both records under it.
+    fn reuse_image(&self, target: &Record) -> cloud::Result<Option<Value>> {
+        let executor = &target.definition.executor;
+        if !self.enabled
+            || target.started
+            || target.runtime.is_some()
+            || !bootstraps(target)
+            || self.bootstrap_identity(executor) != Some(BOOTSTRAP)
+            || self
+                .try_backend(executor)
+                .is_none_or(|b| b.adapter.profile.try_pai().is_none())
+            || self
+                .active_builds
+                .lock()
+                .map_err(|_| cloud::Error::evidence())?
+                .contains(&target.runtime_id)
+        {
+            return Ok(None);
+        }
+        self.require_active(&target.project)?;
+        let mut projects = self
+            .settings
+            .known_projects()
+            .map_err(why!(cloud::Error::evidence()))?;
+        projects.sort_by(|a, b| a.project.cmp(&b.project));
+        for other in projects {
+            if other.project == target.project {
+                continue;
+            }
+            let origin = target
+                .definition
+                .id(&other.project, BOOTSTRAP)
+                .map_err(why!(cloud::Error::evidence()))?;
+            if !self.runtime_recorded(&origin)? || self.require_active(&other.project).is_err() {
+                continue;
+            }
+            let Ok(donor) = self.build_record(&other.project, &origin) else {
+                continue;
+            };
+            let Some(runtime) = donor.runtime.as_ref() else {
+                continue;
+            };
+            if donor.reused_from.is_some()
+                || donor.diagnostic.is_some()
+                || runtime.prebuilt
+                || donor.definition != target.definition
+                || donor.slurm_runtime.is_some()
+                || !bootstraps(&donor)
+            {
+                continue;
+            }
+            // The builder checks the original receipt, registry, manifest digest,
+            // linux/amd64 platform, source, worker and image labels. No tag lookup.
+            let (status, proof) = self.builder_call(&donor, "verify")?;
+            if status != 200 || proof["runtime_id"] != origin {
+                return Err(cloud::Error {
+                    code: "IMAGE_REUSE_UNVERIFIED".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                });
+            }
+            if proof["available"] == false {
+                continue;
+            }
+            if proof["available"] != true || proof["runtime"] != json!(runtime) {
+                return Err(cloud::Error::evidence());
+            }
+            let _guard = self.lock("builds.reuse_image")?;
+            self.require_active(&target.project)?;
+            self.require_active(&other.project)?;
+            let mut current = self.build_record(&target.project, &target.runtime_id)?;
+            if encode(&current)? != encode(target)?
+                || self
+                    .active_builds
+                    .lock()
+                    .map_err(|_| cloud::Error::evidence())?
+                    .contains(&target.runtime_id)
+            {
+                return Ok(Some(self.build_view(&current)));
+            }
+            if encode(&self.build_record(&other.project, &origin)?)? != encode(&donor)? {
+                return Err(cloud::Error::evidence());
+            }
+            // Preserve the worker actually embedded in the image. A new run
+            // separately freezes and fetches the current worker at launch.
+            let mut pinned = runtime.clone();
+            pinned.runtime_id = current.runtime_id.clone();
+            pinned.validate().map_err(why!(cloud::Error::evidence()))?;
+            current.worker_sha256 = pinned.worker_sha256.clone();
+            current.runtime = Some(pinned);
+            current.started = true;
+            current.diagnostic = None;
+            current.reused_from = Some(origin);
+            self.slots
+                .replace_regular(OsStr::new(&name(&current.runtime_id)?), &encode(&current)?)
+                .map_err(io)?;
+            return Ok(Some(self.build_view(&current)));
+        }
+        Ok(None)
     }
     pub(super) fn runtime_recorded(&self, id: &str) -> cloud::Result<bool> {
         self.slots.entry_exists(OsStr::new(&name(id)?)).map_err(io)
@@ -530,11 +659,14 @@ impl Service {
         id: &str,
         confirmation: &str,
     ) -> cloud::Result<Value> {
-        let lock = self.lock("builds.execute_runtime#1")?;
-        let mut record = self.build_record(project, id)?;
         if !self.enabled || confirmation != format!("BUILD {id}") {
             return Err(cloud::Error::configuration());
         }
+        if let Some(view) = self.reuse_image(&self.build_record(project, id)?)? {
+            return Ok(view);
+        }
+        let lock = self.lock("builds.execute_runtime#1")?;
+        let mut record = self.build_record(project, id)?;
         if record.started || self.active_builds.lock().is_ok_and(|s| s.contains(id)) {
             return Ok(self.build_view(&record));
         }
@@ -735,10 +867,21 @@ impl Service {
         {
             return self.materialize_runtime(project, id, false);
         }
-        Ok(self.build_view(&record))
+        self.reuse_or_view(&record)
     }
     pub fn runtime_logs(&self, project: &str, id: &str, progress: bool) -> cloud::Result<Value> {
         let record = self.build_record(project, id)?;
+        if record.reused_from.is_some() {
+            let note =
+                "Reused a verified PAI image from an identical build. No new build was started.";
+            let mut result =
+                json!({"runtime_id":id,"lines":[note],"truncated":false,"image_reused":true});
+            if progress {
+                result["progress"] =
+                    json!({"status":"READY","phase":"READY","message":note,"events":[]});
+            }
+            return Ok(result);
+        }
         let (status, value) =
             self.builder_call(&record, if progress { "progress" } else { "logs" })?;
         if status != 200 || value["runtime_id"] != id {

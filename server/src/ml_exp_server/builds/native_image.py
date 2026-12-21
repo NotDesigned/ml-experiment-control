@@ -79,10 +79,33 @@ def _same_definition(saved, frozen):
     return {**saved, "worker_sha256": None} == {**frozen, "worker_sha256": None}
 
 
+def verify_image(builder, frozen, definition, receipt):
+    """Check a previously built PAI image by immutable digest. Never publish or copy it."""
+    miss = {"runtime_id": frozen["runtime_id"], "available": False}
+    if frozen["mirror"] is not False or not definition.is_file() or not receipt.is_file():
+        return miss
+    original = json.loads(receipt.read_text())
+    runtime = original["runtime"]
+    if (original.get("request") != frozen or json.loads(definition.read_text()) != frozen
+            or original.get("recipe") != RECIPE or original.get("project") != frozen["project"]
+            or any(original.get(k) != frozen[k] for k in ("runtime_id", "source_id"))
+            or any(runtime.get(k) != frozen[k] for k in ("runtime_id", "source_id", "worker_sha256"))):
+        raise ValueError("native image receipt differs")
+    image = runtime["image"]
+    if not IMAGE.fullmatch(image) or image.split("@")[0] != builder.config["repository"]:
+        return miss
+    observed = published_image(builder, image.split("@")[1], recipe_labels(frozen))
+    if observed is None:
+        return miss
+    if observed != image:
+        raise ValueError("native image manifest digest differs")
+    return {"runtime_id": frozen["runtime_id"], "available": True, "runtime": runtime}
+
+
 def request(builder, value):
     allowed = {"operation", "runtime_id", "project", "source_id", "base_image", "dockerfile", "worker_sha256", "mirror"}
     if (set(value) != allowed or value["operation"] not in {
-            "native-build", "native-get", "native-reconcile", "native-logs", "native-progress"}
+            "native-build", "native-get", "native-reconcile", "native-logs", "native-progress", "native-verify"}
             or not re.fullmatch(r"runtime\.[0-9a-f]{64}", value["runtime_id"])
             or not PROJECT.fullmatch(value["project"])
             or not re.fullmatch(r"source\.[0-9a-f]{64}", value["source_id"])
@@ -97,6 +120,8 @@ def request(builder, value):
     log = builder.root / (identifier + ".log")
     if definition.exists() and not _same_definition(json.loads(definition.read_text()), frozen):
         raise ValueError("native build frozen identity differs")
+    if value["operation"] == "native-verify":
+        return verify_image(builder, frozen, definition, receipt)
     if value["operation"] in {"native-logs", "native-progress"}:
         text = ""
         if log.exists():

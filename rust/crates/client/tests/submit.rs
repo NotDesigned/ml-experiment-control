@@ -663,7 +663,7 @@ fn code_travels_apart_from_what_the_dockerfile_uses() {
     let value = files.run(&fake, true, &mut asked).unwrap();
     assert_eq!(value["status"], "VERIFIED");
     assert!(
-        asked[0].contains("will be built from 2 files; 3 code files go with the job"),
+        asked[0].contains("will be built if needed from 2 files; 3 code files go with the job"),
         "{}",
         asked[0]
     );
@@ -890,7 +890,7 @@ fn code_above_the_limit_stays_in_the_image_and_says_why() {
     let value = files.run(&fake, true, &mut asked).unwrap();
     assert_eq!(value["status"], "VERIFIED");
     assert!(
-        asked[0].contains("will be built with the code"),
+        asked[0].contains("will be built if needed with the code"),
         "{}",
         asked[0]
     );

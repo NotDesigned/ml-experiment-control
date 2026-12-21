@@ -4179,6 +4179,9 @@ pub fn runtime_view(value: &Value) -> String {
     }
     let id = text(get(value, "runtime_id"), "unknown");
     let status = text(get(value, "status"), "UNKNOWN");
+    if value["image_reused"] == true {
+        return format!("Runtime: {id} ({status}, verified PAI image reused)");
+    }
     format!("Runtime: {id} ({status})")
 }
 
