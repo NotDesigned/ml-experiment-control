@@ -150,6 +150,17 @@ impl ScopeRow {
             .as_ref()
             .ok_or(Error::Invalid("compact row template"))
     }
+    pub(crate) fn restore_observation(
+        &self,
+        form: Option<i64>,
+        observation: &mut Value,
+    ) -> Result<()> {
+        match form {
+            None => Ok(()),
+            Some(COMPACT) => restore_fields(observation, self.fields()?),
+            Some(_) => Err(Error::Invalid("journal row form")),
+        }
+    }
     /// The text of one stored row exactly as it was appended.
     pub(crate) fn text(&self, stored: String, form: Option<i64>) -> Result<String> {
         match form {
@@ -241,14 +252,19 @@ pub(crate) fn expand(stored: &str, template: &Map<String, Value>) -> Result<Stri
         .and_then(Value::as_array_mut)
         .ok_or(Error::Invalid("compact observations"))?;
     for observation in observations {
-        let fields = observation
-            .as_object_mut()
-            .ok_or(Error::Invalid("compact observation"))?;
-        for (key, value) in template {
-            fields.entry(key.clone()).or_insert_with(|| value.clone());
-        }
+        restore_fields(observation, template)?;
     }
     Ok(records::encoded(&row)?)
+}
+
+fn restore_fields(observation: &mut Value, template: &Map<String, Value>) -> Result<()> {
+    let fields = observation
+        .as_object_mut()
+        .ok_or(Error::Invalid("compact observation"))?;
+    for (key, value) in template {
+        fields.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    Ok(())
 }
 
 /// A SHA256 hex digest as its 32 stored bytes.

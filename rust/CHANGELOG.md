@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.10 (2026-12-21)
+
+- Read requested list columns from the newest journal entries and stop when all values are found. This avoids rebuilding each run's entire history for large pages (FB-b846840a701a5e0c, FB-e3d88f8ce2f9bbb6).
+- Recover named metrics when the full journal exceeds the response budget. The response distinguishes validation of selected metrics from validation of the entire history. Unfiltered requests keep their existing limits (FB-db86d39d0c50023b, FB-d8af3f4087ebf83e).
+- Show the reported state of an attached local run in listings and state filters, including after completion (FB-5c1ec677d69f2882).
+
 ## 0.45.9 (2026-12-21)
 
 - Check Slurm checkpoint backfill scheduling and training completion against TLA+ cases in quality and release CI. All six modeled flows now require Rust test results.

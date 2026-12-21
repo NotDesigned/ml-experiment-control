@@ -1265,6 +1265,45 @@ fn missing_fence_lock_after_open_is_never_repaired_by_normal_reads_writes_or_del
 }
 
 #[test]
+fn list_columns_stop_after_the_recent_window_even_without_throughput() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "columns", enabled(), json!({}));
+    let guard = store.guard("demo", "columns").unwrap();
+    let mut events: Vec<_> = (1..=20)
+        .map(|step| event(&format!("m{step}"), metric(step as f64, step)))
+        .collect();
+    events.last_mut().unwrap().payload["observations"]
+        .as_array_mut()
+        .unwrap()
+        .push(metric(21.0, 21)["observations"][0].clone());
+    store.append(&guard, &scope, &events).unwrap();
+    // A broken old event in this isolated journal must still fail a
+    // historical query, while a latest-value lookup need not read it.
+    let db = Connection::open(store.path()).unwrap();
+    db.execute("UPDATE events SET form=99 WHERE seq=1", [])
+        .unwrap();
+    let names = ["custom/loss".to_owned()];
+    let columns = store
+        .selected_metrics(
+            &guard,
+            "attempt-001",
+            super::Selection::Columns {
+                names: &names,
+                throughput: Some(|name| name == "tps"),
+            },
+        )
+        .unwrap();
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0]["value"], 21.0);
+    assert!(
+        store
+            .selected_metrics(&guard, "attempt-001", super::Selection::History(&names))
+            .is_err()
+    );
+}
+
+#[test]
 fn bounded_metric_reads_are_complete_or_fail_without_truncating_science() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();
@@ -1548,6 +1587,38 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
     assert_eq!(
         store.metric_records(&guard, "attempt-001").unwrap().len(),
         2
+    );
+    let names = [
+        "custom/loss".to_owned(),
+        "eval/short/f1".into(),
+        "missing".into(),
+    ];
+    let columns = store
+        .selected_metrics(
+            &guard,
+            "attempt-001",
+            super::Selection::Columns {
+                names: &names,
+                throughput: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(columns.len(), 2);
+    assert_eq!(columns[0]["step"], 3600);
+    assert_eq!(columns[0]["unit"], "nats/token");
+    assert_eq!(columns[1]["name"], "eval/short/f1");
+    assert_eq!(columns[1]["value"], 0.4);
+    let history = store
+        .selected_metrics(&guard, "attempt-001", super::Selection::History(&names))
+        .unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["step"], 3500);
+    assert_eq!(&history[1..], columns.as_slice());
+    assert!(
+        store
+            .selected_metrics(&guard, "attempt-002", super::Selection::History(&names))
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         store.tracking_scopes(&guard).unwrap()[0]["metrics"]["latest_step"],
