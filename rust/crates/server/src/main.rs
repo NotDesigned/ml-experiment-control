@@ -439,8 +439,11 @@ async fn main() -> std::process::ExitCode {
         },
         None => None,
     };
-    if let Some(service) = reads.as_ref().and_then(|api| api.submissions())
-        && let Err(error) = service.start_dispatchers()
+    if let Err(error) = reads
+        .as_ref()
+        .and_then(|api| api.submissions())
+        .map(|service| service.start_dispatchers())
+        .transpose()
     {
         eprintln!("Slurm dispatch queue unavailable: {error}");
         return std::process::ExitCode::FAILURE;

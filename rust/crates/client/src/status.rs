@@ -841,14 +841,16 @@ fn annotate_submission(value: &mut Value, run: &Value) {
         return;
     }
     let native = &run["native_submission"];
-    if native["source"] == "native-action-commit"
-        && current_submission(run, &value["attempt_id"]).is_some()
-        && native["next_action"] == "WAIT"
-        && matches!(native["status"].as_str(), Some("PREPARED" | "EXECUTING"))
-        && let Ok(phase) = serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(
-            native["dispatch_phase"].clone(),
-        )
-    {
+    if let Some(phase) = serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(
+        native["dispatch_phase"].clone(),
+    )
+    .ok()
+    .filter(|_| {
+        native["source"] == "native-action-commit"
+            && current_submission(run, &value["attempt_id"]).is_some()
+            && native["next_action"] == "WAIT"
+            && matches!(native["status"].as_str(), Some("PREPARED" | "EXECUTING"))
+    }) {
         value["dispatch_phase"] = json!(phase);
         value["submission_status"] = json!("SUBMITTING");
     } else if let Some(id) = reconcile_submission(run, &value["attempt_id"]) {

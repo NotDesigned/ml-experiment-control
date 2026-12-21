@@ -2482,10 +2482,11 @@ pub fn report(value: &Value) -> String {
     let confirmed = value["status"] == "VERIFIED";
     let run_id = text("run_id");
     let state = value["job_state"].as_str().unwrap_or(text("status"));
-    if value["status"] == "SUBMITTING"
-        && let Ok(phase) = serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(
-            value["dispatch_phase"].clone(),
-        )
+    if let Some(phase) = serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(
+        value["dispatch_phase"].clone(),
+    )
+    .ok()
+    .filter(|_| value["status"] == "SUBMITTING")
     {
         return format!(
             "Accepted {run_id} for background submission. {}.\n  ml-exp status {}/{run_id}",

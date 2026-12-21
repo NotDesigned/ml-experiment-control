@@ -490,8 +490,8 @@ impl Service {
         let phase = self.dispatch_phase(action);
         let snapshot = self.actions.observe(action)?;
         let mut result = self.public(snapshot, now)?;
-        if matches!(result["status"].as_str(), Some("PREPARED" | "EXECUTING"))
-            && let Some(phase) = phase
+        if let Some(phase) =
+            phase.filter(|_| matches!(result["status"].as_str(), Some("PREPARED" | "EXECUTING")))
         {
             result["dispatch_phase"] = json!(phase);
             result["ready"] = json!(false);

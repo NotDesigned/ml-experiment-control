@@ -30,14 +30,16 @@ pub fn project_run(mut run: Value, submission: &Value) -> Result<Value> {
         return Err(Error("Submission scope"));
     }
     run["native_submission"] = json!({"submission_id":id,"status":submission["status"],"source":"native-action-commit","next_action":submission["next_action"]});
-    if matches!(
-        submission["status"].as_str(),
-        Some("PREPARED" | "EXECUTING")
-    ) && submission["next_action"] == "WAIT"
-        && let Ok(phase) = serde_json::from_value::<slurm::delivery::DispatchPhase>(
-            submission["dispatch_phase"].clone(),
-        )
-    {
+    if let Some(phase) = serde_json::from_value::<slurm::delivery::DispatchPhase>(
+        submission["dispatch_phase"].clone(),
+    )
+    .ok()
+    .filter(|_| {
+        matches!(
+            submission["status"].as_str(),
+            Some("PREPARED" | "EXECUTING")
+        ) && submission["next_action"] == "WAIT"
+    }) {
         run["native_submission"]["dispatch_phase"] = json!(phase);
     }
     let cancelled = submission["cancellation"]["termination_verified"] == true;

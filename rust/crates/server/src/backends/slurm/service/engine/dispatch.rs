@@ -280,12 +280,14 @@ impl Service {
                     // Never reissue an uncertain claim. Persist a diagnostic
                     // only while the original action is still unclaimed.
                     eprintln!("Slurm dispatch {id} {action} stopped: {error}");
-                    if let Ok(prepared) = self.load(action)
-                        && self.delivery_failure(&prepared).is_none()
-                        && let Err(e) =
-                            self.note_delivery(&prepared, &Err(Error::DeliveryUnavailable))
-                    {
-                        eprintln!("Slurm dispatch {id} diagnostic unavailable: {e}");
+                    if let Ok(prepared) = self.load(action) {
+                        if self.delivery_failure(&prepared).is_none() {
+                            if let Err(e) =
+                                self.note_delivery(&prepared, &Err(Error::DeliveryUnavailable))
+                            {
+                                eprintln!("Slurm dispatch {id} diagnostic unavailable: {e}");
+                            }
+                        }
                     }
                     return;
                 }
