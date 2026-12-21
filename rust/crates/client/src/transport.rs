@@ -27,7 +27,11 @@ fn open_archive_with_retry<T>(
     for attempt in 0..READ_GET_RETRIES {
         match open() {
             Err(Error::Http(failure))
-                if failure.status == 503 && failure.error_code == "ARTIFACT_CONTROL_TIMEOUT" =>
+                if failure.status == 503
+                    && matches!(
+                        failure.error_code.as_str(),
+                        "ARTIFACT_CONTROL_TIMEOUT" | "ARTIFACTS_UNAVAILABLE"
+                    ) =>
             {
                 sleep(read_retry_backoff(attempt));
             }
@@ -634,6 +638,35 @@ mod tests {
                 .unwrap();
         assert_eq!(stream, b"archive");
         assert_eq!(delays, [Duration::from_millis(250)]);
+    }
+
+    #[test]
+    fn archive_open_retries_unavailable_only_for_503_and_stops_at_the_limit() {
+        let mut responses = [
+            Err(archive_error(503, "ARTIFACTS_UNAVAILABLE")),
+            Ok(b"archive"),
+        ]
+        .into_iter();
+        let mut delays = Vec::new();
+        let stream =
+            open_archive_with_retry(|| responses.next().unwrap(), |delay| delays.push(delay))
+                .unwrap();
+        assert_eq!(stream, b"archive");
+        assert_eq!(delays, [Duration::from_millis(250)]);
+
+        for (status, expected_attempts) in [(503, 3), (409, 1)] {
+            let mut attempts = 0;
+            let result = open_archive_with_retry(
+                || {
+                    attempts += 1;
+                    Err::<(), _>(archive_error(status, "ARTIFACTS_UNAVAILABLE"))
+                },
+                |_| {},
+            );
+            assert_eq!(attempts, expected_attempts);
+            assert!(matches!(result, Err(Error::Http(f))
+                if f.status == status && f.error_code == "ARTIFACTS_UNAVAILABLE"));
+        }
     }
 
     #[test]
