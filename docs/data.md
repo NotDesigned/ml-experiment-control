@@ -43,7 +43,6 @@ Upload regular files directly (inheriting `project` and `executor` from `ml-exp.
 ```bash
 ml-exp data upload ./data/eval_suite --alias eval-v1
 ml-exp data ls
-ml-exp data alias eval-v1
 ml-exp data show asset.ACTUAL_HASH
 ml-exp data download asset.ACTUAL_HASH -o ./eval_suite.tar
 ```
@@ -271,12 +270,13 @@ and a redacted log tail, creates nothing, and stores nothing. The worker logs
 ## Existing OSS dataset objects
 
 When the executor enables native OSS import, register a complete plain tar in
-an approved personal or public dataset prefix:
+an approved personal or public dataset prefix. Replace the example byte count
+and `ARCHIVE_SHA256` with the exact size and SHA256 of your tar.
 
 ```bash
 ml-exp data import-oss --project study --executor pai-h200 \
   --object-key users/USER/datasets/version-1.tar \
-  --sha256 ARCHIVE_SHA256 --archive-bytes ARCHIVE_BYTES
+  --sha256 ARCHIVE_SHA256 --archive-bytes 5368709120
 ml-exp data download --project study --executor pai-h200 \
   --asset asset.ACTUAL_HASH --output ./downloaded-data.tar
 ```

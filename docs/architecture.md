@@ -10,18 +10,10 @@ real providers is recorded separately in [acceptance status](acceptance-status.m
 
 ## Crates
 
-| Crate | Source | Executables | Responsibility |
-| --- | --- | --- | --- |
-| `ml-exp-core` | `rust/crates/core/` | none | Pure identities, validation, budgets, state transitions, reconciliation decisions and request plans |
-| `ml-exp-io` | `rust/crates/io/` | none | Confined files, hashing, bounded child processes, framing, archive and observation transport |
-| `ml-exp-client` | `rust/crates/client/` | `ml-exp` | Private settings, packaging, saved recovery identities, observation and verified transfers |
-| `ml-exp-server` | `rust/crates/server/` | `ml-expd-rs` | Authenticated API, durable ledgers, backend adapters and background observation |
-| `ml-exp-worker` | `rust/crates/worker/` | `ml-exp-worker-rs` | In-image supervision, Slurm gateway helper, data verification, checkpoints and result collection |
-| `experiment-redact` | `rust/src/` | `experiment-redact` | Shared credential redaction |
+See the [workspace](../rust/Cargo.toml), [dependency check](../rust/tests/check_layers.py)
+and [core effect lints](../rust/crates/core/clippy.toml). The lints cover named
+APIs. Review indirect effects and sources of randomness separately.
 
-Core functions receive values and return decisions; they read no environment,
-clock, files or network. Filesystem, network, clock, randomness and subprocess
-effects belong to the outer crates, which return explicit receipts to the core.
 The client has no Python dependency and needs no Docker, SSH or backend credentials.
 Training images receive the static release worker, not the server environment.
 User training code can use any language its image provides.
@@ -64,29 +56,9 @@ repairs an uncertain operation automatically. Missing evidence remains unknown.
 
 ## Module map
 
-Paths are relative to `rust/crates/`.
-
-| Concern | Implementation |
-| --- | --- |
-| Client commands and transport | `client/src/main.rs` parses; `client/src/transport.rs`, `config.rs`, `credentials.rs`, `session.rs` connect |
-| Client workflows | `client/src/preparations.rs`, `batch.rs`, `submissions.rs`, `runtime.rs`, `sources.rs`, `datasets.rs`, `artifacts.rs`, `debug.rs`, `administration.rs`, `update.rs` |
-| Client observation | `client/src/observation.rs`, `status.rs`, `watch.rs`, `read.rs`, `presentation.rs`, `local.rs` |
-| HTTP and daemon lifetime | `server/src/main.rs`, `lib.rs`, `deployment.rs`, `read_config.rs`, `readiness.rs`, `native_contract.rs` |
-| Projects and immutable source | `core/src/projects.rs`, `core/src/sources.rs`, `server/src/projects/`, `server/src/sources/` |
-| Preparation | `core/src/preparation.rs`, `core/src/first_submission/`, `server/src/preparation_http.rs`, `server/src/backends/cloud/service/engine/preparations.rs`, `server/src/backends/slurm/service/engine/preparation.rs` |
-| Backend routing and HTTP shell | `server/src/runs/` (which backend owns a Run or Action), `server/src/submission_http.rs`, `server/src/dataset_http.rs` (routes that serve either backend), `server/src/http_effect.rs` (permits, deadline and uncertainty for every effect), `server/src/error.rs`, `server/src/api.rs` |
-| Slurm dispatch and control | `core/src/slurm/`, `server/src/backends/slurm/`, `worker/src/slurm/` |
-| Cloud dispatch and control | `core/src/cloud/`, `server/src/backends/cloud/` |
-| Action storage | `server/src/operations/` |
-| Data and capacity | `core/src/datasets/`, `core/src/data_preparation.rs`, `core/src/capacity.rs`, `server/src/objects.rs`, `server/src/capacity_http.rs`, `server/src/data_delivery_http.rs`, `worker/src/cloud_data.rs`, `worker/src/data_import.rs` |
-| Images | `core/src/cloud/build.rs`, `core/src/cloud/materialize.rs`, `server/src/backends/cloud/service/engine/builds.rs`, `worker/src/materialize.rs` |
-| Results and retention | `core/src/artifacts/`, `io/src/artifacts.rs`, `server/src/backends/slurm/service/artifact_http.rs`, `server/src/backends/cloud/service/engine/artifacts.rs`, `worker/src/cloud_artifacts.rs` |
-| Checkpoints | `core/src/checkpoints.rs`, `io/src/checkpoints.rs`, `server/src/checkpoints.rs` |
-| Observation | `core/src/observation.rs`, `core/src/polling.rs`, `io/src/observations.rs`, `server/src/background.rs`, `server/src/api.rs`, `server/src/read_model.rs`, `worker/src/cloud_exchange.rs` |
-| Platform metrics | `core/src/metrics.rs`, `core/src/records.rs`, `server/src/records/`, `server/src/local_http.rs` |
-| W&B | `core/src/tracking/`, `server/src/tracking/` (the SDK process runs `server/src/tracking/sdk.py`) |
-| Debug machines | `core/src/cloud/debug.rs`, `server/src/backends/cloud/service/debug_http.rs`, `server/src/backends/cloud/service/engine/debug.rs`, `client/src/debug.rs` |
-| Administrative maintenance | `core/src/maintenance.rs`, `server/src/administration.rs`, `server/src/deletion.rs`, `worker/src/maintenance.rs` |
+Start at [Run routing](../rust/crates/server/src/runs/) for backend ownership
+or the [HTTP effect boundary](../rust/crates/server/src/http_effect.rs) for
+permits, deadlines and uncertain responses.
 
 Slurm and cloud are separate services behind one API. They share core types and
 Action storage but have distinct adapters and effect stores. `server/src/runs/` decides

@@ -1,5 +1,6 @@
 //! Native shared contracts. No scheduler I/O, configuration loading or Python runtime.
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 pub mod artifacts;
 pub mod auth;

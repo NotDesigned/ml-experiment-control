@@ -2110,6 +2110,26 @@ fn backend_checkpoint_registration_and_explicit_new_run_restore_are_scoped_and_i
             .unwrap(),
         document
     );
+    let listing = || {
+        service
+            .checkpoints("demo", "train", "attempt-001", None)
+            .unwrap()
+    };
+    let registered_only = listing();
+    assert_eq!(registered_only["archives"], json!({}));
+    assert_eq!(registered_only["checkpoints"][0], document);
+
+    use ml_exp_core::checkpoints::{self, archive};
+    let (source, _) = checkpoints::validate_document(&document, None, Some(checkpoint_id)).unwrap();
+    let receipt = archive::Receipt::new(&document, NOW, vec![archive::crc64(b"weights")]).unwrap();
+    crate::checkpoints::Store::open_existing(&f.settings.registry_root)
+        .unwrap()
+        .record_archive(&source, &receipt)
+        .unwrap();
+    let archived = listing();
+    assert_eq!(archived["checkpoints"], registered_only["checkpoints"]);
+    assert_eq!(archived["archives"][checkpoint_id], json!(receipt));
+    assert!(serde_json::from_value::<archive::Receipt>(json!(true)).is_err());
     assert_eq!(
         fs::read_to_string(f.root.path().join("sbatch-calls")).unwrap(),
         "call\n"

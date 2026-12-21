@@ -50,11 +50,7 @@ permitted successors by action. Multiple successors stay distinct. Publish
 combines states that differ only in MLflow progress and rejects any MLflow
 action that changes a W&B field.
 
-The Rust suites read these graphs directly. CI independently regenerates
-them and requires byte equality. This lets the native suites start immediately
-and keeps Java and Node out of the Rust build. A missing or stale graph blocks
-both quality and packaging. Unknown fields and actions fail in the
-[Rust adapter](../rust/tests/support/model.rs).
+Use the [Rust adapter](../rust/tests/support/model.rs) to read the generated graphs.
 
 | Model | Decisions compared with the graph | Isolated replay |
 |---|---|---|
@@ -78,8 +74,6 @@ invalid evidence and an absent receipt.
 
 1. Check the affected flows in the PR summary. [The mapping](../tools/conformance.py)
    reports changes by path prefix. Review new branches that have no modeled action.
-   All six flows run even for unmatched paths. Each required Rust test must
-   produce exactly one passing result in its own suite.
 2. When the intended behavior stays the same, keep the model and generated
    graphs unchanged. For intentional changes, edit the model, its view and
    its Rust adapter together. Run `python3 tools/check_formal.py --update-cases`
@@ -90,12 +84,9 @@ invalid evidence and an absent receipt.
 
 ## Other implementation checks
 
-The workspace tests compare the [attempt matrix](../rust/crates/core/tests/fixtures/attempts.csv)
-with both `RunState::allows` and `transition` for all 144 ordered pairs.
-Rows are current states, columns are observations, and 1 means allowed.
-A retry creates a new attempt. The [Slurm receipt tests](../rust/crates/server/src/backends/slurm/service/engine/observation.rs)
-exercise the production completion decision, including timeout and cancellation.
-When changing a modeled flow, update its model and the corresponding Rust tests together.
+Read the [attempt matrix](../rust/crates/core/tests/fixtures/attempts.csv)
+by current state (row) and observation (column). A value of 1 permits the transition.
+For missing worker evidence, see the [Slurm receipt tests](../rust/crates/server/src/backends/slurm/service/engine/observation.rs).
 
 ## Reproduce the checks
 

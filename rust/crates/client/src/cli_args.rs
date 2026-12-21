@@ -2601,6 +2601,9 @@ pub(crate) struct SubmitArgs {
 }
 
 #[cfg(test)]
+mod doc_examples;
+
+#[cfg(test)]
 mod v025_cli_alias_tests {
     use super::*;
     use clap::{CommandFactory, Parser};

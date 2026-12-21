@@ -154,14 +154,23 @@ carries `attempt_id`. A confirmation that removes or changes recorded data, such
 `PURGE P/R/attempt-001`, still names the Attempt; a wrong one prints the exact
 string.
 
+Choose the operation you need. Set `run` to the exact project and Run first.
+To cancel with an interactive confirmation, use
+
 ```bash
-ml-exp cancel <RUN> -y
-# Continue the Run from a registered checkpoint, or inherit previous STATE_DIR across shapes:
-ml-exp retry <RUN> --checkpoint checkpoint.ACTUAL_HASH
-ml-exp retry <RUN> --gpus 4 --time 6h
-# Explicitly purge remote CPFS state/ when no longer needed:
-ml-exp purge <RUN> -y
+ml-exp cancel "$run" --confirm
 ```
+
+After the Run ends, retry from a checkpoint or inherit state with a new shape.
+
+```bash
+ml-exp retry "$run" --checkpoint checkpoint.ACTUAL_HASH
+ml-exp retry "$run" --gpus 4 --time 6h
+```
+
+To free remote state early, verify the archive and the target Attempt before
+using `ml-exp purge "$run"`. This deletes state. For a batch preview use
+`ml-exp purge --failed --dry-run` without explicit Run names.
 
 The same steps one at a time, with the original native Submission (`ACTION`):
 

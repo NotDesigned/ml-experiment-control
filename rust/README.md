@@ -14,34 +14,13 @@ acceptance. Readiness now includes
 cached provider connectivity and recorded GPU acceptance are reported separately.
 These GETs do not query providers or start jobs.
 
-W&B publication keeps the complete frozen configuration, destination, scope and
-Run ID in a canonical text identity (`ml_expd_identity_json`). This preserves
-original floating-point values even if W&B changes their numeric display. Only
-an exact identity match permits an adjacent finite fractional float in that
-display; integer IDs, changed parameters, arrays and missing fields remain
-checked. Missing remote history never authorizes clearing reservations or replaying
-events.
+See [W&B diagnostics](../docs/wandb.md#inspect-publication) before intervening.
+Missing remote history never authorizes clearing reservations or replaying events.
 
 ## Structure
 
-| Package | Responsibility |
-| --- | --- |
-| `ml-exp-core` | Pure identities, validation, budgets, state transitions, reconciliation and request plans |
-| `ml-exp-io` | Confined files, hashing, bounded child processes, archive/object transport |
-| `ml-exp-client` | Private settings, preparation, submission, observation, transfers and maintenance CLI |
-| `ml-exp-server` | Authenticated API, durable ledgers, backend adapters and background observation |
-| `ml-exp-worker` | In-image execution, Slurm gateway/helper, data verification, checkpoint and result collection |
-| `experiment-redact` | Existing shared credential redaction |
-
-Core functions receive values and return decisions. Filesystem, network, clock,
-randomness and subprocess effects belong to outer packages. A successful local
-command is never sufficient proof that a scheduler accepted a job.
-
-The optional image effect bridge stays in Python:
-`server/src/ml_exp_server/builds/native_image.py`. Rust owns
-its recipes, frozen Runtime identity and durable dispatch intent. W&B uses a
-narrow optional official-SDK process. User training code can use any image language; see the
-[image contract](../docs/builds.md#dockerfile-contract) for optional `python3` uses.
+See [architecture](../docs/architecture.md) and the
+[image contract](../docs/builds.md#dockerfile-contract) for optional Python dependencies.
 
 ## Implemented workflows
 
@@ -403,12 +382,8 @@ of overwriting it. This implementation still transfers the entire archive; it
 does not yet replace direct recovery of original backend files when archive
 publication failed.
 
-A result download verifies archive and member hashes, fsyncs the local file, then
-sends an ACK. Repeating the same command can reconcile a lost ACK without another
-download. Release removes generated transfer copies; it does not remove original
-training outputs, persistent checkpoints or datasets. Explicit administrative
-plans manage those separately and retain audit metadata. Interrupted object
-release resumes its saved cursor. A deleted result cannot start another collector.
+See [download confirmation and server storage](../docs/recovery.md#download-confirmation-and-server-storage)
+for interrupted downloads, lost acknowledgements and retention.
 
 ## Metrics and W&B
 
@@ -560,26 +535,11 @@ Neither path restarts production.
 
 ## Build and verification
 
-Use Rust 1.85 or newer. Build on an isolated machine when the API disk is small.
+Run the [native checks](../docs/development.md#native-checks) and
+[optional image bridge checks](../docs/development.md#optional-python-image-bridge)
+on an isolated build host. See [provider acceptance](../docs/acceptance-status.md)
+for the limits of local verification.
 
-```sh
-cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --locked --manifest-path rust/Cargo.toml --workspace
-cargo build --locked --manifest-path rust/Cargo.toml --workspace --bins
-bash rust/tests/smoke.sh
-```
-
-With the optional builder's Python dependencies installed, check its narrow
-effect boundary separately. It uses temporary fixtures and makes no cloud calls:
-
-```sh
-PYTHONPATH=server/src:src:worker/src python3 rust/tests/test_native_build_bridge.py
-```
-
-Tests use temporary private namespaces, synthetic credentials and local fake
-scheduler/container tools. They exercise real binaries, files, locks and sockets;
-they do not establish that a real GPU, registry or provider storage works.
 TLS terminates at an operator reverse proxy; the native daemon binds loopback.
 Optional backend configuration is independent and credentials stay server-side.
 A registry cannot be initialized over existing state. Retire only test-owned machines

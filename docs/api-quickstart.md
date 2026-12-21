@@ -95,11 +95,11 @@ ml-exp list --metric val/loss                    # list Runs with pinned north-s
 ml-exp status exp-baseline                       # stage-folded status of one Run (-w to watch, -v for details)
 ml-exp logs exp-baseline -n 50 --grep "val/loss" # plain-text log tail with substring filtering
 ml-exp metrics exp-baseline,exp-v2               # step-aligned multi-Run metric table
-ml-exp results exp-baseline                      # verify & unpack files to ./results/exp-baseline/ (read-only)
-ml-exp cancel exp-baseline -y                    # cancel a Run (always requires explicit <RUN>)
-ml-exp retry exp-baseline --gpus 4 --time 6h     # resume ended/failed Run (inherits previous STATE_DIR)
-ml-exp purge exp-baseline -y                     # explicitly free remote CPFS state/ early
+ml-exp results exp-baseline                      # verify & unpack files to ./results/exp-baseline/
 ```
+
+To stop, retry or remove an Attempt's state, follow the
+[recovery guide](recovery.md#cancel-or-retry-an-exact-attempt).
 
 If a job ended before its result archive was published, `ml-exp results exp-baseline --collect` publishes it via a zero-GPU collector job without rerunning training.
 
@@ -109,19 +109,15 @@ If a job ended before its result archive was published, `ml-exp results exp-base
 
 ### Key `submit` options
 
-| Need | Option |
-| --- | --- |
-| Explicit Run name | Positional `ml-exp submit <RUN> ...` or `--run <RUN>` (`<PROJECT>/<RUN>` also supported) |
-| Elastic GPU step-down | `--gpus 8 --min-gpus 4 --queue-timeout 3m` (auto-falls back to 4 GPUs if 8-GPU slot is fragmented) |
-| Idle preemption auto-retry | `--allocation allow_idle --retry-on-preempt 5` (server auto-creates new Attempts with `$RESUME_STATE_DIR`) |
-| Multi-GPU PyTorch launcher | `--torchrun` (wraps script in `torch.distributed.run --standalone --nproc_per_node=$GPUS`) |
-| Multi-seed single upload | `--seeds 0,1,2` (packs source once and dispatches `<run>-s0`, `<run>-s1`, `<run>-s2`) |
-| Read-only checkpoint mount | `--mount-run train-2p5b` or `--mount-run base=train-2p5b` (exposes `./mounted_runs/<alias>` & `$MOUNTED_RUNS_JSON`, and pins source `state/` from auto-purge while active) |
-| Resume into a new Run | `--resume-from <SOURCE_RUN>` or `--resume-from <RUN>:<CHECKPOINT_ID>` |
-| Uploaded dataset | `--data train=@my-alias` or `--data train=asset.HASH` (auto-symlinked at `./data/train` + `$DATASETS_JSON`) |
-| Retain `state/` beyond TTL | `--keep-state` (exempts Run from automatic `purge_delay_seconds` CPFS cleanup) |
-| Tracking overrides | `--tracking mlflow,wandb`, `--wandb-project NAME`, `--mlflow-experiment NAME` |
-| Advanced schema JSON | `--file experiment.json` |
+Use the options available in your installed client.
+
+```sh
+ml-exp submit --help
+```
+
+See [configuration](configuration.md) for scheduling profiles and tracking,
+and [checkpoints](persistent-checkpoints.md) for choosing between a read-only
+mount and a new Run with restored state.
 
 `--file` takes the experiment file below, with everything `submit` derives left out, for
 metrics, W&B, scheduling and required files. Options win over the file, and the file over
@@ -260,21 +256,9 @@ another training run.
 
 ## Recover safely
 
-Keep the original experiment file and state. Lost responses are observed through
-saved identities: use `ml-exp run preparation --project P --run R` or
-`ml-exp run submission SUBMISSION_ID`, then `run reconcile`. Uncertain scheduler
-requests are not replayed. Changed code or configuration needs a new Run ID,
-request ID and state file.
+Keep the original experiment file and state. After a lost response,
+[reconcile the original request](recovery.md#uncertain-build-submit-or-data-delivery).
+Changed code or configuration needs a new Run ID, request ID and state file.
 
-Cancel and retry are explicit:
-
-```sh
-ml-exp run cancel SUBMISSION_ID --confirmation 'CONFIRMATION_RETURNED_BY_THE_API'
-ml-exp run retry SUBMISSION_ID --run trial-001 --from-start
-```
-
-Use `--checkpoint CHECKPOINT_ID` instead of `--from-start` to restore saved state.
-A retry continues the same Run and does not submit training or choose a
-checkpoint for you. An expired gate needs `ml-exp run renew`. See
-[recovery](recovery.md#cancel-or-retry-an-exact-attempt) and
-[administrative deletion](resource-deletion.md).
+For an existing Run, see [cancel or retry an exact Attempt](recovery.md#cancel-or-retry-an-exact-attempt)
+and [administrative deletion](resource-deletion.md).

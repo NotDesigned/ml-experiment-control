@@ -1111,3 +1111,58 @@ fn grouped_help_and_consolidated_v033_commands_preserve_backwards_compatibility(
         assert!(out.status.success(), "{legacy} --help failed");
     }
 }
+
+#[test]
+fn purge_preview_reports_a_pinned_attempt_without_sending_mutations() {
+    use serde_json::json;
+    use std::net::TcpListener;
+
+    for filter_failed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+        let responses = vec![
+            ("/api/health".into(), json!({"ok":true,"capabilities":[]})),
+            (
+                "/api/storage?project=demo&live=true".into(),
+                json!({"attempts":[{
+                    "project":"demo","run_id":"train","attempt_id":"attempt-002",
+                    "state_storage":"LIVE","run_state":"FAILED","state_bytes":42,
+                    "keep_state":true,"active_dependents":[]
+                }]}),
+            ),
+        ];
+        let server = serve_responses(listener.try_clone().unwrap(), responses, "preview-secret");
+        let mut cmd = command(temp.path());
+        cmd.current_dir(temp.path())
+            .env("ML_EXPD_API_TOKEN", "preview-secret")
+            .args([
+                "--url",
+                &base,
+                "--json",
+                "purge",
+                "--project",
+                "demo",
+                "--unpin",
+                "--dry-run",
+            ]);
+        if filter_failed {
+            cmd.arg("--failed");
+        }
+        let output = cmd.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let preview = json_output(output);
+        assert_eq!(preview["dry_run"], true);
+        if !filter_failed {
+            assert_eq!(preview["unpin_only"], true);
+        }
+        assert_eq!(preview["matched"][0]["attempt_id"], "attempt-002");
+        assert_eq!(preview["matched"][0]["keep_state"], true);
+        assert_eq!(preview["total_bytes"], 42);
+    }
+}

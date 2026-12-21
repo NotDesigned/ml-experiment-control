@@ -39,6 +39,7 @@ runs:
           lint)
             cargo fmt --manifest-path rust/Cargo.toml --all -- --check
             cargo clippy "${args[@]}" --workspace --all-targets -- -D warnings
+            python3 rust/tests/check_layers.py
             ;;
           server)
             # The bare-metal integration test launches the real sibling worker.
