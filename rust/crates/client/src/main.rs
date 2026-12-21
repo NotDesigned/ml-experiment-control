@@ -5953,7 +5953,7 @@ fn client() -> std::process::ExitCode {
         Err(error) => {
             // A caller parsing stdout still reads one document; the exit stays non-zero.
             if json && !error.is::<Reported>() {
-                let _ = write_stdout_line(&ml_exp_client::error_document(&*error).to_string());
+                let _ = ml_exp_client::write_json_error(std::io::stdout().lock(), &*error);
             }
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
