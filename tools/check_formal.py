@@ -14,9 +14,9 @@ SPECS = Path(__file__).resolve().parents[1] / "formal"
 # Keep an independent list so that dropping a rule in a config fails CI.
 RULES = {
     "Dispatch": "PermanentStopsRetry ReadyShownAccurately OneDispatch NoBadMount ReceiptBindsClaim",
-    "Queue": "ManualCanStart OnlyWorkingOwns IntentSurvivesRestart",
+    "Queue": "ManualCanStart OnlyWorkingOwns IntentSurvivesRestart DurableUntilDone",
     "Restore": "EvidenceOnlyForWrittenParts CompleteBeforeReceipt RestoreNeedsArchive StartNeedsExactRestore",
-    "Completion": "SuccessRequiresBoth MissingStaysPending UnknownRemainsVisible FailurePreserved",
+    "Completion": "SuccessRequiresBoth MissingStaysPending UnknownRemainsVisible FailurePreserved AwaitScheduler",
     "Retention": "NoReaderDuringClaim NoRemovalWithoutReceipt UnknownFileProtected OptOutNeverPurged",
     "Publish": "HistoryProven BatchCommitted PendingHasIdentity LateRowEligible",
 }
@@ -25,8 +25,8 @@ CONTROLS = {
     "Serial": ("Queue", {"ManualCanStart"}),
 }
 # Guard against making whole paths unreachable while leaving all rules green.
-MIN_STATES = {"Dispatch": 9, "Queue": 9, "Restore": 23, "Completion": 9,
-              "Retention": 12, "Publish": 152, "Legacy": 8, "Serial": 7}
+MIN_STATES = {"Dispatch": 9, "Queue": 10, "Restore": 23, "Completion": 17,
+              "Retention": 12, "Publish": 152, "Legacy": 8, "Serial": 8}
 
 
 def verify(config, code, report):

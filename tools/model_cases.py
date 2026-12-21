@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 
-LINKED = {"Dispatch", "Publish", "Restore", "Retention"}
+LINKED = {"Dispatch", "Publish", "Restore", "Retention", "Queue", "Completion"}
 
 
 @contextmanager

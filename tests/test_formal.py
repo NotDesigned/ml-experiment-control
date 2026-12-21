@@ -11,10 +11,10 @@ from tools.model_cases import cases
 
 QUEUE = """# Queue
 
-TLC reached 9 states and 26 steps. The chart draws 7 states and 13 arrows.
+TLC reached 10 states and 32 steps. The chart draws 7 states and 13 arrows.
 
 ## Rules that hold
-ManualCanStart, OnlyWorkingOwns, IntentSurvivesRestart, NoDeadlock
+ManualCanStart, OnlyWorkingOwns, IntentSurvivesRestart, DurableUntilDone, NoDeadlock
 """
 SERIAL = QUEUE.replace("ManualCanStart, ", "").replace(
     "## Rules that hold", "## ManualCanStart breaks\nThe shortest path has 2 steps.\n\n## Rules that hold"
@@ -35,8 +35,11 @@ class FormalGate(unittest.TestCase):
         for path, expected in [
             ("server/src/tracking/publisher/delivery.rs", {"Publish"}),
             ("server/src/preparation_http.rs", {"Dispatch"}),
-            ("server/src/backends/slurm/service/engine/checkpoint_sync.rs", {"Restore", "Retention"}),
-            ("worker/src/cloud_checkpoints/slurm_sync/reclaim.rs", {"Restore", "Retention"}),
+            ("server/src/backends/slurm/service/engine/checkpoint_sync.rs", {"Restore", "Retention", "Queue"}),
+            ("worker/src/cloud_checkpoints/slurm_sync/reclaim.rs", {"Restore", "Retention", "Queue"}),
+            ("server/src/backends/slurm/service/engine/background.rs", {"Completion", "Queue"}),
+            ("server/src/backends/slurm/service/engine/observation.rs", {"Completion"}),
+            ("core/src/managed/evidence.rs", {"Completion"}),
             ("worker/src/slurm/ledger/staging.rs", {"Restore", "Dispatch"}),
         ]:
             self.assertEqual(affected(["rust/crates/" + path]), expected)
@@ -56,8 +59,8 @@ class FormalGate(unittest.TestCase):
                 cases("Publish", file, (2, 1))
 
     def test_expected_outcomes(self):
-        self.assertEqual(verify("Queue", 0, QUEUE), ("9", "26"))
-        self.assertEqual(verify("Serial", 1, SERIAL), ("9", "26"))
+        self.assertEqual(verify("Queue", 0, QUEUE), ("10", "32"))
+        self.assertEqual(verify("Serial", 1, SERIAL), ("10", "32"))
 
     def test_missing_or_unexpected_evidence(self):
         for config, code, report in [
@@ -65,7 +68,7 @@ class FormalGate(unittest.TestCase):
             ("Queue", 0, QUEUE.replace(", NoDeadlock", "")),
             ("Queue", 0, QUEUE.replace("ManualCanStart, ", "")),
             ("Queue", 0, QUEUE.replace("OnlyWorkingOwns", "ManualCanStart")),
-            ("Queue", 0, QUEUE.replace("9 states", "1 states")),
+            ("Queue", 0, QUEUE.replace("10 states", "1 states")),
             ("Serial", 0, QUEUE),
             ("Serial", 1, SERIAL.replace("ManualCanStart", "OtherRule")),
             ("Serial", 1, SERIAL + "\n## Rules not checked\nExtraRule\n"),
