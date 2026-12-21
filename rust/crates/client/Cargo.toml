@@ -26,6 +26,7 @@ tempfile.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+shlex = "2"
 
 [target.'cfg(windows)'.dependencies]
 self-replace = "=1.5.0"
