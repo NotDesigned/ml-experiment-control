@@ -121,6 +121,25 @@ fn pending(rows: &[(Value, Option<Receipt>)], mode: Mode, final_scan: bool) -> O
     row.1.is_none().then_some(&row.0)
 }
 
+// A gateway report alone cannot authorize a receipt. The worker must hash
+// the registered files and the store must independently confirm every part.
+fn verified_receipt(
+    doc: &Value,
+    context: &checkpoints::Context,
+    id: &str,
+    file_sha256: &[String],
+    part_crc64: Vec<u64>,
+    verify: impl FnOnce(&Value, &[u64]) -> Result<bool>,
+) -> Result<Receipt> {
+    let (_, m) = checkpoints::validate_document(doc, Some(context), Some(id))
+        .map_err(|_| Error::CheckpointConflict)?;
+    if !m.files.iter().map(|f| &f.sha256).eq(file_sha256.iter()) || !verify(doc, &part_crc64)? {
+        return Err(Error::CheckpointConflict);
+    }
+    let (now, _) = crate::projects::transition_context().map_err(|_| Error::Configuration)?;
+    Receipt::new(doc, &now, part_crc64).map_err(|_| Error::CheckpointConflict)
+}
+
 impl Service {
     pub(super) fn checkpoint_status(&self, prepared: &Prepared) -> Result<Option<Value>> {
         let name = status_name(prepared)?;
@@ -488,17 +507,10 @@ impl Service {
                 return Err(Error::CheckpointConflict);
             };
             *phase = "VERIFY";
-            let (_, m) = checkpoints::validate_document(doc, Some(&context), Some(id))
-                .map_err(|_| Error::CheckpointConflict)?;
-            if !m.files.iter().map(|f| &f.sha256).eq(file_sha256.iter())
-                || !builder.verify_upload(doc, &part_crc64)?
-            {
-                return Err(Error::CheckpointConflict);
-            }
-            let (now, _) =
-                crate::projects::transition_context().map_err(|_| Error::Configuration)?;
             let receipt =
-                Receipt::new(doc, &now, part_crc64).map_err(|_| Error::CheckpointConflict)?;
+                verified_receipt(doc, &context, id, &file_sha256, part_crc64, |d, parts| {
+                    builder.verify_upload(d, parts)
+                })?;
             let guard = check_live()?;
             guard
                 .require_observed_live(project, run)
@@ -618,4 +630,104 @@ mod tests {
         assert!(pending(&rows, Mode::Final, true).is_none());
         assert_eq!(pending(&rows, Mode::All, true).unwrap()["step"], 10);
     }
+}
+
+#[test]
+fn model_restore_archive_restart() {
+    use ml_exp_core::slurm::staging::select_checkpoint;
+    use std::os::unix::fs::PermissionsExt;
+
+    let graph = crate::model::graph("Restore");
+    let context = checkpoints::Context {
+        project: "demo".into(),
+        run_id: "train".into(),
+        attempt_id: "attempt-001".into(),
+        source_id: format!("source.{}", "a".repeat(64)),
+        image_id: format!("sha256:{}", "b".repeat(64)),
+        storage_scope: format!("storage.{}", "c".repeat(64)),
+        state_root: "/shared/demo/train/attempts/attempt-001/state".into(),
+    };
+    let digests = ["a".repeat(64), "b".repeat(64)];
+    let ready = json!({"step":10,"files":[
+        {"path":"work/a.pt","bytes":1,"sha256":digests[0]},
+        {"path":"work/b.pt","bytes":1,"sha256":digests[1]}
+    ]});
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let doc = Store::open(dir.path())
+        .unwrap()
+        .register(&context, &ready, "2026-12-20T00:00:00Z")
+        .unwrap();
+    let id = doc["checkpoint_id"].as_str().unwrap();
+    let source = checkpoints::Reference {
+        run_id: context.run_id.clone(),
+        attempt_id: context.attempt_id.clone(),
+        checkpoint_id: id.to_owned(),
+    };
+    let select = |archive: Option<&Value>| {
+        select_checkpoint(
+            &source,
+            &doc,
+            "demo",
+            "different-storage",
+            "/different",
+            archive,
+        )
+    };
+    assert!(select(None).is_err());
+    for case in graph.iter().filter(|c| c.allows("Interrupt")) {
+        let parts = case.state["parts"].as_array().unwrap();
+        let confirmed = case.state["confirmed"].as_array().unwrap();
+        let mut files = digests.clone();
+        if case.state["fileOK"] != true {
+            files[0] = "f".repeat(64);
+        }
+        let checksums = parts.iter().map(|p| p.as_u64().unwrap() * 11).collect();
+        let result = verified_receipt(&doc, &context, id, &files, checksums, |document, crc| {
+            assert_eq!(document, &doc);
+            Ok(crc == [11, 22] && confirmed.as_slice() == [json!(1), json!(2)])
+        });
+        assert_eq!(result.is_ok(), case.allows("Seal"), "{case:?}");
+        // Crash before durable publication, even if verification succeeded.
+        let interrupted = case.step(&graph, "Interrupt");
+        let store = Store::open_existing(dir.path()).unwrap();
+        let rows = store.list_archived(&context).unwrap();
+        assert_eq!(
+            pending(&rows, Mode::All, true).is_some(),
+            interrupted.allows("Begin")
+        );
+        assert_eq!(rows[0].1.is_some(), interrupted.state["receipt"]);
+        assert_eq!(rows[0].0, doc);
+    }
+    let seal = graph
+        .iter()
+        .find(|c| c.allows("Seal"))
+        .unwrap()
+        .step(&graph, "Seal");
+    let receipt = verified_receipt(&doc, &context, id, &digests, vec![11, 22], |_, crc| {
+        Ok(crc == [11, 22])
+    })
+    .unwrap();
+    let store = Store::open_existing(dir.path()).unwrap();
+    assert_eq!(store.record_archive(&context, &receipt).unwrap(), receipt);
+    drop(store);
+    let reopened = Store::open_existing(dir.path()).unwrap();
+    assert_eq!(
+        reopened.record_archive(&context, &receipt).unwrap(),
+        receipt
+    );
+    let rows = reopened.list_archived(&context).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.is_some(), seal.state["receipt"]);
+    assert_eq!(
+        pending(&rows, Mode::All, true).is_some(),
+        seal.allows("Begin")
+    );
+    let mut archive = json!(rows[0].1);
+    assert_eq!(
+        select(Some(&archive)).is_ok(),
+        seal.step(&graph, "Choose").state["selected"]
+    );
+    archive["checkpoint_id"] = json!(format!("checkpoint.{}", "0".repeat(64)));
+    assert!(select(Some(&archive)).is_err());
 }

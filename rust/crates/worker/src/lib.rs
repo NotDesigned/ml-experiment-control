@@ -3,6 +3,10 @@ use ml_exp_io::write_atomic;
 use serde::Serialize;
 use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/model.rs"]
+mod model;
+
 #[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]

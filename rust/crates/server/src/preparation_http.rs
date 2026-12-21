@@ -517,3 +517,46 @@ fn only_deterministic_admission_refusals_stop_a_preparation() {
         detail: "unsupported checkpoint"
     }));
 }
+
+#[test]
+fn model_dispatch_admission() {
+    use ml_exp_core::preparation::classify_pending;
+
+    let graph = crate::model::graph("Dispatch");
+    for case in &graph {
+        let s = &case.state;
+        if s["claim"] == true {
+            continue;
+        }
+        let runtime = if s["ready"] == true {
+            "READY"
+        } else {
+            "EXECUTING"
+        };
+        let prep = json!({"auto_submit":s["armed"],"abandoned":s["invalid"],
+                          "runtime":{"status":runtime}});
+        let expected = match s["phase"].as_str().unwrap() {
+            "Preparing" => "PREPARING_IMAGE",
+            "Awaiting" | "Delayed" => "AWAITING_SUBMISSION",
+            "Rejected" => "FAILED",
+            other => panic!("unmapped preparation {other}"),
+        };
+        assert_eq!(classify_pending(&prep, None).state, expected, "{case:?}");
+        for (action, status, code) in [
+            ("PreflightReject", 422, "RUN_CREATION_REJECTED"),
+            ("BadSource", 422, "RUN_CREATION_REJECTED"),
+            ("Busy", 503, "RUN_CREATION_BUSY"),
+        ] {
+            if case.allows(action) {
+                let target = case.step(&graph, action);
+                let stop = permanent_refusal(&Error {
+                    status,
+                    code,
+                    detail: "",
+                });
+                assert_eq!(target.state["invalid"], stop, "{case:?} {action}");
+                assert_eq!(target.state["armed"], !stop, "{case:?} {action}");
+            }
+        }
+    }
+}

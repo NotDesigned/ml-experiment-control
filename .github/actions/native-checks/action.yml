@@ -43,10 +43,12 @@ runs:
           server)
             # The bare-metal integration test launches the real sibling worker.
             cargo build "${args[@]}" -p ml-exp-worker --bin ml-exp-worker-rs
-            cargo test "${args[@]}" -p ml-exp-server
+            cargo test "${args[@]}" -p ml-exp-server | tee "$RUNNER_TEMP/server-tests.log"
+            python3 -m tools.conformance server "$RUNNER_TEMP/server-tests.log"
             ;;
           workspace)
-            cargo test "${args[@]}" --workspace --exclude ml-exp-server
+            cargo test "${args[@]}" --workspace --exclude ml-exp-server | tee "$RUNNER_TEMP/workspace-tests.log"
+            python3 -m tools.conformance workspace "$RUNNER_TEMP/workspace-tests.log"
             ;;
           *) exit 1 ;;
         esac

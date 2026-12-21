@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.8 (2026-12-21)
+
+- Check submission, W&B publication, Slurm checkpoint cleanup and cross-storage restore decisions against TLA+ cases in quality and release CI. Require isolated fault replays and report affected flows on pull requests.
+- The Slurm service shares its retention and receipt checks with the tests. Existing retention periods, archive requirements and client commands are unchanged.
+
 ## 0.45.7 (2026-12-20)
 
 - Process explicit Slurm checkpoint backfills independently of live training uploads. Repeated requests still share one queue entry.

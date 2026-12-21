@@ -66,6 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # The first parent of a PR merge ref is the base used for the impact report.
+          fetch-depth: 2
           persist-credentials: false
       - uses: ./.github/actions/formal-models
 

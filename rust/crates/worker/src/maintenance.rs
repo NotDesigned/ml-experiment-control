@@ -333,7 +333,7 @@ mod tests {
         }
     }
     #[test]
-    fn slurm_prunes_only_archived_old_weights_and_protects_extra_state() {
+    fn model_retention_worker_replay() {
         use ml_exp_core::slurm::staging::{CheckpointSync, Reclaim, ReclaimOperation, SyncResult};
         let temp = tempfile::tempdir().unwrap();
         let attempt = temp.path().join("runs/demo/train/attempts/attempt-001");
@@ -410,31 +410,40 @@ mod tests {
         assert!(!old.exists());
         assert!(root.join("weights/step_30.pt").exists());
         assert!(root.join("weights/step_40.pt").exists());
-        assert!(matches!(
-            send(ReclaimOperation::PurgeState),
-            Some(SyncResult::Protected)
-        ));
-        assert!(root.join("latest.txt").exists());
-        fs::remove_file(root.join("latest.txt")).unwrap();
-        fs::create_dir_all(root.join("cache/weights")).unwrap();
-        fs::write(root.join("cache/weights/step_50.pt"), b"unarchived").unwrap();
-        assert!(matches!(
-            send(ReclaimOperation::PurgeState),
-            Some(SyncResult::Protected)
-        ));
-        fs::remove_file(root.join("cache/weights/step_50.pt")).unwrap();
-        fs::write(root.join("cache/compiled.so"), b"disposable").unwrap();
-        for _ in 0..2 {
-            assert!(matches!(
-                send(ReclaimOperation::PurgeState),
-                Some(SyncResult::Reclaimed { .. })
-            ));
-            assert!(!root.exists());
+        let graph = crate::model::graph("Retention");
+        let inventory = graph.iter().find(|c| c.allows("RemoveExact")).unwrap();
+        let reclaim = |action| {
+            let outcome = send(ReclaimOperation::PurgeState).unwrap();
+            let next = inventory.step(&graph, action);
+            assert_eq!(
+                next.state["removed"],
+                matches!(outcome, SyncResult::Reclaimed { .. })
+            );
+            assert_eq!(next.state["removed"], !root.exists(), "{action} {next:?}");
+            assert_eq!(
+                matches!(outcome, SyncResult::Protected),
+                next.state["phase"] == "Protected"
+            );
             assert_eq!(
                 fs::read(attempt.join("worker/evidence")).unwrap(),
                 b"receipt"
             );
-        }
+        };
+        reclaim("UnknownFile");
+        assert!(root.join("latest.txt").exists());
+        fs::remove_file(root.join("latest.txt")).unwrap();
+        fs::create_dir_all(root.join("cache/weights")).unwrap();
+        fs::write(root.join("cache/weights/step_50.pt"), b"unarchived").unwrap();
+        reclaim("UnknownFile");
+        assert_eq!(
+            fs::read(root.join("cache/weights/step_50.pt")).unwrap(),
+            b"unarchived"
+        );
+        fs::remove_file(root.join("cache/weights/step_50.pt")).unwrap();
+        fs::write(root.join("cache/compiled.so"), b"disposable").unwrap();
+        // Repeating the same claim after a lost reply is idempotent.
+        reclaim("RemoveExact");
+        reclaim("RemoveExact");
     }
 
     fn sealed_generation(attempt: &Path) -> serde_json::Value {

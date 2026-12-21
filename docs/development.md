@@ -48,6 +48,10 @@ Both workflows run the [formal models](../formal/README.md) in parallel with
 the Rust suites. The quality gate and release packaging require the current
 models to pass and the historical controls to reproduce their expected failures.
 The `formal-models` artifact contains the reports, charts and TLC logs.
+Dispatch, Publish, Retention and Restore also produce checked-in graphs.
+Both native suites must run their required Rust conformance and fault tests.
+See [changing a flow](../formal/README.md#changing-a-flow) for regeneration
+instructions and the scope of the checks.
 
 The quality and release workflows run three Rust jobs in parallel. One runs
 formatting and Clippy, one tests the server package and one tests the remaining
