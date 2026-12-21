@@ -240,6 +240,12 @@ child is preserved; no further child is automatically allocated.
 ### Collect and download
 
 Training exit, checkpoint persistence and archive publication are independent.
+Use `ml-exp wait PROJECT/RUN --until results-ready --timeout 10m` to wait
+for a verified download on the first observed Attempt. The command reports
+the Attempt ID and leaves collection and download to the existing commands.
+With several Runs, `wait` watches all of them through failures unless you use
+`--any` or the timeout expires.
+
 Read the saved native Submission before collecting its existing outputs:
 
 ```bash

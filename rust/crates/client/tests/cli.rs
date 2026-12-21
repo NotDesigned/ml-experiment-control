@@ -1166,3 +1166,85 @@ fn purge_preview_reports_a_pinned_attempt_without_sending_mutations() {
         assert_eq!(preview["total_bytes"], 42);
     }
 }
+
+#[test]
+fn results_ready_pins_the_first_attempt_and_only_reads_after_training() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+    let mut responses = vec![(
+        "/api/health".into(),
+        json!({
+            "ok":true, "capabilities":["native-scheduler-observation.v1"]
+        }),
+    )];
+    let mut attempts =
+        vec![json!({"attempt_id":"attempt-001","identity":"r::attempt-001","state":"SUCCEEDED"})];
+    for (current, state, ready) in [
+        ("attempt-001", "SUCCEEDED", false),
+        ("attempt-002", "RUNNING", true),
+    ] {
+        if ready {
+            attempts.push(json!({"attempt_id":current,"identity":"r::attempt-002","state":state}));
+        }
+        responses.extend([
+            (
+                "/api/runs/p/r".into(),
+                json!({"project":"p","run_id":"r",
+                "evidence":{"scheduler":{"attempt_id":current,"state":state}}}),
+            ),
+            (
+                "/api/runs/p/r/attempts".into(),
+                json!({"project":"p","run_id":"r",
+                "current_attempt_id":current,"attempts":attempts}),
+            ),
+            (
+                "/api/runs/p/r/attempts/attempt-001/collection".into(),
+                json!({
+                "project":"p","run_id":"r","attempt_id":"attempt-001",
+                "training":{"status":"COMPLETED","exit_code":0},
+                "status":if ready {"AVAILABLE"} else {"NOT_OBSERVED"},
+                "verification":if ready {"SHA256_VERIFIED"} else {"PENDING"},
+                "download_available":ready}),
+            ),
+        ]);
+    }
+    responses.push(("/api/attempts/p/r%3A%3Aattempt-001/show".into(),json!({
+        "run_id":"r","scope":{"project":"p","scope_type":"attempt","object_id":"r::attempt-001"},
+        "attempt":{"attempt_id":"attempt-001"},
+        "evidence":{"scheduler":{"attempt_id":"attempt-001","state":"SUCCEEDED"}}
+    })));
+    let server = serve_responses(listener, responses, "wait-secret");
+    let output = command(temp.path())
+        .current_dir(temp.path())
+        .env("ML_EXPD_API_TOKEN", "wait-secret")
+        .args([
+            "--url",
+            &base,
+            "--json",
+            "wait",
+            "p/r",
+            "--until",
+            "results-ready",
+            "--interval",
+            "2",
+            "--timeout",
+            "10",
+            "--tail",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "SATISFIED");
+    assert_eq!(result["runs"][0]["attempt_id"], "attempt-001");
+    assert_eq!(result["runs"][0]["publication"]["download_available"], true);
+}

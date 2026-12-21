@@ -5863,7 +5863,7 @@ Observe & Compare:
   status       Inspect concise status, frozen --spec, --checkpoints, or live --watch (-w) of Run(s)
   logs         Stream plain-text logs of <RUN> (-n tail, --head, --summary, --grep, --all)
   compare      Compare and align structured metric curves across Runs by step (--at-steps) [alias: metrics]
-  wait         Wait until one or more Runs reach a condition (running, terminal, succeeded, step>=N)
+  wait         Wait for training progress, completion or verified results (see wait --help)
 
 Lifecycle & Artifacts:
   resume       Continue or retry an ended/paused Run, or live-rescale (--gpus / --update-code / -o)
