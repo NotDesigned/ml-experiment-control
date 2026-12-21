@@ -1,0 +1,14 @@
+[
+{"next":{"Observe":[0],"OpenReader":[1]},"state":{"checked":false,"eligible":false,"phase":"Local","reader":false,"removed":false}},
+{"next":{"CloseReader":[0],"Observe":[1]},"state":{"checked":false,"eligible":false,"phase":"Local","reader":true,"removed":false}},
+{"next":{"OpenReader":[3],"WaitElapsed":[4]},"state":{"checked":false,"eligible":true,"phase":"Delay","reader":false,"removed":false}},
+{"next":{"CloseReader":[2],"WaitElapsed":[5]},"state":{"checked":false,"eligible":true,"phase":"Delay","reader":true,"removed":false}},
+{"next":{"Claim":[8],"OpenReader":[5]},"state":{"checked":false,"eligible":true,"phase":"Due","reader":false,"removed":false}},
+{"next":{"CloseReader":[4]},"state":{"checked":false,"eligible":true,"phase":"Due","reader":true,"removed":false}},
+{"next":{"OpenReader":[7],"Ready":[2]},"state":{"checked":false,"eligible":true,"phase":"Local","reader":false,"removed":false}},
+{"next":{"CloseReader":[6]},"state":{"checked":false,"eligible":true,"phase":"Local","reader":true,"removed":false}},
+{"next":{"OSSFail":[4],"OSSOK":[9]},"state":{"checked":false,"eligible":true,"phase":"Locked","reader":false,"removed":false}},
+{"next":{"RemoveExact":[11],"UnknownFile":[10]},"state":{"checked":true,"eligible":true,"phase":"Inventory","reader":false,"removed":false}},
+{"next":{"Observe":[10]},"state":{"checked":true,"eligible":true,"phase":"Protected","reader":false,"removed":false}},
+{"next":{"Observe":[11]},"state":{"checked":true,"eligible":true,"phase":"Removed","reader":false,"removed":true}}
+]

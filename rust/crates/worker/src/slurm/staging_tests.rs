@@ -610,3 +610,95 @@ fn archived_restore_is_private_and_staged_before_spend() {
         assert_eq!(calls(root.path()), 1);
     }
 }
+
+#[test]
+fn model_restore_target_replay() {
+    use ml_exp_core::{
+        checkpoints::{self, archive},
+        slurm::staging,
+    };
+    let graph = crate::model::graph("Restore");
+    let restoring = graph.iter().find(|c| c.allows("RestoreOK")).unwrap();
+    for action in restoring.next.keys() {
+        let outcome = restoring.step(&graph, action);
+        let (root, helper, request) = staged_fixture();
+        let mut intent = request.intent().clone();
+        let (raw, script) = request.prepared_content().unwrap();
+        let mut doc: Value = serde_json::from_str(raw).unwrap();
+        let source = checkpoints::Context {
+            project: "demo".into(),
+            run_id: "cloud".into(),
+            attempt_id: "attempt-002".into(),
+            state_root: "/foreign/does-not-exist/state".into(),
+            storage_scope: helper::sha256_bytes(b"foreign"),
+            source_id: format!("source.{}", "c".repeat(64)),
+            image_id: helper::sha256_bytes(b"image"),
+        };
+        let files = ["a.pt", "b.pt"].map(|path| {
+            json!({
+                "path":path, "bytes":4, "sha256":&helper::sha256_bytes(b"good")[7..]
+            })
+        });
+        let ready = json!({"step":10,"files":files});
+        let now = "2026-12-20T00:00:00Z";
+        let document =
+            checkpoints::register(&checkpoints::document(&source, &ready).unwrap(), now).unwrap();
+        let receipt =
+            archive::Receipt::new(&document, now, vec![archive::crc64(b"good"); 2]).unwrap();
+        doc["resume_from"] = json!({"run_id":"cloud","attempt_id":"attempt-002","checkpoint_id":receipt.checkpoint_id});
+        doc["native_checkpoint"] = document.clone();
+        doc[staging::ARCHIVE] = json!(receipt);
+        let manifest = serde_json::to_string(&doc).unwrap();
+        intent.manifest_sha256 = helper::sha256_bytes(manifest.as_bytes());
+
+        // Resume after both files landed but before the wrapper was sealed.
+        // Inert tickets make a fresh download fail closed without network I/O.
+        let path = attempt(root.path());
+        let incoming =
+            staging::incoming_name(&intent.scope.attempt_id, &receipt.checkpoint_id).unwrap();
+        let target = path
+            .parent()
+            .unwrap()
+            .join(incoming)
+            .join(receipt.checkpoint_id.strip_prefix("checkpoint.").unwrap());
+        fs::create_dir_all(&target).unwrap();
+        for leaf in ["a.pt", "b.pt"] {
+            let data = if action == "Corrupt" && leaf == "b.pt" {
+                b"oops"
+            } else {
+                b"good"
+            };
+            fs::write(target.join(leaf), data).unwrap();
+            fs::set_permissions(target.join(leaf), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let input = serde_json::to_vec(&staging::Transfer {
+            runs_root: intent.staging.runs_root.clone(),
+            scope: intent.scope.clone(),
+            document,
+            receipt,
+            urls: vec![String::new(); 2],
+        })
+        .unwrap();
+        for _ in 0..2 {
+            let result = crate::cloud_checkpoints::receive_slurm(input.as_slice());
+            assert_eq!(
+                outcome.state["targetOK"],
+                result.is_ok(),
+                "{action} {outcome:?}"
+            );
+            assert!(!path.exists());
+            assert_eq!(calls(root.path()), 0);
+        }
+        if outcome.allows("Launch") {
+            let req = Request::prepare(intent.clone(), manifest, script.into()).unwrap();
+            assert_eq!(handle(&helper, &req).outcome, ReplyOutcome::Prepared);
+            assert_eq!(calls(root.path()), 0);
+            let submission = handle(&helper, &Request::submit(intent).unwrap());
+            assert_eq!(
+                outcome.step(&graph, "Launch").state["started"],
+                matches!(submission.outcome, ReplyOutcome::Submitted { .. })
+            );
+            assert_eq!(calls(root.path()), 1);
+        }
+    }
+}

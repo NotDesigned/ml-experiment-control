@@ -65,7 +65,52 @@ struct State {
     purging: bool,
     pruning: bool,
 }
+enum ReclaimDecision {
+    Wait(&'static str, Option<u64>),
+    Verify { purge: bool },
+}
+
 impl State {
+    // Called under the reader lock, after success and archive receipts have
+    // been checked. Keep the results lookup lazy for pruning and active readers.
+    fn reclaim(
+        &mut self,
+        terminal: bool,
+        seconds: i64,
+        results: impl FnOnce() -> Result<bool>,
+        now: impl FnOnce() -> i64,
+    ) -> Result<ReclaimDecision> {
+        if !self.readers.is_empty() {
+            return Ok(ReclaimDecision::Wait("IN_USE", Some(120)));
+        }
+        let purge = self.candidates.is_empty() || self.purging;
+        if purge {
+            if !terminal {
+                return Ok(ReclaimDecision::Wait("WATCHING", None));
+            }
+            if !results()? {
+                return Ok(ReclaimDecision::Wait("AWAITING_RESULTS", Some(120)));
+            }
+            let remaining = self.remaining(now(), seconds);
+            if remaining > 0 {
+                return Ok(ReclaimDecision::Wait(
+                    "SCHEDULED",
+                    Some(remaining.min(600) as u64),
+                ));
+            }
+        }
+        Ok(ReclaimDecision::Verify { purge })
+    }
+
+    fn archive_available(
+        &self,
+        purge: bool,
+        id: &str,
+        verify: impl FnOnce() -> Result<bool>,
+    ) -> bool {
+        !(purge || self.candidates.contains(id)) || matches!(verify(), Ok(true))
+    }
+
     // The observer can be busy transferring a new checkpoint for minutes.
     // Only project discovery states onto the inventory read by this GET.
     // Keep holds, destructive claims and tombstones authoritative.
@@ -307,23 +352,15 @@ impl Service {
         }
         state.preview(&rows)?;
         state.readers.retain(|reader| !self.reader_finished(reader));
-        if !state.readers.is_empty() {
-            return wait(&mut state, "IN_USE", Some(120));
-        }
-        let purge = state.candidates.is_empty() || state.purging;
-        if purge {
-            if !terminal {
-                return wait(&mut state, "WATCHING", None);
-            }
-            if self.artifact_saved(p)?.is_none() || !self.history_complete(p)? {
-                return wait(&mut state, "AWAITING_RESULTS", Some(120));
-            }
-            let now = OffsetDateTime::now_utc().unix_timestamp();
-            let remaining = state.remaining(now, seconds);
-            if remaining > 0 {
-                return wait(&mut state, "SCHEDULED", Some(remaining.min(600) as u64));
-            }
-        }
+        let purge = match state.reclaim(
+            terminal,
+            seconds,
+            || Ok(self.artifact_saved(p)?.is_some() && self.history_complete(p)?),
+            || OffsetDateTime::now_utc().unix_timestamp(),
+        )? {
+            ReclaimDecision::Wait(status, retry) => return wait(&mut state, status, retry),
+            ReclaimDecision::Verify { purge } => purge,
+        };
         let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
         let mut archives = Vec::new();
         state.status = "VERIFYING_OSS".into();
@@ -333,9 +370,9 @@ impl Service {
             if stop.load(Ordering::Relaxed) {
                 return Ok(Some(60));
             }
-            if (purge || state.candidates.contains(&receipt.checkpoint_id))
-                && !matches!(builder.verify_upload(doc, &receipt.part_crc64), Ok(true))
-            {
+            if !state.archive_available(purge, &receipt.checkpoint_id, || {
+                builder.verify_upload(doc, &receipt.part_crc64)
+            }) {
                 return wait(&mut state, "OSS_RECHECK_FAILED", Some(300));
             }
             archives.push((doc.clone(), receipt.clone()));
@@ -503,4 +540,113 @@ mod tests {
         rows[1].1 = None;
         assert!(state.preview(&rows).is_err());
     }
+}
+
+#[test]
+fn model_retention_decisions() {
+    let graph = crate::model::graph("Retention");
+    for case in &graph {
+        let s = &case.state;
+        let mut policy =
+            json!({"native_creation":{"checkpoint_glob":"*.pt","checkpoint_archive":"all"}});
+        if s["eligible"] == true {
+            policy["native_creation"]["state_retention"] =
+                json!({"keep_latest":KEEP,"delay_seconds":DAY});
+        }
+        let Some(seconds) = delay(&policy).unwrap() else {
+            assert!(case.allows("Observe") && !case.allows("Ready"));
+            continue;
+        };
+        let mut state = State::default();
+        if s["reader"] == true {
+            state
+                .readers
+                .insert(("demo".into(), "reader".into(), "attempt-001".into()));
+        }
+        match s["phase"].as_str().unwrap() {
+            "Local" | "Delay" | "Due" => {
+                if s["phase"] != "Local" {
+                    state.purge_after = Some(DAY);
+                }
+                let at = if s["phase"] == "Due" { DAY } else { 0 };
+                let result = state.reclaim(true, seconds, || Ok(true), || at).unwrap();
+                assert_eq!(
+                    matches!(result, ReclaimDecision::Verify { purge: true }),
+                    case.allows("Claim"),
+                    "{case:?}"
+                );
+                if case.allows("CloseReader") {
+                    assert!(matches!(result, ReclaimDecision::Wait("IN_USE", _)));
+                }
+                if case.allows("Ready") {
+                    assert!(matches!(result, ReclaimDecision::Wait("SCHEDULED", _)));
+                    assert_eq!(state.purge_after, Some(DAY));
+                }
+                if case.allows("Claim") {
+                    for (terminal, results) in [(false, true), (true, false)] {
+                        assert!(matches!(
+                            state
+                                .reclaim(terminal, seconds, || Ok(results), || at)
+                                .unwrap(),
+                            ReclaimDecision::Wait(_, _)
+                        ));
+                    }
+                }
+            }
+            "Locked" => {
+                for (action, reply) in [
+                    ("OSSOK", Ok(true)),
+                    ("OSSFail", Ok(false)),
+                    ("OSSFail", Err(Error::Configuration)),
+                ] {
+                    let next = case.step(&graph, action);
+                    assert_eq!(
+                        next.state["checked"],
+                        state.archive_available(true, "checkpoint", || reply)
+                    );
+                }
+            }
+            "Inventory" | "Removed" => {
+                state.purging = s["phase"] == "Inventory";
+                if s["removed"] == true {
+                    state.status = "PURGED".into();
+                }
+                let reopened: State = serde_json::from_value(json!(state)).unwrap();
+                assert_eq!(reopened.local_available(None), case.allows("OpenReader"));
+            }
+            "Protected" => assert!(!case.allows("RemoveExact")),
+            other => panic!("unmapped retention phase {other}"),
+        }
+    }
+}
+
+#[test]
+fn model_retention_reader_restart() {
+    let graph = crate::model::graph("Retention");
+    let local = graph.iter().find(|c| c.allows("Ready")).unwrap();
+    let delayed = local.step(&graph, "Ready");
+    let reading = delayed.step(&graph, "OpenReader");
+    let due = reading.step(&graph, "WaitElapsed");
+    let mut state = State::default();
+    assert!(matches!(
+        state.reclaim(true, DAY, || Ok(true), || 100).unwrap(),
+        ReclaimDecision::Wait("SCHEDULED", _)
+    ));
+    assert!(state.local_available(None));
+    state
+        .readers
+        .insert(("demo".into(), "reader".into(), "attempt-001".into()));
+    let mut reopened: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let claim = |s: &mut State| {
+        matches!(
+            s.reclaim(true, DAY, || Ok(true), || 100 + DAY).unwrap(),
+            ReclaimDecision::Verify { purge: true }
+        )
+    };
+    assert_eq!(claim(&mut reopened), due.allows("Claim"));
+    reopened.readers.clear();
+    assert_eq!(
+        claim(&mut reopened),
+        due.step(&graph, "CloseReader").allows("Claim")
+    );
 }

@@ -2,6 +2,10 @@
 #[macro_use]
 mod why;
 
+#[cfg(test)]
+#[path = "../../../tests/model.rs"]
+mod model;
+
 pub mod administration;
 mod administration_http;
 pub mod api;

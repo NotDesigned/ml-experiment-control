@@ -1,0 +1,11 @@
+[
+{"next":{"End":[0]},"state":{"armed":false,"claim":false,"invalid":true,"job":false,"phase":"Rejected","ready":false,"sends":0}},
+{"next":{"End":[1]},"state":{"armed":false,"claim":false,"invalid":true,"job":false,"phase":"Rejected","ready":true,"sends":0}},
+{"next":{"Send":[3]},"state":{"armed":false,"claim":true,"invalid":false,"job":false,"phase":"Claimed","ready":true,"sends":0}},
+{"next":{"Confirmed":[5],"LostReply":[4]},"state":{"armed":false,"claim":true,"invalid":false,"job":false,"phase":"Sent","ready":true,"sends":1}},
+{"next":{"Confirmed":[5],"WaitEvidence":[4]},"state":{"armed":false,"claim":true,"invalid":false,"job":false,"phase":"Uncertain","ready":true,"sends":1}},
+{"next":{"End":[5]},"state":{"armed":false,"claim":true,"invalid":false,"job":true,"phase":"Bound","ready":true,"sends":1}},
+{"next":{"Acquire":[2],"BadSource":[1],"Busy":[7]},"state":{"armed":true,"claim":false,"invalid":false,"job":false,"phase":"Awaiting","ready":true,"sends":0}},
+{"next":{"Acquire":[2],"BadSource":[1],"Busy":[7]},"state":{"armed":true,"claim":false,"invalid":false,"job":false,"phase":"Delayed","ready":true,"sends":0}},
+{"next":{"ImageReady":[6],"PreflightReject":[0]},"state":{"armed":true,"claim":false,"invalid":false,"job":false,"phase":"Preparing","ready":false,"sends":0}}
+]

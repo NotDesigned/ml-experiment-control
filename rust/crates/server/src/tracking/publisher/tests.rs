@@ -1648,3 +1648,117 @@ fn summary_failure_after_the_last_row_recovers_without_repeating_history() {
     assert_eq!(f.cloud()["runs"][&id]["summary"]["loss"], 0.75);
     f.assert_each_record_once(&scope, 3);
 }
+
+#[test]
+fn model_publish_decisions() {
+    let graph = crate::model::graph("Publish");
+    for case in graph.iter().filter(|c| c.state["state"] == "Idle") {
+        let next = publication::next(&Progress {
+            cursor: case.state["wb"].as_i64().unwrap(),
+            total: case.state["last"].as_i64().unwrap(),
+            display_current: true,
+            terminal: true,
+            finished: true,
+        });
+        assert_eq!(next == Step::Send, case.allows("Reserve"), "{case:?}");
+        assert_eq!(next == Step::Idle, case.allows("Stay"), "{case:?}");
+    }
+}
+
+#[test]
+fn model_publish_replays() {
+    let graph = crate::model::graph("Publish");
+    for idle in graph.iter().filter(|c| c.allows("Reserve")) {
+        let cursor = idle.state["wb"].as_u64().unwrap();
+        let total = idle.state["last"].as_u64().unwrap();
+        let pending = idle.step(&graph, "Reserve");
+        let sent = pending.step(&graph, "Send");
+        // Deliver one row, lose visibility, then restart. Exercise failures
+        // both before and after closing the writer and waiting for indexing.
+        for flush in [false, true] {
+            let mut f = Fixture::new(json!({}));
+            let scope = f.scope("train");
+            if cursor > 0 {
+                f.append(&scope, 1..=cursor);
+                settle(&mut f, &scope);
+            }
+            f.session.batch = 1;
+            f.edit_cloud(|data| data["index_lag"] = json!(1));
+            f.append(&scope, cursor + 1..=total);
+            assert_eq!(f.visit(&scope).unwrap(), Next::Verify);
+            assert_eq!(f.status(&scope)["confirmed"], sent.state["wb"]);
+            assert_eq!(f.state(&scope)["pending"]["through"], cursor + 1);
+            assert_eq!(f.cloud()["logs"], cursor + 1);
+            let id = f.status(&scope)["wandb_id"].as_str().unwrap().to_owned();
+            let row = f.rows(&scope).last().unwrap().clone();
+            f.restart();
+            f.edit_cloud(|data| data["index_lag"] = json!(0));
+            let check = if flush {
+                f.edit_cloud(|data| {
+                    data["runs"][&id]["history"].as_array_mut().unwrap().pop();
+                });
+                expire_window(&mut f, &scope);
+                f.restart();
+                sent.step(&graph, "Flush")
+            } else {
+                sent
+            };
+
+            f.edit_cloud(|data| data["read_failure"] = json!(true));
+            assert!(matches!(
+                f.visit(&scope),
+                Err(Error::SdkRequest("WANDB_REMOTE_READ_FAILED"))
+            ));
+            let unreadable = check.step(&graph, "Unreadable");
+            assert_eq!(f.status(&scope)["confirmed"], unreadable.state["wb"]);
+            assert_eq!(f.cloud()["logs"], cursor + 1);
+            f.edit_cloud(|data| data["read_failure"] = json!(false));
+
+            if flush {
+                // Only a stable absence after a flush permits a second log.
+                let retry = unreadable.step(&graph, "StableMissing");
+                assert_eq!(f.visit(&scope).unwrap(), Next::More);
+                assert_eq!(f.cloud()["logs"], cursor + 2);
+                let matched = retry.step(&graph, "Send").step(&graph, "ReadMatching");
+                assert_eq!(
+                    f.status(&scope)["confirmed"],
+                    matched.step(&graph, "Advance").state["wb"]
+                );
+            } else {
+                f.edit_cloud(|data| {
+                    data["runs"][&id]["history"][cursor as usize]["ml_expd/event_id"] =
+                        json!("foreign");
+                });
+                assert!(matches!(
+                    f.visit(&scope),
+                    Err(Error::Publication("WANDB_HISTORY_CONFLICT"))
+                ));
+                let blocked = unreadable.step(&graph, "Conflict");
+                assert_eq!(blocked.state["state"], "Blocked");
+                assert_eq!(f.status(&scope)["confirmed"], blocked.state["wb"]);
+                assert_eq!(f.cloud()["logs"], cursor + 1);
+                // Restart against corrected remote evidence for the original window.
+                f.restart();
+                f.edit_cloud(|data| data["runs"][&id]["history"][cursor as usize] = row);
+                let matched = sent.step(&graph, "ReadMatching");
+                assert_eq!(f.visit(&scope).unwrap(), Next::More);
+                assert_eq!(
+                    f.status(&scope)["confirmed"],
+                    matched.step(&graph, "Advance").state["wb"]
+                );
+                assert_eq!(f.cloud()["logs"], cursor + 1);
+            }
+            settle(&mut f, &scope);
+            f.assert_each_record_once(&scope, total);
+            assert_eq!(f.cloud()["logs"], total + u64::from(flush));
+            if idle.allows("LateEval") {
+                let late = idle.step(&graph, "LateEval");
+                let last = late.state["last"].as_u64().unwrap();
+                f.append(&scope, total + 1..=last);
+                settle(&mut f, &scope);
+                f.assert_each_record_once(&scope, last);
+                assert_eq!(f.cloud()["logs"], last + u64::from(flush));
+            }
+        }
+    }
+}
