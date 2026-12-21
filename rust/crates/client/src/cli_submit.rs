@@ -868,10 +868,20 @@ mod tests {
     fn cli_no_checkpoints_overrides_toml_glob() {
         let config =
             RepoConfig::parse_ml_exp_toml(r#"checkpoint_glob = "snapshots/step_*.pt""#).unwrap();
-        let args = Args::try_parse_from(["ml-exp", "submit", "probe", "--no-checkpoints"]).unwrap();
-        let Command::Submit(submit) = args.command else {
-            panic!("expected submit");
-        };
+        // Parsing the full clap tree needs the CLI's stack size in debug builds.
+        let submit = std::thread::Builder::new()
+            .stack_size(crate::STACK_BYTES)
+            .spawn(|| {
+                let args = Args::try_parse_from(["ml-exp", "submit", "probe", "--no-checkpoints"])
+                    .unwrap();
+                let Command::Submit(submit) = args.command else {
+                    panic!("expected submit");
+                };
+                submit
+            })
+            .unwrap()
+            .join()
+            .unwrap();
         assert_eq!(
             resolve_checkpoints(
                 None,
