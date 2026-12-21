@@ -1836,7 +1836,7 @@ pub fn run_list_with_options(value: &Value, hide_unsubmitted: bool, wide: bool) 
 
     let mut header = if hidden_unsubmitted > 0 {
         format!(
-            "{scope_label} (showing {} of {total}; {hidden_unsubmitted} NOT_SUBMITTED hidden)",
+            "{scope_label} (showing {} of {total}; {hidden_unsubmitted} NOT_SUBMITTED hidden, pass --all)",
             rows.len()
         )
     } else {
@@ -5923,6 +5923,27 @@ mod tests {
         assert!(!filtered.contains("abandoned-run"), "{filtered}");
         let full = run_list_filtered(&payload, false);
         assert!(full.contains("abandoned-run"), "{full}");
+    }
+
+    #[test]
+    fn run_list_hints_at_all_only_when_rows_are_hidden() {
+        let payload = json!({
+            "project": "demo",
+            "total_matched": 3,
+            "runs": [
+                {"run_id": "running", "state": "RUNNING"},
+                {"run_id": "draft-one", "state": "NOT_SUBMITTED"},
+                {"run_id": "draft-two", "state": "NOT_SUBMITTED"}
+            ]
+        });
+        let filtered = run_list_filtered(&payload, true);
+        assert_eq!(
+            filtered.lines().next(),
+            Some("Project: demo (showing 1 of 3; 2 NOT_SUBMITTED hidden, pass --all)")
+        );
+        let full = run_list_filtered(&payload, false);
+        assert_eq!(full.lines().next(), Some("Project: demo (showing 3 of 3)"));
+        assert!(full.contains("draft-one") && full.contains("draft-two"));
     }
 
     #[test]

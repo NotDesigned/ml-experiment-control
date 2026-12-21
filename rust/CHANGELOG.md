@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.14 (2026-12-21)
+
+- Correct CLI help or output formatting. FB-03ad1871fb6fbbbb.
+
 ## 0.45.13 (2026-12-21)
 
 - Accept either DSW interface or an empty route string after checking the configured VPC, switch and security group. Report which fields differ on a mismatch (FB-b43f7def9361ef99, FB-816fc007037d457c, FB-b54eb96d7be7fadd, FB-046dda0648950841).
