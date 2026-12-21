@@ -85,7 +85,7 @@ pub fn occupied(row: &Value) -> bool {
         return false;
     }
     if submission["status"] == "PREPARED" {
-        return false;
+        return submission["next_action"] == "WAIT";
     }
     let state = submission
         .pointer("/cloud_observation/observation/state")

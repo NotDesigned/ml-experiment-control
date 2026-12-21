@@ -1758,7 +1758,7 @@ fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
                  see `ml-exp run renew --help`"
             )));
         }
-        if !unsent(&current["status"]) {
+        if !unsent(&current["status"]) || submissions::dispatch_phase(&current).is_some() {
             return Ok(current);
         }
         let confirmation = current["confirmation"]
@@ -1792,6 +1792,9 @@ fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
 
 /// A reply was lost after the claim: find out what happened to the original job.
 fn observe(client: &Client, id: &str, current: Value, health: &Value) -> Result<Value, Error> {
+    if submissions::dispatch_phase(&current).is_some() {
+        return Ok(current);
+    }
     if matches!(
         current["status"].as_str(),
         Some("EXECUTING" | "RECONCILE_REQUIRED")
@@ -1831,7 +1834,7 @@ fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
         Err(Error::SubmissionOutcomeUnknown(_)) => show(client, id, health)?,
         Err(error) => return Err(error),
     };
-    if unsent(&current["status"]) {
+    if unsent(&current["status"]) && submissions::dispatch_phase(&current).is_none() {
         return Err(Error::Submit(format!(
             "The server record shows no job has been sent yet. {id} is still {}. \
              Delivery may still be in progress. Recheck this run before resubmitting.",
@@ -2047,6 +2050,35 @@ fn watch(
     health: &Value,
     hooks: &mut Hooks<'_>,
 ) -> Value {
+    let mut current = current;
+    let mut previous = None;
+    let start = Instant::now();
+    let mut failures = 0;
+    while let Some(phase) = submissions::dispatch_phase(&current) {
+        if previous != Some(phase) {
+            (hooks.progress)(phase.label());
+            previous = Some(phase);
+        }
+        if !hooks.follow {
+            return current;
+        }
+        if start.elapsed() >= hooks.deadline || failures >= READ_FAILURES {
+            current["watching_stopped"] = json!(true);
+            return current;
+        }
+        std::thread::sleep(hooks.poll);
+        match show(client, id, health) {
+            Ok(next)
+                if next["project"] == project
+                    && next["run_id"] == run
+                    && next["attempt_id"] == current["attempt_id"] =>
+            {
+                current = next;
+                failures = 0;
+            }
+            _ => failures += 1,
+        }
+    }
     if !hooks.follow || current["status"] != "VERIFIED" {
         return current;
     }
@@ -2067,7 +2099,7 @@ fn outcome(
     let (run_id, preparation_id) = identity;
     let id = submission["submission_id"].as_str().unwrap_or_default();
     let state = state.display();
-    json!({
+    let mut result = json!({
         "project": spec.project,
         "run_id": run_id,
         "preparation_id": preparation_id,
@@ -2079,11 +2111,42 @@ fn outcome(
         "already_submitted": existing,
         "state_file": state.to_string(),
         "next": ["ml-exp status", "ml-exp logs", "ml-exp results"],
-    })
+    });
+    describe_dispatch(submission, &mut result);
+    result
+}
+
+fn describe_dispatch(submission: &Value, result: &mut Value) {
+    if let Some(phase) = submissions::dispatch_phase(submission) {
+        result["status"] = json!("SUBMITTING");
+        result["dispatch_phase"] = json!(phase);
+        result["next"] = json!([format!(
+            "ml-exp status {}/{}",
+            result["project"].as_str().unwrap_or_default(),
+            result["run_id"].as_str().unwrap_or_default()
+        )]);
+    }
+    if let Some(failure) = submission.get("delivery_failure") {
+        result["delivery_failure"] = failure.clone();
+    }
 }
 
 /// Why this command should not read as a success, even though its output is complete.
 pub fn failure(value: &Value) -> Option<String> {
+    if let Some(runs) = value["runs"].as_array() {
+        return runs.iter().find_map(failure);
+    }
+    if let Ok(reason) = serde_json::from_value::<ml_exp_core::slurm::delivery::DeliveryFailure>(
+        value["delivery_failure"].clone(),
+    ) {
+        return Some(reason.detail().into());
+    }
+    if value["status"] == "SUBMITTING"
+        && value["watching_stopped"] != true
+        && value["dispatch_phase"].is_string()
+    {
+        return None;
+    }
     if value["job_over"] == true {
         return value["job_state"]
             .as_str()
@@ -2377,7 +2440,12 @@ fn cancellable_preparation<'a>(
 pub fn report_any(value: &Value) -> String {
     if let Some(runs) = value.get("runs").and_then(Value::as_array) {
         let mut lines = vec![format!(
-            "Submitted {} Runs in project {}:",
+            "{} {} Runs in project {}:",
+            if value["status"] == "SUBMITTING" {
+                "Accepted"
+            } else {
+                "Submitted"
+            },
             runs.len(),
             value["project"].as_str().unwrap_or("unknown")
         )];
@@ -2414,6 +2482,17 @@ pub fn report(value: &Value) -> String {
     let confirmed = value["status"] == "VERIFIED";
     let run_id = text("run_id");
     let state = value["job_state"].as_str().unwrap_or(text("status"));
+    if value["status"] == "SUBMITTING"
+        && let Ok(phase) = serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(
+            value["dispatch_phase"].clone(),
+        )
+    {
+        return format!(
+            "Accepted {run_id} for background submission. {}.\n  ml-exp status {}/{run_id}",
+            phase.label(),
+            text("project")
+        );
+    }
     if confirmed && value["already_submitted"] == true && value["job_over"] == true {
         return format!(
             "Run '{run_id}' already ended ({state}); nothing new was sent.\n  hint: run `ml-exp retry {run_id}` to launch a new attempt, or pick a new Run name."
@@ -2749,6 +2828,28 @@ fn executor_offline_reason(executor_id: &str, executor: &Value) -> Option<String
         .unwrap_or_default();
     Some(format!(
         "executor '{executor_id}' is currently OFFLINE (gateway unreachable{since}{err}) — choose an online executor via `--executor` or check `ml-exp backend --refresh {executor_id}` (set ML_EXP_ALLOW_OFFLINE=1 to override)"
+    ))
+}
+
+fn backfill_hint(seconds: u64, executor: &Value) -> Option<String> {
+    if executor["kind"] != "slurm"
+        || executor["capabilities"]["backfill"]["scheduler_type"] != "sched/backfill"
+    {
+        return None;
+    }
+    let limit = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    let at_max = if executor["limits"]["walltime_seconds"] == seconds {
+        " (executor maximum)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Slurm backfill enabled. Requested time limit {limit}{at_max}. Shorter jobs using fewer GPUs may start sooner. Set --time to a realistic upper bound including setup, checkpointing and a safety margin. Slurm stops the job at the limit."
     ))
 }
 
@@ -3424,6 +3525,9 @@ pub fn preflight_with_seeds(
         "warnings": warnings,
         "backend": backend,
     });
+    if let Some(hint) = backfill_hint(spec.walltime_seconds, chosen) {
+        doc["backfill_hint"] = json!(hint);
+    }
     if chosen["capabilities"]["checkpoint_retention"] == true
         && spec.extra.contains_key("checkpoint_glob")
         && spec.extra.get("keep_state") != Some(&Value::Bool(true))
@@ -3562,8 +3666,8 @@ pub fn run_seeds(
     } else {
         Ok(json!({
             "project": resolved_base.project,
-            "submitted_count": results.len(),
-            "status": "VERIFIED",
+            "submitted_count": results.iter().filter(|row|row["status"]=="VERIFIED").count(),
+            "status": if results.iter().any(|row|row["status"]=="SUBMITTING"){"SUBMITTING"}else if results.iter().all(|row|row["status"]=="VERIFIED"){"VERIFIED"}else{"UNCONFIRMED"},
             "runs": results,
         }))
     }
@@ -3697,7 +3801,7 @@ fn run_with_archive(
         .and_then(|view| view["submission"]["submission_id"].as_str())
     {
         let current = show(client, id, health)?;
-        if may_exist(&current["status"]) {
+        if may_exist(&current["status"]) || submissions::dispatch_phase(&current).is_some() {
             // A later `retry` of this Run stays its record; this must not move it back.
             let known = latest(&run_records(
                 state_directory,
@@ -3808,6 +3912,12 @@ fn run_with_archive(
             "the server does not allow submissions right now; nothing was sent",
         ));
     }
+    let hint = catalog
+        .and_then(|rows| rows.iter().find(|e| e["executor_id"] == plan.executor))
+        .and_then(|e| backfill_hint(spec.walltime_seconds, e));
+    if let Some(message) = &hint {
+        (hooks.progress)(message);
+    }
     let mut question = summary(spec, &plan, archive.paths.len(), &delivery.line);
     if new_project {
         if let Some((first, rest)) = question.split_once('\n') {
@@ -3898,9 +4008,7 @@ fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)(
-        "Waiting for submission confirmation. If interrupted, check this run before resubmitting.",
-    );
+    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
@@ -3923,13 +4031,17 @@ fn run_with_archive(
         health,
         &mut hooks,
     );
-    Ok(outcome(
+    let mut report = outcome(
         spec,
         (&plan.run_id, &plan.preparation_id),
         &state,
         &current,
         was_already_submitted,
-    ))
+    );
+    if let Some(message) = hint {
+        report["backfill_hint"] = json!(message);
+    }
+    Ok(report)
 }
 
 /// Stop the latest job, after saying which one.
@@ -4008,6 +4120,19 @@ pub fn retry(
     };
     let spend = spend_of(&current);
     let resources = current["preflight_summary"]["resources"].clone();
+    if submissions::dispatch_phase(&current).is_some() {
+        let current = watch(
+            client,
+            &latest.project,
+            &latest.run_id,
+            &parent,
+            None,
+            current,
+            &health,
+            &mut hooks,
+        );
+        return Ok(retried(&latest, &parent, &current, true));
+    }
     let id = if unsent(&current["status"]) {
         let question = format!(
             "Send {} {attempt}, prepared but not sent yet\n  resources {resources}\n  spend     up to {spend} more GPU hours",
@@ -4559,7 +4684,7 @@ pub fn resume_with_overrides(
 }
 
 fn retried(latest: &Latest, id: &str, current: &Value, existing: bool) -> Value {
-    json!({
+    let mut result = json!({
         "project": latest.project,
         "run_id": latest.run_id,
         "attempt_id": current["attempt_id"],
@@ -4570,7 +4695,9 @@ fn retried(latest: &Latest, id: &str, current: &Value, existing: bool) -> Value 
         "watching_stopped": current["watching_stopped"] == true,
         "already_submitted": existing,
         "next": ["ml-exp status", "ml-exp logs", "ml-exp results"],
-    })
+    });
+    describe_dispatch(current, &mut result);
+    result
 }
 
 fn read_dockerfile(directory: &Path, name: &str) -> Result<String, Error> {
@@ -5175,6 +5302,35 @@ mod tests {
             "max_gpu_hours":1.0}});
         assert_eq!(frozen(identity, &view).unwrap().allocation, None);
     }
+    #[test]
+    fn backfill_guidance_requires_a_positive_scheduler_probe() {
+        let mut executor = json!({"kind":"slurm","limits":{"walltime_seconds":259200}});
+        assert!(backfill_hint(12000, &executor).is_none());
+        executor["capabilities"] = json!({"backfill":{"scheduler_type":"sched/backfill"}});
+        let hint = backfill_hint(12000, &executor).unwrap();
+        assert!(hint.contains("03:20:00") && hint.contains("--time") && !hint.contains("maximum"));
+        assert!(
+            backfill_hint(259200, &executor)
+                .unwrap()
+                .contains("72:00:00 (executor maximum)")
+        );
+        executor["kind"] = json!("pai");
+        assert!(backfill_hint(12000, &executor).is_none());
+    }
+
+    #[test]
+    fn accepted_delivery_is_not_a_scheduler_confirmation() {
+        let current = json!({"status":"PREPARED","execution":{"status":"PREPARED"},"ready":false,"next_action":"WAIT","dispatch_phase":"DELIVERING_CODE"});
+        let mut result = json!({"status":"PREPARED","project":"demo","run_id":"first"});
+        assert!(failure(&result).is_some());
+        describe_dispatch(&current, &mut result);
+        assert_eq!(result["status"], "SUBMITTING");
+        assert_eq!(failure(&result), None);
+        assert!(report(&result).contains("ml-exp status demo/first"));
+        result["watching_stopped"] = json!(true);
+        assert!(failure(&result).is_some());
+    }
+
     #[test]
     fn times_read_as_a_person_writes_them() {
         for (text, seconds) in [

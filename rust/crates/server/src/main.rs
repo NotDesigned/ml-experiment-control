@@ -439,6 +439,12 @@ async fn main() -> std::process::ExitCode {
         },
         None => None,
     };
+    if let Some(service) = reads.as_ref().and_then(|api| api.submissions())
+        && let Err(error) = service.start_dispatchers()
+    {
+        eprintln!("Slurm dispatch queue unavailable: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     // Lightweight background Slurm SSH gateway health prober (auto OFFLINE/ONLINE).
     let _slurm_gateway_health = reads
         .as_ref()

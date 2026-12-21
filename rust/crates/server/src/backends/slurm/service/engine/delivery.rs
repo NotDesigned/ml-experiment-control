@@ -496,6 +496,12 @@ impl Service {
             self.ensure_worker(backend, &frozen, false, cancelled)?;
         }
         if frozen.code_source_id.is_some() {
+            self.set_phase(
+                prepared.plan["action_id"]
+                    .as_str()
+                    .ok_or(Error::Authority)?,
+                delivery::DispatchPhase::DeliveringCode,
+            );
             self.ensure_code(backend, &prepared.binding.project, &frozen, cancelled)?;
         }
         Ok(())

@@ -3786,7 +3786,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                         }
                         let effective_state = if active {
                             Some(
-                                "running,starting,queued,building,preparing_image,finalizing,unconfirmed",
+                                "running,starting,queued,building,preparing_image,finalizing,submitting,unconfirmed",
                             )
                         } else {
                             state.as_deref()
@@ -5685,14 +5685,13 @@ fn fetch_active_runs(
             })
             .unwrap_or_default()
     };
-    let effective_state =
-        if all_states && cleaned_state.is_none() {
-            None
-        } else {
-            Some(cleaned_state.as_deref().unwrap_or(
-                "running,starting,queued,building,preparing_image,finalizing,unconfirmed",
-            ))
-        };
+    let effective_state = if all_states && cleaned_state.is_none() {
+        None
+    } else {
+        Some(cleaned_state.as_deref().unwrap_or(
+            "running,starting,queued,building,preparing_image,finalizing,submitting,unconfirmed",
+        ))
+    };
     let mut rows: Vec<serde_json::Value> = Vec::new();
     let projects_scanned = project_list.len();
     for proj in &project_list {

@@ -3,10 +3,20 @@ set -euo pipefail
 partition=$1
 profile=$2
 uid=$(id -u)
-mode=$(scontrol show config | awk '
+# Reuse this RPC, even when the site's optional QoS policy is unreadable.
+settings=$(scontrol show config)
+awk '
+    $1=="SchedulerType" {type=$3}
+    $1=="SchedulerParameters" {
+        n=split($3,fields,",")
+        for(i=1;i<=n;i++) if(fields[i] ~ /^bf_interval=[0-9]+$/) interval=substr(fields[i],13)
+    }
+    END {if(type=="sched/backfill") print "ML_EXPD_BACKFILL", (interval ? interval : "-")}
+' <<< "$settings"
+mode=$(awk '
     $1=="PreemptType" {type=$3}
     $1=="PreemptMode" {mode=tolower($3)}
-    END {if(type!="preempt/qos" || !mode) exit 1; print mode}')
+    END {if(type!="preempt/qos" || !mode) exit 1; print mode}' <<< "$settings")
 policy=$(sacctmgr -nP show qos format=Name,MaxTRESPU,Preempt,PreemptMode)
 # Use allocated TRES once per job, including multi-node jobs. The per-user QoS
 # limit spans partitions, so filter by partition only for the pool breakdown.

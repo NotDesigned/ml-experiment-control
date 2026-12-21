@@ -10,6 +10,9 @@ impl Service {
             .validate(action)
             .map_err(why!(Error::Configuration))?;
         let _lock = self.lock()?;
+        if self.dispatch_phase(action).is_some() {
+            return Err(Error::Busy);
+        }
         let original = self.load(action)?;
         let b = &original.binding;
         let latest = self

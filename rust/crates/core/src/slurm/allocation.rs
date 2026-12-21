@@ -119,6 +119,16 @@ pub fn parse_capacity(output: &str, partition: &str) -> Result<serde_json::Value
     value["scope"] = json!("partition");
     value["partition"] = json!(partition);
     let mut summary = summarize_allocation(&snapshot);
+    let mut extra = extra.trim_start();
+    if let Some(rest) = extra.strip_prefix("ML_EXPD_BACKFILL ") {
+        let (interval, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        let seconds = interval.parse::<u32>().ok().filter(|n| *n > 0);
+        if interval == "-" || seconds.is_some() {
+            summary["backfill"] =
+                json!({"scheduler_type":"sched/backfill","interval_seconds":seconds});
+        }
+        extra = tail;
+    }
     if let Some(qos) = qos_summary(extra, snapshot.resources.gpus.allocated) {
         summary["slurm_qos"] = qos;
     }
@@ -458,6 +468,22 @@ mod summary_tests {
             assert_eq!(with_qos(invalid), primary);
         }
         let doc = with_qos("4 4 12 32");
+        let mut enabled = with_qos("ML_EXPD_BACKFILL 15\n4 4 12 32");
+        let reported = enabled["queue_summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("backfill")
+            .unwrap();
+        assert_eq!(reported["scheduler_type"], "sched/backfill");
+        assert_eq!(reported["interval_seconds"], 15);
+        assert_eq!(enabled, doc);
+        let no_qos = with_qos("ML_EXPD_BACKFILL -");
+        assert_eq!(
+            no_qos["queue_summary"]["backfill"]["scheduler_type"],
+            "sched/backfill"
+        );
+        assert!(no_qos["queue_summary"]["slurm_qos"].is_null());
+        assert_eq!(with_qos("ML_EXPD_BACKFILL invalid"), primary);
         let summary = &doc["queue_summary"];
         assert_eq!(summary["slurm_qos"]["personal_gpus_used"], 12);
         assert_eq!(summary["slurm_qos"]["personal_gpu_limit"], 32);

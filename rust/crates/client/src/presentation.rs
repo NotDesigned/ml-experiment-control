@@ -2436,7 +2436,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
             .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
     {
         "UNKNOWN".to_owned()
-    } else if value["submission_status"] == "EXECUTING" {
+    } else if matches!(
+        value["submission_status"].as_str(),
+        Some("EXECUTING" | "SUBMITTING")
+    ) {
         "SUBMITTING".to_owned()
     } else if value["submission_status"] == "PREPARED" && raw_sched == "NOT_SUBMITTED" {
         // SSH delivery can still be underway before the durable execution claim.
@@ -2544,9 +2547,13 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         }
     }
     match state.as_str() {
-        "SUBMITTING" => lines.push(
-            "Submission unconfirmed. Recheck this run before resubmitting.".into(),
-        ),
+        "SUBMITTING" => {
+            if let Ok(phase)=serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(value["dispatch_phase"].clone()) {
+                lines.push(format!("{}. This submission is in progress.",phase.label()));
+            } else {
+                lines.push("Submission unconfirmed. Recheck this run before resubmitting.".into());
+            }
+        }
         "SUBMISSION_PREPARED" => lines.push(
             "No confirmed job yet. Delivery may still be in progress. Recheck this run before resubmitting.".into(),
         ),
@@ -3125,6 +3132,14 @@ pub fn backend_summary(value: &Value) -> String {
         .map(|p| format!(" · partition {p}"))
         .unwrap_or_default();
     let mut lines = vec![format!("Backend: {executor} ({status}{partition_label})")];
+    let backfill = &data["queue_summary"]["backfill"];
+    if !offline && backfill["scheduler_type"] == "sched/backfill" {
+        let interval = backfill["interval_seconds"]
+            .as_u64()
+            .map(|s| format!(" ({}s interval)", s))
+            .unwrap_or_default();
+        lines.push(format!("Slurm backfill enabled{interval}. Set --time to a realistic runtime plus margin. Shorter jobs using fewer GPUs may start sooner."));
+    }
     if offline {
         if get(data, "agent").is_object() || get(data, "kind").as_str() == Some("agent") {
             let queued = data
@@ -4381,6 +4396,9 @@ pub fn preflight_summary(value: &Value) -> String {
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
         lines.push(format!("Expanded Runs: {}{delivery}", runs.join(", ")));
+    }
+    if let Some(message) = get(value, "backfill_hint").as_str() {
+        lines.push(message.to_owned());
     }
     if let Some(warnings) = get(value, "warnings").as_array().filter(|a| !a.is_empty()) {
         for w in warnings {

@@ -480,7 +480,18 @@ impl Service {
             .and_then(|s| s["elapsed"].as_str())
             .and_then(elapsed_seconds);
         // Keep scheduler state separate from a claim with no scheduler receipt.
-        let run_state = if unconfirmed && status_val.is_none() {
+        let phase = self.dispatch_phase(action_id).filter(|_| {
+            status_val.is_none()
+                && action_doc.as_ref().is_some_and(|d| {
+                    matches!(
+                        d["execution"]["status"].as_str(),
+                        Some("PREPARED" | "EXECUTING")
+                    )
+                })
+        });
+        let run_state = if phase.is_some() {
+            Some("SUBMITTING")
+        } else if unconfirmed && status_val.is_none() {
             Some("UNCONFIRMED")
         } else {
             listed_state(state.as_deref(), || {
@@ -495,7 +506,7 @@ impl Service {
             "gpus": gpus,
             "state": state,
             "raw_state": raw_state,
-            "queue_reason": queue_note,
+            "queue_reason": phase.map(|p|p.label().to_owned()).or(queue_note),
             "created_at": created_at,
             "started_at": started_at,
             "run_state": run_state,

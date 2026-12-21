@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.12 (2026-12-21)
+
+- Queue Slurm delivery durably and show its progress in submit, status and list. A slow worker upload can now outlive the HTTP request. Repeated requests join the same submission. The daemon stages the versioned worker at startup (FB-110536cf91b0c748, FB-95956ff6636ff025).
+- Report Slurm backfill when the cluster advertises it. Submission and preflight show the requested time limit and guidance for sizing it. The requested limit is unchanged.
+
 ## 0.45.11 (2026-12-21)
 
 - Fix read-side behavior and input checks in transport with regression coverage. FB-8933d3c4dac6202f.
