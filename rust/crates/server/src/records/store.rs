@@ -833,6 +833,9 @@ fn last_observation(
 mod derived;
 #[path = "health.rs"]
 mod health;
+#[path = "selection.rs"]
+mod selection;
+pub(crate) use selection::Selection;
 #[path = "rebuild.rs"]
 mod rebuild;
 pub use rebuild::WandbRebuild;

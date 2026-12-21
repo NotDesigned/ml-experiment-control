@@ -48,8 +48,9 @@ struct CachedRunListRow {
     is_terminal: bool,
 }
 
-enum MetricRead {
+enum MetricRead<'a> {
     History,
+    Selected(crate::records::Selection<'a>),
     Latest,
     Recent,
 }
@@ -642,6 +643,22 @@ impl Api {
                 "canonical journal does not match the frozen Run",
             ));
         }
+        if let MetricRead::Selected(selection) = mode {
+            return records
+                .selected_metrics(&guard, attempt, selection)
+                .map_err(|e| match e {
+                    crate::records::Error::Invalid("metric history exceeds read budget") => error(
+                        413,
+                        "METRIC_HISTORY_LIMIT",
+                        "selected metric history exceeds the read budget",
+                    ),
+                    _ => error(
+                        409,
+                        "JOURNAL_UNAVAILABLE",
+                        "selected metric history is unavailable",
+                    ),
+                });
+        }
         if !matches!(mode, MetricRead::History) {
             let unavailable = || {
                 error(
@@ -919,7 +936,22 @@ impl Api {
                 attempt,
                 query: metric_query,
             } => {
-                let (records, complete) = match self.live_metrics(&snapshot, Some(&attempt)) {
+                let mut selected_only = false;
+                let full = self.live_metrics(&snapshot, Some(&attempt));
+                let result = match (full, metric_query.names.as_deref()) {
+                    (Err(e), Some(names))
+                        if e.code == "METRIC_HISTORY_LIMIT" && !names.is_empty() =>
+                    {
+                        selected_only = true;
+                        self.journal_metrics(
+                            &snapshot,
+                            Some(&attempt),
+                            MetricRead::Selected(crate::records::Selection::History(names)),
+                        )
+                    }
+                    (result, _) => result,
+                };
+                let (records, complete) = match result {
                     Ok(rows) => (rows, true),
                     Err(e)
                         if e.code == "METRIC_HISTORY_LIMIT"
@@ -945,6 +977,18 @@ impl Api {
                         complete,
                     }),
                 )?;
+                if selected_only && complete {
+                    // A name filter cannot certify omitted sibling metrics or
+                    // the completeness of their evaluation contexts.
+                    if response["truncated"] != true {
+                        response["validation"]["coverage"] =
+                            serde_json::json!("selected_metric_history");
+                    }
+                    response["validation"]["complete_history"] = serde_json::json!(false);
+                    if response["validation"]["state"] != "FAILED" {
+                        response["validation"]["state"] = serde_json::json!("PARTIAL");
+                    }
+                }
                 if !complete {
                     response["truncated"] = serde_json::json!(true);
                     response["validation"]["coverage"] =

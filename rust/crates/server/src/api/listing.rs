@@ -158,11 +158,15 @@ impl Api {
                 let mut slurm_elapsed = None;
                 let mut note: Option<String> = None;
 
-                if let Ok(Some(local)) = self.local_tracking_status(project, &reference.run_id) {
+                if snapshot
+                    .run
+                    .metadata
+                    .get("native_creation")
+                    .is_some_and(|v| v["format"] == ml_exp_core::local::FORMAT)
+                {
                     executor = Some("local".into());
-                    if let Some(st) = local["status"].as_str() {
-                        state = st.to_uppercase();
-                    }
+                    let local = self.local_status(project, &reference.run_id).ok()?;
+                    state = local["state"].as_str()?.to_uppercase();
                 } else if kind == RunKind::Cloud {
                     if let Some(cloud) = &self.cloud {
                         let meta_res = if include_cloud_action {
@@ -590,10 +594,9 @@ impl Api {
                     (end >= start).then_some((end - start) as u64)
                 })
             });
-            let (latest_obs, records) =
-                list_metrics(is_active, !metric_columns.is_empty(), |mode| {
-                    read(&snapshot, row_meta.attempt_id.as_deref(), mode)
-                });
+            let (latest_obs, records) = list_metrics(is_active, metric_columns, |mode| {
+                read(&snapshot, row_meta.attempt_id.as_deref(), mode)
+            });
             let mut step = latest_obs.get("step").cloned().unwrap_or(Value::Null);
             let latest_metric = if latest_obs.is_object() && latest_obs["name"].is_string() {
                 serde_json::json!({
@@ -840,12 +843,12 @@ impl Api {
 
 fn list_metrics(
     active: bool,
-    explicit_columns: bool,
+    columns: &[String],
     mut read: impl FnMut(MetricRead) -> Option<Vec<Value>>,
 ) -> (Value, Option<Vec<Value>>) {
     // Recent is in journal order. An empty window can mean the newest
     // batch exceeded the window budget, so keep the independent lookup.
-    let recent = if active && !explicit_columns {
+    let recent = if active && columns.is_empty() {
         read(MetricRead::Recent)
     } else {
         None
@@ -859,10 +862,13 @@ fn list_metrics(
         .or_else(|| recent.as_ref().and_then(|rows| rows.last().cloned()))
         .unwrap_or(Value::Null);
     // History can include derived events that are not live observations.
-    let records = if explicit_columns {
-        read(MetricRead::History)
-    } else {
+    let records = if columns.is_empty() {
         recent
+    } else {
+        read(MetricRead::Selected(crate::records::Selection::Columns {
+            names: columns,
+            throughput: active.then_some(is_throughput_metric),
+        }))
     };
     (latest, records)
 }
@@ -1020,6 +1026,7 @@ mod list_metric_tests {
                         match mode {
                             MetricRead::Latest => vec![latest],
                             MetricRead::Recent => vec![json!({"name":"tps","value":12}), latest],
+                            MetricRead::Selected(_) => panic!("unexpected column read"),
                             MetricRead::History => panic!("unexpected history read"),
                         }
                     };
@@ -1098,7 +1105,7 @@ mod list_metric_tests {
     #[test]
     fn active_list_reuses_one_recent_read_per_row_in_arrival_order() {
         let mut reads = 0;
-        let (latest, records) = list_metrics(true, false, |mode| {
+        let (latest, records) = list_metrics(true, &[], |mode| {
             assert!(matches!(mode, MetricRead::Recent));
             reads += 1;
             Some(vec![
@@ -1119,8 +1126,14 @@ mod list_metric_tests {
         let evaluation = json!({"name":"eval/score","step":50,"status":"VALID"});
         for active in [true, false] {
             for explicit in [true, false] {
-                let (latest, _) = list_metrics(active, explicit, |mode| match mode {
-                    MetricRead::Recent | MetricRead::History => Some(vec![evaluation.clone()]),
+                let names = if explicit {
+                    vec!["eval/score".into()]
+                } else {
+                    vec![]
+                };
+                let (latest, _) = list_metrics(active, &names, |mode| match mode {
+                    MetricRead::Recent | MetricRead::Selected(_) => Some(vec![evaluation.clone()]),
+                    MetricRead::History => panic!("unexpected full history read"),
                     MetricRead::Latest => Some(vec![training.clone()]),
                 });
                 assert_eq!(latest, training);
@@ -1130,24 +1143,25 @@ mod list_metric_tests {
     #[test]
     fn missing_window_preserves_latest_and_history_never_supplies_live_state() {
         for window in [None, Some(vec![])] {
-            let (latest, records) = list_metrics(true, false, |mode| match mode {
+            let (latest, records) = list_metrics(true, &[], |mode| match mode {
                 MetricRead::Recent => window.clone(),
                 MetricRead::Latest => Some(vec![json!({"step":7})]),
-                MetricRead::History => panic!("unexpected history read"),
+                MetricRead::History | MetricRead::Selected(_) => panic!("unexpected history read"),
             });
             assert_eq!(latest["step"], 7);
             assert_eq!(records, window);
         }
         for active in [true, false] {
-            let (latest, records) = list_metrics(active, true, |mode| match mode {
-                MetricRead::History => Some(vec![json!({"step":99})]),
+            let (latest, records) = list_metrics(active, &["loss".into()], |mode| match mode {
+                MetricRead::Selected(_) => Some(vec![json!({"step":99})]),
+                MetricRead::History => panic!("unexpected full history read"),
                 MetricRead::Latest => Some(vec![json!({"step":7})]),
                 MetricRead::Recent => panic!("unexpected recent read"),
             });
             assert_eq!(latest["step"], 7);
             assert_eq!(records.unwrap()[0]["step"], 99);
         }
-        let (_, records) = list_metrics(false, false, |mode| {
+        let (_, records) = list_metrics(false, &[], |mode| {
             assert!(matches!(mode, MetricRead::Latest));
             None
         });

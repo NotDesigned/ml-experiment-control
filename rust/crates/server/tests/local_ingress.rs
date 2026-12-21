@@ -237,6 +237,12 @@ fn multiple_packets_lost_ack_restart_exact_replay_finish_and_public_reads() {
     assert_eq!(run["current_attempt_id"], "attempt-001");
     assert_eq!(run["execution_kind"], "local");
     assert_eq!(run["local_execution"]["state"], "SUCCEEDED");
+    let page = client
+        .get("/api/runs/demo?state=succeeded&metric=train%2Floss")
+        .unwrap();
+    assert_eq!(page["runs"][0]["state"], "SUCCEEDED");
+    assert_eq!(page["runs"][0]["executor"], "local");
+    assert!(page["runs"][0]["metrics"]["train/loss"].is_number());
     let schema = client.get("/api/v2/openapi.json").unwrap();
     assert!(
         schema["paths"]["/api/local-runs/{project}/{run}/metrics"]
