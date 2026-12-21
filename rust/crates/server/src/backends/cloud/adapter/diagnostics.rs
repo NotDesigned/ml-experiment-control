@@ -59,6 +59,27 @@ impl<T: Transport> Adapter<T> {
         lines: u32,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
+        self.pai_diagnostics_with_logs(job, handle, lines, cancelled, pai::diagnostic_tail)
+    }
+
+    pub(crate) fn pai_exec_diagnostics(
+        &self,
+        job: &Job,
+        handle: &Handle,
+        lines: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
+        self.pai_diagnostics_with_logs(job, handle, lines, cancelled, pai::exec_log_tail)
+    }
+
+    fn pai_diagnostics_with_logs(
+        &self,
+        job: &Job,
+        handle: &Handle,
+        lines: u32,
+        cancelled: &AtomicBool,
+        log_tail: fn(&Value, usize) -> Vec<String>,
+    ) -> Result<Value> {
         handle.validate(&self.profile, job)?;
         let p = self.profile.try_pai().ok_or_else(Error::configuration)?;
         let row = self.raw_job(&handle.job_id, cancelled)?;
@@ -71,9 +92,7 @@ impl<T: Transport> Adapter<T> {
             let mut view = pai::diagnostic_pod(pod);
             let id = pod["PodId"].as_str().ok_or_else(Error::evidence)?;
             match self.call(p.pod_logs(&handle.job_id, id, lines), cancelled) {
-                Ok(value) => {
-                    view["logs"] = json!(pai::diagnostic_tail(&value["Logs"], lines as usize))
-                }
+                Ok(value) => view["logs"] = json!(log_tail(&value["Logs"], lines as usize)),
                 Err(error) => view["logs_error"] = failure(error),
             }
             pods.push(view);

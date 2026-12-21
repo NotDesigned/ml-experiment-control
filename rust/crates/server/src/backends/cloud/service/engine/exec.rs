@@ -72,6 +72,47 @@ struct SavedExecOutput {
     finished: bool,
 }
 
+impl SavedExecOutput {
+    fn from_payload(body: &Value) -> cloud::Result<Self> {
+        let invalid = || cloud::Error {
+            code: "INVALID_EXEC_OUTPUT".into(),
+            http_status: Some(422),
+            uncertain: false,
+        };
+        let raw_lines = body
+            .get("lines")
+            .and_then(Value::as_array)
+            .ok_or_else(invalid)?;
+        if raw_lines.len() > 4500 {
+            return Err(invalid());
+        }
+        let start_idx = raw_lines.len().saturating_sub(4000);
+        let mut lines = Vec::with_capacity(raw_lines.len() - start_idx);
+        for item in &raw_lines[start_idx..] {
+            let s = item.as_str().ok_or_else(invalid)?;
+            // The exchange bounds the whole request. Keep each retained line intact.
+            lines.push(experiment_redact::redact_line(s));
+        }
+        let exit_code = match body.get("exit_code") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(invalid)?,
+            ),
+        };
+        let finished = body
+            .get("finished")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(Self {
+            lines,
+            exit_code,
+            finished,
+        })
+    }
+}
+
 fn exec_output_slot_name(exec_id: &str) -> cloud::Result<String> {
     if exec_id.len() != 32 || !exec_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(cloud::Error::configuration());
@@ -780,7 +821,7 @@ impl Service {
             if let Ok(handle) = serde_json::from_value::<crate::backends::cloud::adapter::Handle>(
                 status["handle"].clone(),
             ) {
-                if let Ok(diag) = adapter.pai_provider_diagnostics(
+                if let Ok(diag) = adapter.pai_exec_diagnostics(
                     &saved.job,
                     &handle,
                     max_lines.clamp(100, 4000),
@@ -829,11 +870,6 @@ impl Service {
             http_status: Some(403),
             uncertain: false,
         };
-        let invalid = || cloud::Error {
-            code: "INVALID_EXEC_OUTPUT".into(),
-            http_status: Some(422),
-            uncertain: false,
-        };
         if attempt != "attempt-001" {
             return Err(denied());
         }
@@ -861,41 +897,55 @@ impl Service {
         if !saved.project.is_empty() && saved.project != project {
             return Err(denied());
         }
-        let raw_lines = body
-            .get("lines")
-            .and_then(Value::as_array)
-            .ok_or_else(invalid)?;
-        if raw_lines.len() > 4500 {
-            return Err(invalid());
-        }
-        let start_idx = raw_lines.len().saturating_sub(4000);
-        let mut lines = Vec::with_capacity(raw_lines.len() - start_idx);
-        for item in &raw_lines[start_idx..] {
-            let s = item.as_str().ok_or_else(invalid)?;
-            let clipped: String = s.chars().take(4096).collect();
-            lines.push(experiment_redact::redact_line(&clipped));
-        }
-        let exit_code = match body.get("exit_code") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(invalid)?,
-            ),
-        };
-        let finished = body
-            .get("finished")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let out_doc = SavedExecOutput {
-            lines,
-            exit_code,
-            finished,
-        };
+        let out_doc = SavedExecOutput::from_payload(body)?;
         let out_slot = exec_output_slot_name(exec_id)?;
         self.slots
             .replace_regular(OsStr::new(&out_slot), &encode(&out_doc)?)
             .map_err(io)?;
         Ok(json!({"recorded": true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_exp_core::cloud::pai;
+
+    #[test]
+    fn exec_output_round_trips_long_json_and_redacts_beyond_4096() {
+        let record = json!({"data": "x".repeat(8192), "end": "λ"});
+        let line = record.to_string();
+        let prefix = "z".repeat(4096);
+        let payload = json!({
+            "lines": [line, format!("{prefix} password=synthetic")],
+            "exit_code": 0,
+            "finished": true
+        });
+        let output = SavedExecOutput::from_payload(&payload).unwrap();
+        let saved: SavedExecOutput = serde_json::from_slice(&encode(&output).unwrap()).unwrap();
+        assert_eq!(saved.lines[0], line);
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved.lines[0]).unwrap(),
+            record
+        );
+        assert_eq!(saved.lines[1], format!("{prefix} password=<redacted>"));
+        assert_eq!(saved.exit_code, Some(0));
+        assert!(saved.finished);
+    }
+
+    #[test]
+    fn exec_provider_fallback_keeps_complete_rows_within_tail_budget() {
+        let line = json!({"data": "y".repeat(8192)}).to_string();
+        let marker = format!("{EXIT_MARKER}0");
+        let rows = json!(["older", line, marker]);
+        let logs = pai::exec_log_tail(&rows, 2);
+        assert_eq!(
+            logs,
+            pai::exec_log_tail(&json!(format!("{line}\n{marker}\n")), 2)
+        );
+        let diag = experiment_redact::redact_json(json!({"pods": [{"logs": logs}]}));
+        assert_eq!(extract_exec_logs_and_exit(&diag), (vec![line], Some(0)));
+        let oversized = json!(["x".repeat(256 * 1024), "last"]);
+        assert_eq!(pai::exec_log_tail(&oversized, 2), vec!["last"]);
     }
 }
