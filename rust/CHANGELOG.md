@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.16 (2026-12-21)
+
+- Let `--no-checkpoints` drop inherited scan and archive settings for an evaluation. Conflicting options supplied together and state retention pins still require a decision (FB-adfbedf41ae959a2, FB-6443cf0a008d5a9b, FB-5519aaf2421baa14, FB-056000f48c95a661).
+- Add `ml-exp wait PROJECT/RUN --until results-ready` for a verified, downloadable archive on the first observed Attempt. Multi-Run waits now finish watching the other Runs after one fails. Use `--any` for an early wakeup (FB-52c92bcf71aa803b).
+- Check the original submission for a delayed Slurm delivery or reconciliation receipt before reporting uncertainty. Recovery reads never repeat the write (FB-38d2ba6f581463da, FB-48627bcad81a8574, FB-10216d92a637fce8, FB-ebc25e519cef0563).
+- Classify local validation feedback by the command that failed and keep file names and arguments out of the report (FB-287c3a9bbeb686a6, FB-61833806cb5ad8f2, FB-db6e614e1c0f507e).
+
 ## 0.45.15 (2026-12-21)
 
 - Show the Run name alone on W&B for the first Attempt and append `/a2`, `/a3` and so on for independent retries. Keep existing W&B names on resume and when publishing late metrics. Run IDs, groups, metric history and MLflow names are unchanged.

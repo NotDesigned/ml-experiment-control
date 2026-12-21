@@ -4,7 +4,7 @@ use crate::{
     Output, Reported, confirm, env_group, hooks, printed, report, submissions_directory,
     write_stdout_line,
 };
-use ml_exp_client::{Client, config, presentation};
+use ml_exp_client::{Client, config, presentation, submit::CheckpointSettings};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn handle(
@@ -72,6 +72,11 @@ pub(crate) fn handle(
         detach: _,
         command,
     } = submit_args;
+    let cli_checkpoints = CheckpointSettings {
+        disabled: no_checkpoints.then_some(true),
+        glob: checkpoint_glob,
+        archive: checkpoint_archive,
+    };
     let validated_requirements = match requirements {
         Some(raw) => {
             ml_exp_core::cloud::agent::validate_requirements_path(&raw).map_err(|e| {
@@ -379,18 +384,8 @@ pub(crate) fn handle(
                                 auto_purge_state_on_success
                                     || repo_cfg.auto_purge_state_on_success == Some(true),
                             ),
-                        checkpoint_glob: item
-                            .checkpoint_glob
-                            .clone()
-                            .or_else(|| defs.checkpoint_glob.clone())
-                            .or_else(|| checkpoint_glob.clone())
-                            .or(repo_cfg.checkpoint_glob),
-                        checkpoint_archive: item
-                            .checkpoint_archive
-                            .clone()
-                            .or_else(|| defs.checkpoint_archive.clone())
-                            .or_else(|| checkpoint_archive.clone())
-                            .or(repo_cfg.checkpoint_archive),
+                        checkpoint_defaults: repo_cfg.checkpoints,
+                        checkpoints: item.checkpoints(defs, &cli_checkpoints),
                         exclude: {
                             let mut ex = repo_cfg.exclude;
                             for p in &exclude {
@@ -400,10 +395,6 @@ pub(crate) fn handle(
                             }
                             ex
                         },
-                        no_checkpoints: item
-                            .no_checkpoints
-                            .or(defs.no_checkpoints)
-                            .unwrap_or(no_checkpoints || repo_cfg.no_checkpoints == Some(true)),
                         retry_on_preempt: item
                             .retry_on_preempt
                             .or(defs.retry_on_preempt)
@@ -702,8 +693,8 @@ pub(crate) fn handle(
                     keep_state: keep_state || repo_cfg.keep_state == Some(true),
                     auto_purge_state_on_success: auto_purge_state_on_success
                         || repo_cfg.auto_purge_state_on_success == Some(true),
-                    checkpoint_glob: checkpoint_glob.or(repo_cfg.checkpoint_glob),
-                    checkpoint_archive: checkpoint_archive.or(repo_cfg.checkpoint_archive),
+                    checkpoint_defaults: repo_cfg.checkpoints,
+                    checkpoints: cli_checkpoints,
                     exclude: {
                         let mut ex = repo_cfg.exclude;
                         for p in exclude {
@@ -713,7 +704,6 @@ pub(crate) fn handle(
                         }
                         ex
                     },
-                    no_checkpoints: no_checkpoints || repo_cfg.no_checkpoints == Some(true),
                     retry_on_preempt: retry_on_preempt.or(repo_cfg.retry_on_preempt),
                     max_continuations: effective_max_continuations,
                     drain_grace_seconds: resolve_drain_grace(

@@ -30,9 +30,7 @@ pub struct RepoConfig {
     pub stall_timeout_seconds: Option<u64>,
     pub keep_state: Option<bool>,
     pub auto_purge_state_on_success: Option<bool>,
-    pub checkpoint_glob: Option<String>,
-    pub checkpoint_archive: Option<String>,
-    pub no_checkpoints: Option<bool>,
+    pub checkpoints: submit::CheckpointSettings,
     pub torchrun: Option<bool>,
     pub auto_update: Option<bool>,
     pub gpus: Option<u32>,
@@ -118,15 +116,7 @@ impl RepoConfig {
         if ov.auto_purge_state_on_success.is_some() {
             self.auto_purge_state_on_success = ov.auto_purge_state_on_success;
         }
-        if ov.checkpoint_glob.is_some() {
-            self.checkpoint_glob = ov.checkpoint_glob.clone();
-        }
-        if ov.checkpoint_archive.is_some() {
-            self.checkpoint_archive = ov.checkpoint_archive.clone();
-        }
-        if ov.no_checkpoints.is_some() {
-            self.no_checkpoints = ov.no_checkpoints;
-        }
+        self.checkpoints = self.checkpoints.clone().overlay(ov.checkpoints.clone());
         if ov.torchrun.is_some() {
             self.torchrun = ov.torchrun;
         }
@@ -758,7 +748,7 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                     "checkpoint_glob must be a safe $STATE_DIR-relative pattern",
                 )
             })?;
-            cfg.checkpoint_glob = Some(s);
+            cfg.checkpoints.glob = Some(s);
         }
         "checkpoint_archive" => {
             let raw = if let Some(s) = parse_string(rhs) {
@@ -778,7 +768,7 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
                         "checkpoint_archive must be \"all\", \"final\", or \"off\"",
                     )
                 })?;
-            cfg.checkpoint_archive = Some(mode.as_str().to_owned());
+            cfg.checkpoints.archive = Some(mode.as_str().to_owned());
         }
         "exclude" => {
             cfg.exclude = parse_string_array(rhs)
@@ -810,7 +800,7 @@ fn apply_root_key(cfg: &mut RepoConfig, key: &str, rhs: &str, line: usize) -> Re
             cfg.backend_timeout_seconds = Some(secs);
         }
         "no_checkpoints" => {
-            cfg.no_checkpoints = Some(
+            cfg.checkpoints.disabled = Some(
                 parse_bool(rhs).ok_or_else(|| parse_err(line, "no_checkpoints must be boolean"))?,
             );
         }
@@ -1016,6 +1006,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evaluation_profile_overrides_inherited_checkpoint_management() {
+        let cfg = RepoConfig::parse_ml_exp_toml(
+            r#"
+checkpoint_glob = "weights/step-*.pt"
+checkpoint_archive = "all"
+[profiles.eval]
+no_checkpoints = true
+"#,
+        )
+        .unwrap();
+        let eval = cfg.with_profile("eval").unwrap();
+        assert_eq!(eval.checkpoints.disabled, Some(true));
+        assert_eq!(eval.checkpoints.glob, None);
+        assert_eq!(eval.checkpoints.archive, None);
+        assert_eq!(cfg.checkpoints.glob.as_deref(), Some("weights/step-*.pt"));
+    }
+
+    #[test]
     fn parses_ml_exp_toml_and_pyproject_tool_section() {
         let toml_src = r#"
 # R-GDN repo defaults
@@ -1047,7 +1055,7 @@ eval_benchmarks = "@eval_v2"
         assert_eq!(cfg.retry_on_preempt, Some(5));
         assert_eq!(cfg.keep_state, Some(true));
         assert_eq!(
-            cfg.checkpoint_glob.as_deref(),
+            cfg.checkpoints.glob.as_deref(),
             Some("work/train/checkpoints/step_*.pt")
         );
         assert_eq!(cfg.torchrun, Some(true));

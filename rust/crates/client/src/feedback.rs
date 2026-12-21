@@ -17,6 +17,36 @@ pub enum WaitExit {
     Failed,
 }
 
+// Error::Submit is shared by many CLI commands. Derive the category from
+// Clap's subcommand name, never from user-supplied paths or error details.
+fn validation_label(command: &str, detail: &str) -> String {
+    if matches!(command, "submit" | "exec") && detail.starts_with("invalid or reserved environment")
+    {
+        return "SUBMIT_ENV_INVALID".into();
+    }
+    if command == "submit" {
+        return if detail.contains("uses ht-run") {
+            "SUBMIT_MOUNT_UNSUPPORTED"
+        } else if detail.contains("--resume-from") {
+            "SUBMIT_RESUME_INVALID"
+        } else if detail.contains("metrics SDK support") {
+            "SUBMIT_AGENT_OUTDATED"
+        } else {
+            "SUBMIT_VALIDATION"
+        }
+        .into();
+    }
+    if command.is_empty()
+        || command.len() > 48
+        || !command
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return "CLIENT_VALIDATION".into();
+    }
+    format!("{}_ERROR", command.replace('-', "_").to_ascii_uppercase())
+}
+
 fn classify(
     command: &str,
     event: Option<String>,
@@ -43,24 +73,7 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
-            Error::Submit(_) if command == "results" => ("friction", "RESULTS_ERROR".into()),
-            Error::Submit(s) => (
-                "friction",
-                if s.starts_with("invalid or reserved environment") {
-                    "SUBMIT_ENV_INVALID"
-                } else if s.contains("uses ht-run") {
-                    "SUBMIT_MOUNT_UNSUPPORTED"
-                } else if s.contains("--resume-from") {
-                    "SUBMIT_RESUME_INVALID"
-                } else if s.contains("metrics SDK support") {
-                    "SUBMIT_AGENT_OUTDATED"
-                } else if command == "exec" {
-                    "EXEC_ERROR"
-                } else {
-                    "SUBMIT_VALIDATION"
-                }
-                .into(),
-            ),
+            Error::Submit(s) => ("friction", validation_label(command, s)),
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
             _ => ("bug", code(&error.code()).to_owned()),
         }
@@ -232,6 +245,42 @@ mod tests {
             classify("exec", None, Some(&specific)).unwrap().1,
             "SUBMIT_ENV_INVALID"
         );
+    }
+
+    #[test]
+    fn cat_errors_hide_paths_and_preserve_prior_events() {
+        let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
+        assert_eq!(
+            classify("cat", None, Some(&invalid)),
+            Some(("friction", "CAT_ERROR".into()))
+        );
+
+        let missing = Error::Submit(
+            "file '--resume-from' not found in verified archive. Available: sample.txt".into(),
+        );
+        assert_eq!(
+            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
+            Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
+        );
+    }
+
+    #[test]
+    fn non_submit_validation_keeps_the_originating_command() {
+        assert_eq!(
+            validation_label("not/a/canonical/name", "secret"),
+            "CLIENT_VALIDATION"
+        );
+        for (command, label) in [
+            ("reconcile", "RECONCILE_ERROR"),
+            ("attach-eval", "ATTACH_EVAL_ERROR"),
+            ("data", "DATA_ERROR"),
+        ] {
+            let err = Error::Submit("private path /tmp/data/--resume-from".into());
+            assert_eq!(
+                classify(command, None, Some(&err)),
+                Some(("friction", label.into()))
+            );
+        }
     }
 
     #[test]
