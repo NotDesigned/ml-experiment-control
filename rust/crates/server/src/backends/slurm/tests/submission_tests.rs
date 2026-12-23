@@ -1026,6 +1026,11 @@ fn project_edit_leaves_a_running_attempt_observable_and_cancellable() {
     assert_eq!(cancelling["cancellation"]["job_id"], "24827");
     let cancels = f.root.path().join("cancel-calls");
     assert_eq!(fs::read_to_string(&cancels).unwrap(), "call\n");
+    let repeated = service
+        .cancel(id, &format!("CANCEL {id}"), NOW, &flag)
+        .unwrap();
+    assert_eq!(repeated["cancellation"]["job_id"], "24827");
+    assert_eq!(fs::read_to_string(&cancels).unwrap(), "call\n");
 
     // A repeated submit is refused by the first-spend gate. Nothing is replayed.
     assert!(matches!(
@@ -3152,6 +3157,110 @@ fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
     }
     assert_eq!(reopened.get(id, &now).unwrap()["status"], "VERIFIED");
     assert_eq!(d.sbatch_calls(), 1);
+}
+
+#[test]
+fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
+    let d = Delivering::new();
+    let service = Arc::new(d.service());
+    let (now, transition_id) = crate::projects::transition_context().unwrap();
+    let expires = crate::renewal::expiry(&now).unwrap();
+    let clock = || Context {
+        now: &now,
+        expires: &expires,
+        transition_id: &transition_id,
+    };
+    let mut request = creation_request(&d.f);
+    request.run_id = "cancel-dispatch".into();
+    request.code_source_id = Some(d.f.runtime.source_id.clone());
+    service.create_run("demo", request, &now).unwrap();
+    let value = service
+        .prepare("demo", "cancel-dispatch", approval(), clock())
+        .unwrap();
+    let id = value["submission_id"].as_str().unwrap();
+    let prepared = d.slot("cancel-dispatch");
+    d.f.tools(&prepared);
+    d.observed(&prepared, "24827");
+
+    let hold = d.f.root.path().join("cancel-hold");
+    fs::write(&hold, "").unwrap();
+    let script = d.f.root.path().join("fake-ssh");
+    let original = fs::read_to_string(&script).unwrap();
+    fs::write(
+        &script,
+        original.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\nwhile test -f {}; do sleep 0.02; done\n",
+                quote(&hold)
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    service.start_dispatchers().unwrap();
+    let send = || {
+        service
+            .dispatch(
+                id,
+                &format!("EXECUTE {id}"),
+                "",
+                clock(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+    };
+    let view = send();
+    assert_eq!(view["status"], "PREPARED");
+    assert!(view["dispatch_phase"].is_string());
+
+    let flag = AtomicBool::new(false);
+    assert!(matches!(
+        service.cancel(id, &format!("CANCEL {id}"), &now, &flag),
+        Err(ServiceError::Busy)
+    ));
+    let busy = crate::error::Error::from(ServiceError::Busy);
+    assert_eq!(busy.status, 503);
+    assert_eq!(busy.code, "SUBMISSION_BUSY");
+    assert!(!d.f.root.path().join("cancel-calls").exists());
+
+    fs::remove_file(hold).unwrap();
+    let queue =
+        d.f.settings
+            .registry_root
+            .join("submissions/slots")
+            .join(format!(
+                "dispatch-{}.json",
+                prepared.request.intent().target.backend_id
+            ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "delivery did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(send()["status"], "VERIFIED");
+
+    let scancel = d.f.root.path().join("scancel");
+    fs::write(
+        &scancel,
+        "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = 24827 ] || exit 99\nprintf 'call\\n' >> \"$CANCEL_CALLS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&scancel, fs::Permissions::from_mode(0o700)).unwrap();
+    let cancelled = service
+        .cancel(id, &format!("CANCEL {id}"), &now, &flag)
+        .unwrap();
+    assert_eq!(cancelled["cancellation"]["job_id"], "24827");
+    let calls = d.f.root.path().join("cancel-calls");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+
+    service
+        .cancel(id, &format!("CANCEL {id}"), &now, &flag)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
 }
 
 #[test]
