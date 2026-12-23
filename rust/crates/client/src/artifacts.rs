@@ -339,9 +339,27 @@ fn destination(path: &Path) -> Result<PathBuf, Error> {
     {
         return Err(invalid());
     }
-    let parent = path.parent().ok_or_else(invalid)?;
-    ml_exp_io::directory::Directory::open(parent, false).map_err(|_| invalid())?;
-    Ok(path)
+    let parent = resolved(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    Directory::open(&parent, false).map_err(|_| invalid())?;
+    Ok(parent.join(path.file_name().ok_or_else(invalid)?))
+}
+/// The user chose this directory, so links leading to it are theirs. Resolve them once;
+/// everything below the result is still opened without following links. Windows keeps the
+/// given path, where canonical paths take the verbatim form.
+fn resolved(dir: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(unix) {
+        dir.canonicalize()
+    } else {
+        Ok(dir.to_owned())
+    }
+}
+fn output_directory(dir: &Path) -> Result<(PathBuf, Directory), Error> {
+    if cfg!(unix) {
+        std::fs::create_dir_all(dir).map_err(local_output)?;
+    }
+    let dir = resolved(dir).map_err(local_output)?;
+    let root = Directory::open(&dir, true).map_err(local_output)?;
+    Ok((dir, root))
 }
 /// A repeated command verifies the existing complete local tar and sends only
 /// the same proof. It never overwrites a file or redownloads after release.
@@ -602,7 +620,7 @@ pub fn download_and_extract_filtered(
         }
     }
 
-    Directory::open(&dir, true).map_err(local_output)?;
+    output_directory(&dir)?;
     if matched_paths.is_empty() {
         return Ok(json!({
             "submission_id": action,
@@ -700,10 +718,10 @@ fn unpack_download(
     health: &Value,
     globs: &[String],
 ) -> Result<(Value, usize), Error> {
-    let root = Directory::open(dir, true).map_err(local_output)?;
+    let (dir, root) = output_directory(dir)?;
     let temporary = tempfile::Builder::new()
         .suffix(".tar")
-        .tempfile_in(dir)
+        .tempfile_in(&dir)
         .map_err(local_output)?;
     let path = temporary.path().to_owned();
     let name = path
@@ -1004,8 +1022,17 @@ mod extraction_tests {
             if fault == "conflict" {
                 std::fs::create_dir(&member).unwrap();
             }
-            let error =
-                unpack_download(&stream, ACTION, output.path(), false, &health, &[]).unwrap_err();
+            #[cfg(unix)]
+            let links = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            let chosen = {
+                let link = links.path().join("outputs");
+                std::os::unix::fs::symlink(output.path(), &link).unwrap();
+                link
+            };
+            #[cfg(not(unix))]
+            let chosen = output.path().to_owned();
+            let error = unpack_download(&stream, ACTION, &chosen, false, &health, &[]).unwrap_err();
             assert_eq!(stream.downloads.get(), 1);
             if fault == "conflict" {
                 assert!(error.to_string().contains("no acknowledgement sent"));

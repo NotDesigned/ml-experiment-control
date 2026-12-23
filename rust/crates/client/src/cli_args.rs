@@ -96,7 +96,8 @@ pub(crate) enum Command {
         after_help = "Examples:\n  ml-exp submit my-run --gpus 4 -- python src/train.py --lr 3e-4\n  ml-exp submit my-run --gpus 4 --seeds 0,1,2 --torchrun -- src/train.py\n\n\
 Repeating the same command finds the same job and sends nothing new.\n\n\
 Managed runs reserve $OUTPUT_DIR/metrics.jsonl for the ml_exp SDK.\n\
-Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl."
+Write custom history to a separate file such as $OUTPUT_DIR/history.jsonl.\n\
+The code directory is read-only in a job. Write results under $OUTPUT_DIR and resumable state under $STATE_DIR."
     )]
     Submit(Box<SubmitArgs>),
     /// Show active Runs across ALL Projects with per-executor GPU/NPU usage summary.
@@ -1143,7 +1144,7 @@ pub(crate) enum Data {
     /// List retained dataset identities and delivery readiness; `--shared` lists pre-staged shared datasets across executors.
     #[command(visible_alias = "ls")]
     List {
-        #[arg(long)]
+        #[arg(long, short = 'p')]
         project: Option<String>,
         #[arg(long)]
         executor: Option<String>,
@@ -2491,6 +2492,9 @@ pub(crate) struct SubmitArgs {
     /// Tiered W&B mirroring policy: `on_metric` (default: skip empty shell unless >=1 metric logged), `always`, or `off`.
     #[arg(long, value_parser = parse_wandb_mirror_arg)]
     pub(crate) wandb_mirror: Option<String>,
+    /// Keep this submission off W&B (same as `--wandb-mirror off`).
+    #[arg(long, conflicts_with = "wandb_mirror")]
+    pub(crate) no_wandb: bool,
     /// Append W&B metrics onto an existing Run's W&B curve (`RUN` in the same Project; supports multi-hop chains).
     #[arg(long = "wandb-resume-from", visible_alias = "lineage")]
     pub(crate) wandb_resume_from: Option<String>,
@@ -2665,6 +2669,30 @@ mod v025_cli_alias_tests {
             .unwrap();
         assert!(help.contains("reserve $OUTPUT_DIR/metrics.jsonl"));
         assert!(help.contains("$OUTPUT_DIR/history.jsonl"));
+        assert!(help.contains("code directory is read-only"));
+    }
+
+    #[test]
+    fn data_list_project_and_no_wandb_shorthands_parse() {
+        std::thread::Builder::new()
+            .stack_size(crate::STACK_BYTES)
+            .spawn(|| {
+                assert!(Args::try_parse_from(["ml-exp", "data", "list", "-p", "demo"]).is_ok());
+                let submit = |extra: &[&str]| {
+                    let mut args = vec!["ml-exp", "submit", "sample-run", "--no-wandb"];
+                    args.extend(extra);
+                    args.extend(["--", "true"]);
+                    Args::try_parse_from(args)
+                };
+                let Command::Submit(parsed) = submit(&[]).unwrap().command else {
+                    panic!("expected submit");
+                };
+                assert!(parsed.no_wandb);
+                assert!(submit(&["--wandb-mirror", "always"]).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

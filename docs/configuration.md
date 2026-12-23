@@ -127,7 +127,7 @@ time = "4h"
 min_gpus = 2                       # optional elastic GPU step-down floor
 queue_timeout = "5m"               # queue wait before stepping down to `min_gpus`
 tracking = "mlflow,wandb"
-path_prepend = ["/opt/venv/bin"]   # prepended to container PATH so `python` resolves cleanly
+path_prepend = ["/opt/venv/bin"]   # leads PATH in the job so `python` resolves cleanly
 metrics = ["val/loss", "eval/acc"] # default metric keys for `ml-exp list` and `ml-exp metrics`
 
 [env]

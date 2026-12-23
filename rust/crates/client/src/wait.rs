@@ -175,10 +175,11 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
             }
         }
         WaitUntil::StepAtLeast(target) => {
-            if current_step(val).is_some_and(|s| s >= target) || state == "SUCCEEDED" {
-                RunOutcome::Satisfied
-            } else if is_failure(state) {
+            // A failure after the target step is still a failure the caller must see.
+            if is_failure(state) {
                 RunOutcome::FailedEarly
+            } else if current_step(val).is_some_and(|s| s >= target) || state == "SUCCEEDED" {
+                RunOutcome::Satisfied
             } else {
                 RunOutcome::Pending
             }
@@ -304,7 +305,8 @@ pub fn run(
         .is_some_and(|caps| caps.iter().any(|v| v == "native-scheduler-observation.v1"));
     let mut submission_ids: Vec<Option<Option<String>>> = vec![None; targets.len()];
     let mut poll_round: u64 = 0;
-    let mut consecutive_transient_errors: u32 = 0;
+    // Per Run, so a healthy sibling cannot hide one that never recovers.
+    let mut transient_errors: Vec<u32> = vec![0; targets.len()];
 
     let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
         if !can_refresh || (options.until == WaitUntil::ResultsReady && target.attempt.is_none()) {
@@ -339,11 +341,12 @@ pub fn run(
             };
             let mut val = match status::observe(client, health, None, sel, false) {
                 Ok(val) => {
-                    if consecutive_transient_errors > 0 {
+                    if transient_errors[idx] > 0 {
                         on_event(&format!(
-                            "[wait] API connection recovered after {consecutive_transient_errors} transient error(s)"
+                            "[wait] API connection recovered after {} transient error(s)",
+                            transient_errors[idx]
                         ));
-                        consecutive_transient_errors = 0;
+                        transient_errors[idx] = 0;
                     }
                     val
                 }
@@ -351,11 +354,11 @@ pub fn run(
                     let within_timeout =
                         options.timeout == Duration::ZERO || started.elapsed() < options.timeout;
                     if crate::transport::is_transient_poll_error(&err)
-                        && consecutive_transient_errors < MAX_TRANSIENT_POLL_ERRORS
+                        && transient_errors[idx] < MAX_TRANSIENT_POLL_ERRORS
                         && within_timeout
                     {
-                        consecutive_transient_errors += 1;
-                        let raw_backoff = transient_poll_backoff(consecutive_transient_errors);
+                        transient_errors[idx] += 1;
+                        let raw_backoff = transient_poll_backoff(transient_errors[idx]);
                         let sleep_for = if options.timeout > Duration::ZERO {
                             options
                                 .timeout
@@ -365,8 +368,9 @@ pub fn run(
                             raw_backoff
                         };
                         on_event(&format!(
-                            "[wait] transient API error ({err}); retrying in {}s ({consecutive_transient_errors}/{MAX_TRANSIENT_POLL_ERRORS})...",
-                            sleep_for.as_secs().max(1)
+                            "[wait] transient API error ({err}); retrying in {}s ({}/{MAX_TRANSIENT_POLL_ERRORS})...",
+                            sleep_for.as_secs().max(1),
+                            transient_errors[idx]
                         ));
                         if !sleep_for.is_zero() {
                             std::thread::sleep(sleep_for);
@@ -625,6 +629,12 @@ mod tests {
             evaluate_run(&failed, WaitUntil::StepAtLeast(500)),
             RunOutcome::FailedEarly
         );
+        let mut failed_past_target = running_500.clone();
+        failed_past_target["run_state"] = json!("FAILED");
+        assert_eq!(
+            evaluate_run(&failed_past_target, WaitUntil::StepAtLeast(500)),
+            RunOutcome::FailedEarly
+        );
 
         assert_eq!(
             evaluate_run(&running_500, WaitUntil::Terminal),
@@ -836,5 +846,80 @@ mod tests {
             "expected recovery notice in events: {events:?}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_healthy_sibling_does_not_hide_a_run_that_never_recovers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Detached: it serves until the test process ends.
+        std::thread::spawn(move || {
+            while let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") && socket.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&buf);
+                let line = request.lines().next().unwrap_or("");
+                let (status, body) = if line.contains("broken") {
+                    ("503 Service Unavailable", json!({}))
+                } else if line.contains("/collection") {
+                    (
+                        "200 OK",
+                        json!({"project":"p","run_id":"healthy","attempt_id":"attempt-001","status":"NOT_OBSERVED"}),
+                    )
+                } else if line.contains("/attempts ") {
+                    (
+                        "200 OK",
+                        json!({"project":"p","run_id":"healthy","current_attempt_id":"attempt-001",
+                            "attempts":[{"attempt_id":"attempt-001","identity":"healthy::attempt-001","state":"RUNNING"}]}),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({"project":"p","run_id":"healthy",
+                            "evidence":{"scheduler":{"attempt_id":"attempt-001","state":"RUNNING"}}}),
+                    )
+                };
+                let body = body.to_string();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let client = Client::new(&base, "test-wait-token".into()).unwrap();
+        let target = |run: &str| WaitTarget {
+            project: "p".into(),
+            run_id: run.into(),
+            attempt: None,
+        };
+        let opts = Options {
+            until: WaitUntil::Terminal,
+            any: false,
+            timeout: Duration::from_secs(20),
+            interval: Duration::from_secs(2),
+            tail_lines: 0,
+        };
+        let mut retries = Vec::new();
+        let _ = run(
+            &client,
+            &json!({}),
+            &[target("healthy"), target("broken")],
+            &opts,
+            |e| {
+                assert!(!e.contains("recovered"), "{e}");
+                if e.contains("transient API error") {
+                    retries.push(e.to_owned());
+                }
+            },
+        );
+        assert!(retries[1].contains("(2/"), "{retries:?}");
     }
 }

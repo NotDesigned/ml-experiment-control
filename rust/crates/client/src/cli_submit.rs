@@ -36,6 +36,7 @@ pub(crate) fn handle(
         mlflow_experiment,
         wandb_project,
         wandb_mirror,
+        no_wandb,
         wandb_resume_from,
         new_wandb_run,
         keep_state,
@@ -72,6 +73,11 @@ pub(crate) fn handle(
         detach: _,
         command,
     } = submit_args;
+    let wandb_mirror = if no_wandb {
+        Some("off".into())
+    } else {
+        wandb_mirror
+    };
     let cli_checkpoints = CheckpointSettings {
         disabled: no_checkpoints.then_some(true),
         glob: checkpoint_glob,

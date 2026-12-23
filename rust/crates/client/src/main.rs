@@ -2254,6 +2254,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             }
                         } else {
                             let mut before_submission = Vec::new();
+                            let mut already_finished: Vec<String> = Vec::new();
                             let mut verified: Vec<String> = Vec::new();
                             let mut pending: Vec<String> = Vec::new();
                             let mut uncertain: Vec<String> = Vec::new();
@@ -2274,6 +2275,13 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         .as_str()
                                         .unwrap_or("backend unreachable or timeout");
                                     uncertain.push(format!("{name} ({reason})"));
+                                } else if is_verified
+                                    && val["job_state"]
+                                        .as_str()
+                                        .or_else(|| ml_exp_client::submit::job_state(val))
+                                        == Some("SUCCEEDED")
+                                {
+                                    already_finished.push(name.clone());
                                 } else if is_verified {
                                     verified.push(name.clone());
                                 } else {
@@ -2285,6 +2293,12 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                 lines.push(format!(
                                     "Cancelled before submission: {}.",
                                     before_submission.join(", ")
+                                ));
+                            }
+                            if !already_finished.is_empty() {
+                                lines.push(format!(
+                                    "Already finished successfully, nothing was cancelled: {}.",
+                                    already_finished.join(", ")
                                 ));
                             }
                             if !verified.is_empty() {

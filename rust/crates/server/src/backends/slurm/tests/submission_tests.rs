@@ -2877,6 +2877,27 @@ fn native_continue_freezes_an_earlier_checkpoint_and_the_current_parent_separate
     assert_eq!(repeated["reused"], true);
 }
 
+#[test]
+fn retry_accepts_a_project_found_under_the_projects_root() {
+    let (mut d, service, first) = running_diagnostic();
+    fail_diagnostic(&d);
+    drop(service);
+    let projects = d.f.root.path().join("projects");
+    fs::create_dir(&projects).unwrap();
+    fs::rename(d.f.root.path().join("project"), projects.join("demo")).unwrap();
+    d.f.settings.projects.clear();
+    d.f.settings.projects_root = Some(projects.clone());
+    let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
+    d.service()
+        .retry(&first, restart, NOW, &AtomicBool::new(false))
+        .unwrap();
+    assert!(
+        projects
+            .join("demo/runs/diagnostic/attempts/attempt-002/attempt.json")
+            .is_file()
+    );
+}
+
 fn foreign_eval_source(f: &Fixture) -> Value {
     // Same registry, different approved project and distinct source contents.
     let project = f.root.path().join("other");

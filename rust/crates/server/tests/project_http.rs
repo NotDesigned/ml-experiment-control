@@ -284,6 +284,13 @@ fn native_cli_lifecycle_and_auto_discovered_reads_survive_restart_without_resurr
         );
         assert_eq!(result["active"], active);
         assert_eq!(client.health().unwrap()["projects"], usize::from(active));
+        if !active {
+            assert!(matches!(
+                client.get("/api/projects/demo/datasets/pai-h200"),
+                Err(ClientError::Http(failure))
+                    if failure.status == 404 && failure.error_code == "PROJECT_INACTIVE"
+            ));
+        }
     }
     let current = revision(&client, &health);
     let before = fixture.ledger_bytes();

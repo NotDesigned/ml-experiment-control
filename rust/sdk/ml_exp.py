@@ -9,7 +9,8 @@ from pathlib import Path
 import threading
 import time
 
-__version__ = "0.45.16"
+__version__ = "0.45.17"
+_HISTORY_LOCK_SECONDS = 5
 _active = None
 _lock = threading.RLock()
 _context = {"epoch", "timestamp", "dataset_id", "variant_id", "checkpoint_id",
@@ -177,14 +178,18 @@ class Run:
 
     def _append(self, stream, lines):
         # A history reader may need longer than one polling interval to
-        # hash the prefix. Never flush through its shared lock.
+        # hash the prefix. Give it a few seconds, then write anyway: a stuck
+        # reader may retry its read, but it must never stall training.
         if self._history_lock is not None:
             import fcntl
+            deadline = time.monotonic() + _HISTORY_LOCK_SECONDS
             while True:
                 try:
                     fcntl.flock(self._history_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        break
                     time.sleep(0.005)
         try:
             stream.writelines(lines)

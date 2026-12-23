@@ -848,25 +848,44 @@ pub fn parse_timeout(value: &str) -> Result<u64, String> {
     parse_time(trimmed)
 }
 
-/// `90`, `90s`, `10m`, `2h` or `1d`.
+/// `90`, `90s`, `10m`, `2h`, `1d`, or units from large to small such as `3h30m`.
 pub fn parse_time(value: &str) -> Result<u64, String> {
-    let (number, unit) = match value.char_indices().last() {
-        Some((index, unit)) if unit.is_ascii_alphabetic() => (&value[..index], unit),
-        _ => (value, 's'),
-    };
-    let factor = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86400,
-        _ => return Err("use a time such as 90s, 10m, 2h or 1d".into()),
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(factor))
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| "use a time such as 90s, 10m, 2h or 1d".into())
+    let invalid = || "use a time such as 90s, 10m, 2h, 3h30m or 1d".to_owned();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return if seconds > 0 {
+            Ok(seconds)
+        } else {
+            Err(invalid())
+        };
+    }
+    let (mut total, mut rest, mut previous) = (0u64, value, u64::MAX);
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(invalid)?;
+        let factor = match rest.as_bytes()[end] {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            b'd' => 86400,
+            _ => return Err(invalid()),
+        };
+        if factor >= previous {
+            return Err(invalid());
+        }
+        total = rest[..end]
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(factor))
+            .and_then(|n| n.checked_add(total))
+            .ok_or_else(invalid)?;
+        previous = factor;
+        rest = &rest[end + 1..];
+    }
+    if total == 0 {
+        return Err(invalid());
+    }
+    Ok(total)
 }
 
 /// `KEY=VALUE`.
@@ -1883,7 +1902,7 @@ fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
 }
 
 /// The scheduler's state, normalized, from either kind of backend.
-fn job_state(submission: &Value) -> Option<&str> {
+pub fn job_state(submission: &Value) -> Option<&str> {
     submission
         .pointer("/cloud_observation/observation/state")
         .or_else(|| submission.pointer("/execution/result/observation/status/state"))
@@ -5384,10 +5403,26 @@ mod tests {
             ("10m", 600),
             ("2h", 7200),
             ("1d", 86400),
+            ("3h30m", 12600),
+            ("1d2h3m4s", 93784),
         ] {
             assert_eq!(parse_time(text), Ok(seconds), "{text}");
         }
-        for text in ["", "0", "m", "10x", "-5m", "1.5h", "99999999999999999999d"] {
+        for text in [
+            "",
+            "0",
+            "0h0m",
+            "m",
+            "10x",
+            "10µ",
+            "-5m",
+            "1.5h",
+            "3h30",
+            "30m3h",
+            "1h1h",
+            "99999999999999999999d",
+            "213503982334601d1d",
+        ] {
             assert!(parse_time(text).is_err(), "{text}");
         }
     }

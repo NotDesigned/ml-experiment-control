@@ -100,6 +100,7 @@ async fn list(
         return http_effect::failure(e);
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        api.ensure_active(&project)?;
         if let Some(cloud) = api.cloud().filter(|c| c.accepts(&executor)) {
             return cloud.dataset_list(&project, &executor).map_err(Into::into);
         }

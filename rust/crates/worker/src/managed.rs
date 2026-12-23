@@ -972,19 +972,6 @@ fn normalize_runtime_path(environment: &mut BTreeMap<String, String>, relative_a
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         );
     }
-    if let Some(prepend_raw) = environment.get("ML_EXP_PATH_PREPEND").cloned() {
-        let mut current = environment.get("PATH").cloned().unwrap_or_default();
-        let entries: Vec<&str> = prepend_raw
-            .split(':')
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        for entry in entries.into_iter().rev() {
-            prepend_path_entry(&mut current, entry);
-        }
-        if !current.is_empty() {
-            environment.insert("PATH".into(), current);
-        }
-    }
     for prefix_var in ["CONDA_PREFIX", "VIRTUAL_ENV"] {
         if let Some(prefix) = environment
             .get(prefix_var)
@@ -998,6 +985,20 @@ fn normalize_runtime_path(environment: &mut BTreeMap<String, String>, relative_a
             if !current.is_empty() {
                 environment.insert("PATH".into(), current);
             }
+        }
+    }
+    // Written last, so directories the user named lead even an active environment.
+    if let Some(prepend_raw) = environment.get("ML_EXP_PATH_PREPEND").cloned() {
+        let mut current = environment.get("PATH").cloned().unwrap_or_default();
+        let entries: Vec<&str> = prepend_raw
+            .split(':')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        for entry in entries.into_iter().rev() {
+            prepend_path_entry(&mut current, entry);
+        }
+        if !current.is_empty() {
+            environment.insert("PATH".into(), current);
         }
     }
 }
@@ -1103,7 +1104,7 @@ mod runtime_path_tests {
     }
 
     #[test]
-    fn virtual_env_and_path_prepend_preserve_host_path_with_venv_first() {
+    fn virtual_env_and_path_prepend_preserve_host_path_with_user_entries_first() {
         let mut env = BTreeMap::from([
             ("PATH".into(), "/usr/local/cuda/bin:/usr/bin:/bin".into()),
             (
@@ -1116,7 +1117,7 @@ mod runtime_path_tests {
         normalize_runtime_path(&mut env, true);
         assert_eq!(
             env["PATH"],
-            "/home/u/work/R-GDN/.venv/bin:/home/u/miniconda3/envs/base/bin:/opt/venv/bin:/custom/bin:/usr/local/cuda/bin:/usr/bin:/bin"
+            "/opt/venv/bin:/custom/bin:/home/u/work/R-GDN/.venv/bin:/home/u/miniconda3/envs/base/bin:/usr/local/cuda/bin:/usr/bin:/bin"
         );
     }
 }

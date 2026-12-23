@@ -262,7 +262,7 @@ impl Api {
         self.discovery_projects.contains(project)
             || (!self.project_files.contains_key(project) && self.settings.projects_root.is_some())
     }
-    fn ensure_active(&self, project: &str) -> Result<(), Error> {
+    pub(crate) fn ensure_active(&self, project: &str) -> Result<(), Error> {
         if let Some(service) = &self.lifecycle {
             let active = service.active_projects()?;
             if !active.contains(project) {

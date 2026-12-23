@@ -50,6 +50,27 @@ class Tests(unittest.TestCase):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     @unittest.skipUnless(os.name == "posix", "requires flock")
+    def test_stuck_history_reader_never_stalls_training(self):
+        import fcntl
+
+        lock_path = self.path.with_name("metrics.lock")
+        with lock_path.open("x+b") as reader, patch.dict(os.environ, {
+                "ML_EXP_METRICS_FILE": str(self.path),
+                "ML_EXP_METRICS_LOCK": str(lock_path)}):
+            with ml_exp.init() as run:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                now = [0.0]
+
+                def advance(_delay):
+                    now[0] += 1
+
+                with patch.object(ml_exp.time, "monotonic", side_effect=lambda: now[0]), \
+                        patch.object(ml_exp.time, "sleep", side_effect=advance) as wait:
+                    run.log_train(step=7, loss=0.5)
+                self.assertEqual(wait.call_count, ml_exp._HISTORY_LOCK_SECONDS)
+                self.assertEqual(json.loads(self.path.read_text())["step"], 7)
+
+    @unittest.skipUnless(os.name == "posix", "requires flock")
     def test_slow_history_reader_advances_across_continuous_logging(self):
         import fcntl
 

@@ -20,7 +20,8 @@ runs:
     - name: Verify TLC and run the model suite
       shell: bash
       env:
-        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        # The merge ref's first parent. The event's base can be older than the checkout.
+        PR_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         STATECHART: ${{ github.workspace }}/.ops/pstack/pstack/skills/statechart/scripts/statechart
         TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
         JAVA_TOOL_OPTIONS: -Xms32m -Xmx192m -XX:ActiveProcessorCount=2 -XX:+UseParallelGC -XX:TieredStopAtLevel=1
