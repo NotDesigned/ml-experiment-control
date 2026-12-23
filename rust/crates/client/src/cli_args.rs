@@ -1802,8 +1802,8 @@ pub(crate) enum AgentTokenCmd {
         /// Max concurrent agent sessions allowed in this executor pool (default `4` ephemeral, `1` persistent).
         #[arg(long)]
         max_sessions: Option<u32>,
-        /// Heartbeat lease TTL in seconds before an unresponsive agent's jobs transition to PREEMPTED (default `45`).
-        #[arg(long, default_value_t = 45)]
+        /// Heartbeat lease TTL in seconds before an unresponsive agent's jobs transition to PREEMPTED (default `120`).
+        #[arg(long, default_value_t = 120)]
         lease_ttl: u64,
         /// Optional human note describing this token.
         #[arg(long)]
