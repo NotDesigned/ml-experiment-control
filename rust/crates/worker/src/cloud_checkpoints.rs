@@ -882,7 +882,7 @@ fn seal_tree(directory: &Directory, depth: usize) -> Result<()> {
 }
 
 mod slurm_sync;
-pub use slurm_sync::sync_slurm;
+pub use slurm_sync::{sync_slurm, sync_slurm_guarded};
 
 /// Runs on the Slurm gateway before any scheduler action. Never read the
 /// foreign state_root, even if the same pathname happens to exist here.

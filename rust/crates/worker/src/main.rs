@@ -62,6 +62,84 @@ fn run(args: Args) -> std::io::Result<ml_exp_worker::Execution> {
     )
 }
 
+// SSH closes stdin after sending the request. Flush a single JSON whitespace
+// byte on stdout so a lost reader is detected even during a blocking PUT.
+#[cfg(unix)]
+fn check_reply(output: &mut impl std::io::Write) -> std::io::Result<()> {
+    output.write_all(b" ")?;
+    output.flush()
+}
+
+#[cfg(unix)]
+fn monitor_upload(
+    mut output: impl std::io::Write,
+    done: std::sync::mpsc::Receiver<()>,
+    interval: Duration,
+) -> std::io::Result<()> {
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(interval) {
+        check_reply(&mut output)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn watch_upload() -> std::io::Result<std::sync::mpsc::Sender<()>> {
+    let mut output = std::io::stdout();
+    check_reply(&mut output)?;
+    let (guard, done) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        // Hold the lock until the upload guard drops. The reply writer then
+        // acquires it without any heartbeat interleaving with the JSON.
+        let result = monitor_upload(output.lock(), done, Duration::from_secs(1));
+        if result.is_err() {
+            // This binary invocation owns just one upload. Exit releases its
+            // open checkpoint even if the file has already been unlinked.
+            std::process::exit(1);
+        }
+    })?;
+    Ok(guard)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn upload_watch_accepts_request_eof_but_rejects_a_lost_reply_peer() {
+    use std::{net::Shutdown, os::unix::net::UnixStream, sync::mpsc};
+    let (mut output, mut peer) = UnixStream::pair().unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    check_reply(&mut output).unwrap();
+    let (guard, done) = mpsc::channel();
+    drop(guard);
+    monitor_upload(&output, done, Duration::ZERO).unwrap();
+
+    use std::io::{Read, Write};
+    let reply = ml_exp_core::slurm::staging::SyncResult::Uploaded {
+        part_crc64: vec![42],
+        file_sha256: vec!["a".repeat(64)],
+    };
+    let json = serde_json::to_vec(&reply).unwrap();
+    output.write_all(&json).unwrap();
+    let mut received = vec![0; json.len() + 1];
+    peer.set_nonblocking(true).unwrap();
+    peer.read_exact(&mut received).unwrap();
+    assert!(matches!(
+        serde_json::from_slice(&received),
+        Ok(ml_exp_core::slurm::staging::SyncResult::Uploaded { .. })
+    ));
+
+    drop(peer);
+    assert_eq!(
+        check_reply(&mut output).unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    let (_active, done) = mpsc::channel();
+    assert_eq!(
+        monitor_upload(output, done, Duration::ZERO)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+}
+
 fn main() -> ExitCode {
     #[cfg(unix)]
     {
@@ -79,9 +157,10 @@ fn main() -> ExitCode {
         {
             Some(ml_exp_core::slurm::staging::CHECKPOINT_SYNC) => {
                 if arguments.next().is_none()
-                    && ml_exp_worker::cloud_checkpoints::sync_slurm(
+                    && ml_exp_worker::cloud_checkpoints::sync_slurm_guarded(
                         std::io::stdin().lock(),
-                        std::io::stdout().lock(),
+                        std::io::stdout(),
+                        watch_upload,
                     )
                     .is_ok()
                 {
