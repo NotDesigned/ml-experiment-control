@@ -66,6 +66,11 @@ fn classify(
             "friction",
             match exit {
                 WaitExit::Timeout => "WAIT_TIMEOUT",
+                WaitExit::Failed
+                    if event.as_deref() == Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE") =>
+                {
+                    "WAIT_OBSERVATION_UNAVAILABLE"
+                }
                 WaitExit::Failed => "WAIT_RUN_FAILED",
             }
             .to_owned(),
@@ -307,6 +312,29 @@ mod tests {
     }
 
     #[test]
+    fn wait_observation_unavailable_is_distinct_from_run_failure() {
+        let event = Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".to_owned());
+        assert_eq!(
+            classify("wait", event, Some(&WaitExit::Failed)),
+            Some((
+                "friction",
+                "WAIT_OBSERVATION_UNAVAILABLE after HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".into()
+            ))
+        );
+        assert_eq!(
+            classify(
+                "wait",
+                Some("HTTP 503 API_ERROR".into()),
+                Some(&WaitExit::Failed)
+            ),
+            Some((
+                "friction",
+                "WAIT_RUN_FAILED after HTTP 503 API_ERROR".into()
+            ))
+        );
+    }
+
+    #[test]
     fn classify_final_outcome_without_forwarding_details() {
         let event = Some("HTTP 503 API_ERROR".to_owned());
         assert_eq!(
@@ -320,6 +348,16 @@ mod tests {
         assert_eq!(
             classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,
             "WAIT_RUN_FAILED"
+        );
+        assert_eq!(
+            classify(
+                "wait",
+                Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".into()),
+                Some(&WaitExit::Failed)
+            )
+            .unwrap()
+            .1,
+            "WAIT_OBSERVATION_UNAVAILABLE after HTTP 503 WORKER_OBSERVATION_UNAVAILABLE"
         );
         assert_eq!(
             classify("submit", None, Some(&Error::Submit("secret".into())))
