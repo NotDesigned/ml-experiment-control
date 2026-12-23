@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 /// Newest first. Entries move from the first file to an archive when it grows too long.
 const RAW_CHANGELOG: &str = concat!(
     include_str!("../../../CHANGELOG.md"),
+    include_str!("../../../changelog/0.41.0-0.43.1.md"),
     include_str!("../../../changelog/0.21-0.40.md"),
 );
 
