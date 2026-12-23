@@ -1024,34 +1024,37 @@ fn pytest_preflight_error(
     let referenced_requirements = instructions(&normalized_dockerfile)
         .into_iter()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
+            let mut words = line.splitn(2, char::is_whitespace);
             if !words
                 .next()
                 .is_some_and(|word| word.eq_ignore_ascii_case("RUN"))
             {
                 return None;
             }
-            let tokens: Vec<&str> = words.collect();
-            let executable = tokens.first().and_then(|word| word.rsplit('/').next());
-            let pip_install = executable.is_some_and(|name| {
-                matches!(name, "pip" | "pip3") && tokens.get(1) == Some(&"install")
-            }) || executable
-                .is_some_and(|name| matches!(name, "python" | "python3"))
-                && tokens.windows(3).any(|triple| {
-                    triple[0]
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| matches!(name, "python" | "python3"))
-                        && triple[1] == "-m"
-                        && triple[2] == "pip"
+            let command = words.next().unwrap_or_default();
+            command.split([';', '&', '|']).find_map(|segment| {
+                let tokens: Vec<&str> = segment.split_whitespace().collect();
+                let executable = tokens.first().and_then(|word| word.rsplit('/').next());
+                let pip_install = executable.is_some_and(|name| {
+                    matches!(name, "pip" | "pip3") && tokens.get(1) == Some(&"install")
+                }) || executable
+                    .is_some_and(|name| matches!(name, "python" | "python3"))
+                    && tokens.windows(3).any(|triple| {
+                        triple[0]
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| matches!(name, "python" | "python3"))
+                            && triple[1] == "-m"
+                            && triple[2] == "pip"
+                    })
+                    && tokens.iter().any(|word| *word == "install");
+                if !pip_install {
+                    return None;
+                }
+                tokens.windows(2).find_map(|pair| {
+                    (pair[0] == "-r" || pair[0] == "--requirement").then(|| pair[1].to_owned())
                 })
-                && tokens.iter().any(|word| *word == "install");
-            if !pip_install {
-                return None;
-            }
-            tokens
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-r" || pair[0] == "--requirement").then_some(pair[1]))
+            })
         })
         .collect::<std::collections::HashSet<_>>();
     let installed_by_requirements = requirement_files.iter().any(|(path, body, implicit)| {
@@ -6079,6 +6082,14 @@ mod tests {
             pytest_preflight_error(
                 &["pytest".into()],
                 "FROM python@sha256:0000\nRUN python -m pip install -r requirements.txt\n",
+                &[("requirements.txt", "pytest==8.0\n", false)]
+            )
+            .is_none()
+        );
+        assert!(
+            pytest_preflight_error(
+                &["pytest".into()],
+                "FROM python@sha256:0000\nRUN echo ok && pip install -r requirements.txt\n",
                 &[("requirements.txt", "pytest==8.0\n", false)]
             )
             .is_none()

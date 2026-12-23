@@ -5969,6 +5969,10 @@ fn client() -> std::process::ExitCode {
     ) {
         return print_grouped_help();
     }
+    if let Some(message) = unknown_submit_arguments(&raw_args) {
+        eprintln!("{message}");
+        return std::process::ExitCode::from(2);
+    }
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json = args.json;

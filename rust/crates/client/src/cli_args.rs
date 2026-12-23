@@ -1,5 +1,5 @@
 //! CLI argument and subcommand definitions for the `ml-exp` binary.
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use ml_exp_client::{observation, projects, submissions};
 use std::path::PathBuf;
 
@@ -11,6 +11,46 @@ pub(crate) fn parse_allocation_tier(raw: &str) -> Result<String, String> {
                 "invalid allocation tier '{raw}' (expected `auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, or `spot-only`/`idle_only`)"
             )
         })
+}
+
+pub(crate) fn unknown_submit_arguments(raw: &[String]) -> Option<String> {
+    let submit_index = raw.iter().position(|arg| arg == "submit")?;
+    let mut known = std::collections::HashSet::new();
+    let mut add_arguments = |command: &clap::Command| {
+        for arg in command.get_arguments() {
+            if let Some(long) = arg.get_long() {
+                known.insert(format!("--{long}"));
+            }
+            known.extend(
+                arg.get_visible_aliases()
+                    .iter()
+                    .map(|alias| format!("--{alias}")),
+            );
+        }
+    };
+    let command = Args::command();
+    add_arguments(&command);
+    if let Some(submit) = command.find_subcommand("submit") {
+        add_arguments(submit);
+    }
+    let unknown = raw
+        .iter()
+        .skip(submit_index + 1)
+        .take_while(|arg| arg.as_str() != "--")
+        .filter(|arg| arg.starts_with("--"))
+        .map(|arg| arg.split('=').next().unwrap_or(arg).to_owned())
+        .filter(|arg| !known.contains(arg))
+        .collect::<Vec<_>>();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "error: unexpected arguments {} found",
+            unknown
+                .iter()
+                .map(|arg| format!("'{arg}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 fn parse_checkpoint_archive_mode(s: &str) -> Result<String, String> {
@@ -2620,8 +2660,8 @@ pub(crate) struct SubmitArgs {
     /// Submit multiple seeds from one source pack, e.g. `--seeds 0,1,2`.
     #[arg(long, value_delimiter = ',')]
     pub(crate) seeds: Vec<i64>,
-    /// Explicit Run name (compatible with `--run NAME` / `--name NAME`; positional `ml-exp submit NAME` also works).
-    #[arg(long, visible_alias = "name")]
+    /// Explicit Run name (compatible with `--run NAME`; positional `ml-exp submit NAME` also works).
+    #[arg(long)]
     pub(crate) run: Option<String>,
     /// Dockerfile inside the directory (`Dockerfile` or `ml-exp.toml` unless given).
     #[arg(long)]
@@ -2662,6 +2702,28 @@ mod doc_examples;
 mod v025_cli_alias_tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn submit_reports_all_unknown_long_arguments_before_clap_exits() {
+        let args = [
+            "ml-exp",
+            "submit",
+            "--name",
+            "synthetic-run",
+            "--cmd",
+            "python",
+            "--mystery",
+            "--",
+            "pytest",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let error = unknown_submit_arguments(&args).expect("unknown flags");
+        assert!(error.contains("'--name'"), "{error}");
+        assert!(error.contains("'--cmd'"), "{error}");
+        assert!(error.contains("'--mystery'"), "{error}");
+    }
 
     #[test]
     fn submit_detach_aliases_preserve_async_defaults_and_payload() {
@@ -2943,9 +3005,9 @@ mod v025_cli_alias_tests {
                         .unwrap();
                 assert!(matches!(a.command, Command::Results { output: Some(p), .. } if p == PathBuf::from("/tmp/out")));
 
-                // submit --name
+                // submit --run
                 let b = Args::try_parse_from([
-                    "ml-exp", "submit", "--name", "my-run", "--", "python", "train.py",
+                    "ml-exp", "submit", "--run", "my-run", "--", "python", "train.py",
                 ])
                 .unwrap();
                 assert!(
