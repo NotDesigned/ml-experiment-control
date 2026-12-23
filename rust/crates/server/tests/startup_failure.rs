@@ -6,7 +6,7 @@ use ml_exp_core::{
     sources::Policy,
 };
 use ml_exp_server::{
-    cloud_runs::{Service, Settings},
+    backends::cloud::service::{Service, Settings},
     read_config, sources,
 };
 use serde_json::{Value, json};

@@ -7,7 +7,7 @@ fn submission_composition_requires_the_same_complete_read_scope() {
     let service = Arc::new(f.service("ledger", true).with_run_creation(true).unwrap());
     let mut changed = f.settings.clone();
     changed.projects[0].discover_runs = Some(false);
-    let api = crate::read_api::Api::open(changed)
+    let api = crate::api::Api::open(changed)
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap();
@@ -84,11 +84,10 @@ fn trusted_image_worker_changes_only_launch_entry_and_keeps_scientific_command_f
         original["command"],
         json!(["python", "-u", "/workspace/train.py"])
     );
-    let package = ml_exp_core::slurm::staging::plan(prepared.request.intent(), manifest.as_bytes())
-        .unwrap()
-        .unwrap()
-        .managed
-        .unwrap();
+    let package =
+        ml_exp_core::slurm::staging::admit(prepared.request.intent(), manifest.as_bytes())
+            .unwrap()
+            .managed;
     assert_eq!(
         package.manifest.argv,
         vec!["python", "-u", "/workspace/train.py"]
@@ -151,13 +150,12 @@ fn backend_checkpoint_registration_and_explicit_new_run_restore_are_scoped_and_i
             .unwrap()["checkpoints"],
         json!([])
     );
-    let plan = ml_exp_core::slurm::staging::plan(
+    let plan = ml_exp_core::slurm::staging::admit(
         frozen.request.intent(),
         frozen.request.prepared_content().unwrap().0.as_bytes(),
     )
-    .unwrap()
     .unwrap();
-    let config = plan.managed.unwrap().config;
+    let config = plan.managed.config;
     ml_exp_worker::managed::initialize(&config).unwrap();
     ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
     let registered = service

@@ -143,11 +143,7 @@ fn staged(root: &str, attempt_bytes: &[u8]) -> slurm_managed::Package {
         manifest_sha256: helper::sha256_bytes(attempt_bytes),
         script_sha256: helper::sha256_bytes(b"#!/bin/sh\n"),
     };
-    staging::plan(&intent, attempt_bytes)
-        .unwrap()
-        .unwrap()
-        .managed
-        .unwrap()
+    staging::admit(&intent, attempt_bytes).unwrap().managed
 }
 fn private_directory(path: &Path) {
     fs::create_dir_all(path).unwrap();

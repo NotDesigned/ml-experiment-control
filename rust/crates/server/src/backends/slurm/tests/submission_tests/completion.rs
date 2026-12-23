@@ -47,13 +47,12 @@ impl ModelAttempt {
 
     pub(crate) fn receive(&self, service: &Service) {
         let request = &self.prepared.request;
-        let plan = ml_exp_core::slurm::staging::plan(
+        let plan = ml_exp_core::slurm::staging::admit(
             request.intent(),
             request.prepared_content().unwrap().0.as_bytes(),
         )
-        .unwrap()
         .unwrap();
-        let config = plan.managed.unwrap().config;
+        let config = plan.managed.config;
         ml_exp_worker::managed::initialize(&config).unwrap();
         ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
         service

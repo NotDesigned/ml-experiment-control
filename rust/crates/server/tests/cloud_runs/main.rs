@@ -9,8 +9,8 @@ use ml_exp_server::{
     backends::cloud::{
         adapter::{Adapter, Profile, Transport},
         outbox::Outbox,
+        service::{Service, Settings},
     },
-    cloud_runs::{Service, Settings},
     read_config, sources,
 };
 use serde_json::{Value, json};
@@ -271,7 +271,7 @@ fn create_reuse_restart_and_frozen_guard_without_provider_effects() {
         request_id: "c".repeat(32),
         confirmation: format!("RENEW {old}"),
     };
-    let context = || ml_exp_server::submissions::Context {
+    let context = || ml_exp_server::backends::slurm::service::Context {
         now: "2026-10-29T01:00:00Z",
         expires: "2026-10-29T01:30:00Z",
         transition_id: "99999999999999999999999999999999",

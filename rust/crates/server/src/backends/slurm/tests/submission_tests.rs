@@ -2,8 +2,8 @@
 //! native helper processes. Scheduler binaries and SSH are owned fixtures.
 use super::*;
 use crate::{
+    backends::slurm::service::{Backend, Context, Error as ServiceError, Service},
     read_config, sources,
-    submissions::{Backend, Context, Error as ServiceError, Service},
 };
 use ml_exp_core::{
     first_submission::native::{self, Approval, Prepared, Profile, Runtime},
@@ -357,7 +357,7 @@ fn slurm_derived_metrics_wait_for_drain_and_reuse_the_accepted_batch() {
     let bytes = br#"{"name":"eval/accuracy","value":0.75,"unit":"accuracy","step":1}"#;
     let digest = format!("{:x}", Sha256::digest(bytes));
     let service = Arc::new(service);
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap()

@@ -43,7 +43,8 @@ impl Delivering {
             )
             .unwrap();
         }
-        let builder: Arc<dyn crate::submissions::RuntimeBuilder> = self.workers.clone();
+        let builder: Arc<dyn crate::backends::slurm::service::RuntimeBuilder> =
+            self.workers.clone();
         Service::open(
             self.f.settings.clone(),
             self.f.source.clone(),

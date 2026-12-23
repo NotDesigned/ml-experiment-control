@@ -98,7 +98,7 @@ fn api_refuses_submission_service_bound_to_another_source_instance_or_workspace(
     let f = Fixture::new();
     let service = Arc::new(f.service("ledger", true));
     let other = Arc::new(sources::Service::open(&f.settings, None).unwrap());
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(other)
         .unwrap();
@@ -255,11 +255,9 @@ fn newly_materialized_image_keeps_its_source_directory_through_the_launch_packag
     let value: Prepared = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let request = value.request;
     let (manifest, script) = request.prepared_content().unwrap();
-    let package = ml_exp_core::slurm::staging::plan(request.intent(), manifest.as_bytes())
+    let package = ml_exp_core::slurm::staging::admit(request.intent(), manifest.as_bytes())
         .unwrap()
-        .unwrap()
-        .managed
-        .unwrap();
+        .managed;
     assert_eq!(package.manifest.workdir, "/ml-expd/source");
     assert_eq!(package.config.workdir, Path::new("/ml-expd/source"));
     assert!(script.contains("--pwd /ml-expd/source"));
@@ -332,7 +330,7 @@ fn creation_refuses_reformatted_original_files_without_replacing_them() {
 async fn run_creation_http_and_native_status_work_without_authored_run_files() {
     let f = Fixture::new();
     let service = Arc::new(f.service("ledger", true).with_run_creation(true).unwrap());
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap()

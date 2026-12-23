@@ -49,12 +49,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-// For two sealed test files only, `tests/cloud_runs.rs` and `submission_tests.rs`,
-// which name these paths. All other code names the real ones.
-#[doc(hidden)]
-pub use api as read_api;
-#[doc(hidden)]
-pub use backends::{cloud::service as cloud_runs, slurm::service as submissions};
 use ml_exp_io::read_private;
 use serde_json::json;
 use std::{path::Path, sync::Arc};

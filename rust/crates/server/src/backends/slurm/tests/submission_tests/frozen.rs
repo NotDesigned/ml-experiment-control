@@ -244,13 +244,12 @@ fn project_edit_leaves_a_running_attempt_observable_and_cancellable() {
     service
         .execute(id, &submit, "", context(3), &AtomicBool::new(false))
         .unwrap();
-    let plan = ml_exp_core::slurm::staging::plan(
+    let plan = ml_exp_core::slurm::staging::admit(
         prepared.request.intent(),
         prepared.request.prepared_content().unwrap().0.as_bytes(),
     )
-    .unwrap()
     .unwrap();
-    let config = plan.managed.unwrap().config;
+    let config = plan.managed.config;
     ml_exp_worker::managed::initialize(&config).unwrap();
     ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
 

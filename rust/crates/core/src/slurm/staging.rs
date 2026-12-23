@@ -241,22 +241,6 @@ pub fn admit(intent: &helper::FrozenIntent, manifest: &[u8]) -> helper::Result<P
     })
 }
 
-/// What `plan` hands back: the managed package and nothing else.
-#[doc(hidden)]
-pub struct Admitted {
-    pub managed: Option<super::managed::Package>,
-}
-/// `admit` in the shape `backends/slurm/tests/submission_tests.rs` reads. That
-/// file is pinned by the no-replay guard and calls this as
-/// `plan(..).unwrap().unwrap().managed.unwrap()`, so the name and the two options
-/// stay until its owner allows the edit. Production code calls `admit`.
-#[doc(hidden)]
-pub fn plan(intent: &helper::FrozenIntent, manifest: &[u8]) -> helper::Result<Option<Admitted>> {
-    Ok(Some(Admitted {
-        managed: Some(admit(intent, manifest)?.managed),
-    }))
-}
-
 pub fn checkpoint_context(
     intent: &helper::FrozenIntent,
     manifest: &[u8],

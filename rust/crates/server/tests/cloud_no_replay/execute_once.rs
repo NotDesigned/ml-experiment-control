@@ -238,8 +238,8 @@ pub(super) fn renewal(action: &str) -> ml_exp_core::renewal::Request {
 /// What the preparation route tells the cloud service about the Slurm executors.
 pub(super) fn external(
     slurm: &slurm_service::Service,
-) -> ml_exp_server::cloud_runs::ExternalExecutors {
-    ml_exp_server::cloud_runs::ExternalExecutors {
+) -> ml_exp_server::backends::cloud::service::ExternalExecutors {
+    ml_exp_server::backends::cloud::service::ExternalExecutors {
         executors: slurm.executors(),
         code_delivery: slurm.code_executors(),
     }

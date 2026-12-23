@@ -71,13 +71,12 @@ fn long_preparation_releases_metadata_lock_and_honors_cancellation_without_dispa
 fn managed_launch_is_staged_with_exact_local_binding_and_keeps_control_outputs_fresh() {
     let (root, helper, request) = staged_fixture();
     assert_eq!(handle(&helper, &request).outcome, ReplyOutcome::Prepared);
-    let plan = ml_exp_core::slurm::staging::plan(
+    let plan = ml_exp_core::slurm::staging::admit(
         request.intent(),
         request.prepared_content().unwrap().0.as_bytes(),
     )
-    .unwrap()
     .unwrap();
-    let package = plan.managed.unwrap();
+    let package = plan.managed;
     let config: ml_exp_core::managed::Config = serde_json::from_slice(
         &fs::read(attempt(root.path()).join("managed-config.json")).unwrap(),
     )
@@ -140,7 +139,7 @@ fn managed_environment_admission_and_large_sealed_configuration_are_checked_befo
     let mut intent = request.intent().clone();
     intent.staging.worker.base_environment.clear();
     assert!(
-        ml_exp_core::slurm::staging::plan(
+        ml_exp_core::slurm::staging::admit(
             &intent,
             request.prepared_content().unwrap().0.as_bytes()
         )

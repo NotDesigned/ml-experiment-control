@@ -128,7 +128,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         .unwrap();
     assert_eq!(result["status"], "RECONCILE_REQUIRED");
     assert_eq!(result["execution"]["safe_to_retry"], false);
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap()
@@ -138,7 +138,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
     assert_eq!(exact["submissions"][0]["submission_id"], id);
     assert_eq!(exact["submissions"][0]["attempt_id"], "attempt-001");
     let query =
-        crate::read_api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
+        crate::api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
     let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
         .unwrap()
         .unix_timestamp() as f64;
@@ -157,7 +157,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         Some("active_first=true"),
         Some("state=running,unconfirmed&include_expired=false"),
     ] {
-        let view = crate::read_api::project_runs_query(raw).unwrap();
+        let view = crate::api::project_runs_query(raw).unwrap();
         let recent = api.project_runs("demo", &view, start + 86_399.0).unwrap();
         assert_eq!(recent["runs"][0]["state"], "UNCONFIRMED");
         let expired = api.project_runs("demo", &view, start + 86_400.0).unwrap();
@@ -165,7 +165,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         assert_eq!(expired["runs"], json!([]));
     }
     for raw in ["state=unconfirmed", "include_expired=true"] {
-        let view = crate::read_api::project_runs_query(Some(raw)).unwrap();
+        let view = crate::api::project_runs_query(Some(raw)).unwrap();
         let page = api.project_runs("demo", &view, start + 86_400.0).unwrap();
         assert_eq!(page["runs"][0]["unconfirmed_expired"], true);
     }
@@ -175,7 +175,7 @@ fn lost_response_reopens_same_slot_and_reconciles_without_second_sbatch() {
         (Some("state=all"), 1),
         (Some("state=all&include_expired=false"), 0),
     ] {
-        let view = crate::read_api::active_runs_query(raw).unwrap();
+        let view = crate::api::active_runs_query(raw).unwrap();
         let page = api.active_runs(&view, start + 86_400.0).unwrap();
         assert_eq!(page["total_matched"], count, "{raw:?}");
         assert_eq!(page["summary"]["total_gpus"], 0);
@@ -347,7 +347,7 @@ fn concurrent_preparation_keeps_a_single_slot_and_submission_identity() {
             Ok(view) => {
                 ids.insert(view["submission_id"].as_str().unwrap().to_owned());
             }
-            Err(crate::submissions::Error::Busy) => {}
+            Err(crate::backends::slurm::service::Error::Busy) => {}
             Err(error) => panic!("unexpected prepare failure: {error}"),
         }
     }

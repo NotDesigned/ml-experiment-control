@@ -29,13 +29,12 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
             .join("project/runs/train/attempts/attempt-001/attempt.json"),
     )
     .unwrap();
-    let plan = ml_exp_core::slurm::staging::plan(
+    let plan = ml_exp_core::slurm::staging::admit(
         prepared.request.intent(),
         prepared.request.prepared_content().unwrap().0.as_bytes(),
     )
-    .unwrap()
     .unwrap();
-    let config = plan.managed.unwrap().config;
+    let config = plan.managed.config;
     ml_exp_worker::managed::initialize(&config).unwrap();
     ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
     // The job has finished on the cluster. Only sacct has been sampled.
@@ -331,7 +330,7 @@ pub(super) struct Workers {
     pub(super) sent: std::sync::atomic::AtomicUsize,
 }
 
-impl crate::submissions::RuntimeBuilder for Workers {
+impl crate::backends::slurm::service::RuntimeBuilder for Workers {
     fn slurm_runtime(&self, _: &str, _: &str, _: &str) -> Result<Runtime, ServiceError> {
         Err(ServiceError::Authority)
     }

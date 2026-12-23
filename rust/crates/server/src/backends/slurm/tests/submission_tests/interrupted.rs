@@ -70,7 +70,7 @@ fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
     // Lose only the slot. Keep the independently committed claim and request.
     fs::remove_file(f.slot()).unwrap();
     let service = Arc::new(reopened);
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap()
@@ -91,7 +91,7 @@ fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
             .is_none()
     );
     let query =
-        crate::read_api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
+        crate::api::project_runs_query(Some("state=unconfirmed&active_first=true")).unwrap();
     let start = time::OffsetDateTime::parse(NOW, &time::format_description::well_known::Rfc3339)
         .unwrap()
         .unix_timestamp() as f64;
@@ -111,10 +111,10 @@ fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
         );
         let detail = api
             .query(
-                crate::read_api::Query {
+                crate::api::Query {
                     project: "demo".into(),
                     run: "train".into(),
-                    view: crate::read_api::View::Run,
+                    view: crate::api::View::Run,
                 },
                 now,
             )
@@ -139,7 +139,7 @@ pub(super) fn http_app(f: &Fixture, enabled: bool) -> axum::Router {
 }
 
 pub(super) fn http_app_with_service(f: &Fixture, service: Arc<Service>) -> axum::Router {
-    let api = crate::read_api::Api::open(f.settings.clone())
+    let api = crate::api::Api::open(f.settings.clone())
         .unwrap()
         .with_sources(f.source.clone())
         .unwrap()

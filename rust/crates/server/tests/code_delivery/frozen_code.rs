@@ -224,15 +224,17 @@ fn an_attempt_reads_only_its_own_frozen_code_and_the_run_can_say_what_it_was_mad
         .experiment_prepare(
             "demo",
             on_slurm,
-            Some(&ml_exp_server::cloud_runs::ExternalExecutors {
-                executors: BTreeMap::from([("slurm-test".to_owned(), true)]),
-                code_delivery: Default::default(),
-            }),
+            Some(
+                &ml_exp_server::backends::cloud::service::ExternalExecutors {
+                    executors: BTreeMap::from([("slurm-test".to_owned(), true)]),
+                    code_delivery: Default::default(),
+                },
+            ),
         )
         .unwrap_err();
     assert_eq!(refused.code, "CODE_DELIVERY_UNSUPPORTED");
     // A Slurm executor that delivers code takes it, under the same limit as PAI.
-    let delivering = ml_exp_server::cloud_runs::ExternalExecutors {
+    let delivering = ml_exp_server::backends::cloud::service::ExternalExecutors {
         executors: BTreeMap::from([("slurm-test".to_owned(), true)]),
         code_delivery: ["slurm-test".to_owned()].into(),
     };
