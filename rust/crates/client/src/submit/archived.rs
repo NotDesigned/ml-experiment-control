@@ -88,6 +88,13 @@ pub(super) fn run_with_archive(
             }
         }
     }
+    crate::datasets::validate_submit_datasets(
+        client,
+        &spec.project,
+        &spec.executor,
+        &spec.data,
+        health,
+    )?;
     let name = spec
         .directory
         .canonicalize()

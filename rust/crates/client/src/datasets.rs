@@ -262,6 +262,59 @@ fn state(mut value: Value, project: &str, executor: &str, asset: &str) -> Result
     }
     Ok(state)
 }
+pub fn validate_submit_dataset_rows(
+    requested: &[(String, String)],
+    rows: &[Value],
+) -> Result<(), Error> {
+    let mut available = Vec::new();
+    for row in rows {
+        let asset = row["asset_id"].as_str().ok_or(Error::Response)?;
+        let status = row["status"].as_str().ok_or(Error::Response)?;
+        available.push((asset, status));
+    }
+    available.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let candidates = if available.is_empty() {
+        "none".to_owned()
+    } else {
+        available
+            .iter()
+            .map(|(asset, status)| format!("{asset} ({status})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (name, asset) in requested {
+        match available.iter().find(|(id, _)| *id == asset.as_str()) {
+            Some((_, "READY" | "ARCHIVED")) => {}
+            Some((_, status)) => {
+                return Err(Error::Submit(format!(
+                    "dataset `{name}` ({asset}) is {status}, but submit requires a usable archive; available: {candidates}"
+                )));
+            }
+            None => {
+                return Err(Error::Submit(format!(
+                    "dataset `{name}` ({asset}) was not found; available: {candidates}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_submit_datasets(
+    client: &Client,
+    project: &str,
+    executor: &str,
+    requested: &[(String, String)],
+    health: &Value,
+) -> Result<(), Error> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let listed = list(client, project, executor, health)?;
+    let rows = listed["datasets"].as_array().ok_or(Error::Response)?;
+    validate_submit_dataset_rows(requested, rows)
+}
+
 pub fn import_oss(
     client: &Client,
     project: &str,
@@ -360,4 +413,46 @@ pub fn show(
     }
     state(value.clone(), project, executor, asset)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod submit_validation_tests {
+    use super::*;
+
+    #[test]
+    fn missing_dataset_reports_sorted_candidates() {
+        let requested = vec![("train".into(), "asset.missing".into())];
+        let rows = vec![
+            serde_json::json!({"asset_id":"asset.z","status":"READY"}),
+            serde_json::json!({"asset_id":"asset.a","status":"ARCHIVED"}),
+        ];
+        let error = validate_submit_dataset_rows(&requested, &rows).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("available: asset.a (ARCHIVED), asset.z (READY)")
+        );
+    }
+
+    #[test]
+    fn uploading_dataset_is_rejected_before_submit() {
+        let requested = vec![("eval".into(), "asset.a".into())];
+        let rows = vec![serde_json::json!({"asset_id":"asset.a","status":"UPLOADING"})];
+        let error = validate_submit_dataset_rows(&requested, &rows).unwrap_err();
+        assert!(error.to_string().contains("requires a usable archive"));
+    }
+
+    #[test]
+    fn archived_dataset_is_accepted_for_cloud_materialization() {
+        let requested = vec![("eval".into(), "asset.a".into())];
+        let rows = vec![serde_json::json!({"asset_id":"asset.a","status":"ARCHIVED"})];
+        assert!(validate_submit_dataset_rows(&requested, &rows).is_ok());
+    }
+
+    #[test]
+    fn ready_dataset_is_accepted() {
+        let requested = vec![("train".into(), "asset.a".into())];
+        let rows = vec![serde_json::json!({"asset_id":"asset.a","status":"READY"})];
+        assert!(validate_submit_dataset_rows(&requested, &rows).is_ok());
+    }
 }
