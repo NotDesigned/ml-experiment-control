@@ -1,9 +1,13 @@
-//! Offline release-notes viewer backed by the embedded `rust/CHANGELOG.md`.
+//! Offline release-notes viewer backed by the embedded `rust/CHANGELOG.md` and `rust/changelog/`.
 use crate::update::parse_semver;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const RAW_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+/// Newest first. Entries move from the first file to an archive when it grows too long.
+const RAW_CHANGELOG: &str = concat!(
+    include_str!("../../../CHANGELOG.md"),
+    include_str!("../../../changelog/0.21-0.40.md"),
+);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entry {
@@ -173,6 +177,12 @@ mod tests {
             Some(current),
             "rust/CHANGELOG.md top entry should match CARGO_PKG_VERSION ({current})"
         );
+    }
+
+    #[test]
+    fn an_archive_adds_no_text_to_the_entry_before_it() {
+        let titled = |e: &Entry| e.notes.lines().any(|line| line.starts_with("# "));
+        assert!(!all_entries().iter().any(titled));
     }
 
     #[test]

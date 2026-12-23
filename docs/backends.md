@@ -209,11 +209,11 @@ reconciliation rules.
 
 There is no plugin mechanism or backend registry. Slurm lives in the server's
 `backends/slurm`. PAI lives in `backends/cloud`: the `Profile` enum in
-`backends/cloud/adapter.rs` selects the provider, and its request compiler lives in
+`server/backends/cloud/adapter.rs` selects the provider, and its request compiler lives in
 `core/src/cloud/`. Neither tree decides ownership: `runs/` chooses the backend for a Run
 or Action and calls only its service, and the handlers that serve either backend
 (`submission_http.rs`, `dataset_http.rs`, `preparation_http.rs`, `capacity_http.rs`) sit
 above both trees. Data preparation
-(`backends/cloud/service/engine/data_delivery.rs`, `materialization.rs`) and independent result
+(`server/backends/cloud/service/engine/data_delivery.rs`, `materialization.rs`) and independent result
 collection (`synchronization.rs`) are separate operations from training. Another cloud
 provider means a new `Profile` variant and compiler, written against those modules.

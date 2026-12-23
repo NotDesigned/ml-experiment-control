@@ -72,7 +72,7 @@ The Apptainer-specific setup below applies to the default launcher.
 ## Executor and credentials
 
 Copy [the Slurm example](../rust/deploy/slurm.example.json) to the file named by
-`submission_config` in the [deployment file](../rust/README.md#deploying-a-native-service).
+`submission_config` in the [deployment file](native-deployment.md).
 Change the backend ID, SSH alias, partition, account, QOS and GPU model to values
 assigned by your cluster administrator.
 

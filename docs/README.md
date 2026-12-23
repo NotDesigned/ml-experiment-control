@@ -11,12 +11,12 @@ records.
 
 1. [Client quickstart](api-quickstart.md): install, then run a repository with one command.
 2. [Native usage guide](../rust/README.md): further commands, configuration shapes and batches.
-3. Use `ml-exp --help-all` for the full CLI and [configuration](configuration.md) for defaults.
+3. [Commands](commands.md): the full list, and [configuration](configuration.md) for defaults.
 4. [Data](data.md): target-backed uploads, resume, download scripts and limits.
 5. [Persistent checkpoints](persistent-checkpoints.md): complete state and explicit restore.
 6. [Metrics](metrics.md): curves, comparison results, units and protocol identity.
 7. [W&B](wandb.md) and [MLflow](mlflow.md): optional server publication and per-Run destinations.
-8. [Local metrics](metrics.md#attach-metrics-from-local-training): attach an existing local JSONL stream through the native client.
+8. [Local metrics](local-metrics.md): attach an existing local JSONL stream through the native client.
 9. [Recovery](recovery.md): failed stages, uncertain requests and output collection.
 10. [Debug sessions](debug-sessions.md): temporary DSW SSH machines.
 11. [Administrative maintenance](resource-deletion.md): reviewed removal of outputs, state and Run registrations.
@@ -27,8 +27,9 @@ with declared inputs and metrics.
 ## Provide the service
 
 - [Operator guide](operator-guide.md): install, configure and verify a release.
-- [Native deployment guide](../rust/README.md#deploying-a-native-service): configuration shapes and credentials.
+- [Native deployment guide](native-deployment.md): configuration shapes and credentials.
 - [Configuration](configuration.md): client settings and independently enabled backends.
+- [Environment variables](environment-variables.md): every variable the programs read or set.
 - [Slurm](slurm.md): SSH scheduling, shared storage and offline compute nodes.
 - [PAI](pai.md): DLC training, CPFS/OSS and an optional DSW builder.
 - [Builds](builds.md): Dockerfile rules, publishers, cache and capacity.

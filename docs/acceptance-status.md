@@ -17,9 +17,9 @@ remain unknown where the retained record has no timestamp; PAI image-pull events
 are not yet included in the cached Run summary.
 
 The reported `training=INCOMPLETE` describes remaining acceptance work, not an
-unfinished file transfer. Slurm GPU training/restore acceptance
-was never proven on any release. PAI CPU/H200 and W&B cloud acceptance passed only
-in bounded tests on earlier releases. None of this establishes large-model or
+unfinished file transfer. Slurm GPU training is in daily use: 4-GPU H200 Runs were
+advancing on 2026-12-23. No controlled restore comparison is recorded for it. PAI
+CPU/H200 and W&B cloud acceptance passed only in bounded tests on earlier releases. None of this establishes large-model or
 all-backend acceptance.
 
 “Connected” below means the CLI/API/service/worker code exists. It does not mean an
@@ -57,7 +57,7 @@ Research code may use Python/PyTorch or another image language.
 | --- | --- | --- |
 | Configure client, inspect status/logs/metrics, watch exact Attempt | `client/{config,session,watch,main}.rs` | Local HTTP and binary tests |
 | Register approved Project; upload immutable source | `server/{projects,sources}`, `client/{projects,sources}.rs` | Private temporary stores and HTTP |
-| Dockerfile prepare/build/reconcile/log/progress | `core/cloud/build.rs`, `server/backends/cloud/service/engine/builds.rs`, `builds/native_image.py` | Frozen recipe and late-publication bridge tests; isolated DSW-to-Tokyo build passed |
+| Dockerfile prepare/build/reconcile/log/progress | `core/cloud/build.rs`, `server/backends/cloud/service/engine/builds.rs`, `server/src/ml_exp_server/builds/native_image.py` | Frozen recipe and late-publication bridge tests; isolated DSW-to-Tokyo build passed |
 | OCI-to-SIF on Slurm gateway | `worker/materialize.rs` | Exact reuse/capacity/tampering checks; real private ACR-to-SIF conversion passed |
 | Upload/download cloud datasets | `server/objects.rs`, `server/backends/cloud/service/engine/datasets.rs`, `client/datasets.rs` | Bounded parts and immutable receipts; two-part OSS transfer/PAI CPU consumption and Slurm shared-storage upload/reuse passed |
 | Import existing approved OSS datasets | `core/datasets/oss.rs`, `server/backends/cloud/service/engine/oss_import.rs`, `client/datasets.rs` | Scope-bound plain-tar inspection, immutable part reuse, no API-host spool; real OSS import and PAI CPU consumption passed |
@@ -65,7 +65,7 @@ Research code may use Python/PyTorch or another image language.
 | Frozen download script and verified persistent input cache | `core/data_preparation.rs`, `worker/data_preparation.rs` | CPFS script execution and verified reuse passed; two-backend dispatch acceptance pending |
 | One experiment configuration | `core/preparation.rs`, `client/preparations.rs`, `server/backends/cloud/service/engine/preparations.rs` | Recovery slot, conflict, early preflight and HTTP tests |
 | Matrix preparation and bounded dispatch | `core/preparation.rs`, `client/batch.rs` | Stable identities, exact terminal slot accounting; actual batch pending |
-| Slurm / DLC submit, reconcile, refresh and cancel | `server/runs`, `server/backends/slurm`, `server/backends/cloud` | Real bounded DLC CPU/H200 execution passed; Slurm GPU acceptance pending |
+| Slurm / DLC submit, reconcile, refresh and cancel | `server/runs`, `server/backends/slurm`, `server/backends/cloud` | Real bounded DLC CPU/H200 execution passed; Slurm GPU training in daily use, restore comparison pending |
 | Logs/history/checkpoints over gateway or scoped HTTPS | `io/observations.rs`, `worker/cloud_exchange.rs`, `server/backends/cloud/service/engine/exchange.rs` | Lost ACK, sequence, variant and frozen identity tests |
 | Explicit new Attempt from selected persistent checkpoint | `core/cloud/retry.rs`, `server/backends/cloud/service/engine/retry.rs` | Immutable restore and budget checks; real PAI CPU and H200 split/continuous states matched independent oracles exactly |
 | CPU result collection, direct download, verified ACK/release | `worker/cloud_artifacts.rs`, `server/backends/cloud/service/engine/artifacts.rs`, `client/artifacts.rs` | Real PAI zero-GPU synchronization, verified downloads, release and exact repeat passed |

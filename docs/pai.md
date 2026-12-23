@@ -8,7 +8,7 @@ does not enable DSW, allocate public compute, or create storage or IAM roles.
 
 Copy one entry of `backends` from [the PAI example](../rust/deploy/pai.example.json)
 into the file named by `cloud_config` in the
-[deployment file](../rust/README.md#deploying-a-native-service). Set its `executor`,
+[deployment file](native-deployment.md). Set its `executor`,
 and in `profile` its `region`, `workspace_id`, `quota_id`, verified capacity
 (`max_gpus`, `max_cpus`, `max_memory_gb`), `gpu_type` and approved `storage`, plus
 `run_root` and `data_root`. The adapter supports one worker with 1–8 GPUs. CPU and
@@ -16,7 +16,7 @@ memory are requested per Run within that capacity; provider role/quota limits al
 apply. It does not implement multi-node distributed training.
 
 Store credentials in the file named by `credentials_file`, with the shape shown in
-the [deployment guide](../rust/README.md#deploying-a-native-service). The image
+the [deployment guide](native-deployment.md). The image
 builder reads its own PAI file, selected by `ML_EXP_PAI_CONFIG`.
 
 | Setting | Purpose |

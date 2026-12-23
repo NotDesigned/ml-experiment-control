@@ -90,9 +90,12 @@ jobs:
       - name: Check optional image bridge without provider requests
         env:
           PYTHONPATH: server/src:src:worker/src
-        run: python rust/tests/test_native_build_bridge.py
+        run: |
+          python rust/tests/test_native_build_bridge.py
+          python rust/tests/test_native_dsw_bridge.py
       - run: python rust/tests/test_materialization_launcher.py
       - run: python rust/tests/test_native_deploy.py
+      - run: python rust/tests/test_native_first_install.py
       - run: python -m unittest discover -s tests -p test_ci_evidence.py -v
       - run: python rust/tests/test_no_replay_structure.py
       - run: python rust/tests/test_storage_probe.py

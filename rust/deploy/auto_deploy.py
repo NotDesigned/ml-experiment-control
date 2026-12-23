@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 import deploy_native as deploy
+from release_bundle import TARGET
 
 REPO = "NotDesigned/ml-experiment-control"
 
@@ -55,7 +56,7 @@ def check(root, client, apply):
     if not passed("rust-rewrite", sha, "main", {"push"}) or not passed(
             "native-release", sha, tag, {"workflow_dispatch", "push"}):
         return f"Waiting for successful main and release checks for {tag}"
-    name = f"ml-expd-native-{version}-{deploy.TARGET}.tar.gz"
+    name = f"ml-expd-native-{version}-{TARGET}.tar.gz"
     digest = next(a["digest"] for a in release["assets"] if a["name"] == name)
     if not re.fullmatch("sha256:[a-f0-9]{64}", digest):
         raise deploy.Refused("missing release asset digest")

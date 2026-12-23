@@ -2,7 +2,7 @@
 
 API users start with the [quickstart](api-quickstart.md). This page is for the
 operator of a Linux x86_64 deployment and summarizes the order of work. The
-[native deployment guide](../rust/README.md#deploying-a-native-service) has the
+[native deployment guide](native-deployment.md) has the
 configuration shapes. Templates contain placeholders and disabled mutations;
 copying them alone does not produce a runnable GPU service.
 
@@ -220,7 +220,7 @@ experiment file.
    refuses the combination without it. Run `--check` again, restart, and read
    `ml-exp get /api/readiness` from a client.
 5. **Validate one bounded experiment.** The researcher uses the
-   [experiment flow](api-quickstart.md#first-experiment), then checks progress, a
+   [experiment flow](api-quickstart.md#run-a-repository), then checks progress, a
    checkpoint restore and downloaded result hashes with the operator. Expand to
    larger or batch workloads after that acceptance.
 
