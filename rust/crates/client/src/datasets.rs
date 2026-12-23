@@ -395,6 +395,26 @@ fn send(
         timeout: Duration::from_secs(timeout_seconds),
     })
 }
+pub fn show(
+    client: &Client,
+    project: &str,
+    executor: &str,
+    asset: &str,
+    health: &Value,
+) -> Result<Value, Error> {
+    validate(project, executor, Some(asset))?;
+    capability(health)?;
+    let value = client.get(&format!(
+        "/api/projects/{project}/datasets/{executor}/{asset}"
+    ))?;
+    if value["contract"] == "oss-import.v2" {
+        import_progress(&value, project, executor, asset)?;
+        return Ok(value);
+    }
+    state(value.clone(), project, executor, asset)?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod submit_validation_tests {
     use super::*;
@@ -428,24 +448,4 @@ mod submit_validation_tests {
         let rows = vec![serde_json::json!({"asset_id":"asset.a","status":"READY"})];
         assert!(validate_submit_dataset_rows(&requested, &rows).is_ok());
     }
-}
-
-pub fn show(
-    client: &Client,
-    project: &str,
-    executor: &str,
-    asset: &str,
-    health: &Value,
-) -> Result<Value, Error> {
-    validate(project, executor, Some(asset))?;
-    capability(health)?;
-    let value = client.get(&format!(
-        "/api/projects/{project}/datasets/{executor}/{asset}"
-    ))?;
-    if value["contract"] == "oss-import.v2" {
-        import_progress(&value, project, executor, asset)?;
-        return Ok(value);
-    }
-    state(value.clone(), project, executor, asset)?;
-    Ok(value)
 }
