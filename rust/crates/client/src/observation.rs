@@ -83,14 +83,21 @@ pub(crate) fn stopped_preparation(
     (unbound(reference, value) && value["status"] == "ABANDONED")
         .then(|| ml_exp_core::preparation::classify_pending(value, None))
 }
-pub(crate) fn pending_preparation(reference: &Reference, value: &Value) -> Option<&'static str> {
+pub(crate) fn classify_unbound_preparation(
+    reference: &Reference,
+    value: &Value,
+) -> Option<ml_exp_core::preparation::PendingStatus> {
     if !unbound(reference, value)
         || value["auto_submitted"] == true
         || !matches!(value["status"].as_str(), Some("PREPARED" | "PREPARING"))
     {
         return None;
     }
-    let classified = ml_exp_core::preparation::classify_pending(value, None);
+    Some(ml_exp_core::preparation::classify_pending(value, None))
+}
+
+pub(crate) fn pending_preparation(reference: &Reference, value: &Value) -> Option<&'static str> {
+    let classified = classify_unbound_preparation(reference, value)?;
     matches!(classified.state, "PREPARING_IMAGE" | "AWAITING_SUBMISSION")
         .then_some(classified.state)
 }

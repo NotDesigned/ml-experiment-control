@@ -1057,6 +1057,9 @@ pub fn empty_logs_hint(value: &Value, stream: &str, grep: Option<&str>) -> Strin
             truncate_cell(value["reason"].as_str().unwrap_or("preparation ended"), 240)
         );
     }
+    if value["availability"] == "NO_ATTEMPT" && value["state"] == "NOT_SUBMITTED" {
+        return "NOT_SUBMITTED: no training Attempt yet; training logs are unavailable.".into();
+    }
     if value["availability"] == "NO_ATTEMPT" && value["state"] == "AWAITING_SUBMISSION" {
         return "AWAITING_SUBMISSION: runtime ready, no scheduler submission or training logs yet."
             .into();

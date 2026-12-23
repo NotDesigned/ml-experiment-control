@@ -151,7 +151,49 @@ fn preparing_logs(reference: &Reference, preparation: &Value) -> Option<Step> {
             "state":stopped.state, "reason":stopped.note, "streams":{}, "availability":"NO_ATTEMPT"
         })));
     }
-    let state = observation::pending_preparation(reference, preparation)?;
+    // Only a saved preparation has an exact ID verified by observation::Read.
+    // Run discovery must preserve the original 404 for inactive preparations.
+    let state = if reference.preparation.is_some() {
+        let classified = observation::classify_unbound_preparation(reference, preparation)?;
+        if matches!(classified.state, "FAILED" | "NOT_SUBMITTED")
+            && (preparation["abandoned"] == true
+                || preparation["cancelled"] == true
+                || preparation["scheduler_submitted"] != false
+                || preparation["phase"] == "SUBMISSION_PREPARED"
+                || preparation["training_authorized"] == true)
+        {
+            return None;
+        }
+        match classified.state {
+            "FAILED" if preparation["auto_submitted"] == false => {
+                // The classifier's note can contain raw build stderr.
+                return Some(Step::Complete(json!({
+                    "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
+                    "state":"FAILED", "reason":classified.phase_label.unwrap_or("image build failed"),
+                    "streams":{}, "availability":"NO_ATTEMPT"
+                })));
+            }
+            "NOT_SUBMITTED" => {
+                match (
+                    preparation.get("auto_submit"),
+                    preparation.get("auto_submitted"),
+                ) {
+                    (Some(Value::Bool(false)), Some(Value::Bool(false))) => {}
+                    // Slurm omits both auto-submit flags for existing runtimes.
+                    (None, None)
+                        if preparation["phase"] == "ENVIRONMENT_PREPARATION"
+                            && preparation["runtime"]["status"] == "EXISTING"
+                            && preparation["training_authorized"] == false => {}
+                    _ => return None,
+                }
+                classified.state
+            }
+            "PREPARING_IMAGE" | "AWAITING_SUBMISSION" => classified.state,
+            _ => return None,
+        }
+    } else {
+        observation::pending_preparation(reference, preparation)?
+    };
     Some(Step::Complete(json!({
         "project":reference.project, "run_id":reference.run_id, "attempt_id":null,
         "state":state, "streams":{}, "availability":"NO_ATTEMPT",
@@ -406,6 +448,132 @@ mod pending_tests {
             stream: "both".into(),
             lines: 20,
             head: false,
+        }
+    }
+
+    #[test]
+    fn saved_logs_report_unsubmitted_and_failed_image_without_build_output() {
+        let saved = json!({
+            "config_sha256":"c".repeat(64),
+            "preparation": preparation()
+        });
+        let observe_saved = |response| {
+            let Step::Read(read) = begin("", Some(&saved), selection(), logs()).unwrap() else {
+                panic!()
+            };
+            read.accept(Ok(response))
+        };
+        let mut prep = preparation();
+        prep["scheduler_submitted"] = json!(false);
+        prep["auto_submit"] = json!(false);
+        prep["status"] = json!("PREPARED");
+        prep["runtime"] = json!({"status":"EXISTING"});
+        let Step::Complete(doc) = observe_saved(prep.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(doc["state"], "NOT_SUBMITTED");
+        assert_eq!(doc["availability"], "NO_ATTEMPT");
+        assert!(presentation::empty_logs_hint(&doc, "both", None).contains("NOT_SUBMITTED"));
+
+        prep["status"] = json!("PREPARING");
+        prep["auto_submit"] = json!(true);
+        prep["runtime"] = json!({"status":"RECONCILE_REQUIRED","build_error":{
+            "code":"PAI_DSW_BUILD_FAILED","stderr":"synthetic-build-output"
+        }});
+        let Step::Complete(doc) = observe_saved(prep.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(doc["state"], "FAILED");
+        assert_eq!(doc["availability"], "NO_ATTEMPT");
+        assert!(doc["attempt_id"].is_null());
+        assert_eq!(doc["streams"], json!({}));
+        assert!(!doc.to_string().contains("synthetic-build-output"));
+        let summary = presentation::logs_summary_structured("sample", None, &doc, None, &[]);
+        assert!(
+            summary["summary"]
+                .as_str()
+                .unwrap()
+                .contains("image build failed")
+        );
+
+        for (key, value) in [
+            (
+                "preparation_id",
+                json!(format!("preparation-{}", "b".repeat(32))),
+            ),
+            ("run_id", json!("other")),
+            ("project", json!("other")),
+            ("attempt_id", json!("attempt-002")),
+            ("scheduler_submitted", json!(true)),
+            ("auto_submitted", json!(true)),
+        ] {
+            let mut invalid = prep.clone();
+            invalid[key] = value;
+            assert!(matches!(observe_saved(invalid), Err(Error::Observation(_))));
+        }
+    }
+
+    #[test]
+    fn saved_slurm_logs_accept_existing_runtime_without_auto_submit_fields() {
+        let id = format!("preparation-{}", "a".repeat(32));
+        let mut prep = json!({
+            "project":"demo", "run_id":"image-test", "preparation_id":id,
+            "attempt_id":null, "submission":null, "status":"PREPARED",
+            "phase":"ENVIRONMENT_PREPARATION", "confirmation":format!("PREPARE {id}"),
+            "runtime":{"runtime_id":format!("runtime.{}", "1".repeat(64)), "status":"EXISTING"},
+            "scheduler_submitted":false, "training_authorized":false,
+            "frozen":{"executor":"sample", "gpus":1, "cpus":2, "memory_gb":4, "max_gpu_hours":1.0}
+        });
+        let saved = json!({"config_sha256":"c".repeat(64), "preparation":prep});
+        let observe = |response| {
+            let Step::Read(read) = begin("", Some(&saved), selection(), logs()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                read.path(),
+                format!("/api/projects/demo/experiment-preparations/{id}")
+            );
+            read.accept(Ok(response))
+        };
+        for status in ["PREPARED", "PREPARING"] {
+            prep["status"] = json!(status);
+            let Step::Complete(doc) = observe(prep.clone()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(doc["state"], "NOT_SUBMITTED");
+            assert_eq!(doc["availability"], "NO_ATTEMPT");
+            assert!(doc["attempt_id"].is_null());
+            assert!(doc["auto_submit"].is_null());
+            assert_eq!(doc["streams"], json!({}));
+            assert!(
+                matches!(discover().accept(Ok(prep.clone())), Err(Error::Http(e)) if e.status == 404)
+            );
+        }
+        for (key, value) in [
+            (
+                "preparation_id",
+                json!(format!("preparation-{}", "b".repeat(32))),
+            ),
+            ("project", json!("other")),
+            ("run_id", json!("other")),
+            ("attempt_id", json!("attempt-001")),
+            ("submission", json!({})),
+            ("phase", json!("SUBMISSION_PREPARED")),
+            ("training_authorized", json!(true)),
+            ("scheduler_submitted", json!(true)),
+            ("scheduler_submitted", Value::Null),
+            ("auto_submitted", json!(true)),
+            ("auto_submitted", json!(false)),
+            ("auto_submit", json!(false)),
+            ("cancelled", json!(true)),
+            ("abandoned", json!(true)),
+        ] {
+            let mut invalid = prep.clone();
+            invalid[key] = value;
+            assert!(
+                matches!(observe(invalid), Err(Error::Observation(_))),
+                "{key}"
+            );
         }
     }
 
