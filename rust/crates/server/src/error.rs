@@ -308,6 +308,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "INPUT_NOT_READY",
                     "the original input asset has not reached verified READY; inspect its delivery record",
                 ),
+                ("EXEC_CONFIG_TOO_LARGE", _) => (
+                    422,
+                    "EXEC_CONFIG_TOO_LARGE",
+                    "PAI exec exceeds the 32 KiB UserCommand budget including the launcher, shell quoting and code delivery metadata after optional script compression. Reduce the inline script, command or environment, or move script content into --with-code",
+                ),
                 ("LAUNCH_METADATA_TOO_LARGE", _) => (
                     422,
                     "LAUNCH_METADATA_TOO_LARGE",
@@ -588,6 +593,7 @@ mod tests {
     fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
         for (code, status) in [
             ("INPUT_NOT_READY", 409),
+            ("EXEC_CONFIG_TOO_LARGE", 422),
             ("LAUNCH_METADATA_TOO_LARGE", 422),
             ("DATASET_NOT_FOUND", 404),
             ("DATASET_MANIFESTS_TOO_LARGE", 422),

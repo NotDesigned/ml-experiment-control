@@ -147,6 +147,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(table["table"]["step"], 9537)
         self.assertEqual(table["table"]["checkpoint_id"], "checkpoint-x")
 
+    def test_pai_exec_launcher_decodes_inline_script(self):
+        import base64
+        import runpy
+        import zlib
+
+        server = Path(__file__).resolve().parents[1] / "crates/server/src"
+        source = server / "backends/cloud/service/engine/exec.rs"
+        launcher = source.read_text().split("fn build_exec_launcher_python()", 1)[1]
+        # Exercise only the configuration reader, before any workspace or job I/O.
+        reader, marker, _ = launcher.split('r#"', 1)[1].partition("\nwork = ")
+        self.assertTrue(marker)
+        module = self.path.parent / "reader.py"
+        module.write_text(reader, encoding="utf-8")
+        script = "# 'λ'\n" * (85 * 1024 // 7)
+        packed = base64.b64encode(zlib.compress(script.encode())).decode("ascii")
+        for cfg in ({"script": None, "script_zlib": packed}, {"script": script}):
+            with patch.object(sys, "argv", ["fixture", json.dumps(cfg)]):
+                decoded = runpy.run_path(str(module))["cfg"]
+            self.assertEqual(decoded, {"script": script})
+
     def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
         import io
         import runpy
