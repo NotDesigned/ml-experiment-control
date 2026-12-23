@@ -1152,9 +1152,18 @@ pub fn diagnostic_pod(pod: &Value) -> Value {
 }
 /// The last lines of a provider list, bounded by count, line length and bytes.
 pub fn diagnostic_tail(value: &Value, lines: usize) -> Vec<String> {
-    let rows: Vec<String> = match value {
-        Value::Array(rows) => rows.iter().filter_map(Value::as_str).map(clipped).collect(),
-        Value::String(text) => text.lines().map(clipped).collect(),
+    log_tail(value, lines, clipped)
+}
+
+/// Exec stdout may contain JSON records. Retain only whole rows within the tail budget.
+pub fn exec_log_tail(value: &Value, lines: usize) -> Vec<String> {
+    log_tail(value, lines, str::to_owned)
+}
+
+fn log_tail(value: &Value, lines: usize, render: fn(&str) -> String) -> Vec<String> {
+    let rows: Vec<&str> = match value {
+        Value::Array(rows) => rows.iter().filter_map(Value::as_str).collect(),
+        Value::String(text) => text.lines().collect(),
         _ => Vec::new(),
     };
     let mut bytes = 0;
@@ -1162,6 +1171,7 @@ pub fn diagnostic_tail(value: &Value, lines: usize) -> Vec<String> {
         .into_iter()
         .rev()
         .take(lines)
+        .map(render)
         .take_while(|line| {
             bytes += line.len() + 1;
             bytes <= DIAGNOSTIC_TAIL_BYTES
