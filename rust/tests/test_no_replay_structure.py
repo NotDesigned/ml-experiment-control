@@ -3,8 +3,8 @@
 
 It catches two kinds of drift: a sealed file changed, or a new way to reach a
 provider create appeared. It does not parse reconcile bodies and it cannot prove
-ordering. Behaviour tests remain the proof: `server/tests/cloud_no_replay.rs`,
-`server/tests/cloud_runs.rs`, `backends/slurm/tests/submission_tests.rs` and
+ordering. Behaviour tests remain the proof: `server/tests/cloud_no_replay/`,
+`server/tests/cloud_runs/`, `backends/slurm/tests/submission_tests.rs` and
 `backends/cloud/outbox/tests.rs`.
 
 Pinned are only the files where a job is actually asked for and where the record
@@ -15,7 +15,8 @@ that forbids asking twice is kept, one pair per backend:
   that sends CreateJob, and holds `find`, which may recover a handle but never
   permits a create. Its read-only diagnostics live in `adapter/diagnostics.rs`.
 - `backends/slurm/action.rs` holds the one `Request::submit(`; the helper's
-  `worker/src/slurm/ledger.rs` keeps the durable intent and runs sbatch once.
+  `worker/src/slurm/ledger.rs` keeps the durable intent, `ledger/operations.rs`
+  answers requests from it and `ledger/submission.rs` runs sbatch once.
 
 Everything else (Action stores, request compilation, cancellation records, the
 tests themselves) is covered by the behaviour tests above, and by the scans below,
@@ -40,7 +41,9 @@ PINS = {
     "rust/crates/server/src/backends/cloud/outbox.rs": "2d7ea1fa966cf227253b47e35ce3ed600af104567d61cbba6f91e710f6dc94b1",
     "rust/crates/server/src/backends/cloud/adapter.rs": "387d7b3907288c21de81d4c4b8aa437d18287824f7a7a486ef3dad06deb0f5e8",
     "rust/crates/server/src/backends/slurm/action.rs": "15ad4038d8525dde13d1439c97faa1475bc371e078603f3c8eb1ab0444b609ba",
-    "rust/crates/worker/src/slurm/ledger.rs": "0ec0b45b7a7001c69fa29a13e8f8abbcc26c9db29b787c2650b09ba8b13afa75",
+    "rust/crates/worker/src/slurm/ledger.rs": "d982a92323d5adca7c42c42884a0c008eae937e074d53409f8c5333b4dc63706",
+    "rust/crates/worker/src/slurm/ledger/operations.rs": "9176ca49e24987c3331fa1952aacc438b52bd08e516612dc827d0c71422b7ddc",
+    "rust/crates/worker/src/slurm/ledger/submission.rs": "cdea34bf2c36c7014ed8acdf6e5a3aaa93dfaf3dc053f6153ae96f9bc87f8682",
 }
 
 # Every line in the server crate's production code that calls a method named
