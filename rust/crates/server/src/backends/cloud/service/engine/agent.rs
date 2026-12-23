@@ -1,6 +1,6 @@
 //! Durable reverse-pull Agent Broker: scoped token auth, dynamic executor
 //! registry, multi-session pools, lease-fenced job queue, long-poll notifier,
-//! and 45s heartbeat lease reaper.
+//! and 120s heartbeat lease reaper.
 use super::*;
 use crate::backends::cloud::adapter::{Profile, Transport};
 use ml_exp_core::{
@@ -30,6 +30,16 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const AGENTS_DIR: &str = "agents";
 const TOKENS_FILE: &str = "tokens.json";
 const EXECUTORS_FILE: &str = "executors.json";
+const LEGACY_DEFAULT_LEASE_TTL_SECS: u64 = 45;
+
+fn migrate_legacy_lease_ttl_secs(ttl_secs: &mut u64) -> bool {
+    if *ttl_secs == LEGACY_DEFAULT_LEASE_TTL_SECS {
+        *ttl_secs = agent::DEFAULT_LEASE_TTL_SECS;
+        true
+    } else {
+        false
+    }
+}
 const JOBS_FILE: &str = "jobs.json";
 const SESSIONS_FILE: &str = "sessions.json";
 const MAX_RETAINED_TERMINAL_JOBS: usize = 500;
@@ -493,24 +503,45 @@ impl AgentBroker {
         let dir = Directory::open(&agents_path, false).map_err(io)?;
         let slots_dir = Directory::open(&cloud_dir.join("slots"), false).ok();
         let mut state = BrokerState::default();
+        let mut tokens_migrated = false;
         if dir.entry_exists(OsStr::new(TOKENS_FILE)).map_err(io)? {
             let bytes = dir
                 .read_regular(OsStr::new(TOKENS_FILE), 4 * 1024 * 1024)
                 .map_err(io)?;
             state.tokens =
                 serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
+            for token in &mut state.tokens {
+                tokens_migrated |=
+                    migrate_legacy_lease_ttl_secs(&mut token.template.lease_ttl_secs);
+            }
+            if tokens_migrated {
+                let bytes =
+                    serde_json::to_vec(&state.tokens).map_err(why!(cloud::Error::evidence()))?;
+                dir.replace_regular(OsStr::new(TOKENS_FILE), &bytes)
+                    .map_err(io)?;
+            }
         }
+        let mut executors_migrated = false;
         if dir.entry_exists(OsStr::new(EXECUTORS_FILE)).map_err(io)? {
             let bytes = dir
                 .read_regular(OsStr::new(EXECUTORS_FILE), 4 * 1024 * 1024)
                 .map_err(io)?;
-            let list: Vec<SavedAgentExecutor> =
+            let mut list: Vec<SavedAgentExecutor> =
                 serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
-            for item in list {
+            for item in &mut list {
+                executors_migrated |=
+                    migrate_legacy_lease_ttl_secs(&mut item.profile.lease_ttl_secs);
                 item.profile
                     .validate()
                     .map_err(why!(cloud::Error::evidence()))?;
-                state.executors.insert(item.profile.executor.clone(), item);
+                state
+                    .executors
+                    .insert(item.profile.executor.clone(), item.clone());
+            }
+            if executors_migrated {
+                let bytes = serde_json::to_vec(&list).map_err(why!(cloud::Error::evidence()))?;
+                dir.replace_regular(OsStr::new(EXECUTORS_FILE), &bytes)
+                    .map_err(io)?;
             }
         }
         if dir.entry_exists(OsStr::new(JOBS_FILE)).map_err(io)? {
@@ -2977,6 +3008,7 @@ mod queue_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use ml_exp_core::cloud::agent::DEFAULT_LEASE_TTL_SECS;
 
     #[test]
     fn keep_demand_and_autoscaling_visible_without_a_session() {
@@ -3021,7 +3053,109 @@ mod shutdown_tests {
         let restored = AgentBroker::open(root.path()).unwrap();
         let mut state = restored.state.lock().unwrap();
         assert!(state.sessions.contains_key("test"));
-        restored.reap_expired_locked(&mut state, now + 120, &stamp);
+        restored.reap_expired_locked(&mut state, now + DEFAULT_LEASE_TTL_SECS as i64, &stamp);
+        assert!(state.sessions.contains_key("test"));
+        restored.reap_expired_locked(&mut state, now + DEFAULT_LEASE_TTL_SECS as i64 + 1, &stamp);
         assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn legacy_persisted_ttl_is_migrated_for_executors_and_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AgentBroker::open(root.path()).unwrap();
+        let legacy_profile = json!({
+            "executor":"local-5090", "work_root":"/work", "max_gpus":1, "max_cpus":1,
+            "max_memory_gb":1, "max_walltime_seconds":60, "ephemeral":false,
+            "max_sessions":1, "lease_ttl_secs":LEGACY_DEFAULT_LEASE_TTL_SECS
+        });
+        let legacy_template = json!({
+            "work_root":"/work", "max_gpus":1, "max_cpus":1, "max_memory_gb":1,
+            "max_walltime_seconds":60, "ephemeral":false, "max_sessions":1,
+            "lease_ttl_secs":LEGACY_DEFAULT_LEASE_TTL_SECS
+        });
+        broker
+            .dir
+            .replace_regular(
+                OsStr::new(TOKENS_FILE),
+                &serde_json::to_vec(&json!([{
+                    "token_id":"token", "secret_sha256":"hash", "executor":"local-5090",
+                    "template":legacy_template, "created_at":"2026-01-01T00:00:00Z"
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+        broker
+            .dir
+            .replace_regular(
+                OsStr::new(EXECUTORS_FILE),
+                &serde_json::to_vec(&json!([{
+                    "profile":legacy_profile, "created_at":"2026-01-01T00:00:00Z"
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+        drop(broker);
+
+        let restored = AgentBroker::open(root.path()).unwrap();
+        let state = restored.state.lock().unwrap();
+        assert_eq!(
+            state.tokens[0].template.lease_ttl_secs,
+            DEFAULT_LEASE_TTL_SECS
+        );
+        assert_eq!(
+            state.executors["local-5090"].profile.lease_ttl_secs,
+            DEFAULT_LEASE_TTL_SECS
+        );
+        drop(state);
+        drop(restored);
+
+        let reopened = AgentBroker::open(root.path()).unwrap();
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(
+            state.tokens[0].template.lease_ttl_secs,
+            DEFAULT_LEASE_TTL_SECS
+        );
+        assert_eq!(
+            state.executors["local-5090"].profile.lease_ttl_secs,
+            DEFAULT_LEASE_TTL_SECS
+        );
+    }
+
+    #[test]
+    fn default_ttl_survives_a_short_host_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AgentBroker::open(root.path()).unwrap();
+        let stamp = "2026-01-01T00:00:00Z";
+        let now = 1_000_i64;
+        let profile: SavedAgentExecutor = serde_json::from_value(json!({
+            "profile": {
+                "executor":"test", "work_root":"/work", "max_gpus":1, "max_cpus":1,
+                "max_memory_gb":1, "max_walltime_seconds":60, "ephemeral":true,
+                "max_sessions":1, "lease_ttl_secs":DEFAULT_LEASE_TTL_SECS
+            },
+            "created_at":stamp
+        }))
+        .unwrap();
+        let session: LiveSession = serde_json::from_value(json!({
+            "session_id":"session", "executor_id":"test", "token_id":"id", "hostname":"host",
+            "agent_version":"0.41.0", "worker_sha256":"worker", "work_root":"/work",
+            "registered_at":stamp, "last_heartbeat_at":stamp, "last_heartbeat_unix":now
+        }))
+        .unwrap();
+        let job: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":"agent-job", "executor":"test", "project":"demo", "run_id":"trial",
+            "attempt_id":"attempt-001", "submission_token":"fixture", "gpus":1, "cpus":1,
+            "memory_gb":1, "max_time_seconds":60, "priority":1, "provider_state":"Running",
+            "enqueued_at":stamp, "updated_at":stamp, "updated_unix":now,
+            "session_id":"session"
+        }))
+        .unwrap();
+        let mut state = broker.state.lock().unwrap();
+        state.executors.insert("test".into(), profile);
+        state.sessions.insert("session".into(), session);
+        state.jobs.insert("agent-job".into(), job);
+        broker.reap_expired_locked(&mut state, now + 60, stamp);
+        assert_eq!(state.jobs["agent-job"].provider_state, "Running");
+        assert!(state.sessions.contains_key("session"));
     }
 }
