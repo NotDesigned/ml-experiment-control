@@ -10,10 +10,15 @@ Jobs and training
 - Metric history stays readable while training appends to it. The SDK gives a reader at most five seconds and then writes, so a stuck reader cannot stall training. Metrics from a job that is still running are read consistently (FB-fe6b183cb1a4553d).
 - Retry a Slurm Run whose project was discovered under the server's projects directory. It was refused as creation disabled (FB-e497610ecfe4f59a, FB-e68d15448d87ad32).
 - Show logs for a preparation that failed or was never submitted (FB-20ce92e11fc4ceb7).
+- Slurm running and remaining time now come from the scheduler, so waiting and file delivery no longer count as runtime (FB-6f74bccbf4746e3b).
+- Stop a Slurm checkpoint upload when its connection to the server is lost, so it cannot keep a deleted checkpoint open on shared storage (FB-fc1f84027a07b361).
+- A cloud Run whose receipt arrives between two status reads is shown as finished instead of unverified (FB-3ccdbfde3a5d8dc9).
 
 Commands
+- `ml-exp exec` waits for a Slurm command to finish. After a lost connection it reads the original result and never runs the command again; without a result it reports the outcome as unknown (FB-55b800dbae3bb7b6, FB-f10e3a1c10b01e10).
+- `ml-exp logs --submission ACTION_ID` reads the exact Attempt of a verified submission (FB-4392c5868b1964e6).
 - `ml-exp exec` keeps output lines longer than 4096 characters, compresses large scripts, and answers `EXEC_CONFIG_TOO_LARGE` before the provider would refuse them (FB-64658e3d26dfff3d, FB-c6ba88e8289c43c4).
-- `ml-exp results -o DIR` unpacks verified files before acknowledging the archive, handles long member paths, names the saved archive when an acknowledgement is lost, and accepts an output directory reached through a symbolic link (FB-dc3ea752ae956d12, FB-3579fecf50cff883).
+- `ml-exp results -o DIR` unpacks verified files before acknowledging the archive, handles long member paths, names the saved archive when an acknowledgement is lost, and accepts an output directory reached through a symbolic link (FB-dc3ea752ae956d12, FB-3579fecf50cff883). It also waits longer for a busy Slurm submission and retries an interrupted archive reply (FB-e65534ffe1f52ae9, FB-d9d7e6fc00471b90).
 - `ml-exp wait --until step>=N` reports a Run that failed after passing the step. One unreachable Run in a group now reaches the retry limit even while its siblings respond (FB-151a8750de8adaad).
 - `--time` and other durations accept `3h30m` (FB-17cd74a563fac4e2). Add `--no-wandb`, `submit -d` and `data list -p` (FB-a368c84a055d9806, FB-e00f9d779d0281f8, FB-0f9638045eb558cc).
 - `ml-exp cancel` says when a Run had already finished successfully (FB-3a2ee59b2f80163c). `submit --help` says that the code directory is read-only and where to write, and `admin retire` explains its confirmation (FB-2f839524c69abe08, FB-a3c5a4b6ab9575ef, FB-25852c198456eca3, FB-060098fce7487726).
