@@ -1,6 +1,8 @@
 //! Reclaim the state of ended Runs.
 use super::*;
 
+const FORCE_HINT: &str = "hint: use --discard (alias --force) for checkpoint_archive=off or other unsynced/unarchived state/; this immediately reclaims CPFS quota";
+
 pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
     let Context {
         client,
@@ -266,10 +268,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
                                     ),
                                 );
                 if blocked > 0 && !force {
-                    out_lines.push(
-                        "hint: pass --force to discard unsynced/unarchived state/ immediately"
-                            .into(),
-                    );
+                    out_lines.push(FORCE_HINT.into());
                 }
                 Output::Text(out_lines.join("\n"))
             }
@@ -417,9 +416,21 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
             }
             let mut text = lines.join("\n");
             if any_force_hint {
-                text.push_str("\nhint: pass --force (or --discard) to discard unsynced/unarchived state/ and reclaim CPFS quota immediately");
+                text.push('\n');
+                text.push_str(FORCE_HINT);
             }
             Output::Text(text)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FORCE_HINT;
+
+    #[test]
+    fn force_hint_names_archive_off_and_alias() {
+        assert!(FORCE_HINT.contains("checkpoint_archive=off"));
+        assert!(FORCE_HINT.contains("--discard (alias --force)"));
+    }
 }
