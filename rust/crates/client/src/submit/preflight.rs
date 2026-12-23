@@ -26,7 +26,7 @@ pub fn preflight_with_seeds(
         &spec.project,
         &chosen_id,
         &spec.data,
-        _health,
+        &_health,
     )?;
     let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
     let spec = apply_path_prepend(&spec, prebuilt.is_some());
