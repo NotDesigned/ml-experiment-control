@@ -1,0 +1,140 @@
+//! Checkpoint documents, identities and restore plans.
+use super::*;
+
+pub(super) fn context_value(context: &Context) -> Value {
+    json!({
+        "project": context.project,
+        "run_id": context.run_id,
+        "attempt_id": context.attempt_id,
+        "source_id": context.source_id,
+        "image_id": context.image_id,
+        "storage_scope": context.storage_scope,
+        "state_root": context.state_root,
+    })
+}
+
+pub(super) fn identity_digest(value: &Value) -> Result<String> {
+    let digest = canonical::digest(value).map_err(|_| Error::Document)?;
+    Ok(format!("checkpoint.{digest}"))
+}
+
+/// Build the immutable checkpoint document and derive its exact identity.
+pub fn document(context: &Context, ready: &Value) -> Result<Value> {
+    super::context(&context_value(context))?;
+    let manifest = manifest(ready)?;
+    let mut fields = context_value(context)
+        .as_object()
+        .cloned()
+        .ok_or(Error::Document)?;
+    fields.insert("schema_version".into(), Value::from(1));
+    fields.insert("step".into(), Value::from(manifest.step));
+    fields.insert("files".into(), Value::Array(file_values(&manifest.files)));
+    let base = Value::Object(fields);
+    let checkpoint_id = identity_digest(&base)?;
+    let mut result = base.as_object().cloned().ok_or(Error::Document)?;
+    result.insert("checkpoint_id".into(), Value::String(checkpoint_id));
+    Ok(Value::Object(result))
+}
+
+pub fn validate_checkpoint_id(value: &str) -> Result<&str> {
+    if !value.starts_with("checkpoint.") || !value.strip_prefix("checkpoint.").is_some_and(sha256) {
+        return Err(Error::Identity);
+    }
+    Ok(value)
+}
+
+pub(super) fn valid_checkpoint_id(value: &str) -> bool {
+    value.strip_prefix("checkpoint.").is_some_and(sha256)
+}
+
+/// Validate a persisted document against its exact context and optional ID.
+pub fn validate_document(
+    value: &Value,
+    expected_context: Option<&Context>,
+    expected_id: Option<&str>,
+) -> Result<(Context, Manifest)> {
+    let fields = object(value)?;
+    if fields.get("schema_version").and_then(Value::as_u64) != Some(1)
+        || !valid_checkpoint_id(
+            fields
+                .get("checkpoint_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    {
+        return Err(Error::Document);
+    }
+    let mut context_fields = Map::new();
+    for key in [
+        "project",
+        "run_id",
+        "attempt_id",
+        "source_id",
+        "image_id",
+        "storage_scope",
+        "state_root",
+    ] {
+        context_fields.insert(key.into(), fields.get(key).cloned().ok_or(Error::Document)?);
+    }
+    let context_value = Value::Object(context_fields);
+    let actual_context = context(&context_value)?;
+    if expected_context.is_some_and(|expected| expected != &actual_context) {
+        return Err(Error::Document);
+    }
+    if expected_id.is_some_and(|expected| expected != fields["checkpoint_id"].as_str().unwrap()) {
+        return Err(Error::Document);
+    }
+    let ready = json!({
+        "step": fields.get("step").cloned().ok_or(Error::Document)?,
+        "files": fields.get("files").cloned().ok_or(Error::Document)?,
+    });
+    let actual_manifest = manifest(&ready)?;
+    let expected = document(&actual_context, &ready)?;
+    if expected["checkpoint_id"] != fields["checkpoint_id"] {
+        return Err(Error::Document);
+    }
+    Ok((actual_context, actual_manifest))
+}
+
+pub fn register(value: &Value, registered_at: &str) -> Result<Value> {
+    let (context, _) = validate_document(value, None, None)?;
+    let _ = context;
+    if OffsetDateTime::parse(registered_at, &Rfc3339).is_err() {
+        return Err(Error::Timestamp);
+    }
+    let mut result = object(value)?.clone();
+    result.insert("status".into(), Value::String("REGISTERED".into()));
+    result.insert("verification".into(), Value::String("worker-sha256".into()));
+    result.insert("registered_at".into(), Value::String(registered_at.into()));
+    Ok(Value::Object(result))
+}
+
+pub fn restore_plan(value: &Value, expected_scope: Option<&str>) -> Result<RestorePlan> {
+    let (context, manifest) = validate_document(value, None, None)?;
+    if expected_scope.is_some_and(|scope| scope != context.storage_scope) {
+        return Err(Error::StorageScope);
+    }
+    Ok(RestorePlan {
+        checkpoint_id: value["checkpoint_id"]
+            .as_str()
+            .ok_or(Error::Document)?
+            .to_owned(),
+        step: manifest.step,
+        generation: manifest.generation,
+        state_root: context.state_root,
+        files: manifest.files,
+    })
+}
+
+pub fn ensure_generation_compatible(existing: &[Value], candidate: &Value) -> Result<()> {
+    let (_, candidate_manifest) = validate_document(candidate, None, None)?;
+    for value in existing {
+        let (_, existing_manifest) = validate_document(value, None, None)?;
+        if existing_manifest.generation == candidate_manifest.generation
+            && value["checkpoint_id"] != candidate["checkpoint_id"]
+        {
+            return Err(Error::GenerationConflict);
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,75 @@
+use super::*;
+use ml_exp_core::checkpoints;
+#[test]
+fn live_inventory_supersedes_stale_empty_scan_without_overriding_holds() {
+    let mut state = State {
+        status: "NO_CHECKPOINTS".into(),
+        ..State::default()
+    };
+    assert_eq!(state.display_status(0, 0), "NO_CHECKPOINTS");
+    assert_eq!(state.display_status(1, 0), "AWAITING_ARCHIVE");
+    assert_eq!(state.display_status(3, 2), "AWAITING_ARCHIVE");
+    assert_eq!(state.display_status(4, 4), "WATCHING");
+    assert_eq!(state.status, "NO_CHECKPOINTS");
+    for status in [
+        "IN_USE",
+        "PRUNING",
+        "PURGING",
+        "PURGED",
+        "UNARCHIVED_FILES",
+        "RECLAIM_UNCONFIRMED",
+    ] {
+        state.status = status.into();
+        assert_eq!(state.display_status(3, 2), status);
+    }
+}
+
+#[test]
+fn grace_period_survives_restart_and_never_moves_forward_on_poll() {
+    let mut state = State::default();
+    assert_eq!(state.remaining(100, DAY), 86400);
+    let mut resumed: State = serde_json::from_value(json!(state)).unwrap();
+    assert_eq!(resumed.remaining(101, DAY), 86399);
+    assert_eq!(resumed.remaining(100 + DAY, DAY), 0);
+    assert_eq!(State::default().remaining(100, 0), 0);
+}
+
+#[test]
+fn no_implicit_upgrade_or_unverified_pruning() {
+    let mut manifest =
+        json!({"native_creation":{"checkpoint_glob":"*.pt","checkpoint_archive":"all"}});
+    assert_eq!(delay(&manifest).unwrap(), None);
+    manifest["native_creation"]["state_retention"] = json!({"keep_latest":2,"delay_seconds":86400});
+    assert_eq!(delay(&manifest).unwrap(), Some(DAY));
+    manifest["native_creation"]["checkpoint_archive"] = json!("final");
+    assert!(delay(&manifest).is_err());
+    let context = checkpoints::Context {
+        project: "demo".into(),
+        run_id: "train".into(),
+        attempt_id: "attempt-001".into(),
+        source_id: format!("source.{}", "a".repeat(64)),
+        image_id: format!("sha256:{}", "b".repeat(64)),
+        storage_scope: format!("sha256:{}", "c".repeat(64)),
+        state_root: "/shared/demo/train/attempts/attempt-001/state".into(),
+    };
+    let mut rows = Vec::new();
+    for step in [40, 10, 20, 30] {
+        let doc=checkpoints::document(&context,&json!({"step":step,"files":[{"path":format!("step_{step}.pt"),"bytes":1,"sha256":"a".repeat(64)}]})).unwrap();
+        let receipt = Receipt::new(&doc, "2026-12-19T00:00:00Z", vec![0]).unwrap();
+        rows.push((doc, Some(receipt)));
+    }
+    let mut state = State::default();
+    state.preview(&rows).unwrap();
+    assert_eq!(state.keep_steps, [40, 30]);
+    assert_eq!(state.candidates.len(), 2);
+    state.pruned.append(&mut state.candidates);
+    let mut state: State = serde_json::from_value(json!(state)).unwrap();
+    state.preview(&rows).unwrap();
+    assert!(state.candidates.is_empty());
+    assert!(!state.local_available(rows[1].0["checkpoint_id"].as_str()));
+    assert!(state.local_available(rows[0].0["checkpoint_id"].as_str()));
+    state.purging = true;
+    assert!(!state.local_available(None));
+    rows[1].1 = None;
+    assert!(state.preview(&rows).is_err());
+}

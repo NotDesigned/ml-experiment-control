@@ -51,7 +51,7 @@ KNOWN_CREATE_SITES = Counter(
     {
         ("outbox.rs", "match guard().and_then(|_| adapter.create(job, allocation, cancelled)) {"): 1,
         # Debug sessions have their own durable claim, saved before this request.
-        ("debug.rs", ".create(&saved.recipe)"): 1,
+        ("lifecycle.rs", ".create(&saved.recipe)"): 1,
     }
 )
 ADAPTER_CREATE_HOME = SERVER / "backends/cloud/outbox.rs"
@@ -64,7 +64,7 @@ RUNS_FORBIDDEN = re.compile(
 
 def is_test_file(path):
     return (
-        "tests" in path.parts
+        any(part == "tests" or part.endswith("_tests") for part in path.parts)
         or path.name == "tests.rs"
         or path.name.endswith("_tests.rs")
     )

@@ -1,0 +1,320 @@
+//! The observer reads and never creates.
+use super::*;
+
+/// The pointer is the last write of a renewal. Rewinding it and refusing new files
+/// in the slot directory stops a repeat exactly there, because every earlier record
+/// already matches and writes nothing. CI runs this as an ordinary user: root ignores
+/// the directory mode, so under root the first `unwrap_err` panics instead of passing.
+#[test]
+fn a_renewal_whose_pointer_write_fails_is_uncertain_and_a_repeat_finishes_it() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = f.open();
+        let (old, _) = f.ready(&service, "train");
+        let slots = f.settings.registry_root.join("cloud-submissions/slots");
+        let pointer = slots.join(format!(
+            "{}.json",
+            native::attempt_slot("demo", "train", "attempt-001").unwrap()
+        ));
+        let before = fs::read(&pointer).unwrap();
+        let transition = f.transition();
+        let renewed = service
+            .renew(&old, renewal(&old), expired_gate(&transition))
+            .unwrap();
+        let new = renewed["submission_id"].as_str().unwrap().to_owned();
+        assert_ne!(new, old);
+
+        fs::write(&pointer, &before).unwrap();
+        let writable = fs::metadata(&slots).unwrap().permissions();
+        fs::set_permissions(&slots, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = service
+            .renew(&old, renewal(&old), expired_gate(&transition))
+            .unwrap_err();
+        fs::set_permissions(&slots, writable).unwrap();
+        assert!(failed.uncertain);
+        assert_eq!(failed.code, "CLOUD_RENEWAL_UNCERTAIN");
+        let public = error::Error::from(failed);
+        assert_eq!(public.status, 500);
+        assert_eq!(public.code, "CLOUD_OPERATION_UNCERTAIN");
+        assert_eq!(fs::read(&pointer).unwrap(), before);
+        assert_eq!(
+            service.for_run("demo", "train", T_GATE_EXPIRED).unwrap()["submission_id"],
+            old.as_str()
+        );
+
+        let repeated = service
+            .renew(&old, renewal(&old), expired_gate(&transition))
+            .unwrap();
+        assert_eq!(repeated["submission_id"], new.as_str());
+        assert_eq!(repeated["status"], "PREPARED");
+        assert_eq!(
+            service.for_run("demo", "train", T_GATE_EXPIRED).unwrap()["submission_id"],
+            new.as_str()
+        );
+        assert!(f.provider.calls().is_empty());
+    }
+}
+
+/// The real cloud observer, one second per step, with the default 10 s interval.
+pub(super) struct Observer<P: Polled> {
+    pub(super) polled: P,
+    pub(super) cycle: Cycle,
+}
+
+impl<P: Polled> Observer<P> {
+    pub(super) fn walk(&mut self, seconds: Range<u64>) {
+        let clock = Cell::new(0);
+        for second in seconds {
+            clock.set(second);
+            self.cycle
+                .step(&self.polled, &|| clock.get(), &AtomicBool::new(false));
+        }
+    }
+}
+
+pub(super) fn observer(service: Arc<Service>) -> Observer<impl Polled> {
+    Observer {
+        polled: service.observer_polling(),
+        cycle: Cycle::new(ml_exp_core::polling::Policy {
+            enabled: true,
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn an_observed_job_costs_one_provider_read_per_cycle() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        assert_eq!(f.execute(&service, &action).unwrap()["status"], "VERIFIED");
+        let (calls, reads) = (f.provider.calls().len(), f.provider.reads());
+        let mut observer = observer(service.clone());
+        // Scheduler at 0, then Worker at 1 and History at 2 with no provider call.
+        observer.walk(0..3);
+        assert_eq!(f.provider.reads(), reads + 1);
+        observer.walk(3..12);
+        assert_eq!(f.provider.reads(), reads + 1);
+        observer.walk(12..15);
+        assert_eq!(f.provider.reads(), reads + 2);
+        observer.walk(15..24);
+        assert_eq!(f.provider.reads(), reads + 2);
+        observer.walk(24..27);
+        assert_eq!(f.provider.reads(), reads + 3);
+        assert_eq!(f.provider.calls().len(), calls + 3);
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+#[test]
+fn a_provider_outage_is_read_at_the_same_rate_and_never_creates() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        f.execute(&service, &action).unwrap();
+        let reads = f.provider.reads();
+        f.provider.world().down = true;
+        let mut observer = observer(service.clone());
+        // The outbox keeps a failed read as a diagnostic, so it counts as a sample.
+        observer.walk(0..27);
+        assert_eq!(f.provider.reads(), reads + 3);
+        let view = f.get(&service, &action);
+        assert_eq!(
+            view["cloud_observation"]["diagnostic"]["code"],
+            "PROVIDER_DOWN"
+        );
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+/// The outbox refuses this read after the provider call, so each one costs a GET. The
+/// phases with no work must not reset the failure count between them.
+#[test]
+fn a_read_refused_after_the_provider_call_backs_off_to_the_cap() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        f.execute(&service, &action).unwrap();
+        service
+            .refresh(&action, T_RECONCILE, &AtomicBool::new(false))
+            .unwrap();
+        // RUNNING does not allow STARTING.
+        match kind {
+            Kind::Pai => f.provider.world().row["Status"] = json!("EnvPreparing"),
+        }
+        assert!(
+            service
+                .refresh(&action, T_RECONCILE, &AtomicBool::new(false))
+                .is_err()
+        );
+        let reads = f.provider.reads();
+        // Reads at 0, 22, 64, 146, 308, 610, 912 and 1214, then 300 s apart.
+        observer(service.clone()).walk(0..1300);
+        assert_eq!(f.provider.reads(), reads + 8);
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+#[test]
+fn a_job_that_vanishes_under_the_observer_is_never_created_again() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        f.execute(&service, &action).unwrap();
+        let reads = f.provider.reads();
+        f.provider.world().exists = false;
+        observer(service.clone()).walk(0..120);
+        assert!(f.provider.reads() > reads);
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+#[test]
+fn an_action_awaiting_reconcile_is_not_sampled_at_all() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        f.provider.world().lose_create_reply = true;
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        let view = f.execute(&service, &action).unwrap();
+        assert_eq!(view["status"], "RECONCILE_REQUIRED");
+        let calls = f.provider.calls().len();
+        observer(service.clone()).walk(0..120);
+        assert_eq!(f.provider.calls().len(), calls);
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+#[test]
+fn a_terminal_job_leaves_the_observer_at_the_next_discovery() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let (action, _) = f.ready(&service, "train");
+        f.execute(&service, &action).unwrap();
+        let reads = f.provider.reads();
+        f.provider.world().terminal = true;
+        let mut observer = observer(service.clone());
+        observer.walk(0..30);
+        assert_eq!(f.provider.reads(), reads + 3);
+        observer.walk(30..120);
+        assert_eq!(f.provider.reads(), reads + 3);
+        assert_eq!(f.provider.creates(), 1);
+    }
+}
+
+/// A retry's Action is prepared in its own `<slot>.attempt-002.json`. The observer
+/// refreshes it like a first Attempt, with one read per cycle and never a create,
+/// and drops it once it is terminal.
+#[test]
+fn a_retried_attempt_is_observed_with_reads_only() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let service = Arc::new(f.open());
+        let flag = AtomicBool::new(false);
+        let (first, _) = f.ready(&service, "train");
+        f.execute(&service, &first).unwrap();
+        f.provider.world().terminal = true;
+        let retried = service
+            .retry(&first, retry_request("train"), T_RECONCILE, &flag)
+            .unwrap();
+        assert_eq!(retried["next_action"], "PREPARE_NEW_ACTION");
+        let prepared = f.prepare(&service, "train");
+        let action = prepared["submission_id"].as_str().unwrap().to_owned();
+        assert_ne!(action, first);
+        let slot = f
+            .settings
+            .registry_root
+            .join("cloud-submissions/slots")
+            .join(format!(
+                "{}.json",
+                native::attempt_slot("demo", "train", "attempt-002").unwrap()
+            ));
+        let saved: Value = serde_json::from_slice(&fs::read(slot).unwrap()).unwrap();
+        let execution: Execution = serde_json::from_value(saved["execution"].clone()).unwrap();
+        assert_eq!(execution.job.attempt_id, "attempt-002");
+        f.provider.bind(&execution.job);
+        f.provider.world().terminal = false;
+        assert_eq!(f.execute(&service, &action).unwrap()["status"], "VERIFIED");
+        assert_eq!(
+            f.get(&service, &action)["cloud_observation"]["observation"]["state"],
+            "RUNNING"
+        );
+        assert_eq!(f.provider.creates(), 2);
+
+        // Only the provider changes; nothing but the observer reads it.
+        f.provider.world().terminal = true;
+        let reads = f.provider.reads();
+        let mut observer = observer(service.clone());
+        observer.walk(0..3);
+        assert_eq!(f.provider.reads(), reads + 1);
+        assert_eq!(
+            f.get(&service, &action)["cloud_observation"]["observation"]["state"],
+            "FAILED"
+        );
+        // Terminal now, and the first Attempt was terminal already: after the next
+        // discovery nothing is left to read.
+        observer.walk(3..30);
+        assert_eq!(f.provider.reads(), reads + 3);
+        observer.walk(30..120);
+        assert_eq!(f.provider.reads(), reads + 3);
+        assert_eq!(f.provider.creates(), 2);
+    }
+}
+
+/// One Slurm backend's configuration over the fixture's registry and source.
+/// Copied from the fixture in `backends/slurm/tests/submission_tests.rs`, which is
+/// private to its crate.
+pub(super) fn slurm_parts(f: &Fixture) -> (helper::Target, native::Runtime, native::Profile) {
+    let root = f.temp.path();
+    slurm_service::Service::initialize(&f.settings).unwrap();
+    let source_id = f.runtime.source_id.clone();
+    let image = format!("sha256:{}", "1".repeat(64));
+    let mount_path = root.join("shared");
+    fs::create_dir_all(mount_path.join("runs")).unwrap();
+    let mount = mount_path.to_str().unwrap();
+    let target = helper::Target {
+        backend_id: "slurm-test".into(),
+        profile_sha256: helper::sha256_bytes(b"profile"),
+        storage_scope: helper::sha256_bytes(b"storage"),
+    };
+    let runtime = native::Runtime {
+        worker: ml_exp_core::slurm::managed::Runtime {
+            program: "/opt/ml-expd/bin/ml-exp-worker-rs".into(),
+            base_environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            runtime_environment: Vec::new(),
+        },
+        source_dir: "/workspace".into(),
+        runtime_id: format!("runtime.{}", "2".repeat(64)),
+        source_id: source_id.clone(),
+        image_id: image.clone(),
+        sif_path: format!("{mount}/images/train.sif"),
+        sif_sha256: helper::sha256_bytes(b"synthetic materialized SIF"),
+        oci_image: format!("registry.invalid/demo@{image}"),
+        prebuilt: false,
+        name: None,
+    };
+    let profile = native::Profile {
+        kind: native::BackendKind::Slurm,
+        target: target.clone(),
+        ssh_alias: "fake-gateway".into(),
+        partition: "h100".into(),
+        account: "science".into(),
+        qos: "normal".into(),
+        launcher: Default::default(),
+        gpu_request: Default::default(),
+        gpu_type: "h100".into(),
+        mount_root: mount.into(),
+        run_root: format!("{mount}/runs"),
+        data_root: format!("{mount}/data"),
+        max_gpus: 8,
+        max_cpus: 64,
+        max_memory_gb: 512,
+        max_walltime_seconds: 86400,
+    };
+    (target, runtime, profile)
+}

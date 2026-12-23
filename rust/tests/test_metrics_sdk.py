@@ -237,7 +237,7 @@ class Tests(unittest.TestCase):
         (source / "scripts" / "config.json").write_text('{"private_config": 700}')
         (source / "summary.json").write_text('{"old_summary": 600}')
 
-        client = Path(__file__).resolve().parents[1] / "crates/client/src/attach_eval.rs"
+        client = Path(__file__).resolve().parents[1] / "crates/client/src/attach_eval/wrapper.rs"
         wrapper = client.read_text().split("pub fn build_attach_eval_python_wrapper()", 1)[1]
         script = root / "wrapper.py"
         script.write_text(wrapper.split('r#"', 1)[1].split('"#', 1)[0])
