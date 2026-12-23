@@ -2977,6 +2977,7 @@ mod queue_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use ml_exp_core::cloud::agent::DEFAULT_LEASE_TTL_SECS;
 
     #[test]
     fn keep_demand_and_autoscaling_visible_without_a_session() {
