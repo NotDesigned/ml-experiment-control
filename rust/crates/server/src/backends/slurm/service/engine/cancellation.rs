@@ -14,18 +14,16 @@ impl Service {
         const INTERVAL: Duration = Duration::from_millis(100);
         for _ in 0..POLLS {
             let phase_present = self.dispatch_phase(action).is_some();
-            let status = self.actions.observe(action)?["execution"]["status"]
-                .as_str()
-                .unwrap_or_default();
+            let observed = self.actions.observe(action)?;
+            let status = observed["execution"]["status"].as_str().unwrap_or_default();
             if !Self::dispatch_is_in_flight(status, phase_present) {
                 return Ok(());
             }
             std::thread::sleep(INTERVAL);
         }
         let phase_present = self.dispatch_phase(action).is_some();
-        let status = self.actions.observe(action)?["execution"]["status"]
-            .as_str()
-            .unwrap_or_default();
+        let observed = self.actions.observe(action)?;
+        let status = observed["execution"]["status"].as_str().unwrap_or_default();
         if Self::dispatch_is_in_flight(status, phase_present) {
             Err(Error::Busy)
         } else {
