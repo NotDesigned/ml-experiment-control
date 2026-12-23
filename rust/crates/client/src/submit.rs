@@ -971,7 +971,7 @@ fn agent_requirements_path<'a>(spec: &'a Spec, executor: &Value) -> Option<&'a s
 fn pytest_preflight_error(
     command: &[String],
     dockerfile: &str,
-    requirement_files: &[(&str, &str)],
+    requirement_files: &[(&str, &str, bool)],
 ) -> Option<String> {
     let invokes_pytest = command
         .first()
@@ -982,17 +982,56 @@ fn pytest_preflight_error(
     if !invokes_pytest {
         return None;
     }
-    let installed_by_run = instructions(dockerfile).into_iter().any(|line| {
-        let mut words = line.split_whitespace();
-        if !words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("RUN"))
-        {
-            return false;
-        }
-        let body = words.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        body.split([';', '&', '|']).any(|segment| {
-            let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let normalized_dockerfile = dockerfile.replace("\\\r\n", " ").replace("\\\n", " ");
+    let installed_by_run = instructions(&normalized_dockerfile)
+        .into_iter()
+        .any(|line| {
+            let mut words = line.split_whitespace();
+            if !words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("RUN"))
+            {
+                return false;
+            }
+            let body = words.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            body.split([';', '&', '|']).any(|segment| {
+                let tokens: Vec<&str> = segment.split_whitespace().collect();
+                let executable = tokens.first().and_then(|word| word.rsplit('/').next());
+                let pip_install = executable.is_some_and(|name| {
+                    matches!(name, "pip" | "pip3") && tokens.get(1) == Some(&"install")
+                }) || executable
+                    .is_some_and(|name| matches!(name, "python" | "python3"))
+                    && tokens.windows(3).any(|triple| {
+                        triple[0]
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| matches!(name, "python" | "python3"))
+                            && triple[1] == "-m"
+                            && triple[2] == "pip"
+                    })
+                    && tokens.iter().any(|word| *word == "install");
+                let is_pytest_spec = |word: &&str| {
+                    word.trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '[' && c != ']'
+                    })
+                    .split(['=', '<', '>', '!', '~', '[', ','])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pytest"))
+                };
+                pip_install && tokens.iter().any(is_pytest_spec)
+            })
+        });
+    let referenced_requirements = instructions(&normalized_dockerfile)
+        .into_iter()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if !words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("RUN"))
+            {
+                return None;
+            }
+            let tokens: Vec<&str> = words.collect();
             let executable = tokens.first().and_then(|word| word.rsplit('/').next());
             let pip_install = executable.is_some_and(|name| {
                 matches!(name, "pip" | "pip3") && tokens.get(1) == Some(&"install")
@@ -1007,25 +1046,23 @@ fn pytest_preflight_error(
                         && triple[2] == "pip"
                 })
                 && tokens.iter().any(|word| *word == "install");
-            let is_pytest_spec = |word: &&str| {
-                word.trim_matches(|c: char| {
-                    !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '[' && c != ']'
-                })
-                .split(['=', '<', '>', '!', '~', '[', ','])
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("pytest"))
-            };
-            pip_install && tokens.iter().any(is_pytest_spec)
+            if !pip_install {
+                return None;
+            }
+            tokens
+                .windows(2)
+                .find_map(|pair| (pair[0] == "-r" || pair[0] == "--requirement").then_some(pair[1]))
         })
-    });
-    let installed_by_requirements = requirement_files.iter().any(|(_, body)| {
-        body.lines().any(|line| {
-            let package = line.split(['#', ';']).next().unwrap_or_default().trim();
-            package
-                .split(['=', '<', '>', '!', '~', '['])
-                .next()
-                .is_some_and(|name| name.trim().eq_ignore_ascii_case("pytest"))
-        })
+        .collect::<std::collections::HashSet<_>>();
+    let installed_by_requirements = requirement_files.iter().any(|(path, body, implicit)| {
+        (*implicit || referenced_requirements.contains(path))
+            && body.lines().any(|line| {
+                let package = line.split(['#', ';']).next().unwrap_or_default().trim();
+                package
+                    .split(['=', '<', '>', '!', '~', '['])
+                    .next()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("pytest"))
+            })
     });
     if installed_by_run || installed_by_requirements {
         None
@@ -3578,7 +3615,7 @@ pub fn preflight_with_seeds(
                         {
                             let path = spec.directory.join(pair[1]);
                             if let Ok(body) = std::fs::read_to_string(path) {
-                                requirement_files.push((pair[1].to_owned(), body));
+                                requirement_files.push((pair[1].to_owned(), body, false));
                             }
                         }
                     }
@@ -3586,12 +3623,12 @@ pub fn preflight_with_seeds(
             }
             if let Some(path) = agent_requirements_path(&spec, chosen) {
                 if let Ok(body) = std::fs::read_to_string(spec.directory.join(path)) {
-                    requirement_files.push((path.to_owned(), body));
+                    requirement_files.push((path.to_owned(), body, true));
                 }
             }
-            let requirement_refs: Vec<(&str, &str)> = requirement_files
+            let requirement_refs: Vec<(&str, &str, bool)> = requirement_files
                 .iter()
-                .map(|(path, body)| (path.as_str(), body.as_str()))
+                .map(|(path, body, implicit)| (path.as_str(), body.as_str(), *implicit))
                 .collect();
             if let Some(message) =
                 pytest_preflight_error(&spec.command, &dockerfile, &requirement_refs)
@@ -6042,7 +6079,7 @@ mod tests {
             pytest_preflight_error(
                 &["pytest".into()],
                 "FROM python@sha256:0000\nRUN python -m pip install -r requirements.txt\n",
-                &[("requirements.txt", "pytest==8.0\n")]
+                &[("requirements.txt", "pytest==8.0\n", false)]
             )
             .is_none()
         );
@@ -6051,7 +6088,7 @@ mod tests {
             pytest_preflight_error(
                 &["pytest".into()],
                 "FROM python@sha256:0000\nRUN echo -r requirements.txt\n",
-                &[("requirements.txt", "pytest==8.0\n")]
+                &[("requirements.txt", "pytest==8.0\n", false)]
             )
             .is_some()
         );
