@@ -60,6 +60,12 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
     }
     let root = Directory::open(Path::new(&context.state_root), false)
         .map_err(crate::managed::storage_failure!())?;
+    // Training may delete older weights before their turn to upload.
+    for record in &manifest.files {
+        if open_for_upload(&root, &manifest, &record.path)?.is_none() {
+            return Ok(SyncResult::Vanished);
+        }
+    }
     // The gateway only sends individual 16 MiB parts. Do not use the
     // four-hour completion timeout inside a twenty-minute SSH operation.
     // put() retries the same immutable object. Existing bytes must still
@@ -157,6 +163,36 @@ mod tests {
             .unwrap()
         );
         server.join().unwrap();
+    }
+    #[test]
+    fn missing_registered_weights_are_reported_before_any_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = checkpoints::Context {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            source_id: format!("source.{}", "a".repeat(64)),
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            storage_scope: format!("storage.{}", "c".repeat(64)),
+            state_root: dir.path().to_str().unwrap().into(),
+        };
+        let mut document = checkpoints::document(
+            &context,
+            &serde_json::json!({"step":10,"files":[
+                {"path":"work/latest.txt","bytes":2,"sha256":"a".repeat(64)},
+                {"path":"work/step_10.pt","bytes":2,"sha256":"b".repeat(64)}
+            ]}),
+        )
+        .unwrap();
+        document["status"] = "REGISTERED".into();
+        fs::create_dir(dir.path().join("work")).unwrap();
+        fs::write(dir.path().join("work/latest.txt"), b"10").unwrap();
+        // The companion is still there. An attempted PUT would fail on this URL.
+        let urls = vec!["invalid".to_owned(); 2];
+        let reply = upload_slurm(&document, &urls, &serde_json::json!({})).unwrap();
+        assert!(matches!(reply, SyncResult::Vanished));
+        fs::write(dir.path().join("work/step_10.pt"), b"10").unwrap();
+        assert!(upload_slurm(&document, &urls, &serde_json::json!({})).is_err());
     }
     #[test]
     fn disconnected_upload_fails_before_accessing_the_checkpoint() {

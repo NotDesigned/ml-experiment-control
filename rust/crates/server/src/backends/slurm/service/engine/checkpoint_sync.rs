@@ -140,6 +140,24 @@ fn verified_receipt(
     Receipt::new(doc, &now, part_crc64).map_err(|_| Error::CheckpointConflict)
 }
 
+// Training can delete an older weight before it is uploaded. The registry refuses
+// to withdraw the newest step, so a lost final checkpoint stays an error.
+fn withdraw_vanished(
+    registry: &Store,
+    context: &checkpoints::Context,
+    id: &str,
+    now: &str,
+) -> Result<Progress> {
+    if registry
+        .withdraw_vanished(context, id, now)
+        .map_err(|_| Error::CheckpointConflict)?
+    {
+        Ok(Progress::More)
+    } else {
+        Err(Error::CheckpointMissing)
+    }
+}
+
 impl Service {
     pub(super) fn checkpoint_status(&self, prepared: &Prepared) -> Result<Option<Value>> {
         let name = status_name(prepared)?;
@@ -337,7 +355,10 @@ impl Service {
         let result = if complete {
             Ok(Progress::Complete)
         } else {
-            self.sync_checkpoint(&prepared, stop, &mut phase, backfill)
+            let retrying = prev
+                .as_ref()
+                .is_some_and(|s| s["failures"].as_u64().is_some_and(|n| n > 0));
+            self.sync_checkpoint(&prepared, stop, &mut phase, backfill, retrying)
         };
         // Save completion BEFORE the first destructive operation. A lost SSH
         // response can leave state absent and must never restart discovery.
@@ -394,6 +415,7 @@ impl Service {
         stop: &AtomicBool,
         phase: &mut &'static str,
         backfill: bool,
+        retrying: bool,
     ) -> Result<Progress> {
         let intent = prepared.request.intent();
         let backend = self
@@ -442,15 +464,17 @@ impl Service {
             next_step = next_step.max(m.step.saturating_add(1));
             registered.extend(m.files.into_iter().map(|file| file.path));
         }
-        let worker = if backfill {
-            if !terminal
+        if backfill
+            && (!terminal
                 || !self.supports_scanning(backend)
-                || !self.supports_archive_restore(backend)
-            {
-                return Err(Error::Authority);
-            }
-            // Old training workers predate the gateway scan protocol. Use
-            // the current verified helper without changing the training binding.
+                || !self.supports_archive_restore(backend))
+        {
+            return Err(Error::Authority);
+        }
+        let worker = if backfill || (terminal && retrying && self.supports_scanning(backend)) {
+            // Old training workers predate the gateway scan protocol or cannot
+            // report a deleted file. Use the current verified helper without
+            // changing the training binding.
             *phase = "WORKER";
             let (settings, sha) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
             let current = settings
@@ -522,13 +546,24 @@ impl Service {
                 }
                 builder.checkpoint_upload(doc)?
             };
-            let SyncResult::Uploaded {
-                part_crc64,
-                file_sha256,
-            } = self.sync_gateway(backend, &worker, request, stop)?
-            else {
-                return Err(Error::CheckpointConflict);
-            };
+            let (part_crc64, file_sha256) =
+                match self.sync_gateway(backend, &worker, request, stop)? {
+                    SyncResult::Uploaded {
+                        part_crc64,
+                        file_sha256,
+                    } => (part_crc64, file_sha256),
+                    SyncResult::Vanished => {
+                        *phase = "WITHDRAW";
+                        let guard = check_live()?;
+                        guard
+                            .require_observed_live(project, run)
+                            .map_err(|_| Error::Authority)?;
+                        let (now, _) = crate::projects::transition_context()
+                            .map_err(|_| Error::Configuration)?;
+                        return withdraw_vanished(&registry, &context, id, &now);
+                    }
+                    _ => return Err(Error::CheckpointConflict),
+                };
             *phase = "VERIFY";
             let receipt =
                 verified_receipt(doc, &context, id, &file_sha256, part_crc64, |d, parts| {
@@ -655,6 +690,50 @@ mod tests {
         rows[0].1 = Some(Receipt::new(&rows[0].0, "2026-12-19T00:00:00Z", vec![1]).unwrap());
         assert!(pending(&rows, Mode::Final, true).is_none());
         assert_eq!(pending(&rows, Mode::All, true).unwrap()["step"], 10);
+    }
+
+    #[test]
+    fn deleted_older_weights_leave_the_queue_but_the_newest_never_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let context = checkpoints::Context {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            source_id: format!("source.{}", "a".repeat(64)),
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            storage_scope: format!("storage.{}", "c".repeat(64)),
+            state_root: "/shared/demo/train/attempts/attempt-001/state".into(),
+        };
+        let now = "2026-12-23T00:00:00Z";
+        for step in [10, 20, 30] {
+            let ready = json!({"step":step,"files":[
+                {"path":format!("work/step_{step}.pt"),"bytes":1,"sha256":"a".repeat(64)}]});
+            store.register(&context, &ready, now).unwrap();
+        }
+        let rows = || store.list_archived(&context).unwrap();
+        let newest = pending(&rows(), Mode::All, true).unwrap().clone();
+        assert_eq!(newest["step"], 30);
+        let id = newest["checkpoint_id"].as_str().unwrap();
+        assert!(matches!(
+            withdraw_vanished(&store, &context, id, now),
+            Err(Error::CheckpointMissing)
+        ));
+        let receipt = Receipt::new(&newest, now, vec![1]).unwrap();
+        store.record_archive(&context, &receipt).unwrap();
+        for step in [20, 10] {
+            let doc = pending(&rows(), Mode::All, true).unwrap().clone();
+            assert_eq!(doc["step"], step);
+            let id = doc["checkpoint_id"].as_str().unwrap();
+            assert!(matches!(
+                withdraw_vanished(&store, &context, id, now),
+                Ok(Progress::More)
+            ));
+        }
+        assert!(pending(&rows(), Mode::All, true).is_none());
+        assert_eq!(rows().len(), 1);
     }
 }
 

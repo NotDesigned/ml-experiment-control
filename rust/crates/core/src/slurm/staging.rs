@@ -52,6 +52,8 @@ pub enum SyncResult {
     },
     Protected,
     Idle,
+    /// A registered file no longer exists. Nothing was uploaded.
+    Vanished,
     Ready(Value),
     Uploaded {
         part_crc64: Vec<u64>,
