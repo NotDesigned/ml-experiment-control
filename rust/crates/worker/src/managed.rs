@@ -706,6 +706,17 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
             ml_exp_core::records::PYTHON_SDK.as_bytes(),
         )
         .map_err(crate::managed::storage_failure!())?;
+        sdk.create_lock_file(OsStr::new("metrics.lock"))
+            .map_err(crate::managed::storage_failure!())?;
+        environment.insert(
+            "ML_EXP_METRICS_LOCK".into(),
+            config
+                .attempt_root
+                .join("python-sdk")
+                .join("metrics.lock")
+                .to_string_lossy()
+                .into_owned(),
+        );
         let mut search = config
             .attempt_root
             .join("python-sdk")

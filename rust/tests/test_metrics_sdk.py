@@ -25,6 +25,62 @@ class Tests(unittest.TestCase):
         self.path = Path(temp.name, "metrics.jsonl")
         self.addCleanup(ml_exp.finish)
 
+    @unittest.skipUnless(os.name == "posix", "requires flock")
+    def test_managed_metrics_yield_to_history_reader_then_flush_under_lock(self):
+        import fcntl
+
+        lock_path = self.path.with_name("metrics.lock")
+        with lock_path.open("x+b") as reader, patch.dict(os.environ, {
+                "ML_EXP_METRICS_FILE": str(self.path),
+                "ML_EXP_METRICS_LOCK": str(lock_path)}):
+            with ml_exp.init() as run:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+
+                def release_reader(_delay):
+                    self.assertEqual(self.path.read_bytes(), b"")
+                    fcntl.flock(reader, fcntl.LOCK_UN)
+
+                with patch.object(ml_exp.time, "sleep", side_effect=release_reader) as wait, \
+                        patch.object(ml_exp.time, "monotonic", return_value=1):
+                    run.log_train(step=42, loss=0.5)
+                wait.assert_called_once()
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                self.assertEqual(json.loads(self.path.read_text())["step"], 42)
+                with self.path.open("r+b") as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @unittest.skipUnless(os.name == "posix", "requires flock")
+    def test_slow_history_reader_advances_across_continuous_logging(self):
+        import fcntl
+
+        lock_path = self.path.with_name("metrics.lock")
+        with lock_path.open("x+b") as reader, patch.dict(os.environ, {
+                "ML_EXP_METRICS_FILE": str(self.path),
+                "ML_EXP_METRICS_LOCK": str(lock_path)}):
+            with ml_exp.init() as run:
+                run.log_train(step=1, loss=1.0)
+                cursor = 0
+                now = 0.0
+                for step in range(2, 6):
+                    fcntl.flock(reader, fcntl.LOCK_SH)
+                    snapshot = self.path.read_bytes()
+                    started = now
+
+                    def validate_chunk(_delay):
+                        nonlocal now, cursor
+                        now += 0.3
+                        self.assertEqual(self.path.read_bytes(), snapshot)
+                        if now - started > 0.5:
+                            self.assertEqual(json.loads(snapshot[cursor:])["step"], step - 1)
+                            cursor = len(snapshot)
+                            fcntl.flock(reader, fcntl.LOCK_UN)
+
+                    with patch.object(ml_exp.time, "monotonic", side_effect=lambda: now), \
+                            patch.object(ml_exp.time, "sleep", side_effect=validate_chunk):
+                        run.log_train(step=step, loss=0.5)
+                    self.assertEqual(cursor, len(snapshot))
+                    self.assertEqual(json.loads(self.path.read_bytes()[cursor:])["step"], step)
+
     def test_workspace_panels(self):
         import runpy
         bridge = Path(__file__).resolve().parents[1] / "crates/server/src/tracking/workspace.py"
