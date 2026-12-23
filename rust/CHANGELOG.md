@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.23 (2026-12-23)
+
+- `ml-exp purge` says that a Run with `checkpoint_archive=off` needs `--discard` before its state can be removed. FB-3a2ee59b2f80163c.
+
 ## 0.45.22 (2026-12-23)
 
 - After a successful upgrade, `auto_deploy.py` replaces its own files in `/opt/ml-expd/tools` with those of the release. Copy the three files by hand once to start this.
