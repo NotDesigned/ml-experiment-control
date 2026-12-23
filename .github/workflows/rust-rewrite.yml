@@ -96,6 +96,7 @@ jobs:
       - run: python rust/tests/test_materialization_launcher.py
       - run: python rust/tests/test_native_deploy.py
       - run: python rust/tests/test_native_first_install.py
+      - run: python rust/tests/test_auto_deploy.py
       - run: python -m unittest discover -s tests -p test_ci_evidence.py -v
       - run: python -m unittest discover -s tests -p test_check_repo.py -v
       - run: python -m unittest discover -s tests -p test_rotate_changelog.py -v

@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -34,6 +35,20 @@ def sync_client(root, destination):
         source = root / "bin/ml-exp"
         if not destination.exists() or deploy.sha256(destination) != deploy.sha256(source):
             deploy.replace_file(source, destination, 0o755)
+
+
+def sync_tools(bundle, directory):
+    """Replace this host's deploy tools with those of the release it now runs."""
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".tools-") as tmp:
+        deploy.extract(bundle, Path(tmp))
+        source = Path(tmp) / "deploy"
+        # Files that do not import together would stop every later upgrade.
+        deploy.command(sys.executable, "-B", "-c", "import auto_deploy", cwd=source)
+        # A module that another file starts to import has to be there first.
+        for path in sorted(source.glob("*.py"), key=lambda path: (directory / path.name).exists()):
+            target = directory / path.name
+            if not target.exists() or deploy.sha256(target) != deploy.sha256(path):
+                deploy.replace_file(path, target, 0o755)
 
 
 def check(root, client, apply):
@@ -76,6 +91,11 @@ def check(root, client, apply):
         result = deploy.command(*args)
         if apply:
             sync_client(root, client)
+            directory = Path(deploy.__file__).resolve().parent
+            try:
+                sync_tools(bundle, directory)
+            except (deploy.Refused, OSError, subprocess.SubprocessError) as error:
+                result += f"\nThe release runs, but the tools in {directory} were not updated: {error}"
         return result
 
 

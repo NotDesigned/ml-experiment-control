@@ -138,6 +138,7 @@ files in /opt/ml-expd/tools and the ml-expd-auto-deploy service and timer in
 /etc/systemd/system. Enable the timer with systemctl enable --now
 ml-expd-auto-deploy.timer. It reads the public release feed, verifies the
 tag, both workflow results, checksums and source commit, and invokes the
-existing deployment and rollback tool. It does not pull source onto the host.
+existing deployment and rollback tool. After a successful upgrade it replaces its own
+files with those of the release. It does not pull source onto the host.
 Create /opt/ml-expd/.hold-auto-deploy to pause new attempts. After rollback,
 a successful manual deployment is required to resume unattended upgrades.
