@@ -37,6 +37,7 @@ runs:
         args=(--locked --manifest-path rust/Cargo.toml)
         case "$SUITE" in
           lint)
+            python3 tools/check_repo.py
             cargo fmt --manifest-path rust/Cargo.toml --all -- --check
             cargo clippy "${args[@]}" --workspace --all-targets -- -D warnings
             python3 rust/tests/check_layers.py

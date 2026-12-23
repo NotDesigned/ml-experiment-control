@@ -1,7 +1,7 @@
 name: feedback-precheck
 
-# The feedback bot has no local compiler. It dispatches this on its own branch
-# before opening a pull request, so compile and lint errors return early.
+# A fast compile and lint check for a branch without a local compiler. The
+# feedback bot dispatches it before it opens a pull request.
 on:
   workflow_dispatch:
 
@@ -18,7 +18,7 @@ env:
 
 jobs:
   precheck:
-    if: startsWith(github.ref, 'refs/heads/codex/feedback-')
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

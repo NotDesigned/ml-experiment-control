@@ -85,3 +85,39 @@ fn documented_commands_parse_without_running_them() {
         .join()
         .unwrap();
 }
+
+fn missing(text: &str, command: &clap::Command, path: &str, out: &mut Vec<String>) {
+    for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let name = format!("{path} {}", sub.get_name());
+        if sub.has_subcommands() {
+            missing(text, sub, &name, out);
+        } else if !text.contains(&format!("| `{name}` |")) {
+            out.push(name);
+        }
+    }
+}
+
+#[test]
+fn every_command_is_listed() {
+    std::thread::Builder::new()
+        .stack_size(crate::STACK_BYTES)
+        .spawn(|| {
+            let mut cli = Args::command();
+            let names: Vec<String> = cli
+                .get_subcommands()
+                .map(|sub| sub.get_name().to_owned())
+                .collect();
+            // Older commands are hidden from the short help but still work.
+            for name in names.iter().filter(|name| *name != "help") {
+                cli = cli.mut_subcommand(name, |sub| sub.hide(false));
+            }
+            let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/commands.md");
+            let text = std::fs::read_to_string(page).unwrap();
+            let mut absent = Vec::new();
+            missing(&text, &cli, "ml-exp", &mut absent);
+            assert!(absent.is_empty(), "add to docs/commands.md: {absent:?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

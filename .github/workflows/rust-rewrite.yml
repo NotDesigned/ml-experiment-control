@@ -97,6 +97,8 @@ jobs:
       - run: python rust/tests/test_native_deploy.py
       - run: python rust/tests/test_native_first_install.py
       - run: python -m unittest discover -s tests -p test_ci_evidence.py -v
+      - run: python -m unittest discover -s tests -p test_check_repo.py -v
+      - run: python -m unittest discover -s tests -p test_rotate_changelog.py -v
       - run: python rust/tests/test_no_replay_structure.py
       - run: python rust/tests/test_storage_probe.py
       - run: python rust/tests/test_build_native_release.py
@@ -153,7 +155,7 @@ jobs:
         # Only the native workspace lane has the full documentation checkout.
         run: >-
           cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-client
-          --target ${{ matrix.target }} -- --skip cli_args::doc_examples::documented_commands_parse_without_running_them
+          --target ${{ matrix.target }} -- --skip cli_args::doc_examples::
       - if: runner.os == 'Windows'
         name: Test Windows retained handles and credential permissions
         run: cargo test --locked --manifest-path rust/Cargo.toml -p ml-exp-io --lib --target ${{ matrix.target }}
