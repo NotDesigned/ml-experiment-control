@@ -138,6 +138,28 @@ fn evidence_requires_exact_sealed_identity_and_immutable_terminal_receipt() {
         stderr: empty.clone(),
         metrics: empty,
     };
+    // The strict legacy worker contract must stay unchanged even with live storage.
+    let mut sampled = prepared.clone();
+    sampled.worker.fs_avail_bytes = Some(3);
+    sampled.worker.fs_total_bytes = Some(100);
+    let legacy = serde_json::to_value(helper::ReplyOutcome::WorkerObserved {
+        evidence: Box::new(sampled.clone()),
+    })
+    .unwrap();
+    let extended = serde_json::to_value(helper::ReplyOutcome::WorkerObservedWithStorage {
+        evidence: Box::new(sampled),
+        fs_avail_inodes: 0,
+        fs_total_inodes: 100,
+    })
+    .unwrap();
+    assert_eq!(legacy["state"], "WORKER_OBSERVED");
+    assert!(legacy.get("fs_avail_inodes").is_none());
+    assert_eq!(extended["fs_avail_inodes"], 0);
+    assert_eq!(legacy["evidence"], extended["evidence"]);
+    let mut worker = extended["evidence"]["worker"].clone();
+    assert!(serde_json::from_value::<Observation>(worker.clone()).is_ok());
+    worker["fs_avail_inodes"] = serde_json::json!(0);
+    assert!(serde_json::from_value::<Observation>(worker).is_err());
     prepared.validate_scope(&scope, "12345").unwrap();
     prepared.validate_config(&config).unwrap();
     let mut completed = prepared.clone();

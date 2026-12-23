@@ -10,6 +10,10 @@ struct Health {
     latest_step: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     training: Option<Value>,
+    highest_step: Option<serde_json::Number>,
+    last_advance_at: Option<String>,
+    #[serde(default)]
+    traceback_seen: bool,
     last_received_at: Option<String>,
     issues: Vec<Issue>,
 }
@@ -18,6 +22,17 @@ struct Issue {
     name: String,
     reason: String,
     count: u64,
+}
+
+// Break floating-point ties exactly for integers beyond the f64 precision limit.
+fn step_key(step: &serde_json::Number) -> Option<(f64, i128)> {
+    let value = step.as_f64().filter(|v| v.is_finite())?;
+    let integer = step
+        .as_u64()
+        .map(i128::from)
+        .or_else(|| step.as_i64().map(i128::from))
+        .unwrap_or(value as i128);
+    Some((value, integer))
 }
 
 impl Health {
@@ -39,6 +54,9 @@ impl Health {
     }
 
     fn add(&mut self, payload: &Value, received: Option<&str>) {
+        if payload["kind"] == "lifecycle" && payload["data"]["traceback_seen"] == true {
+            self.traceback_seen = true;
+        }
         if payload["kind"] == "diagnostic" {
             if let Some(reason @ ("INVALID_METRIC_JSONL" | "ML_EXP_SDK_REQUIRED")) =
                 payload["data"]["diagnostic"].as_str()
@@ -61,7 +79,13 @@ impl Health {
             {
                 self.training = Some(item.clone());
             }
-            if item["step"].is_number() && item["summary"] != true {
+            let valid = matches!(item["status"].as_str(), Some("VALID" | "PARTIAL"))
+                && item["value"].as_f64().is_some_and(f64::is_finite);
+            if let (Value::Number(step), false) = (&item["step"], item["summary"] == true) {
+                if valid && step_key(step) > self.highest_step.as_ref().and_then(step_key) {
+                    self.highest_step = Some(step.clone());
+                    self.last_advance_at = received.map(str::to_owned);
+                }
                 let row = if ml_exp_core::metric_view::is_evaluation(item) {
                     self.training.as_ref().unwrap_or(item)
                 } else {
@@ -69,9 +93,7 @@ impl Health {
                 };
                 self.latest_step = Some(row["step"].clone());
             }
-            if !matches!(item["status"].as_str(), Some("VALID" | "PARTIAL"))
-                || !item["value"].as_f64().is_some_and(f64::is_finite)
-            {
+            if !valid {
                 let reason = item["errors"]
                     .as_array()
                     .and_then(|e| e.first())
@@ -137,6 +159,47 @@ pub(super) fn advance(
     Ok(())
 }
 
+impl Health {
+    fn progress(&self, now: i64) -> Value {
+        let mut result = json!({});
+        if self.traceback_seen {
+            result["traceback_seen"] = json!(true);
+        }
+        if let Some(at) = self.last_advance_at.as_deref().and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        }) {
+            let minutes = now.saturating_sub(at.unix_timestamp()) / 60;
+            if minutes > 0 {
+                result["no_progress_minutes"] = json!(minutes);
+            }
+        }
+        result
+    }
+}
+
+#[test]
+fn repeated_steps_and_tracebacks_do_not_reset_progress() {
+    let mut health = Health::default();
+    let metric = |step: u64| json!({"kind":"metrics","observations":[{"step":step,"value":1,"status":"VALID"}]});
+    health.add(&metric(5), Some("1970-01-01T00:00:00Z"));
+    for step in [5, 4, 5] {
+        health.add(&metric(step), Some("1970-01-01T00:59:00Z"));
+    }
+    health.add(
+        &json!({"kind":"lifecycle","data":{"traceback_seen":true}}),
+        None,
+    );
+    assert_eq!(
+        health.progress(3600),
+        json!({"no_progress_minutes":60,"traceback_seen":true})
+    );
+    health.add(&metric(6), Some("1970-01-01T01:00:00Z"));
+    assert!(health.progress(3600)["no_progress_minutes"].is_null());
+    let mut legacy = Health::default();
+    legacy.add(&metric(1), None);
+    assert_eq!(legacy.progress(3600), json!({}));
+}
+
 impl Store {
     /// One indexed lookup, even when a checkpoint produces thousands of
     /// observations. Older health rows have no cached training point.
@@ -165,8 +228,39 @@ impl Store {
                 .and_then(|h| h.training))
         })
     }
+
+    pub(crate) fn cached_progress(
+        &self,
+        guard: &RecordGuard<'_>,
+        attempt: &str,
+        now: i64,
+    ) -> Result<Value> {
+        let scope =
+            ml_exp_core::records::Scope::new(guard.project(), guard.run(), attempt).encoded()?;
+        self.require_scope(guard, &scope)?;
+        let result = self.database.read_only(|db| -> Result<Value> {
+            let key = ScopeRow::find(db, &scope)?;
+            let body: String = db.query_row(
+                "SELECT body FROM metric_health WHERE scope_key=?",
+                params![key.key],
+                |r| r.get(0),
+            )?;
+            let health: Health = serde_json::from_str(&body)?;
+            Ok(health.progress(now))
+        })?;
+        self.require_scope(guard, &scope)?;
+        Ok(result)
+    }
     /// Kept out of run_scopes: background publishers poll all scopes frequently.
     pub fn tracking_scopes(&self, guard: &RecordGuard<'_>) -> Result<Vec<Value>> {
+        self.tracking_scopes_at(guard, time::OffsetDateTime::now_utc().unix_timestamp())
+    }
+
+    pub(in crate::records) fn tracking_scopes_at(
+        &self,
+        guard: &RecordGuard<'_>,
+        now: i64,
+    ) -> Result<Vec<Value>> {
         let mut scopes = self.run_scopes(guard)?;
         let cached = self.has_table("metric_health")?;
         self.database.read_only(|db| -> Result<()> {
@@ -181,6 +275,7 @@ impl Store {
                 };
                 health.training = None;
                 scope["metrics"] = json!(health);
+                scope["metrics"]["progress"] = health.progress(now);
             }
             Ok(())
         })?;

@@ -2911,6 +2911,40 @@ fn backfill_hint(seconds: u64, executor: &Value) -> Option<String> {
     ))
 }
 
+fn shared_storage_warnings(doc: &Value) -> Vec<String> {
+    let s = &doc["shared_storage"];
+    let mut warnings = Vec::new();
+    for key in ["bytes", "inodes"] {
+        let Some(free) = s[format!("fs_avail_{key}")].as_u64() else {
+            continue;
+        };
+        let Some(total) = s[format!("fs_total_{key}")].as_u64() else {
+            continue;
+        };
+        if total > 0
+            && free <= total
+            && (u128::from(free) * 10 < u128::from(total)
+                || (key == "bytes" && free < 200 * 1024 * 1024 * 1024))
+        {
+            warnings.push(format!(
+                "shared storage low ({free}/{total} {key} free in recent worker sample)"
+            ));
+        }
+    }
+    warnings
+}
+
+#[test]
+fn shared_storage_warns_independently_at_three_percent_free() {
+    let mut doc = json!({"shared_storage":{"fs_avail_bytes":300_u64<<30,"fs_total_bytes":10000_u64<<30,"fs_avail_inodes":3,"fs_total_inodes":100}});
+    let warnings = preflight_capacity_warnings("cluster", None, 2, &doc);
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[1].contains("inodes"));
+    doc["shared_storage"]["fs_avail_inodes"] = Value::Null;
+    assert_eq!(shared_storage_warnings(&doc).len(), 1);
+    assert!(shared_storage_warnings(&json!({})).is_empty());
+}
+
 fn preflight_capacity_warnings(
     chosen_id: &str,
     allocation: Option<&str>,
@@ -3013,6 +3047,7 @@ fn preflight_capacity_warnings(
             ));
         }
     }
+    warnings.extend(shared_storage_warnings(cap_doc));
     warnings
 }
 
@@ -3750,6 +3785,11 @@ fn run_with_archive(
             spec.dockerfile
         )));
     }
+    if spec.gpus > 1 && !spec.extra.contains_key("stall_timeout_seconds") {
+        (hooks.progress)(
+            "Tip: consider --stall-timeout for multi-GPU training if one rank stops making progress.",
+        );
+    }
     // Pre-submit storage & gateway health check (fast cached capacity read; 0 provider calls).
     let has_capacity = health["capabilities"]
         .as_array()
@@ -3773,6 +3813,9 @@ fn run_with_archive(
                 )));
             }
             if std::env::var("ML_EXP_ALLOW_LOW_STORAGE").as_deref() != Ok("1") {
+                for warning in shared_storage_warnings(&cap_doc) {
+                    (hooks.progress)(&format!("WARNING: {} {warning}", spec.executor));
+                }
                 if let Some(avail) = cap_doc
                     .pointer("/data/storage/fs_avail_bytes")
                     .and_then(Value::as_u64)

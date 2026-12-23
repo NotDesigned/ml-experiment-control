@@ -2,7 +2,142 @@
 //! remote command is the pure scheduler observation plan, with bounded output.
 use super::*;
 use ml_exp_core::capacity::{self, Observation};
+fn fresh_storage(sample: &Value, executor: &str, now: i64) -> Option<Value> {
+    if sample["executor_id"].as_str() != Some(executor) {
+        return None;
+    }
+    let age = now.checked_sub(sample["observed_unix"].as_i64()?)?;
+    if !(0..1800).contains(&age) {
+        return None;
+    }
+    let pair = |unit: &str| {
+        let free = sample[format!("fs_avail_{unit}")].as_u64()?;
+        let total = sample[format!("fs_total_{unit}")].as_u64()?;
+        (total > 0 && free <= total).then_some((free, total))
+    };
+    let (available, total) = pair("bytes")?;
+    let mut storage = json!({"fs_avail_bytes":available,"fs_total_bytes":total,"age_seconds":age});
+    if let Some((a, t)) = pair("inodes") {
+        storage["fs_avail_inodes"] = json!(a);
+        storage["fs_total_inodes"] = json!(t);
+    }
+    Some(storage)
+}
+
+#[test]
+fn shared_sample_requires_fresh_exact_executor_and_known_pool() {
+    let mut sample = json!({"executor_id":"cluster","observed_unix":10,"fs_avail_bytes":3,"fs_total_bytes":100,"fs_avail_inodes":0,"fs_total_inodes":100});
+    assert_eq!(
+        fresh_storage(&sample, "cluster", 11).unwrap()["fs_avail_inodes"],
+        0
+    );
+    assert!(fresh_storage(&sample, "other", 11).is_none());
+    assert!(fresh_storage(&sample, "cluster", 1810).is_none());
+    assert!(fresh_storage(&sample, "cluster", 9).is_none());
+    sample["fs_total_inodes"] = json!(0);
+    assert!(fresh_storage(&sample, "cluster", 11).unwrap()["fs_avail_inodes"].is_null());
+}
+
+pub(super) fn cache_shared_storage(
+    slots: &Directory,
+    executor: &str,
+    at: time::OffsetDateTime,
+    bytes: Option<(u64, u64)>,
+    inodes: Option<(u64, u64)>,
+    clock: impl FnOnce() -> time::OffsetDateTime,
+) {
+    let Some((available, total)) = bytes else {
+        return;
+    };
+    let sample = json!({"executor_id":executor,"observed_unix":at.unix_timestamp(),
+        "subsec_nanos":at.nanosecond(),"fs_avail_bytes":available,"fs_total_bytes":total,
+        "fs_avail_inodes":inodes.map(|i| i.0),"fs_total_inodes":inodes.map(|i| i.1)});
+    // Runs on one executor have independent observation guards.
+    let Ok(_guard) = slots.lock(
+        OsStr::new(&format!("shared-storage-{executor}.lock")),
+        LockOptions {
+            create: true,
+            wait: ml_exp_io::directory::Wait::Until {
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+                cancelled: None,
+            },
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let current = clock();
+    if at > current || fresh_storage(&sample, executor, current.unix_timestamp()).is_none() {
+        return;
+    }
+    let name = format!("shared-storage-{executor}.json");
+    let name = OsStr::new(&name);
+    let Ok(exists) = slots.entry_exists(name) else {
+        return;
+    };
+    if exists {
+        let Ok(bytes) = slots.read_regular(name, 4096) else {
+            return;
+        };
+        if let Ok(old) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(seconds) = old["observed_unix"].as_i64() {
+                let nanos = old["subsec_nanos"].as_u64().unwrap_or(0);
+                if nanos < 1_000_000_000
+                    && (seconds, nanos)
+                        <= (current.unix_timestamp(), u64::from(current.nanosecond()))
+                    && fresh_storage(&old, executor, current.unix_timestamp()).is_some()
+                    && (seconds, nanos) >= (at.unix_timestamp(), u64::from(at.nanosecond()))
+                {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = slots.replace_regular(name, sample.to_string().as_bytes());
+}
+
+fn read_shared_storage(slots: &Directory, executor: &str, now: i64) -> Option<Value> {
+    let bytes = slots
+        .read_regular(OsStr::new(&format!("shared-storage-{executor}.json")), 4096)
+        .ok()?;
+    fresh_storage(&serde_json::from_slice(&bytes).ok()?, executor, now)
+}
+
+#[test]
+fn late_observation_cannot_overwrite_newer_executor_capacity() {
+    let temp = tempfile::tempdir().unwrap();
+    let slots = Directory::open(temp.path(), false).unwrap();
+    let instant = |ms: i64| time::OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(ms);
+    let write = |ms, free, now| {
+        let bytes = Some((free, 100));
+        let inodes = Some((free + 1, 100));
+        cache_shared_storage(&slots, "cluster", instant(ms), bytes, inodes, || {
+            instant(now)
+        })
+    };
+    for (ms, free) in [(1000, 90), (10500, 3), (10200, 80), (2000, 70), (10500, 60)] {
+        write(ms, free, 15000);
+    }
+    let storage = read_shared_storage(&slots, "cluster", 15).unwrap();
+    assert_eq!(storage["fs_avail_bytes"], 3);
+    assert_eq!(storage["fs_avail_inodes"], 4);
+    assert_eq!(storage["age_seconds"], 5);
+    assert!(read_shared_storage(&slots, "other", 15).is_none());
+    assert!(read_shared_storage(&slots, "cluster", 8).is_none());
+    write(7000, 20, 8000);
+    let recovered = read_shared_storage(&slots, "cluster", 8).unwrap();
+    assert_eq!(recovered["fs_avail_bytes"], 20);
+    assert_eq!(recovered["fs_avail_inodes"], 21);
+    assert_eq!(recovered["age_seconds"], 1);
+}
+
 impl Service {
+    fn attach_shared_storage(&self, executor: &str, out: &mut Value) {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if let Some(storage) = read_shared_storage(&self.slots, executor, now) {
+            out["shared_storage"] = storage;
+        }
+    }
     /// Each executor this service runs, with whether it can run a data-preparation script.
     pub fn executors(&self) -> BTreeMap<String, bool> {
         self.backends
@@ -102,6 +237,7 @@ impl Service {
                     "runtime_identity": ml_exp_core::cloud::build::BOOTSTRAP,
                 });
             }
+            if !baremetal && !gw_health.is_offline(){self.attach_shared_storage(id,&mut value);}
             value
         }).collect()
     }
@@ -227,6 +363,9 @@ impl Service {
                 view.admission_guaranteed = false;
             }
             let mut out = json!(view);
+            if !backend.profile.kind.is_baremetal() {
+                self.attach_shared_storage(executor, &mut out);
+            }
             let gw_health = self.backend_health(backend);
             out["gateway_health"] = json!(gw_health);
             if gw_health.is_offline() {
@@ -378,6 +517,9 @@ impl Service {
             )
             .map_err(why!(Error::Authority))?;
         let mut out = json!(next);
+        if !backend.profile.kind.is_baremetal() {
+            self.attach_shared_storage(executor, &mut out);
+        }
         let gw_health = self.backend_health(backend);
         out["gateway_health"] = json!(gw_health);
         if gw_health.is_offline() {

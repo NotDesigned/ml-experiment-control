@@ -546,7 +546,8 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
             lines.push(format!("Reason: {}", truncate_cell(reason, 240)));
         }
     }
-    if let Some(state) = value["run_state"].as_str() {
+    let state = displayed_status(value, "UNKNOWN");
+    if value["run_state"].is_string() || state != scheduler["state"].as_str().unwrap_or("UNKNOWN") {
         lines.insert(1, format!("State: {state}"));
     }
     let observed_scheduler = observed(scheduler)?;
@@ -1908,10 +1909,7 @@ pub fn run_list_with_options(value: &Value, hide_unsubmitted: bool, wide: bool) 
             }
         }
         cells.push(format_duration_short(get(row, "elapsed_seconds").as_u64()));
-        cells.push(truncate_cell(
-            &text(get(row, "queue_reason"), "-"),
-            if wide { 0 } else { 32 },
-        ));
+        cells.push(run_note(row, if wide { 0 } else { 32 }));
         table.push(cells);
     }
     header.push('\n');
@@ -1981,10 +1979,7 @@ pub fn active_runs_with_options(value: &Value, wide: bool) -> String {
         };
         let metric_col = format_progress_metric_cell(row, if wide { 120 } else { 32 });
         let elapsed = format_duration_short(get(row, "elapsed_seconds").as_u64());
-        let note = truncate_cell(
-            &text(get(row, "queue_reason"), "-"),
-            if wide { 0 } else { 26 },
-        );
+        let note = run_note(row, if wide { 0 } else { 26 });
         let mut cells = vec![proj, run_id];
         if show_group_col {
             cells.push(truncate_cell(
@@ -2378,6 +2373,29 @@ pub fn metrics_compare_at_steps(
     }
 }
 
+fn displayed_status<'a>(value: &'a Value, fallback: &'static str) -> &'a str {
+    let scheduler = &value["scheduler"];
+    let raw = value["run_state"].as_str().unwrap_or_else(|| {
+        if value["training"]["diagnostic"] == "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT" {
+            "UNVERIFIED"
+        } else {
+            scheduler["state"].as_str().unwrap_or(fallback)
+        }
+    });
+    let native = scheduler["native_state"].as_str().unwrap_or_default();
+    let model = &value["model"];
+    let metrics = !model["step"].is_null() || model["last_metric"]["name"].is_string();
+    let phase = value["worker_phase"]["phase"].as_str();
+    let worker = phase.or_else(|| value["worker"]["state"].as_str());
+    let live = metrics || matches!(worker, Some("STARTED" | "RUNNING" | "FINISHED"));
+    let stopping = matches!(native, "Stopping" | "Terminating" | "Cancelling");
+    match raw {
+        "RUNNING" | "UNKNOWN" | "" if stopping => "STOPPING",
+        "STARTING" | "QUEUED" if live => "RUNNING",
+        _ => raw,
+    }
+}
+
 /// Clean single-state stage-folded status summary (`ml-exp status <run>`).
 /// Suppresses `NOT_OBSERVED` / protocol noise unless `--verbose` is requested.
 pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
@@ -2390,8 +2408,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let progress = object(get(value, "progress"));
     let model = object(get(value, "model"));
 
-    let raw_sched = value["run_state"]
-        .as_str()
+    let raw_sched = Some(displayed_status(value, ""))
         // Keep the preparation phase and elapsed time in the concise view.
         .filter(|state| {
             !matches!(*state, "PREPARING_IMAGE" | "AWAITING_SUBMISSION")
@@ -2407,32 +2424,12 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let mut prep_detail: Option<String> = None;
     let mut image_error_line: Option<String> = None;
 
-    let native_state = get(scheduler, "native_state").as_str().unwrap_or("");
-    let is_stopping = matches!(native_state, "Stopping" | "Terminating" | "Cancelling");
-    let has_live_metrics = !get(model, "step").is_null()
-        || (get(model, "last_metric").is_object() && get(model, "last_metric")["name"].is_string());
-    let worker_live = matches!(
-        get(object(get(value, "worker_phase")), "phase")
-            .as_str()
-            .or_else(|| get(object(get(value, "worker")), "state").as_str()),
-        Some("STARTED" | "RUNNING" | "FINISHED")
-    );
     let has_pending_prep = matches!(
         prep_status,
         "PREPARED" | "PREPARING" | "AWAITING_CONFIRMATION" | "BUILDING" | "READY"
     ) || get(value, "preparation_id").is_string();
-    let state = if is_stopping && matches!(raw_sched, "RUNNING" | "UNKNOWN" | "") {
-        "STOPPING".to_owned()
-    } else if !raw_sched.is_empty()
-        && raw_sched != "NOT_OBSERVED"
-        && raw_sched != "NOT_SUBMITTED"
-        && raw_sched != "UNKNOWN"
-    {
-        if (has_live_metrics || worker_live) && matches!(raw_sched, "STARTING" | "QUEUED") {
-            "RUNNING".to_owned()
-        } else {
-            raw_sched.to_owned()
-        }
+    let state = if !matches!(raw_sched, "" | "NOT_OBSERVED" | "NOT_SUBMITTED" | "UNKNOWN") {
+        raw_sched.to_owned()
     } else if value["timing"]["confirmation_reason"] == "MISSING_SLURM_PREPARATION"
         || value["reconcile_submission"]
             .as_str()
@@ -2888,9 +2885,45 @@ pub fn metrics_overview(view: &Value) -> String {
     }
     lines.join("\n")
 }
+
+/// Evaluation and checkpoint writes often pause metrics for a few minutes.
+const NO_PROGRESS_MINUTES: u64 = 15;
+
+fn progress_warning(state: &str, progress: &Value) -> Option<String> {
+    if state != "RUNNING" {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(minutes) = progress["no_progress_minutes"]
+        .as_u64()
+        .filter(|m| *m >= NO_PROGRESS_MINUTES)
+    {
+        parts.push(format!("no progress for {minutes} min"));
+    }
+    if progress["traceback_seen"] == true {
+        parts.push("Traceback seen".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn run_note(row: &Value, limit: usize) -> String {
+    let note = truncate_cell(&text(get(row, "queue_reason"), "-"), limit);
+    match progress_warning(
+        row["state"].as_str().unwrap_or_default(),
+        &row["metric_progress"],
+    ) {
+        Some(warning) => format!("{warning} · {note}"),
+        None => note,
+    }
+}
+
 fn metric_health_lines(value: &Value) -> Vec<String> {
+    let state = displayed_status(value, "UNKNOWN");
     let mut lines = Vec::new();
     let metrics = &value["metrics"];
+    if let Some(warning) = progress_warning(state, &metrics["progress"]) {
+        lines.push(format!("WARNING: {warning} (observed metrics and logs)"));
+    }
     if let Some(count) = metrics["records"].as_u64() {
         let invalid = metrics["invalid"].as_u64().unwrap_or(0);
         let mut line = format!("Metrics: {count} records · {invalid} invalid");
@@ -2959,6 +2992,31 @@ fn metric_health_lines(value: &Value) -> Vec<String> {
         }
     }
     lines
+}
+
+fn shared_storage_label(doc: &Value) -> Option<String> {
+    let storage = &doc["shared_storage"];
+    let gib = storage["fs_avail_bytes"].as_u64()? as f64 / 1073741824.0;
+    let inodes = storage["fs_avail_inodes"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    let age = storage["age_seconds"].as_u64()?;
+    Some(format!(
+        "Shared free: {gib:.1} GiB · {inodes} inodes ({age}s ago)"
+    ))
+}
+
+#[test]
+fn shared_storage_visible_in_catalogue_and_capacity() {
+    let doc = serde_json::json!({"executor_id":"cluster","status":"OK","data":{},"shared_storage":{"fs_avail_bytes":3221225472_u64,"fs_avail_inodes":7,"age_seconds":9}});
+    for rendered in [
+        backend_summary(&serde_json::json!({"executors":[doc]})),
+        backend_summary(&doc),
+        backend_multi_table(&[doc]),
+    ] {
+        assert!(rendered.contains("3.0 GiB"));
+        assert!(rendered.contains("7 inodes"));
+    }
 }
 
 fn capacity_is_offline(doc: &Value) -> bool {
@@ -3111,6 +3169,10 @@ fn backend_details(value: &Value, show_backfill: bool) -> String {
                     }
                 })
                 .unwrap_or_else(|| "-".into());
+            let allocs = match shared_storage_label(ex) {
+                Some(storage) => format!("{allocs} · {storage}"),
+                None => allocs,
+            };
             rows.push(vec![id, status_cell, kind, gpus, cpus, mem, allocs]);
         }
         return fmt_table(&headers, &rows);
@@ -3146,6 +3208,11 @@ fn backend_details(value: &Value, show_backfill: bool) -> String {
             .map(|s| format!(" ({}s interval)", s))
             .unwrap_or_default();
         lines.push(format!("Slurm backfill enabled{interval}. Set --time to a realistic runtime plus margin. Shorter jobs using fewer GPUs may start sooner."));
+    }
+    if !offline {
+        if let Some(storage) = shared_storage_label(value) {
+            lines.push(storage);
+        }
     }
     if offline {
         if get(data, "agent").is_object() || get(data, "kind").as_str() == Some("agent") {
@@ -3858,7 +3925,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
                 "-".into(),
                 "-".into(),
                 "-".into(),
-                "-".into(),
+                shared_storage_label(doc).unwrap_or_else(|| "-".into()),
                 diag,
             ]);
             continue;
@@ -3945,7 +4012,9 @@ pub fn backend_multi_table(results: &[Value]) -> String {
             .or_else(|| get(data, "pending_queue_entries").as_u64())
             .map(|n| n.to_string())
             .unwrap_or_else(|| "-".into());
-        let cpfs_cell = if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
+        let cpfs_cell = if let Some(label) = shared_storage_label(doc) {
+            label
+        } else if let Some(avail) = get(get(data, "storage"), "fs_avail_bytes").as_u64() {
             const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
             const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
             if (avail as f64) >= TIB {
@@ -4549,36 +4618,7 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
     let display_run_ids = smart_truncate_ids(&raw_run_ids, if wide { 0 } else { 36 });
     let mut rows = Vec::with_capacity(statuses.len());
     for (val, run_id) in statuses.iter().zip(display_run_ids) {
-        let raw_state = text(get(object(get(val, "scheduler")), "state"), "UNKNOWN");
-        let native_state = get(object(get(val, "scheduler")), "native_state")
-            .as_str()
-            .unwrap_or("");
-        let has_live_metrics = val.pointer("/model/step").is_some_and(|s| !s.is_null())
-            || val
-                .pointer("/model/last_metric/name")
-                .and_then(Value::as_str)
-                .is_some();
-        let worker_live = matches!(
-            val.pointer("/worker_phase/phase")
-                .and_then(Value::as_str)
-                .or_else(|| val.pointer("/worker/state").and_then(Value::as_str)),
-            Some("STARTED" | "RUNNING" | "FINISHED")
-        );
-        let state = if let Some(state) = val["run_state"].as_str() {
-            state.to_owned()
-        } else if val["training"]["diagnostic"] == "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT" {
-            "UNVERIFIED".to_owned()
-        } else if matches!(native_state, "Stopping" | "Terminating" | "Cancelling")
-            && matches!(raw_state.as_str(), "RUNNING" | "UNKNOWN")
-        {
-            "STOPPING".to_owned()
-        } else if (has_live_metrics || worker_live)
-            && matches!(raw_state.as_str(), "STARTING" | "QUEUED")
-        {
-            "RUNNING".to_owned()
-        } else {
-            raw_state
-        };
+        let state = displayed_status(val, "UNKNOWN");
         let gpu = val
             .get("shape")
             .and_then(|s| s.get("gpus"))
@@ -4593,8 +4633,8 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
             .unwrap_or_else(|| "-".into());
         let step = val
             .pointer("/model/step")
-            .and_then(|s| s.as_i64().or_else(|| s.as_u64().map(|u| u as i64)))
-            .map(|s| s.to_string())
+            .filter(|s| s.is_number())
+            .map(Value::to_string)
             .unwrap_or_else(|| "-".into());
         let metric = val
             .pointer("/model/last_metric")
@@ -4636,6 +4676,8 @@ pub fn compact_status_table_with_options(statuses: &[Value], wide: bool) -> Stri
                 tracking["status"].as_str().unwrap_or("-"),
             )
         };
+        let warning = progress_warning(state, &val["metrics"]["progress"]);
+        let state = warning.map_or_else(|| state.to_owned(), |w| format!("{state} WARNING: {w}"));
         rows.push(vec![
             run_id,
             state,
@@ -6279,6 +6321,49 @@ mod tests {
         });
         let hint2 = empty_logs_hint(&empty, "both", None);
         assert!(hint2.contains("mode=local_file"), "{hint2}");
+    }
+
+    #[test]
+    fn progress_warnings_follow_displayed_state_per_run() {
+        let doc = |id: &str, state: &str, native: &str| {
+            json!({
+                "project":"demo", "run_id":id, "attempt_id":"attempt-001",
+                "scheduler":{"state":state, "native_state":native},
+                "model":{"step":1.5},
+                "metrics":{"progress":{"no_progress_minutes":15,"traceback_seen":true}}
+            })
+        };
+        let mut resumed = doc("resumed", "RUNNING", "Running");
+        resumed["model"]["step"] = json!(1.75);
+        resumed["metrics"]["progress"] = json!({});
+        let statuses = [
+            doc("starting", "STARTING", "Creating"),
+            doc("queued", "QUEUED", "Pending"),
+            doc("stopping", "RUNNING", "Stopping"),
+            resumed,
+        ];
+        for (index, status) in statuses.iter().enumerate() {
+            let expected = if index == 2 { "STOPPING" } else { "RUNNING" };
+            for view in [
+                concise_status_for(status, true).unwrap(),
+                status_summary(status).unwrap(),
+            ] {
+                assert!(view.contains(expected), "{view}");
+                assert_eq!(view.contains("no progress for 15 min"), index < 2, "{view}");
+                assert_eq!(view.contains("Traceback seen"), index < 2, "{view}");
+            }
+        }
+        for wide in [false, true] {
+            let table = compact_status_table_with_options(&statuses, wide);
+            for (index, status) in statuses.iter().enumerate() {
+                let id = status["run_id"].as_str().unwrap();
+                let row = table.lines().find(|line| line.contains(id)).unwrap();
+                assert_eq!(row.contains("no progress for 15 min"), index < 2, "{row}");
+                assert_eq!(row.contains("Traceback seen"), index < 2, "{row}");
+            }
+            let clear = compact_status_table_with_options(&statuses[2..], wide);
+            assert!(!clear.contains("WARNING"), "{clear}");
+        }
     }
 
     #[test]

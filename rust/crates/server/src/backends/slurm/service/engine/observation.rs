@@ -222,8 +222,9 @@ impl Service {
         cancelled: &AtomicBool,
         limit: Option<std::time::Duration>,
     ) -> Result<Value> {
-        time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
-            .map_err(why!(Error::Configuration))?;
+        let observed =
+            time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+                .map_err(why!(Error::Configuration))?;
         let _lock = self.lock()?;
         let prepared = self.load(action)?;
         let guard = self
@@ -240,21 +241,57 @@ impl Service {
         let request =
             helper::Request::observe_worker(prepared.request.intent().clone(), job.into())
                 .map_err(why!(Error::Authority))?;
-        let backend = self
+        let (executor, backend) = self
             .backends
-            .values()
-            .find(|b| b.profile.target == request.intent().target)
+            .iter()
+            .find(|(_, b)| b.profile.target == request.intent().target)
             .ok_or(Error::Authority)?;
-        let outcome = call(&Self::observation_ssh(backend, limit), &request, cancelled)
-            .map_err(why!(Error::ObservationUnavailable))?;
+        let ssh = Self::observation_ssh(backend, limit);
+        let outcome = if backend.profile.kind.is_baremetal() {
+            call(&ssh, &request, cancelled)
+        } else {
+            // Older helpers reject the extended read-only request before dispatch.
+            let started = std::time::Instant::now();
+            match call(&ssh, &request.clone().with_inodes(), cancelled) {
+                Ok(CallOutcome::Uncertain {
+                    reason:
+                        crate::backends::slurm::Uncertainty::SshExit {
+                            diagnostic: crate::backends::slurm::SshDiagnostic::Unclassified,
+                        },
+                    local,
+                }) if local.stdout_bytes == 0
+                    && local.exit_code.is_some_and(|code| (1..255).contains(&code))
+                    && !cancelled.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    let remaining = ssh
+                        .budget
+                        .timeout
+                        .checked_sub(started.elapsed())
+                        .ok_or(Error::ObservationUnavailable)?;
+                    call(
+                        &Self::observation_ssh(backend, Some(remaining)),
+                        &request,
+                        cancelled,
+                    )
+                }
+                result => result,
+            }
+        }
+        .map_err(why!(Error::ObservationUnavailable))?;
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
         let CallOutcome::Receipt { reply, .. } = outcome else {
             return Err(Error::ObservationUnavailable);
         };
-        let helper::ReplyOutcome::WorkerObserved { mut evidence } = reply.outcome else {
-            return Err(Error::ObservationUnavailable);
+        let (mut evidence, inodes) = match reply.outcome {
+            helper::ReplyOutcome::WorkerObserved { evidence } => (evidence, None),
+            helper::ReplyOutcome::WorkerObservedWithStorage {
+                evidence,
+                fs_avail_inodes,
+                fs_total_inodes,
+            } => (evidence, Some((fs_avail_inodes, fs_total_inodes))),
+            _ => return Err(Error::ObservationUnavailable),
         };
         self.validate_observation(&prepared, &evidence, None)?;
         let (prev_out_head, prev_err_head) = if let Some(previous) = self.observation(&prepared)? {
@@ -297,14 +334,34 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
-        self.journal_lifecycle(
-            &prepared,
-            json!({"phase":saved.evidence.worker.phase,"state":match saved.evidence.worker.phase {
-                ml_exp_core::managed::evidence::Phase::Prepared => "STARTING",
-                ml_exp_core::managed::evidence::Phase::Started => "RUNNING",
-                ml_exp_core::managed::evidence::Phase::Finished => "DRAINING_METRICS",
-            }}),
-        )?;
+        if !backend.profile.kind.is_baremetal()
+            && prepared.plan["preflight_summary"]["backend"].as_str() == Some(executor.as_str())
+        {
+            let worker = &saved.evidence.worker;
+            let bytes = worker.fs_avail_bytes.zip(worker.fs_total_bytes);
+            let clock = time::OffsetDateTime::now_utc;
+            super::capacity::cache_shared_storage(
+                &self.slots,
+                executor,
+                observed,
+                bytes,
+                inodes,
+                clock,
+            );
+        }
+        let mut lifecycle = json!({"phase":saved.evidence.worker.phase,"state":match saved.evidence.worker.phase {
+            ml_exp_core::managed::evidence::Phase::Prepared => "STARTING",
+            ml_exp_core::managed::evidence::Phase::Started => "RUNNING",
+            ml_exp_core::managed::evidence::Phase::Finished => "DRAINING_METRICS",
+        }});
+        if matches!(saved.evidence.worker.phase, WorkerPhase::Started)
+            && [&saved.evidence.stdout, &saved.evidence.stderr]
+                .iter()
+                .any(|w| w.text.contains("Traceback (most recent call last):"))
+        {
+            lifecycle["traceback_seen"] = json!(true);
+        }
+        self.journal_lifecycle(&prepared, lifecycle)?;
         if self.history_complete(&prepared)? {
             if let Some(receipt) = &saved.evidence.worker.receipt {
                 self.journal_training_end(&prepared, receipt)?;
