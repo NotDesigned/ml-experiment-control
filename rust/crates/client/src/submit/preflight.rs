@@ -21,6 +21,13 @@ pub fn preflight_with_seeds(
         }
     }
     validate_executor_inputs(&spec, &chosen_id, chosen)?;
+    crate::datasets::validate_submit_datasets(
+        client,
+        &spec.project,
+        &chosen_id,
+        &spec.data,
+        _health,
+    )?;
     let prebuilt = select_prebuilt_runtime(&spec, chosen)?;
     let spec = apply_path_prepend(&spec, prebuilt.is_some());
     let (base, prebuilt_runtime_id) = match prebuilt {
