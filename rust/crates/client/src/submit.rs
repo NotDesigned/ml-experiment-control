@@ -3766,7 +3766,6 @@ pub fn run_seeds(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn login_shell_resets_path(spec: &Spec) -> bool {
     let sets_path = ["PATH", PATH_PREPEND_ENV]
         .iter()
@@ -3783,6 +3782,7 @@ fn login_shell_resets_path(spec: &Spec) -> bool {
             .any(|word| word == "--login" || (!word.starts_with("--") && word[1..].contains('l')))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_archive(
     client: &Client,
     spec: &Spec,
