@@ -281,7 +281,7 @@ impl Read {
                     Err(Error::Http(missing))
                         if query.view == "logs"
                             && missing.status == 404
-                            && missing.error_code == "EXPERIMENT_NOT_FOUND" =>
+                            && missing.error_code == "RUN_NOT_FOUND" =>
                     {
                         return Ok(Step::Read(Read {
                             path: format!(
@@ -413,15 +413,12 @@ mod pending_tests {
     use crate::{presentation, status};
 
     fn missing() -> Error {
+        missing_with_code("RUN_NOT_FOUND")
+    }
+
+    fn missing_with_code(code: &'static str) -> Error {
         Error::Http(Box::new(
-            ml_exp_core::diagnostic::HttpFailure::from_response(
-                404,
-                Some("EXPERIMENT_NOT_FOUND"),
-                None,
-                b"",
-                "",
-                0,
-            ),
+            ml_exp_core::diagnostic::HttpFailure::from_response(404, Some(code), None, b"", "", 0),
         ))
     }
 
@@ -664,7 +661,7 @@ mod pending_tests {
         assert!(!concise.contains("PREPARING_IMAGE"));
         assert!(!concise.contains("awaiting auto-submit"));
         assert!(
-            matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "EXPERIMENT_NOT_FOUND")
+            matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "RUN_NOT_FOUND")
         );
     }
 
@@ -710,6 +707,19 @@ mod pending_tests {
     }
 
     #[test]
+    fn legacy_experiment_not_found_does_not_start_preparation_discovery() {
+        let read = discover();
+        let error = match read.accept(Err(missing_with_code("EXPERIMENT_NOT_FOUND"))) {
+            Err(error) => error,
+            Ok(_) => panic!("legacy error unexpectedly started preparation discovery"),
+        };
+        assert!(matches!(
+            error,
+            Error::Http(ref failure) if failure.error_code == "EXPERIMENT_NOT_FOUND"
+        ));
+    }
+
+    #[test]
     fn missing_logs_require_an_exact_active_preparation() {
         for (key, value) in [
             ("project", json!("other")),
@@ -726,7 +736,7 @@ mod pending_tests {
             let mut prep = preparation();
             prep[key] = value;
             assert!(
-                matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "EXPERIMENT_NOT_FOUND")
+                matches!(discover().accept(Ok(prep)), Err(Error::Http(e)) if e.error_code == "RUN_NOT_FOUND")
             );
         }
         let exact = Selection {

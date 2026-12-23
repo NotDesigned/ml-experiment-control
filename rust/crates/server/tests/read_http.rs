@@ -489,7 +489,10 @@ fn authentication_and_query_errors_never_echo_request_credentials() {
         404,
     );
     assert!(!missing.retryable);
-    assert_eq!(missing.error_code, "EXPERIMENT_NOT_FOUND");
+    assert_eq!(missing.error_code, "RUN_NOT_FOUND");
+    let unknown_project = server.raw("/api/runs/unknown-project/train", &headers());
+    assert_eq!(unknown_project.0, 404);
+    assert_eq!(unknown_project.1["code"], "UNKNOWN_PROJECT");
     // A bare token in ordinary metadata is refused, not leaked or replaced.
     write_json(
         &fixture.project.join("project.json"),

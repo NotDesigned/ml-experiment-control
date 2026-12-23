@@ -449,13 +449,23 @@ impl Api {
         })
     }
     fn locate_run(&self, project: &str, run: &str) -> Result<RunRef, Error> {
-        self.find_run(project, run)?.ok_or_else(|| {
-            error(
+        let project_known = self.project_files.contains_key(project)
+            || self.settings.find_project(project).is_some();
+        if !project_known {
+            return Err(error(
                 404,
-                "EXPERIMENT_NOT_FOUND",
-                "the exact Run is unavailable in approved storage",
-            )
-        })
+                "UNKNOWN_PROJECT",
+                "the Project is not configured in approved storage",
+            ));
+        }
+        if let Some(reference) = self.find_run(project, run)? {
+            return Ok(reference);
+        }
+        Err(error(
+            404,
+            "RUN_NOT_FOUND",
+            "the exact Run is unavailable in approved storage",
+        ))
     }
     /// Found through the read model, wherever the Project keeps its Runs. The fence
     /// comes first so a deleted Run cannot read as one nobody created.
