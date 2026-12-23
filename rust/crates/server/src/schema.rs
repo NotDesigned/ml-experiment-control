@@ -358,7 +358,12 @@ pub(super) async fn schema() -> Json<serde_json::Value> {
 
 pub(super) async fn unavailable(request: Request) -> Response {
     if request.uri().path().starts_with("/api/") {
-        (StatusCode::NOT_IMPLEMENTED, Json(json!({"code":"ENDPOINT_NOT_IMPLEMENTED", "detail":"this server does not implement the endpoint"}))).into_response()
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            [("x-ml-expd-error-code", "ENDPOINT_NOT_IMPLEMENTED")],
+            Json(json!({"code":"ENDPOINT_NOT_IMPLEMENTED", "detail":"this server does not implement the endpoint"})),
+        )
+            .into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }

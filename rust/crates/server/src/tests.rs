@@ -50,6 +50,39 @@ async fn boundary_requires_auth_and_never_claims_training() {
         assert_eq!(response.status().as_u16(), status);
     }
 }
+
+#[tokio::test]
+async fn unknown_api_route_returns_a_classifiable_not_implemented_error() {
+    let response = app(
+        Auth {
+            token: TOKEN.into(),
+        },
+        None,
+    )
+    .oneshot(
+        Request::builder()
+            .uri("/api/synthetic-unknown-endpoint")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        response.headers()["x-ml-expd-error-code"],
+        "ENDPOINT_NOT_IMPLEMENTED"
+    );
+    let data: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(data["code"], "ENDPOINT_NOT_IMPLEMENTED");
+    assert_eq!(
+        data["detail"],
+        "this server does not implement the endpoint"
+    );
+}
+
 /// The derived-metrics route checks its own body before it needs a cloud service.
 #[tokio::test]
 async fn derived_metrics_route_refuses_a_wrong_request_before_any_state_is_read() {
