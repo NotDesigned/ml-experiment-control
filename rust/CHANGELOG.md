@@ -12,6 +12,7 @@ Jobs and training
 - Show logs for a preparation that failed or was never submitted (FB-20ce92e11fc4ceb7).
 - Slurm running and remaining time now come from the scheduler, so waiting and file delivery no longer count as runtime (FB-6f74bccbf4746e3b).
 - Stop a Slurm checkpoint upload when its connection to the server is lost, so it cannot keep a deleted checkpoint open on shared storage (FB-fc1f84027a07b361).
+- Slurm code delivery accepts a login notice before the receiver's reply and says when the gateway timed out or the upload was incomplete.
 - A cloud Run whose receipt arrives between two status reads is shown as finished instead of unverified (FB-3ccdbfde3a5d8dc9).
 
 Commands
