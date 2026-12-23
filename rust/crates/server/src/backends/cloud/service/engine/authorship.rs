@@ -347,10 +347,7 @@ impl Service {
                     ]));
                 }
                 let digest = canonical::digest(&key).map_err(why!(cloud::Error::evidence()))?;
-                let prefix_limit = 64usize.saturating_sub(8);
-                let base: String = parent_run.chars().take(prefix_limit).collect();
-                let base = base.trim_end_matches(['-', '_', '.']);
-                format!("{base}-c{}", &digest[..6])
+                crate::runs::continuation::default_run_id(parent_run, &digest)
             }
         };
         req.run_id = new_run_id;

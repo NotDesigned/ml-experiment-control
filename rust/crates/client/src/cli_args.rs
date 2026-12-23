@@ -728,7 +728,7 @@ The code directory is read-only in a job. Write results under $OUTPUT_DIR and re
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Gracefully cancel an active Run, wait until stopped, and continue with a new GPU/time/allocation shape inheriting `state/`.
+    /// Gracefully cancel an active Run, wait until stopped, and continue as a new Run with a new GPU/time/allocation shape inheriting `state/`. The new Run is named after the original (`<RUN>-c1a2b3`) unless you pass `--new-run`.
     #[command(hide = true)]
     Rescale {
         /// Run name (`RUN` or `PROJECT/RUN`).
@@ -807,7 +807,7 @@ The code directory is read-only in a job. Write results under $OUTPUT_DIR and re
         /// Explicit checkpoint ID to resume from.
         #[arg(long)]
         checkpoint: Option<String>,
-        /// Explicit Run name for the continuation Run.
+        /// Explicit Run name for the continuation Run (default `<RUN>-c` and a short digest).
         #[arg(long)]
         new_run: Option<String>,
         /// Maximum time to wait for the active Run to stop after cancel (e.g. `5m`, `300`).

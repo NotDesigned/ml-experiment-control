@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.19 (2026-12-23)
+
+- Continuing a Slurm Run with new resources or settings (`rescale`, `resume`, `retry`) names the new Run after the original, as `<RUN>-c1a2b3`, instead of `continue-<digest>`. The client prints the new name before it submits. Use `--new-run` to choose one (FB-d1db43c0fb51f4e8).
+
 ## 0.45.18 (2026-12-23)
 
 - Status and Run lists warn when the training step has not advanced for 15 minutes or when the log shows a Python traceback, so a stalled multi-GPU job is visible while it still holds GPUs (FB-0f5f58a3bba72d5d).

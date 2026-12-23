@@ -4551,6 +4551,10 @@ pub fn continue_with_overrides(
         .as_str()
         .ok_or(Error::Response)?
         .to_owned();
+    (hooks.progress)(&format!(
+        "{} continues as new Run {new_run}. Changed resources or settings need a new Run; choose its name with --new-run.",
+        latest.run_id
+    ));
     let prepared = submissions::execute(
         client,
         &submissions::plan(submissions::Command::Prepare {
@@ -4701,7 +4705,7 @@ pub fn rescale(
     if !over(&current) {
         let state_label = job_state(&current).unwrap_or("ACTIVE");
         let question = format!(
-            "Rescale {} (currently {state_label}): cancel active job, wait for stop, and dispatch continuation",
+            "Rescale {} (currently {state_label}): cancel active job, wait for stop, and continue as a new Run",
             latest_rec.run_id
         );
         if !(hooks.confirm)(&question)? {

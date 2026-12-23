@@ -188,7 +188,16 @@ impl Service {
             None => {
                 let digest = canonical::digest(&json!(["native-continuation.v1", project, req]))
                     .map_err(why!(Error::Authority))?;
-                format!("continue-{digest}")
+                // Earlier servers used this name. A repeated request must find that Run.
+                let earlier = format!("continue-{digest}");
+                if root
+                    .entry_exists(OsStr::new(&earlier))
+                    .map_err(why!(Error::Authority))?
+                {
+                    earlier
+                } else {
+                    crate::runs::continuation::default_run_id(run, &digest)
+                }
             }
         };
         req.validate(project)?;

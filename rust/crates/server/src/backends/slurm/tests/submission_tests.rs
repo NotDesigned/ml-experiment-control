@@ -2874,11 +2874,24 @@ fn native_continue_freezes_an_earlier_checkpoint_and_the_current_parent_separate
     frozen.run_id = "diagnostic".into();
     let digest =
         ml_exp_core::canonical::digest(&json!(["native-continuation.v1", "demo", frozen])).unwrap();
-    assert_eq!(child, format!("continue-{digest}"));
+    assert_eq!(child, format!("diagnostic-c{}", &digest[..6]));
+    let repeated = service
+        .continue_run("demo", "diagnostic", changes.clone(), NOW)
+        .unwrap();
+    assert_eq!(repeated["run_id"], child);
+    assert_eq!(repeated["reused"], true);
+
+    // A continuation created under the earlier naming is found, not duplicated.
+    let earlier = format!("continue-{digest}");
+    let mut named = changes.clone();
+    named.new_run_id = Some(earlier.clone());
+    service
+        .continue_run("demo", "diagnostic", named, NOW)
+        .unwrap();
     let repeated = service
         .continue_run("demo", "diagnostic", changes, NOW)
         .unwrap();
-    assert_eq!(repeated["run_id"], child);
+    assert_eq!(repeated["run_id"], earlier);
     assert_eq!(repeated["reused"], true);
 }
 

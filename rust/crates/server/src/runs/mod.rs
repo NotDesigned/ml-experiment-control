@@ -93,6 +93,14 @@ pub(crate) mod continuation {
         json!(raw)
     }
 
+    /// Default name of a continuation: the parent's own name and a digest of the
+    /// request, so a repeated request finds the Run it already created.
+    pub(crate) fn default_run_id(parent: &str, digest: &str) -> String {
+        let base: String = parent.chars().take(56).collect();
+        let base = base.trim_end_matches(['-', '_', '.']);
+        format!("{base}-c{}", &digest[..6])
+    }
+
     /// Apply `KEY=VALUE` training overrides to `command` (updating matching existing
     /// `KEY=...`, `--KEY=...`, `--override KEY=...`, or `--KEY VAL` tokens in place,
     /// or appending cleanly when absent) and mirror them into `parameters`.
