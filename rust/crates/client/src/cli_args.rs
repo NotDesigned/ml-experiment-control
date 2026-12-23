@@ -224,6 +224,9 @@ The code directory is read-only in a job. Write results under $OUTPUT_DIR and re
     },
     /// Stream plain-text logs of `<RUN>` (`-n` tail, `--head`, `--summary`, `--no-stderr`, `--grep`).
     Logs {
+        /// Read the exact Attempt bound to a verified Submission from run execute.
+        #[arg(long, conflicts_with_all = ["state", "run", "run_pos"])]
+        submission: Option<String>,
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
         #[command(flatten)]
@@ -1926,6 +1929,40 @@ pub(crate) struct Target {
     pub(crate) attempt: Option<String>,
 }
 impl Target {
+    /// Bind only after submissions::response has validated the Show response.
+    pub(crate) fn bind_log_submission(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<(), ml_exp_client::Error> {
+        let project = value["project"]
+            .as_str()
+            .ok_or(ml_exp_client::Error::Response)?;
+        let run = value["run_id"]
+            .as_str()
+            .ok_or(ml_exp_client::Error::Response)?;
+        let attempt = value["attempt_id"]
+            .as_str()
+            .ok_or(ml_exp_client::Error::Response)?;
+        if value["status"] != "VERIFIED" {
+            return Err(ml_exp_client::Error::Observation(
+                "logs require a verified Submission",
+            ));
+        }
+        if self.state.is_some()
+            || self.run.is_some()
+            || self.project.as_deref().is_some_and(|p| p != project)
+            || self.attempt.as_deref().is_some_and(|a| a != attempt)
+        {
+            return Err(ml_exp_client::Error::Observation(
+                "requested log target conflicts with the exact Submission",
+            ));
+        }
+        self.project = Some(project.into());
+        self.run = Some(run.into());
+        self.attempt = Some(attempt.into());
+        Ok(())
+    }
+
     pub(crate) fn selection(&self) -> observation::Selection<'_> {
         observation::Selection {
             project: self.project.as_deref(),
@@ -2196,6 +2233,9 @@ pub(crate) enum Run {
     },
     /// Read bounded logs from the bound Attempt.
     Logs {
+        /// Read the exact Attempt bound to a verified Submission from run execute.
+        #[arg(long, conflicts_with_all = ["state", "run", "run_pos"])]
+        submission: Option<String>,
         /// Run name (`RUN` or `PROJECT/RUN`).
         run_pos: Option<String>,
         #[command(flatten)]
@@ -2280,7 +2320,11 @@ impl Run {
     pub(crate) fn target(&self) -> Option<&Target> {
         match self {
             Self::Status { target, .. }
-            | Self::Logs { target, .. }
+            | Self::Logs {
+                target,
+                submission: None,
+                ..
+            }
             | Self::Diagnose { target, .. }
             | Self::AppendDerived { target, .. }
             | Self::RebuildWandb { target, .. }
@@ -2371,7 +2415,11 @@ impl Run {
                     )
                 })?,
             },
-            Self::Submission { submission } => submissions::Command::Show { submission },
+            Self::Submission { submission }
+            | Self::Logs {
+                submission: Some(submission),
+                ..
+            } => submissions::Command::Show { submission },
             Self::Renew {
                 submission,
                 request_id,
@@ -2693,6 +2741,195 @@ mod v025_cli_alias_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn continuation_logs_reject_another_submission_or_attempt() {
+        use ml_exp_client::read::{self, Step};
+        use serde_json::json;
+
+        let id = "action-aaaaaaaaaaaaaaaa";
+        let plan = submissions::plan(submissions::Command::Show { submission: id }).unwrap();
+        assert!(!plan.is_mutation());
+        let mut submission = json!({
+            "submission_id":id, "project":"demo", "run_id":"continue-synthetic",
+            "attempt_id":"attempt-001", "operation":"SUBMIT_RUN",
+            "confirmation":format!("EXECUTE {id}"), "status":"VERIFIED",
+            "execution":{"status":"VERIFIED","revision":2}
+        });
+        let other = "action-bbbbbbbbbbbbbbbb";
+        let other_plan =
+            submissions::plan(submissions::Command::Show { submission: other }).unwrap();
+        assert!(submissions::response(&other_plan, submission.clone()).is_err());
+        let mut target = Target {
+            project: None,
+            run: None,
+            attempt: None,
+            state: None,
+        };
+        submission = submissions::response(&plan, submission).unwrap();
+        target.bind_log_submission(&submission).unwrap();
+        assert_eq!(target.run.as_deref(), Some("continue-synthetic"));
+        for (field, wrong) in [
+            ("project", "another"),
+            ("run_id", "parent"),
+            ("attempt_id", "attempt-002"),
+        ] {
+            let Step::Read(request) = read::begin(
+                "",
+                None,
+                target.selection(),
+                read::View::Logs {
+                    stream: "stderr".into(),
+                    lines: 12,
+                    head: false,
+                },
+            )
+            .unwrap() else {
+                panic!("expected an exact log read")
+            };
+            assert!(
+                request.path().ends_with(
+                    "demo/continue-synthetic%3A%3Aattempt-001/logs?stream=stderr&lines=12"
+                )
+            );
+            let mut response = json!({
+                "project":"demo", "run_id":"continue-synthetic", "attempt_id":"attempt-001",
+                "streams":{"stderr":{"lines":["unrelated failure"]}}
+            });
+            response[field] = json!(wrong);
+            assert!(request.accept(Ok(response)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn failed_continuation_submission_reads_exact_stderr() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_continuation_logs)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_continuation_logs() {
+        use ml_exp_client::read::{self, Step};
+        use serde_json::json;
+        let id = "action-0123456789abcdef";
+        let short =
+            Args::try_parse_from(["ml-exp", "logs", "--submission", id, "--stream", "stderr"])
+                .unwrap();
+        assert!(matches!(short.command, Command::Logs { submission: Some(s), .. } if s == id));
+        assert!(Args::try_parse_from(["ml-exp", "logs", "parent", "--submission", id]).is_err());
+        for prefix in [vec!["ml-exp", "logs"], vec!["ml-exp", "run", "logs"]] {
+            let args = Args::try_parse_from(prefix.into_iter().chain([
+                "--submission",
+                id,
+                "--all",
+                "--stream",
+                "stderr",
+            ]))
+            .unwrap();
+            match args.command {
+                Command::Logs {
+                    submission,
+                    all,
+                    stream,
+                    ..
+                }
+                | Command::Run {
+                    command:
+                        Run::Logs {
+                            submission,
+                            all,
+                            stream,
+                            ..
+                        },
+                } => {
+                    assert_eq!(submission.as_deref(), Some(id));
+                    assert!(all);
+                    assert_eq!(stream, "stderr");
+                }
+                _ => panic!("expected submission logs"),
+            }
+        }
+        let args = Args::try_parse_from([
+            "ml-exp",
+            "run",
+            "logs",
+            "--submission",
+            id,
+            "--stream",
+            "stderr",
+        ])
+        .unwrap();
+        let Command::Run { command } = args.command else {
+            panic!()
+        };
+        assert!(command.target().is_none());
+        let plan = command.submission_plan().unwrap().unwrap();
+        assert!(!plan.is_mutation());
+        let Run::Logs {
+            mut target,
+            stream,
+            lines,
+            head,
+            ..
+        } = command
+        else {
+            panic!()
+        };
+        let value = submissions::response(
+            &plan,
+            json!({
+                "submission_id":id, "project":"demo", "run_id":"continue-synthetic",
+                "attempt_id":"attempt-002", "operation":"SUBMIT_RUN",
+                "confirmation":format!("EXECUTE {id}"), "status":"VERIFIED",
+                "execution":{"status":"VERIFIED","revision":3,
+                    "result":{"observation":{"status":{"state":"FAILED"}}}}
+            }),
+        )
+        .unwrap();
+        target.project = Some("other".into());
+        assert!(target.bind_log_submission(&value).is_err());
+        target.project = None;
+        target.attempt = Some("attempt-001".into());
+        assert!(target.bind_log_submission(&value).is_err());
+        target.attempt = None;
+        assert!(target.bind_log_submission(&json!({"status":"PREPARED", "project":"demo", "run_id":"continue-synthetic", "attempt_id":"attempt-002"})).is_err());
+        target.bind_log_submission(&value).unwrap();
+        assert_eq!(target.project.as_deref(), Some("demo"));
+        assert_eq!(target.run.as_deref(), Some("continue-synthetic"));
+        assert_eq!(target.attempt.as_deref(), Some("attempt-002"));
+        let Step::Read(request) = read::begin(
+            "",
+            None,
+            target.selection(),
+            read::View::Logs {
+                stream,
+                lines,
+                head,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(
+            request
+                .path()
+                .contains("continue-synthetic%3A%3Aattempt-002/logs?")
+        );
+        assert!(request.path().contains("stream=stderr"));
+        let Step::Complete(logs) = request
+            .accept(Ok(json!({
+                "project":"demo","run_id":"continue-synthetic","attempt_id":"attempt-002",
+                "streams":{"stderr":{"lines":["second stage failed"]}}
+            })))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(logs["streams"]["stderr"]["lines"][0], "second stage failed");
     }
 
     #[test]

@@ -262,6 +262,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             }
         }
         Command::Logs {
+            submission,
             run_pos,
             mut target,
             stream,
@@ -274,7 +275,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             all,
         } => {
             merge_positional_run(&mut target, run_pos, config, &directory)?;
-            if unnamed(&target) {
+            if unnamed(&target) && submission.is_none() {
                 return Err(ml_exp_client::Error::Submit(
                     "specify which Run to inspect: `ml-exp logs <RUN>`".into(),
                 ));
@@ -291,6 +292,7 @@ fn expand(command: Command, config: &std::path::Path) -> Result<Command, ml_exp_
             };
             Command::Run {
                 command: Run::Logs {
+                    submission,
                     run_pos: None,
                     target,
                     stream: effective_stream,
@@ -5147,7 +5149,7 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             }
                         }
                         Run::Logs {
-                            target,
+                            mut target,
                             stream,
                             lines,
                             head,
@@ -5157,6 +5159,18 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                             all,
                             ..
                         } => {
+                            let verified_submission = if let Some(plan) = submission_plan.as_ref() {
+                                let value = submissions::execute(&client, plan, &health)?;
+                                target.bind_log_submission(&value)?;
+                                Some(
+                                    value["submission_id"]
+                                        .as_str()
+                                        .ok_or(ml_exp_client::Error::Response)?
+                                        .to_owned(),
+                                )
+                            } else {
+                                None
+                            };
                             if summary {
                                 let head_logs_val = read::observe(
                                     &client,
@@ -5256,7 +5270,10 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
                                         saved.as_ref(),
                                         &target,
                                         &stream,
-                                        all,
+                                        LogScan {
+                                            full: all,
+                                            verified_submission,
+                                        },
                                         &mut value,
                                     );
                                 }
@@ -5411,6 +5428,21 @@ fn stitch_log_segments(acc: &mut Vec<String>, next: Vec<String>) {
     acc.extend_from_slice(&next[overlap..]);
 }
 
+struct LogScan {
+    full: bool,
+    verified_submission: Option<String>,
+}
+
+impl LogScan {
+    fn archive_submission(&self, lookup: impl FnOnce() -> Option<String>) -> Option<String> {
+        self.verified_submission.clone().or_else(lookup)
+    }
+
+    fn allows_provider_refresh(&self) -> bool {
+        self.full && self.verified_submission.is_none()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enrich_full_logs(
     client: &Client,
@@ -5419,7 +5451,7 @@ fn enrich_full_logs(
     saved: Option<&serde_json::Value>,
     target: &Target,
     stream: &str,
-    full_scan: bool,
+    scan: LogScan,
     value: &mut serde_json::Value,
 ) {
     let want_streams: &[(&str, &str)] = match stream {
@@ -5442,7 +5474,7 @@ fn enrich_full_logs(
                 .as_u64()
                 .is_some_and(|bytes| st["archive_bytes"] == bytes);
     }
-    if full_scan
+    if scan.full
         && saved.is_none()
         && value["archive_ready"] != false
         && !archived_done.iter().take(want_streams.len()).all(|v| *v)
@@ -5450,54 +5482,51 @@ fn enrich_full_logs(
         let proj = value["project"].as_str().or(target.project.as_deref());
         let run_id = value["run_id"].as_str().or(target.run.as_deref());
         if let (Some(p), Some(r)) = (proj, run_id) {
-            let state_dir = submissions_directory(config);
-            let attempt = value["attempt_id"].as_str().or(target.attempt.as_deref());
-            if let Ok(rec) = ml_exp_client::submit::result_submission(
-                client,
-                &state_dir,
-                Some(p),
-                None,
-                r,
-                attempt,
-            ) {
-                if let Some(sub_id) = rec.submission_id {
-                    let names: Vec<_> = want_streams
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !archived_done[*i])
-                        .map(|(_, (_, file))| *file)
-                        .collect();
-                    if let Ok(logs) = artifacts::verified_logs(client, &sub_id, &names, health) {
-                        for (idx, (sname, fname)) in want_streams.iter().enumerate() {
-                            if let Some(bytes) = logs.get(*fname) {
-                                let text = String::from_utf8_lossy(bytes);
-                                let all_lines: Vec<serde_json::Value> = text
-                                    .lines()
-                                    .map(|l| {
-                                        serde_json::Value::String(
-                                            l.trim_end_matches('\r').to_owned(),
-                                        )
-                                    })
-                                    .collect();
-                                let count = all_lines.len();
-                                if let Some(st_obj) = value
-                                    .get_mut("streams")
-                                    .and_then(|s| s.get_mut(*sname))
-                                    .and_then(|s| s.as_object_mut())
-                                {
-                                    st_obj.insert(
-                                        "lines".into(),
-                                        serde_json::Value::Array(all_lines),
-                                    );
-                                    st_obj
-                                        .insert("available_lines".into(), serde_json::json!(count));
-                                    st_obj.insert("truncated".into(), serde_json::json!(false));
-                                    st_obj.insert(
-                                        "mode".into(),
-                                        serde_json::json!("verified_result_archive"),
-                                    );
-                                    archived_done[idx] = true;
-                                }
+            let archive = scan.archive_submission(|| {
+                let state_dir = submissions_directory(config);
+                let attempt = value["attempt_id"].as_str().or(target.attempt.as_deref());
+                ml_exp_client::submit::result_submission(
+                    client,
+                    &state_dir,
+                    Some(p),
+                    None,
+                    r,
+                    attempt,
+                )
+                .ok()?
+                .submission_id
+            });
+            if let Some(sub_id) = archive {
+                let names: Vec<_> = want_streams
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !archived_done[*i])
+                    .map(|(_, (_, file))| *file)
+                    .collect();
+                if let Ok(logs) = artifacts::verified_logs(client, &sub_id, &names, health) {
+                    for (idx, (sname, fname)) in want_streams.iter().enumerate() {
+                        if let Some(bytes) = logs.get(*fname) {
+                            let text = String::from_utf8_lossy(bytes);
+                            let all_lines: Vec<serde_json::Value> = text
+                                .lines()
+                                .map(|l| {
+                                    serde_json::Value::String(l.trim_end_matches('\r').to_owned())
+                                })
+                                .collect();
+                            let count = all_lines.len();
+                            if let Some(st_obj) = value
+                                .get_mut("streams")
+                                .and_then(|s| s.get_mut(*sname))
+                                .and_then(|s| s.as_object_mut())
+                            {
+                                st_obj.insert("lines".into(), serde_json::Value::Array(all_lines));
+                                st_obj.insert("available_lines".into(), serde_json::json!(count));
+                                st_obj.insert("truncated".into(), serde_json::json!(false));
+                                st_obj.insert(
+                                    "mode".into(),
+                                    serde_json::json!("verified_result_archive"),
+                                );
+                                archived_done[idx] = true;
                             }
                         }
                     }
@@ -5523,7 +5552,7 @@ fn enrich_full_logs(
     )
     .ok();
 
-    let need_provider = full_scan
+    let need_provider = scan.allows_provider_refresh()
         && want_streams.iter().enumerate().any(|(idx, (sname, _))| {
             !archived_done[idx]
                 && (value["streams"][*sname]["truncated"] == true
@@ -5986,5 +6015,51 @@ fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod submission_log_tests {
+    use super::LogScan;
+
+    #[test]
+    fn full_logs_skip_attempt_lookup_for_a_verified_submission() {
+        let rows = ["action-aaaaaaaaaaaaaaaa", "action-bbbbbbbbbbbbbbbb"].map(|id| {
+            serde_json::json!({
+                "project": "demo", "run_id": "continue-synthetic",
+                "attempt_id": "attempt-002", "submission_id": id
+            })
+        });
+        let selected = &rows[1];
+        let scan = LogScan {
+            full: true,
+            verified_submission: selected["submission_id"].as_str().map(str::to_owned),
+        };
+        let mut looked_up = false;
+        let archive = scan.archive_submission(|| {
+            looked_up = true;
+            rows.iter().find(|row| {
+                ["project", "run_id", "attempt_id"]
+                    .iter()
+                    .all(|&key| row[key] == selected[key])
+            })?["submission_id"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        assert_eq!(archive.as_deref(), Some("action-bbbbbbbbbbbbbbbb"));
+        assert!(!looked_up);
+    }
+
+    #[test]
+    fn missing_submission_logs_never_authorize_provider_refresh() {
+        let mut scan = LogScan {
+            full: true,
+            verified_submission: Some("action-bbbbbbbbbbbbbbbb".into()),
+        };
+        assert!(!scan.allows_provider_refresh());
+        scan.verified_submission = None;
+        assert!(scan.allows_provider_refresh());
+        scan.full = false;
+        assert!(!scan.allows_provider_refresh());
     }
 }
