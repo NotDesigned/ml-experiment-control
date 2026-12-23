@@ -184,6 +184,14 @@ impl std::fmt::Display for HttpFailure {
                 self.status, self.error_code
             );
         }
+        if self.error_code == "STATE_SOURCE_PURGED" {
+            return write!(
+                f,
+                "HTTP {} {}: the source state is purged or being purged. Use \
+                 `--resume-from RUN:CHECKPOINT` with a verified OSS archive",
+                self.status, self.error_code
+            );
+        }
         if let Some(detail) = self.details.as_ref().and_then(Value::as_str) {
             return write!(
                 f,
@@ -196,5 +204,25 @@ impl std::fmt::Display for HttpFailure {
             "HTTP {} {}; inspect saved identities before retrying",
             self.status, self.error_code
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HttpFailure;
+
+    #[test]
+    fn purged_state_error_keeps_a_recovery_operation_without_server_detail() {
+        let failure = HttpFailure::from_response(
+            422,
+            Some("STATE_SOURCE_PURGED"),
+            None,
+            br#"{"code":"STATE_SOURCE_PURGED"}"#,
+            "",
+            0,
+        );
+        let message = failure.to_string();
+        assert!(message.contains("--resume-from RUN:CHECKPOINT"));
+        assert!(message.contains("verified OSS archive"));
     }
 }
