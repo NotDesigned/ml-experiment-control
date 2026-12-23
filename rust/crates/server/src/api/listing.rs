@@ -263,7 +263,14 @@ impl Api {
                         }
                         if matches!(
                             meta["state"].as_str(),
-                            Some("SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELLED" | "PREEMPTED")
+                            Some(
+                                "RUNNING"
+                                    | "SUCCEEDED"
+                                    | "FAILED"
+                                    | "TIMEOUT"
+                                    | "CANCELLED"
+                                    | "PREEMPTED"
+                            )
                         ) {
                             slurm_elapsed = meta["elapsed_seconds"].as_u64();
                         } else {
@@ -543,9 +550,18 @@ impl Api {
                     None => continue,
                 },
             };
+            let snapshot = match snapshot_opt {
+                Some(s) => s,
+                None => match self.store.snapshot_metadata(reference) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                },
+            };
+            let kind = RunKind::of(&snapshot.run.metadata);
             // For active/filtered rows that skipped SQLite `actions.observe` during the
             // scan pass, enrich `started_at` now for the bounded `<= limit` rows only.
             if has_post_filter
+                && kind == RunKind::Cloud
                 && row_meta.started_at.is_none()
                 && !row_meta.is_terminal
                 && self.cloud.is_some()
@@ -562,13 +578,6 @@ impl Api {
                     }
                 }
             }
-            let snapshot = match snapshot_opt {
-                Some(s) => s,
-                None => match self.store.snapshot_metadata(reference) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                },
-            };
             let is_active = matches!(
                 row_meta.state.as_str(),
                 "RUNNING"
@@ -579,22 +588,6 @@ impl Api {
                     | "AWAITING_SUBMISSION"
                     | "SUBMITTING"
             );
-            let elapsed_seconds = row_meta.slurm_elapsed.or_else(|| {
-                parse_ts(
-                    row_meta
-                        .started_at
-                        .as_deref()
-                        .or(row_meta.created_at.as_deref()),
-                )
-                .and_then(|start| {
-                    let end = if is_active || row_meta.state == "UNCONFIRMED" {
-                        now_unix as i64
-                    } else {
-                        parse_ts(row_meta.end_at.as_deref())?
-                    };
-                    (end >= start).then_some((end - start) as u64)
-                })
-            });
             let (latest_obs, records) = list_metrics(is_active, metric_columns, |mode| {
                 read(&snapshot, row_meta.attempt_id.as_deref(), mode)
             });
@@ -627,6 +620,26 @@ impl Api {
                     row_meta.note = Some("Running (metrics live)".into());
                 }
             }
+            // Live metrics can establish RUNNING without a scheduler clock.
+            let elapsed_seconds = row_meta.slurm_elapsed.or_else(|| {
+                if row_meta.state == "RUNNING" && kind == RunKind::Slurm {
+                    return None;
+                }
+                parse_ts(
+                    row_meta
+                        .started_at
+                        .as_deref()
+                        .or(row_meta.created_at.as_deref()),
+                )
+                .and_then(|start| {
+                    let end = if is_active || row_meta.state == "UNCONFIRMED" {
+                        now_unix as i64
+                    } else {
+                        parse_ts(row_meta.end_at.as_deref())?
+                    };
+                    (end >= start).then_some((end - start) as u64)
+                })
+            });
             let mut selected_metrics = serde_json::Map::new();
             let mut tok_per_sec: Option<f64> = None;
             let total_steps = extract_total_steps(&snapshot.run.metadata);
@@ -936,6 +949,13 @@ mod list_metric_tests {
     use serde_json::json;
 
     fn synthetic_list_api(root: &std::path::Path) -> super::Api {
+        synthetic_list_with_slurm_state(root, None)
+    }
+
+    fn synthetic_list_with_slurm_state(
+        root: &std::path::Path,
+        native_state: Option<&str>,
+    ) -> super::Api {
         use std::{fs, os::unix::fs::PermissionsExt};
         let mkdir = |path: &std::path::Path| {
             fs::create_dir(path).unwrap();
@@ -973,11 +993,14 @@ mod list_metric_tests {
                 "parameters":{"lr":0.001},"resources":{"gpus":1},
                 "container":{"runtime_id":"runtime.fixture"},"backend":{"kind":"slurm"},"inputs":[]
             });
+            if native_state.is_some() {
+                manifest["native_creation"] = json!({"format":"native-run-creation.v1"});
+            }
             write(run.join("manifest.json"), &manifest);
             manifest["attempt_id"] = json!("attempt-001");
             write(attempt.join("attempt.json"), &manifest);
             let status = json!({"project":"demo","run_id":id,"attempt_id":"attempt-001",
-                "state":"RUNNING","updated_at":"2026-10-27T00:03:00Z"});
+                "state":native_state.unwrap_or("RUNNING"),"updated_at":"2026-10-27T00:03:00Z"});
             write(run.join("status.json"), &status);
             write(attempt.join("status.json"), &status);
             bindings.push(json!({"run_id":id,"root_index":0,"relative_components":[id]}));
@@ -990,6 +1013,42 @@ mod list_metric_tests {
         )
         .unwrap();
         super::Api::open(settings).unwrap()
+    }
+
+    #[test]
+    fn live_metrics_do_not_turn_slurm_wait_time_into_runtime() {
+        let query = super::project_runs_query(Some("limit=3")).unwrap();
+        for state in ["QUEUED", "STARTING"] {
+            let temp = tempfile::tempdir().unwrap();
+            let api = synthetic_list_with_slurm_state(temp.path(), Some(state));
+            let page = api
+                .project_runs_with_reader(
+                    "demo",
+                    &query,
+                    1_793_059_440.0,
+                    |snapshot, attempt, _| {
+                        assert_eq!(attempt, Some("attempt-001"));
+                        match snapshot.run_id.as_str() {
+                            "alpha" => Some(vec![json!({"step":7})]),
+                            "beta" => Some(vec![json!({"name":"loss","value":1})]),
+                            _ => None,
+                        }
+                    },
+                )
+                .unwrap();
+            let rows = page["runs"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            for row in rows {
+                if row["run_id"] == "gamma" {
+                    assert_eq!(row["state"], state);
+                    assert!(row["elapsed_seconds"].as_u64().is_some_and(|s| s > 0));
+                } else {
+                    assert_eq!(row["state"], "RUNNING");
+                    assert_eq!(row["queue_reason"], "Running (metrics live)");
+                    assert_eq!(row.get("elapsed_seconds"), Some(&serde_json::Value::Null));
+                }
+            }
+        }
     }
 
     #[tokio::test]
