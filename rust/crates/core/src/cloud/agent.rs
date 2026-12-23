@@ -6,7 +6,7 @@ use crate::state::RunState;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const TOKEN_PREFIX: &str = "ml_exp_agt_";
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
-pub const DEFAULT_LEASE_TTL_SECS: u64 = 45;
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 120;
 pub const DEFAULT_MAX_WALLTIME_SECONDS: u64 = 86_400;
 pub const MAX_AGENT_WALLTIME_SECONDS: u64 = 1000 * 3600;
 pub const MAX_AGENT_CONCURRENT_SESSIONS: u32 = 64;
@@ -711,7 +711,7 @@ pub struct ProvisionerHeartbeatRequest {
     /// Max concurrent VMs allowed by this provisioner.
     #[serde(default = "default_provisioner_max_vms")]
     pub max_vms: u32,
-    /// Heartbeat TTL in seconds before standby executors revert to OFFLINE (default 45s).
+    /// Heartbeat TTL in seconds before standby executors revert to OFFLINE (default 120s).
     #[serde(default = "default_lease_ttl_secs")]
     pub ttl_secs: u64,
     /// Optional work_root used if pre-enrolling an executor that has never registered yet.
@@ -787,7 +787,7 @@ mod tests {
             ephemeral: true,
             require_gpu_model: Some("A100".into()),
             max_sessions: 1,
-            lease_ttl_secs: 45,
+            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
         };
         profile.validate().unwrap();
         let rt = prebuilt_runtime("colab-a100", "host", None, true).unwrap();
