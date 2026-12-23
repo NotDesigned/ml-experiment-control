@@ -450,10 +450,17 @@ impl Api {
     }
     fn locate_run(&self, project: &str, run: &str) -> Result<RunRef, Error> {
         self.find_run(project, run)?.ok_or_else(|| {
+            // Clients act on this code, so both cases share it.
+            let known = self.project_files.contains_key(project)
+                || self.settings.find_project(project).is_some();
             error(
                 404,
                 "EXPERIMENT_NOT_FOUND",
-                "the exact Run is unavailable in approved storage",
+                if known {
+                    "this Project has no Run with that exact name; `ml-exp ls --project PROJECT` lists its Runs"
+                } else {
+                    "no Project with that name is registered here; check --project or the PROJECT/RUN spelling"
+                },
             )
         })
     }

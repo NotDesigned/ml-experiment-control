@@ -1,0 +1,30 @@
+name: feedback-precheck
+
+# The feedback bot has no local compiler. It dispatches this on its own branch
+# before opening a pull request, so compile and lint errors return early.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feedback-precheck-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TARGET_DIR: .ops/cargo-target
+
+jobs:
+  precheck:
+    if: startsWith(github.ref, 'refs/heads/codex/feedback-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-checks
+        with:
+          suite: lint

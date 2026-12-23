@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.20 (2026-12-23)
+
+- An agent machine may miss heartbeats for 120 seconds, up from 45, before its jobs are marked PREEMPTED. A busy host no longer loses healthy jobs. Saved 45-second leases are raised to 120 when the server starts (FB-96be86c1918f9802).
+- Cancelling a Slurm Run while its files are still being delivered waits up to two seconds and then answers `SUBMISSION_BUSY`, which means try again. It used to report unavailable evidence (FB-2398fd6217e4b6e9).
+- A missing Run and an unregistered Project now have different messages under the same `EXPERIMENT_NOT_FOUND` code (FB-7308ca532a175b51, FB-8066070dd42a2c2c, FB-65b88542af69abd8).
+- `RUN_CREATION_CONFLICT` says whether the Run's own evidence conflicts or its approval changed (FB-57155ff64240e49e).
+
 ## 0.45.19 (2026-12-23)
 
 - Continuing a Slurm Run with new resources or settings (`rescale`, `resume`, `retry`) names the new Run after the original, as `<RUN>-c1a2b3`, instead of `continue-<digest>`. The client prints the new name before it submits. Use `--new-run` to choose one (FB-d1db43c0fb51f4e8).

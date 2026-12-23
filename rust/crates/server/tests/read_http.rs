@@ -490,6 +490,16 @@ fn authentication_and_query_errors_never_echo_request_credentials() {
     );
     assert!(!missing.retryable);
     assert_eq!(missing.error_code, "EXPERIMENT_NOT_FOUND");
+    let detail = |path: &str| {
+        let (status, body) = server.raw(path, &headers());
+        assert_eq!(
+            (status, &body["code"]),
+            (404, &json!("EXPERIMENT_NOT_FOUND"))
+        );
+        body["detail"].as_str().unwrap().to_owned()
+    };
+    assert!(detail("/api/runs/demo/missing").contains("no Run with that exact name"));
+    assert!(detail("/api/runs/unregistered/train").contains("no Project with that name"));
     // A bare token in ordinary metadata is refused, not leaked or replaced.
     write_json(
         &fixture.project.join("project.json"),
