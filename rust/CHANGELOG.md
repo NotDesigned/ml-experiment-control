@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.18 (2026-12-23)
+
+- Status and Run lists warn when the training step has not advanced for 15 minutes or when the log shows a Python traceback, so a stalled multi-GPU job is visible while it still holds GPUs (FB-0f5f58a3bba72d5d).
+- Backend and submission output show free space and inodes on a Slurm cluster's shared storage, and warn before submission when either is low (FB-199799fa57cbff92).
+- A Slurm checkpoint whose weights training deleted before upload leaves the upload queue instead of being retried forever. The newest checkpoint is never withdrawn.
+
 ## 0.45.17 (2026-12-23)
 
 Jobs and training
