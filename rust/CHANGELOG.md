@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.24 (2026-12-23)
+
+- The reply for an API path that the server does not have names its error code in a header, so the client reports `ENDPOINT_NOT_IMPLEMENTED` instead of a general API error. FB-1135776a2726b6f3.
+
 ## 0.45.23 (2026-12-23)
 
 - `ml-exp purge` says that a Run with `checkpoint_archive=off` needs `--discard` before its state can be removed. FB-3a2ee59b2f80163c.
