@@ -53,7 +53,7 @@ impl Service {
             .fence
             .existing_observation_guard(project, run)
             .map_err(why!(Error::Authority))?;
-        let root = self.creation_root(project)?;
+        let root = self.retry_root(project)?;
         let reference = self.resolve(project, run)?;
         if reference.root_index != 0 || reference.relative_components != [run.clone()] {
             return Err(Error::Authority);

@@ -227,6 +227,20 @@ impl Service {
         Ok(root)
     }
 
+    /// Retry may append an Attempt to an existing discovered Run without enabling
+    /// creation of a new Run.
+    pub(super) fn retry_root(&self, project: &str) -> Result<Directory> {
+        if let Some(directory) = self.creation_roots.get(project) {
+            return Ok(directory.clone());
+        }
+        let found = self
+            .settings
+            .find_project(project)
+            .filter(|p| p.discovery_enabled() && p.run_roots.len() == 1)
+            .ok_or(Error::RunCreationDisabled)?;
+        Directory::open(&found.run_roots[0], false).map_err(why!(Error::Authority))
+    }
+
     pub fn create_run(&self, project: &str, request: Request, now: &str) -> Result<Value> {
         self.publish_run(project, request, now, None)
     }

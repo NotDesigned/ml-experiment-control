@@ -2907,13 +2907,72 @@ fn retry_accepts_a_project_found_under_the_projects_root() {
     d.f.settings.projects_root = Some(projects.clone());
     d.f.source = Arc::new(sources::Service::open(&d.f.settings, None).unwrap());
     let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
-    d.service()
-        .retry(&first, restart, NOW, &AtomicBool::new(false))
+    let service = d.service();
+    let receipt = service
+        .retry(&first, restart.clone(), NOW, &AtomicBool::new(false))
         .unwrap();
+    assert_eq!(receipt["project"], "demo");
+    assert_eq!(receipt["run_id"], "diagnostic");
+    assert_eq!(receipt["attempt_id"], "attempt-002");
+    assert_eq!(receipt["parent_submission_id"], first);
+    assert_eq!(receipt["scheduler_mutation_performed"], false);
     assert!(
         projects
             .join("demo/runs/diagnostic/attempts/attempt-002/attempt.json")
             .is_file()
+    );
+    let repeated = service
+        .retry(&first, restart, NOW, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["attempt_id"], "attempt-002");
+    assert!(
+        !projects
+            .join("demo/runs/diagnostic/attempts/attempt-003")
+            .exists()
+    );
+}
+
+#[test]
+fn retry_accepts_a_discovered_project_when_new_run_creation_is_disabled() {
+    let (mut d, service, first) = running_diagnostic();
+    fail_diagnostic(&d);
+    drop(service);
+
+    let projects = d.f.root.path().join("projects");
+    ml_exp_io::create_private_dir(&projects).unwrap();
+    fs::rename(d.f.root.path().join("project"), projects.join("demo")).unwrap();
+    d.f.settings.projects.clear();
+    d.f.settings.projects_root = Some(projects.clone());
+    d.f.source = Arc::new(sources::Service::open(&d.f.settings, None).unwrap());
+
+    let service = d.service().with_run_creation(false).unwrap();
+    let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
+    let receipt = service
+        .retry(&first, restart.clone(), NOW, &AtomicBool::new(false))
+        .unwrap();
+
+    assert_eq!(receipt["project"], "demo");
+    assert_eq!(receipt["run_id"], "diagnostic");
+    assert_eq!(receipt["attempt_id"], "attempt-002");
+    assert_eq!(receipt["parent_submission_id"], first);
+    assert_eq!(receipt["scheduler_mutation_performed"], false);
+    assert_eq!(receipt["reused"], false);
+    assert!(
+        projects
+            .join("demo/runs/diagnostic/attempts/attempt-002/attempt.json")
+            .is_file()
+    );
+
+    let repeated = service
+        .retry(&first, restart, NOW, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["attempt_id"], "attempt-002");
+    assert!(
+        !projects
+            .join("demo/runs/diagnostic/attempts/attempt-003")
+            .exists()
     );
 }
 
