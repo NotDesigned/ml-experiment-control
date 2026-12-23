@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.21 (2026-12-23)
+
+- Source files are reorganized into smaller modules. No command, response or stored format changes.
+- The documentation lists every command and every environment variable.
+- The deploy tool now consists of three files. When you update the copies in `/opt/ml-expd/tools`, copy `auto_deploy.py`, `deploy_native.py` and `release_bundle.py` together. The server bundle also contains the deployment guide.
+
 ## 0.45.20 (2026-12-23)
 
 - An agent machine may miss heartbeats for 120 seconds, up from 45, before its jobs are marked PREEMPTED. A busy host no longer loses healthy jobs. Saved 45-second leases are raised to 120 when the server starts (FB-96be86c1918f9802).
