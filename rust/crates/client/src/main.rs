@@ -164,11 +164,11 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
     let watch_duration = match &args.command {
         Command::Run {
             command:
-                Run::Status {
+                Run::Status(RunStatusArgs {
                     watch: true,
                     seconds,
                     ..
-                },
+                }),
         } => Some(
             std::time::Duration::try_from_secs_f64(*seconds).map_err(|_| {
                 ml_exp_client::Error::Observation("status --seconds must be finite and nonnegative")

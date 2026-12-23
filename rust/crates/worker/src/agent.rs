@@ -34,6 +34,7 @@ mod api;
 mod cleanup;
 mod execs;
 mod heartbeat;
+mod inventory;
 mod jobs;
 mod main_loop;
 mod probes;
@@ -43,6 +44,7 @@ pub use cleanup::{gc_completed_runs, runtime_env_overlay};
 use cleanup::{pid_is_alive, post_state_with_retries, prepare_work_root, signal_process_group};
 use execs::spawn_claimed_exec;
 use heartbeat::{Heartbeat, exec_in_place, stop_children};
+use inventory::{Free, Registration, check_gpu_model};
 use jobs::{post_exec_state_with_retries, spawn_claimed_job};
 pub use main_loop::run;
 pub use probes::{

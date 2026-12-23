@@ -204,7 +204,7 @@ pub(crate) fn expand(
                 ));
             }
             Command::Run {
-                command: Run::Status {
+                command: Run::Status(RunStatusArgs {
                     run_pos: None,
                     target,
                     details,
@@ -213,7 +213,7 @@ pub(crate) fn expand(
                     concise: !details,
                     verbose_json: verbose_json || details,
                     spec,
-                },
+                }),
             }
         }
         Command::Show(ShowArgs {
@@ -227,7 +227,7 @@ pub(crate) fn expand(
                 ));
             }
             Command::Run {
-                command: Run::Status {
+                command: Run::Status(RunStatusArgs {
                     run_pos: None,
                     target,
                     details: false,
@@ -236,7 +236,7 @@ pub(crate) fn expand(
                     concise: true,
                     verbose_json: false,
                     spec: true,
-                },
+                }),
             }
         }
         Command::Logs(LogsArgs {
@@ -269,7 +269,7 @@ pub(crate) fn expand(
                 None => (lines, false),
             };
             Command::Run {
-                command: Run::Logs {
+                command: Run::Logs(RunLogsArgs {
                     submission,
                     run_pos: None,
                     target,
@@ -280,7 +280,7 @@ pub(crate) fn expand(
                     raw,
                     grep,
                     all,
-                },
+                }),
             }
         }
         Command::Checkpoints(CheckpointsArgs {
@@ -370,12 +370,12 @@ pub(crate) fn expand(
                         "ml-exp run purge-state",
                     )?;
                 }
-                Run::Status {
+                Run::Status(RunStatusArgs {
                     run_pos, target, ..
-                }
-                | Run::Logs {
+                })
+                | Run::Logs(RunLogsArgs {
                     run_pos, target, ..
-                }
+                })
                 | Run::Diagnose {
                     run_pos, target, ..
                 }
@@ -385,9 +385,9 @@ pub(crate) fn expand(
                 | Run::RebuildWandb {
                     run_pos, target, ..
                 }
-                | Run::Metrics {
+                | Run::Metrics(RunMetricsArgs {
                     run_pos, target, ..
-                } => {
+                }) => {
                     merge_positional_run(target, run_pos.take(), config, &directory)?;
                 }
                 _ => {}

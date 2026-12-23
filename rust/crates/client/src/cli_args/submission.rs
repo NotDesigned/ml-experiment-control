@@ -4,16 +4,16 @@ use super::*;
 impl Run {
     pub(crate) fn target(&self) -> Option<&Target> {
         match self {
-            Self::Status { target, .. }
-            | Self::Logs {
+            Self::Status(RunStatusArgs { target, .. })
+            | Self::Logs(RunLogsArgs {
                 target,
                 submission: None,
                 ..
-            }
+            })
             | Self::Diagnose { target, .. }
             | Self::AppendDerived { target, .. }
             | Self::RebuildWandb { target, .. }
-            | Self::Metrics { target, .. } => Some(target),
+            | Self::Metrics(RunMetricsArgs { target, .. }) => Some(target),
             _ => None,
         }
     }
@@ -101,10 +101,10 @@ impl Run {
                 })?,
             },
             Self::Submission { submission }
-            | Self::Logs {
+            | Self::Logs(RunLogsArgs {
                 submission: Some(submission),
                 ..
-            } => submissions::Command::Show { submission },
+            }) => submissions::Command::Show { submission },
             Self::Renew {
                 submission,
                 request_id,

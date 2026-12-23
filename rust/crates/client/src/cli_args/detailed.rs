@@ -241,55 +241,9 @@ pub(crate) enum Run {
         confirmation: String,
     },
     /// Show independent scheduler, training and result-publication evidence.
-    Status {
-        /// Run name (`RUN` or `PROJECT/RUN`).
-        run_pos: Option<String>,
-        #[command(flatten)]
-        target: Target,
-        #[arg(long)]
-        details: bool,
-        /// Observe the same Attempt without submitting or restarting it.
-        #[arg(long)]
-        watch: bool,
-        /// Observation budget; an in-flight HTTP read keeps its own timeout.
-        #[arg(long, default_value_t = 1800.0)]
-        seconds: f64,
-        #[arg(skip)]
-        concise: bool,
-        #[arg(skip)]
-        verbose_json: bool,
-        #[arg(long)]
-        spec: bool,
-    },
+    Status(RunStatusArgs),
     /// Read bounded logs from the bound Attempt.
-    Logs {
-        /// Read the exact Attempt bound to a verified Submission from run execute.
-        #[arg(long, conflicts_with_all = ["state", "run", "run_pos"])]
-        submission: Option<String>,
-        /// Run name (`RUN` or `PROJECT/RUN`).
-        run_pos: Option<String>,
-        #[command(flatten)]
-        target: Target,
-        #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
-        stream: String,
-        #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
-        lines: i64,
-        /// Return the first N lines instead of tailing.
-        #[arg(long)]
-        head: bool,
-        /// Compact ~12-line digest (startup + milestones + perf + alerts).
-        #[arg(long)]
-        summary: bool,
-        /// Disable stderr duplicate warning collapsing.
-        #[arg(long)]
-        raw: bool,
-        /// Keep only lines containing this substring.
-        #[arg(long)]
-        grep: Option<String>,
-        /// Scan the complete log across startup head, provider/archive logs, and live tail.
-        #[arg(long, short = 'a', conflicts_with = "summary")]
-        all: bool,
-    },
+    Logs(RunLogsArgs),
     /// Ask the provider why this Attempt is in its state: reason, pods, events and log tail.
     Diagnose {
         /// Run name (`RUN` or `PROJECT/RUN`).
@@ -326,23 +280,78 @@ pub(crate) enum Run {
         confirmation: String,
     },
     /// Query arbitrary declared metrics with their original context and units.
-    Metrics {
-        /// Run name (`RUN` or `PROJECT/RUN`).
-        run_pos: Option<String>,
-        #[command(flatten)]
-        target: Target,
-        /// Show grouped primary curves and scores, with latest, best and final by step.
-        #[arg(long)]
-        overview: bool,
-        /// Include diagnostic and detail series in the overview.
-        #[arg(long, requires = "overview")]
-        details: bool,
-        /// Exact final checkpoint, never inferred from the last received score.
-        #[arg(long, requires = "overview")]
-        final_step: Option<u64>,
-        #[arg(long, default_value_t = 2000)]
-        max_points: i64,
-        #[arg(long = "name")]
-        names: Vec<String>,
-    },
+    Metrics(RunMetricsArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct RunStatusArgs {
+    /// Run name (`RUN` or `PROJECT/RUN`).
+    pub(crate) run_pos: Option<String>,
+    #[command(flatten)]
+    pub(crate) target: Target,
+    #[arg(long)]
+    pub(crate) details: bool,
+    /// Observe the same Attempt without submitting or restarting it.
+    #[arg(long)]
+    pub(crate) watch: bool,
+    /// Observation budget; an in-flight HTTP read keeps its own timeout.
+    #[arg(long, default_value_t = 1800.0)]
+    pub(crate) seconds: f64,
+    #[arg(skip)]
+    pub(crate) concise: bool,
+    #[arg(skip)]
+    pub(crate) verbose_json: bool,
+    #[arg(long)]
+    pub(crate) spec: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct RunLogsArgs {
+    /// Read the exact Attempt bound to a verified Submission from run execute.
+    #[arg(long, conflicts_with_all = ["state", "run", "run_pos"])]
+    pub(crate) submission: Option<String>,
+    /// Run name (`RUN` or `PROJECT/RUN`).
+    pub(crate) run_pos: Option<String>,
+    #[command(flatten)]
+    pub(crate) target: Target,
+    #[arg(long, default_value = "both", value_parser = ["both", "stdout", "stderr"])]
+    pub(crate) stream: String,
+    #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
+    pub(crate) lines: i64,
+    /// Return the first N lines instead of tailing.
+    #[arg(long)]
+    pub(crate) head: bool,
+    /// Compact ~12-line digest (startup + milestones + perf + alerts).
+    #[arg(long)]
+    pub(crate) summary: bool,
+    /// Disable stderr duplicate warning collapsing.
+    #[arg(long)]
+    pub(crate) raw: bool,
+    /// Keep only lines containing this substring.
+    #[arg(long)]
+    pub(crate) grep: Option<String>,
+    /// Scan the complete log across startup head, provider/archive logs, and live tail.
+    #[arg(long, short = 'a', conflicts_with = "summary")]
+    pub(crate) all: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct RunMetricsArgs {
+    /// Run name (`RUN` or `PROJECT/RUN`).
+    pub(crate) run_pos: Option<String>,
+    #[command(flatten)]
+    pub(crate) target: Target,
+    /// Show grouped primary curves and scores, with latest, best and final by step.
+    #[arg(long)]
+    pub(crate) overview: bool,
+    /// Include diagnostic and detail series in the overview.
+    #[arg(long, requires = "overview")]
+    pub(crate) details: bool,
+    /// Exact final checkpoint, never inferred from the last received score.
+    #[arg(long, requires = "overview")]
+    pub(crate) final_step: Option<u64>,
+    #[arg(long, default_value_t = 2000)]
+    pub(crate) max_points: i64,
+    #[arg(long = "name")]
+    pub(crate) names: Vec<String>,
 }

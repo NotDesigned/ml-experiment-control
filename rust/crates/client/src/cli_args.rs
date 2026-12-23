@@ -11,7 +11,7 @@ mod recovering;
 mod resources;
 mod submission;
 pub(crate) use agents::{AgentCmd, AgentColabCmd, AgentRunpodCmd, ProjectTarget};
-pub(crate) use detailed::Run;
+pub(crate) use detailed::{Run, RunLogsArgs, RunMetricsArgs, RunStatusArgs};
 pub(crate) use observing::{
     CancelArgs, CatArgs, CheckpointsArgs, ExecArgs, LogsArgs, MetricsArgs, PurgeArgs, ResultsArgs,
     ShowArgs, WaitArgs,

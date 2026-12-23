@@ -36,19 +36,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             .entry("accelerator".into())
             .or_insert_with(|| "tpu".into());
     }
-    if let Some(req_model) = &config.require_gpu_model {
-        if initial_gpus.is_empty()
-            || !initial_gpus
-                .iter()
-                .any(|g| agent::gpu_matches_requirement(&g.name, req_model))
-        {
-            let found: Vec<String> = initial_gpus.iter().map(|g| g.name.clone()).collect();
-            return Err(format!(
-                "GPU model guard failed: required '{req_model}', found {:?}",
-                found
-            ));
-        }
-    }
+    check_gpu_model(&config, &initial_gpus)?;
 
     // Build runtime table (always includes default "host").
     let mut runtime_map: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -92,46 +80,21 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
     let reexec_flag = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR2, Arc::clone(&reexec_flag));
 
-    let register_once = |client: &reqwest::blocking::Client,
-                         active_leases: Vec<ActiveLeaseReport>|
-     -> Result<RegisterResponse, ApiError> {
-        let gpus_now = probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
-        let (mem_total_mb, _) = probe_meminfo_mb();
-        let (disk_total_bytes, disk_avail_bytes) = probe_disk_bytes(&work_root);
-        let req = RegisterRequest {
-            executor_id: config.executor.clone(),
-            hostname: hostname.clone(),
-            agent_version: env!("CARGO_PKG_VERSION").into(),
-            worker_sha256: worker_sha256.clone(),
-            work_root: work_root.to_string_lossy().into_owned(),
-            ephemeral: config.ephemeral,
-            max_concurrent_jobs: max_concurrent,
-            gpus: gpus_now
-                .into_iter()
-                .map(|g| GpuInventory {
-                    index: g.index,
-                    uuid: g.uuid,
-                    name: g.name,
-                    memory_total_mb: g.memory_total_mb,
-                    memory_free_mb: g.memory_free_mb,
-                })
-                .collect(),
-            cpu_count,
-            memory_total_mb: mem_total_mb,
-            disk_total_bytes,
-            disk_avail_bytes,
-            runtimes: runtime_specs.clone(),
-            shared_datasets: config.shared_datasets.clone(),
-            session_deadline_unix,
-            labels: labels.clone(),
-            active_leases,
-        };
-        let url = format!("{server}/api/agent/v1/register");
-        post_json::<_, RegisterResponse>(client, &url, &config.token, &req)?
-            .ok_or_else(|| ApiError::Transport("empty register response".into()))
+    let registration = Registration {
+        config: &config,
+        server: &server,
+        hostname,
+        worker_sha256,
+        work_root: &work_root,
+        max_concurrent,
+        cpu_count,
+        runtimes: runtime_specs,
+        session_deadline_unix,
+        labels,
     };
 
-    let reg = register_once(&api_client, Vec::new())
+    let reg = registration
+        .send(&api_client, Vec::new())
         .map_err(|e| format!("agent registration failed: {e}"))?;
     eprintln!(
         "ml-exp-agent: ONLINE executor={} session={} gpus={} slots={} work_root={} ephemeral={}",
@@ -233,7 +196,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            match register_once(&api_client, active_leases) {
+            match registration.send(&api_client, active_leases) {
                 Ok(new_reg) => {
                     eprintln!(
                         "ml-exp-agent: re-registered executor={} session={}",
@@ -343,53 +306,9 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
 
         let at_job_capacity = running_count >= max_concurrent as usize;
 
-        // Compute currently free GPUs / TPUs / CPUs / RAM.
-        let gpu_samples =
-            probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
-        let (leased_gpus, leased_cpus, leased_mem_mb) = {
-            let Ok(st) = shared.lock() else {
-                break;
-            };
-            let mut lg = BTreeSet::new();
-            let mut lc = 0u32;
-            let mut lm = 0u64;
-            for r in st.running.values() {
-                for &idx in &r.assigned_gpus {
-                    lg.insert(idx);
-                }
-                lc = lc.saturating_add(r.cpus);
-                lm = lm.saturating_add(u64::from(r.memory_gb).saturating_mul(1024));
-            }
-            (lg, lc, lm)
+        let Some(free) = Free::now(&config, &shared, &work_root, cpu_count, at_job_capacity) else {
+            break;
         };
-        let free_gpu_indices: Vec<u32> = if at_job_capacity {
-            Vec::new()
-        } else {
-            gpu_samples
-                .iter()
-                .filter(|g| {
-                    !leased_gpus.contains(&g.index)
-                        && !gpu_is_externally_busy(
-                            g,
-                            config.external_vram_threshold_mb,
-                            config.min_free_vram_mb,
-                        )
-                })
-                .map(|g| g.index)
-                .collect()
-        };
-        let (mem_total_mb, _) = probe_meminfo_mb();
-        let free_cpus = if at_job_capacity {
-            0
-        } else {
-            cpu_count.saturating_sub(leased_cpus)
-        };
-        let free_memory_mb = if at_job_capacity {
-            0
-        } else {
-            mem_total_mb.saturating_sub(leased_mem_mb)
-        };
-        let (_, disk_avail_bytes) = probe_disk_bytes(&work_root);
 
         let mut wait_seconds = config.claim_wait_secs.clamp(1, 25);
         if at_job_capacity {
@@ -405,10 +324,10 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
 
         let claim_req = ClaimRequest {
             session_id: session_id.clone(),
-            free_gpu_indices,
-            free_cpus,
-            free_memory_mb,
-            disk_avail_bytes,
+            free_gpu_indices: free.gpu_indices,
+            free_cpus: free.cpus,
+            free_memory_mb: free.memory_mb,
+            disk_avail_bytes: free.disk_bytes,
             supported_runtimes: supported_runtime_names.clone(),
             wait_seconds,
             supports_exec: true,

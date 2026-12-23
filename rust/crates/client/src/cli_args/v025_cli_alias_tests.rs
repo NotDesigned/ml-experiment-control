@@ -179,12 +179,12 @@ fn check_continuation_logs() {
             })
             | Command::Run {
                 command:
-                    Run::Logs {
+                    Run::Logs(RunLogsArgs {
                         submission,
                         all,
                         stream,
                         ..
-                    },
+                    }),
             } => {
                 assert_eq!(submission.as_deref(), Some(id));
                 assert!(all);
@@ -209,13 +209,13 @@ fn check_continuation_logs() {
     assert!(command.target().is_none());
     let plan = command.submission_plan().unwrap().unwrap();
     assert!(!plan.is_mutation());
-    let Run::Logs {
+    let Run::Logs(RunLogsArgs {
         mut target,
         stream,
         lines,
         head,
         ..
-    } = command
+    }) = command
     else {
         panic!()
     };
