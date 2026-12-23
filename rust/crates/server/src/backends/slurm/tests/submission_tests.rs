@@ -2883,10 +2883,11 @@ fn retry_accepts_a_project_found_under_the_projects_root() {
     fail_diagnostic(&d);
     drop(service);
     let projects = d.f.root.path().join("projects");
-    fs::create_dir(&projects).unwrap();
+    ml_exp_io::create_private_dir(&projects).unwrap();
     fs::rename(d.f.root.path().join("project"), projects.join("demo")).unwrap();
     d.f.settings.projects.clear();
     d.f.settings.projects_root = Some(projects.clone());
+    d.f.source = Arc::new(sources::Service::open(&d.f.settings, None).unwrap());
     let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
     d.service()
         .retry(&first, restart, NOW, &AtomicBool::new(false))
