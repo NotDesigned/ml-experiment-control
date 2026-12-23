@@ -3,7 +3,34 @@
 use super::*;
 use crate::backends::slurm::{CallOutcome, call};
 use ml_exp_core::slurm::cancellation::State;
+use std::time::Duration;
 impl Service {
+    fn dispatch_is_in_flight(status: &str, phase_present: bool) -> bool {
+        phase_present && matches!(status, "PREPARED" | "EXECUTING")
+    }
+
+    fn wait_for_dispatch_to_settle(&self, action: &str) -> Result<()> {
+        const POLLS: usize = 20;
+        const INTERVAL: Duration = Duration::from_millis(100);
+        for _ in 0..POLLS {
+            let phase_present = self.dispatch_phase(action).is_some();
+            let observed = self.actions.observe(action)?;
+            let status = observed["execution"]["status"].as_str().unwrap_or_default();
+            if !Self::dispatch_is_in_flight(status, phase_present) {
+                return Ok(());
+            }
+            std::thread::sleep(INTERVAL);
+        }
+        let phase_present = self.dispatch_phase(action).is_some();
+        let observed = self.actions.observe(action)?;
+        let status = observed["execution"]["status"].as_str().unwrap_or_default();
+        if Self::dispatch_is_in_flight(status, phase_present) {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
     fn cancellation_request(&self, prepared: &Prepared) -> Result<helper::Request> {
         let snapshot = self.actions.observe(
             prepared.plan["action_id"]
@@ -63,6 +90,10 @@ impl Service {
         if confirmation != format!("CANCEL {action}") {
             return Err(Error::Conflict);
         }
+        // Delivery owns the prepared Action until it either records a scheduler
+        // identity or a durable delivery failure. Do not turn that transient
+        // window into SUBMISSION_EVIDENCE_UNAVAILABLE.
+        self.wait_for_dispatch_to_settle(action)?;
         let _lock = self.lock()?;
         let prepared = self.load(action)?;
         let guard = self
@@ -127,5 +158,44 @@ impl Service {
             }
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Service;
+
+    fn simulated_wait(samples: &[(bool, &str)], polls: usize) -> super::Result<()> {
+        for &(phase_present, status) in samples.iter().take(polls) {
+            if !Service::dispatch_is_in_flight(status, phase_present) {
+                return Ok(());
+            }
+        }
+        let &(phase_present, status) = samples.last().expect("synthetic samples are non-empty");
+        if Service::dispatch_is_in_flight(status, phase_present) {
+            Err(super::Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn delivery_phase_is_cancel_busy_until_submission_identity_is_committed() {
+        assert!(Service::dispatch_is_in_flight("PREPARED", true));
+        assert!(Service::dispatch_is_in_flight("EXECUTING", true));
+        assert!(!Service::dispatch_is_in_flight("VERIFIED", true));
+        assert!(!Service::dispatch_is_in_flight("PREPARED", false));
+    }
+
+    #[test]
+    fn dispatch_wait_times_out_busy_then_allows_cancel_after_phase_disappears() {
+        let in_flight = [(true, "PREPARED"), (true, "EXECUTING"), (true, "EXECUTING")];
+        assert!(matches!(
+            simulated_wait(&in_flight, 2),
+            Err(super::Error::Busy)
+        ));
+
+        let settled = [(true, "EXECUTING"), (false, "PREPARED")];
+        assert!(simulated_wait(&settled, 2).is_ok());
     }
 }
