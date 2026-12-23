@@ -685,6 +685,9 @@ impl Flow {
             "verification":{"status":get_or(&self.collection,"verification",json!("NOT_OBSERVED"))},"progress":progress,
             "queue":otherwise(&queue,Value::Null),"worker":{"state":worker["state"],"observed_at":worker["as_of"],"stale":get_or(&worker,"stale",json!(true))},
             "model":model_view,"input_delivery":self.progress["input_delivery"],"worker_phase":self.progress["worker_phase"]});
+        if let Some(code) = scheduler_detail["exit_code"].as_str() {
+            value["scheduler"]["exit_code"] = json!(code);
+        }
         let launch_error = [
             &training["launch_error"],
             &self.collection["process"]["launch_error"],

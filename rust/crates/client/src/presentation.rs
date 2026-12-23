@@ -393,6 +393,20 @@ pub fn format_launch_error(launch_error: &Value, command: Option<&str>) -> Optio
     }
 }
 
+/// The batch job's own `code:signal` status, for a worker that left no receipt.
+fn slurm_exit_reason(scheduler: &Value) -> Option<String> {
+    let (code, signal) = get(scheduler, "exit_code").as_str()?.split_once(':')?;
+    let state = get(scheduler, "native_state").as_str().unwrap_or("FAILED");
+    let end = match (code, signal) {
+        ("0", "0") => return (state != "FAILED").then(|| format!("Slurm reported {state}")),
+        (code, "0") => format!("exit code {code}"),
+        (_, signal) => format!("signal {signal}"),
+    };
+    Some(format!(
+        "Slurm reported {state} with {end}; the worker sent no exit receipt"
+    ))
+}
+
 fn training_line(training: &Value) -> Result<String> {
     let mut parts = vec![
         show(get(training, "status")),
@@ -2772,6 +2786,8 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
                     lines.push(format!("Reason: terminated by signal {sig}"));
                 } else if let Some(code) = get(training, "exit_code").as_i64().filter(|&c| c != 0) {
                     lines.push(format!("Reason: process exited with code {code}"));
+                } else if let Some(reason) = slurm_exit_reason(scheduler) {
+                    lines.push(format!("Reason: {reason}"));
                 }
             }
         }
@@ -6321,6 +6337,39 @@ mod tests {
         });
         let hint2 = empty_logs_hint(&empty, "both", None);
         assert!(hint2.contains("mode=local_file"), "{hint2}");
+    }
+
+    #[test]
+    fn failed_slurm_job_without_a_receipt_shows_the_scheduler_exit() {
+        for (state, exit, expected) in [
+            (
+                "FAILED",
+                "1:0",
+                Some("Slurm reported FAILED with exit code 1"),
+            ),
+            (
+                "OUT_OF_MEMORY",
+                "0:125",
+                Some("OUT_OF_MEMORY with signal 125"),
+            ),
+            ("NODE_FAIL", "0:0", Some("Slurm reported NODE_FAIL")),
+            ("FAILED", "0:0", None),
+        ] {
+            let mut doc = json!({
+                "project":"demo", "run_id":"failed", "attempt_id":"attempt-001",
+                "scheduler":{"state":"FAILED","native_state":state,"exit_code":exit},
+                "training":{"status":"UNKNOWN","exit_code":null}
+            });
+            let view = concise_status_for(&doc, true).unwrap();
+            match expected {
+                Some(text) => assert!(view.contains(text), "{view}"),
+                None => assert!(!view.contains("Reason:"), "{view}"),
+            }
+            doc["training"]["exit_code"] = json!(7);
+            let view = concise_status_for(&doc, true).unwrap();
+            assert!(view.contains("process exited with code 7"), "{view}");
+            assert!(!view.contains("Slurm reported"), "{view}");
+        }
     }
 
     #[test]

@@ -304,6 +304,14 @@ async fn start_exec(
                 .map_err(Error::from);
         }
         if let Some(slurm) = api_svc.submissions().filter(|s| s.has_executor(&executor)) {
+            // This path runs over SSH on the login node, outside any allocation.
+            if req.gpus > 0 && !slurm.is_baremetal(&executor) {
+                return Err(error(
+                    422,
+                    "EXEC_GPUS_UNSUPPORTED",
+                    "exec and attach-eval run on the Slurm login node, which has no GPU. Use `ml-exp submit --gpus N` for GPU work, or pass `--gpus 0` to run on CPU",
+                ));
+            }
             let sreq = SlurmExecRequest {
                 executor,
                 project: req.project,

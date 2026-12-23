@@ -513,7 +513,7 @@ The code directory is read-only in a job. Write results under $OUTPUT_DIR and re
         /// Extra path/glob pattern(s) excluded when packing `--with-code` (also honors `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
         #[arg(long = "exclude")]
         exclude: Vec<String>,
-        /// Optional GPU count for ephemeral diagnostic execution (default 0).
+        /// Optional GPU count for ephemeral diagnostic execution (default 0; Slurm executors run on the login node and accept only 0).
         #[arg(long, default_value_t = 0)]
         gpus: u32,
         /// CPU count for the zero-GPU diagnostic container/task (default 4).
@@ -555,7 +555,7 @@ The code directory is read-only in a job. Write results under $OUTPUT_DIR and re
         /// Target executor override (defaults to `<RUN>`'s executor where `state/` lives).
         #[arg(long)]
         executor: Option<String>,
-        /// GPU count for the evaluation job (default 1; pass `--gpus 0` for CPU-only eval).
+        /// GPU count for the evaluation job (default 1). Slurm executors run on the login node: pass `--gpus 0` for a CPU-only evaluation, or use `submit` for GPUs.
         #[arg(long, default_value_t = 1)]
         gpus: u32,
         /// Scheduling tier when `--gpus > 0` (`auto`, `dedicated`, `spot`, `spot-only`).

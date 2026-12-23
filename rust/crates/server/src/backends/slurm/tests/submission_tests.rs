@@ -2970,6 +2970,15 @@ async fn attach_eval_exec_delivers_only_owned_code_and_mounts_the_requested_atte
     let capture =
         || -> Value { serde_json::from_slice(&fs::read(root.join("exec.json")).unwrap()).unwrap() };
     let work = format!("{}/code/{}/code", d.root, f.runtime.source_id);
+    body["gpus"] = json!(1);
+    let (status, reply) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
+    assert_eq!(status, 422, "{reply}");
+    assert!(
+        reply.to_string().contains("EXEC_GPUS_UNSUPPORTED"),
+        "{reply}"
+    );
+    assert!(!root.join("exec.json").exists());
+    body["gpus"] = json!(0);
     assert!(!Path::new(&work).exists());
     let (status, reply) = http_request(app.clone(), "POST", "/api/exec", &body.to_string()).await;
     assert_eq!(status, 200, "{reply}");

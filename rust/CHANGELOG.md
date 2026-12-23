@@ -8,6 +8,9 @@ Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp -
 - Status and Run lists warn when the training step has not advanced for 15 minutes or when the log shows a Python traceback, so a stalled multi-GPU job is visible while it still holds GPUs (FB-0f5f58a3bba72d5d).
 - Backend and submission output show free space and inodes on a Slurm cluster's shared storage, and warn before submission when either is low (FB-199799fa57cbff92).
 - A Slurm checkpoint whose weights training deleted before upload leaves the upload queue instead of being retried forever. The newest checkpoint is never withdrawn.
+- `ml-exp status` gives Slurm's exit code or signal for a failed job whose worker sent no exit receipt (FB-0d13a1a9309870eb).
+- `ml-exp exec` and `attach-eval` refuse `--gpus` above 0 on a Slurm executor. They run on the login node and used to ignore the request (FB-902903faecf280c1). Pass `--gpus 0` to evaluate on CPU, or use `ml-exp submit` for GPUs.
+- `ml-exp submit` warns when a login shell such as `bash -lc` can replace the PATH set by `path_prepend` (FB-2ff434cbcc9b042f).
 
 ## 0.45.17 (2026-12-23)
 

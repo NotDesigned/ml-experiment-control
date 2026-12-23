@@ -3767,6 +3767,22 @@ pub fn run_seeds(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn login_shell_resets_path(spec: &Spec) -> bool {
+    let sets_path = ["PATH", PATH_PREPEND_ENV]
+        .iter()
+        .any(|key| spec.env.contains_key(*key));
+    let mut words = spec.command.iter().map(String::as_str);
+    let shell = words
+        .next()
+        .and_then(|program| program.rsplit('/').next())
+        .is_some_and(|name| matches!(name, "bash" | "sh" | "zsh" | "dash"));
+    sets_path
+        && shell
+        && words
+            .take_while(|word| word.starts_with('-'))
+            .any(|word| word == "--login" || (!word.starts_with("--") && word[1..].contains('l')))
+}
+
 fn run_with_archive(
     client: &Client,
     spec: &Spec,
@@ -3784,6 +3800,11 @@ fn run_with_archive(
              and not ignored by .gitignore",
             spec.dockerfile
         )));
+    }
+    if login_shell_resets_path(spec) {
+        (hooks.progress)(
+            "WARNING: a login shell (`-l`) reads /etc/profile, which can replace the PATH from `path_prepend` or `--env PATH`. Use `bash -c` to keep it.",
+        );
     }
     if spec.gpus > 1 && !spec.extra.contains_key("stall_timeout_seconds") {
         (hooks.progress)(
@@ -6644,6 +6665,25 @@ mod tests {
             agent.env.get(PATH_PREPEND_ENV).map(String::as_str),
             Some("/opt/venv/bin")
         );
+    }
+
+    #[test]
+    fn login_shell_is_flagged_only_when_the_run_sets_a_path() {
+        let mut s = spec();
+        s.path_prepend = vec!["/opt/venv/bin".into()];
+        for (command, expected) in [
+            (vec!["bash", "-lc", "python train.py"], true),
+            (vec!["/bin/bash", "--login", "-c", "python train.py"], true),
+            (vec!["bash", "-c", "ls -l"], false),
+            (vec!["python", "-l"], false),
+        ] {
+            s.command = command.into_iter().map(str::to_owned).collect();
+            assert!(!login_shell_resets_path(&s));
+            for prebuilt in [false, true] {
+                let applied = apply_path_prepend(&s, prebuilt);
+                assert_eq!(login_shell_resets_path(&applied), expected);
+            }
+        }
     }
 
     #[test]

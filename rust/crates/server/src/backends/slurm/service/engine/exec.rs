@@ -38,6 +38,12 @@ impl Service {
         self.backends.contains_key(executor)
     }
 
+    pub(crate) fn is_baremetal(&self, executor: &str) -> bool {
+        self.backends
+            .get(executor)
+            .is_some_and(|b| b.profile.kind.is_baremetal())
+    }
+
     pub(crate) fn slurm_mount_root(&self, executor: &str) -> Option<String> {
         self.backends
             .get(executor)
