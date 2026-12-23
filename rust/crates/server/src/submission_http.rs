@@ -348,6 +348,15 @@ async fn create(
     .await
 }
 pub(crate) fn creation_failure(cause: slurm::Error) -> Error {
+    let conflict_detail = match &cause {
+        slurm::Error::Conflict => Some(
+            "immutable Run creation evidence conflicts (name binding, canonical path, shared data, published content, or concurrent ownership); query the same Project/Run before retrying",
+        ),
+        slurm::Error::Authority => Some(
+            "approved Run authority changed or cannot be validated; query the same Project/Run before retrying",
+        ),
+        _ => None,
+    };
     let mut error = Error::from(cause);
     match error.status {
         // The caller can act on this one, so it keeps its own code.
@@ -361,7 +370,9 @@ pub(crate) fn creation_failure(cause: slurm::Error) -> Error {
         }
         409 => {
             error.code = "RUN_CREATION_CONFLICT";
-            error.detail = "existing Run or approved authority differs or cannot be validated; existing files were not repaired";
+            error.detail = conflict_detail.unwrap_or(
+                "existing Run or approved authority differs or cannot be validated; existing files were not repaired",
+            );
         }
         500 => {
             error.code = "RUN_CREATION_UNCERTAIN";
@@ -654,6 +665,27 @@ mod tests {
             drop(release);
         }
     }
+    #[test]
+    fn run_creation_conflicts_explain_immutable_evidence_vs_authority_changes() {
+        let immutable_conflict = creation_failure(slurm::Error::Conflict);
+        assert_eq!(immutable_conflict.status, 409);
+        assert_eq!(immutable_conflict.code, "RUN_CREATION_CONFLICT");
+        assert!(
+            immutable_conflict
+                .detail
+                .contains("immutable Run creation evidence conflicts")
+        );
+        assert!(immutable_conflict.detail.contains("shared data"));
+        assert!(immutable_conflict.detail.contains("concurrent ownership"));
+        assert!(immutable_conflict.detail.contains("same Project/Run"));
+
+        let authority_conflict = creation_failure(slurm::Error::Authority);
+        assert_eq!(authority_conflict.status, 409);
+        assert_eq!(authority_conflict.code, "RUN_CREATION_CONFLICT");
+        assert!(authority_conflict.detail.contains("authority changed"));
+        assert!(authority_conflict.detail.contains("before retrying"));
+    }
+
     #[test]
     fn dataset_manifests_over_their_budget_keep_their_code_through_run_creation() {
         let too_large = || {

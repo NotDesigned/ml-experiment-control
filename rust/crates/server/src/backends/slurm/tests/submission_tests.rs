@@ -1605,10 +1605,17 @@ fn immutable_run_creation_reuses_exact_metadata_and_admits_first_submission_afte
     assert!(!f.root.path().join("sbatch-calls").exists());
     let mut changed = request.clone();
     changed.seed = 43;
-    assert!(matches!(
-        service.create_run("demo", changed, NOW),
-        Err(ServiceError::Conflict)
-    ));
+    let conflict = service.create_run("demo", changed, NOW).unwrap_err();
+    assert!(matches!(&conflict, ServiceError::Conflict));
+    let public = crate::submission_http::creation_failure(conflict);
+    assert_eq!(public.status, 409);
+    assert_eq!(public.code, "RUN_CREATION_CONFLICT");
+    assert!(
+        public
+            .detail
+            .contains("immutable Run creation evidence conflicts")
+    );
+    assert!(public.detail.contains("same Project/Run"));
     assert_eq!(fs::read(directory.join("manifest.json")).unwrap(), manifest);
 }
 #[test]
