@@ -2906,7 +2906,8 @@ fn retry_accepts_a_project_found_under_the_projects_root() {
     d.f.settings.projects.clear();
     d.f.settings.projects_root = Some(projects.clone());
     d.f.source = Arc::new(sources::Service::open(&d.f.settings, None).unwrap());
-    let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
+    let restart: native::retry::Request =
+        serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
     let service = d.service();
     let receipt = service
         .retry(&first, restart.clone(), NOW, &AtomicBool::new(false))
@@ -2947,7 +2948,8 @@ fn retry_accepts_a_discovered_project_when_new_run_creation_is_disabled() {
     d.f.source = Arc::new(sources::Service::open(&d.f.settings, None).unwrap());
 
     let service = d.service().with_run_creation(false).unwrap();
-    let restart = serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
+    let restart: native::retry::Request =
+        serde_json::from_value(json!({"restart_from":{"run_id":"diagnostic"}})).unwrap();
     let receipt = service
         .retry(&first, restart.clone(), NOW, &AtomicBool::new(false))
         .unwrap();
