@@ -176,7 +176,9 @@ fn open_archive_with_retry<T>(
                 if failure.status == 503
                     && matches!(
                         failure.error_code.as_str(),
-                        "ARTIFACT_CONTROL_TIMEOUT" | "ARTIFACTS_UNAVAILABLE"
+                        "ARTIFACT_CONTROL_TIMEOUT"
+                            | "ARTIFACT_CONTROL_INCOMPLETE"
+                            | "ARTIFACTS_UNAVAILABLE"
                     ) =>
             {
                 sleep(read_retry_backoff(attempt));
@@ -1090,6 +1092,7 @@ mod tests {
     fn archive_open_recovers_from_control_timeout_before_streaming() {
         let mut responses = [
             Err(archive_error(503, "ARTIFACT_CONTROL_TIMEOUT")),
+            Err(archive_error(503, "ARTIFACT_CONTROL_INCOMPLETE")),
             Ok(b"archive"),
         ]
         .into_iter();
@@ -1098,7 +1101,10 @@ mod tests {
             open_archive_with_retry(|| responses.next().unwrap(), |delay| delays.push(delay))
                 .unwrap();
         assert_eq!(stream, b"archive");
-        assert_eq!(delays, [Duration::from_millis(250)]);
+        assert_eq!(
+            delays,
+            [Duration::from_millis(250), Duration::from_millis(750)]
+        );
     }
 
     #[test]
@@ -1153,6 +1159,7 @@ mod tests {
         for error in [
             archive_error(503, "ARTIFACT_STREAM_UNAVAILABLE"),
             archive_error(409, "ARTIFACT_CONTROL_TIMEOUT"),
+            archive_error(409, "ARTIFACT_CONTROL_INCOMPLETE"),
             Error::Response,
             Error::Transport,
         ] {
