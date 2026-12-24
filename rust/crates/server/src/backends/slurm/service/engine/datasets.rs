@@ -1,8 +1,8 @@
 //! Metadata-only API storage and bounded pinned-SSH gateway delivery.
 use super::*;
 use ml_exp_core::datasets::{self, Command, Request, State};
-use ml_exp_io::process::{self, Capture, Environment, Input};
-use std::time::{Duration, Instant};
+use ml_exp_io::process::Input;
+use std::time::Duration;
 
 impl Service {
     pub fn dataset_list(&self, project: &str, executor: &str) -> Result<Value> {
@@ -196,28 +196,14 @@ impl Service {
             _ => 90,
         });
         ssh.validate().map_err(why!(Error::Configuration))?;
-        let mut argv = ssh.argv();
-        let index = argv
-            .iter()
-            .position(|arg| arg == "slurm-helper")
-            .ok_or(Error::Configuration)?;
-        argv[index] = "data-helper".into();
-        let environment = ssh.environment();
-        let outcome = process::execute(process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: Environment::Replace(&environment),
-            stdin: Input::Bytes(&frame),
-            stdout: Capture::Memory {
-                limit: datasets::MAX_METADATA + 4,
-            },
-            stderr: Capture::Memory { limit: 65536 },
-            deadline: Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled,
-        })
-        .map_err(why!(Error::DatasetUnavailable))?;
+        let outcome = ssh
+            .run(
+                ssh.helper(&["data-helper", "--stdio"]),
+                Input::Bytes(&frame),
+                (datasets::MAX_METADATA + 4, 65536),
+                cancelled,
+            )
+            .map_err(why!(Error::DatasetUnavailable))?;
         // A lost SSH session can follow a durable write. Never mask an explicit
         // helper refusal, a cancelled operation or an incomplete send.
         if outcome.cancelled

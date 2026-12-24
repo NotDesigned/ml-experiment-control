@@ -5,6 +5,7 @@
 //! sharing one gateway (e.g. `wyd-{h200,h100,l40s,rtx5880}`) trigger only one lightweight
 //! `ssh ... true` check per 60s interval.
 use super::*;
+use ml_exp_io::process::Input;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -98,26 +99,16 @@ fn now_rfc3339() -> String {
 fn probe_ssh_once(backend: &Backend) -> std::result::Result<(), String> {
     let mut ssh = backend.ssh.clone();
     ssh.budget.timeout = Duration::from_secs(PROBE_TIMEOUT_SECS);
-    let mut argv = ssh.argv();
-    let Some(sep) = argv.iter().position(|s| s == "--") else {
-        return Err("invalid ssh argv".into());
-    };
-    argv.truncate(sep + 2);
-    argv.push("true".into());
-    let env = ssh.environment();
-    let res = ml_exp_io::process::execute(ml_exp_io::process::Request {
-        argv: &argv,
-        cwd: &ssh.local_cwd,
-        environment: ml_exp_io::process::Environment::Replace(&env),
-        stdin: ml_exp_io::process::Input::Null,
-        stdout: ml_exp_io::process::Capture::Memory { limit: 4096 },
-        stderr: ml_exp_io::process::Capture::Memory { limit: 8192 },
-        deadline: std::time::Instant::now() + Duration::from_secs(PROBE_TIMEOUT_SECS),
-        termination_grace: Duration::from_secs(1),
-        drain_grace: Duration::from_secs(1),
-        cancelled: &AtomicBool::new(false),
-    })
-    .map_err(|e| format!("ssh probe error: {e}"))?;
+    ssh.budget.termination_grace = Duration::from_secs(1);
+    ssh.budget.drain_grace = Duration::from_secs(1);
+    let res = ssh
+        .run(
+            ["true".to_owned()],
+            Input::Null,
+            (4096, 8192),
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| format!("ssh probe error: {e}"))?;
 
     if res.exit_code == Some(0) && !res.timed_out && !res.cancelled && res.failure.is_none() {
         Ok(())

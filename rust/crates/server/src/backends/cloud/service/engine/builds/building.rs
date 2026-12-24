@@ -321,25 +321,15 @@ impl Service {
         };
         request.validate().ok()?;
         ssh.budget.timeout = Duration::from_secs(15);
-        let mut argv = ssh.argv();
-        let at = argv.iter().position(|s| s == "slurm-helper")?;
-        argv[at] = "image-materialize".into();
-        argv.remove(at + 1);
-        let environment = ssh.environment();
         let bytes = encode(&request).ok()?;
-        let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: ml_exp_io::process::Environment::Replace(&environment),
-            stdin: ml_exp_io::process::Input::Bytes(&bytes),
-            stdout: ml_exp_io::process::Capture::Memory { limit: 131072 },
-            stderr: ml_exp_io::process::Capture::Memory { limit: 16384 },
-            deadline: std::time::Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled: &AtomicBool::new(false),
-        })
-        .ok()?;
+        let result = ssh
+            .run(
+                ssh.helper(&["image-materialize"]),
+                ml_exp_io::process::Input::Bytes(&bytes),
+                (131072, 16384),
+                &AtomicBool::new(false),
+            )
+            .ok()?;
         if result.exit_code != Some(0) || result.timed_out || !result.stdout.complete {
             return None;
         }

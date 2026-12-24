@@ -148,28 +148,15 @@ impl Service {
         if !build {
             ssh.budget.timeout = Duration::from_secs(90);
         }
-        let mut argv = ssh.argv();
-        let at = argv
-            .iter()
-            .position(|s| s == "slurm-helper")
-            .ok_or_else(cloud::Error::configuration)?;
-        argv[at] = "image-materialize".into();
-        argv.remove(at + 1);
-        let environment = ssh.environment();
         let bytes = encode(&request)?;
-        let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: ml_exp_io::process::Environment::Replace(&environment),
-            stdin: ml_exp_io::process::Input::Bytes(&bytes),
-            stdout: ml_exp_io::process::Capture::Memory { limit: 65536 },
-            stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-            deadline: std::time::Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled: &AtomicBool::new(false),
-        })
-        .map_err(io)?;
+        let result = ssh
+            .run(
+                ssh.helper(&["image-materialize"]),
+                ml_exp_io::process::Input::Bytes(&bytes),
+                (65536, 65536),
+                &AtomicBool::new(false),
+            )
+            .map_err(io)?;
         if result.exit_code != Some(0)
             || result.timed_out
             || result.cancelled

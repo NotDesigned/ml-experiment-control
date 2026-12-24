@@ -95,47 +95,38 @@ impl Service {
             }
         }
         let baremetal_budget = if gw_before.is_offline() { 4 } else { 12 };
+        let query = |remote: Vec<String>, seconds: u64| -> Result<Vec<u8>> {
+            let mut ssh = backend.ssh.clone();
+            ssh.budget.timeout = std::time::Duration::from_secs(seconds);
+            ssh.budget.termination_grace = std::time::Duration::from_secs(2);
+            ssh.budget.drain_grace = std::time::Duration::from_secs(2);
+            let result = ssh
+                .run(
+                    remote,
+                    ml_exp_io::process::Input::Null,
+                    (1024 * 1024, 65536),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .map_err(why!(Error::Authority))?;
+            if result.exit_code != Some(0)
+                || result.timed_out
+                || result.cancelled
+                || result.failure.is_some()
+                || result.stdout.truncated
+                || !result.stdout.complete
+            {
+                return Err(Error::Authority);
+            }
+            Ok(result.stdout.bytes)
+        };
         let data = if backend.profile.kind.is_baremetal() {
             (|| {
-                let mut argv = backend.ssh.argv();
-                let at = argv
-                    .iter()
-                    .position(|s| s == &backend.ssh.helper_path)
-                    .ok_or(Error::Configuration)?;
-                argv.truncate(at);
-                argv.extend([
-                    backend.ssh.helper_path.clone(),
-                    "slurm-helper".into(),
-                    "--capacity".into(),
-                    "--config".into(),
-                    backend.ssh.helper_config_path.clone(),
-                ]);
-                let environment = backend.ssh.environment();
-                let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-                    argv: &argv,
-                    cwd: &backend.ssh.local_cwd,
-                    environment: ml_exp_io::process::Environment::Replace(&environment),
-                    stdin: ml_exp_io::process::Input::Null,
-                    stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
-                    stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-                    deadline: std::time::Instant::now()
-                        + std::time::Duration::from_secs(baremetal_budget),
-                    termination_grace: std::time::Duration::from_secs(2),
-                    drain_grace: std::time::Duration::from_secs(2),
-                    cancelled: &std::sync::atomic::AtomicBool::new(false),
-                })
-                .map_err(why!(Error::Authority))?;
-                if result.exit_code != Some(0)
-                    || result.timed_out
-                    || result.cancelled
-                    || result.failure.is_some()
-                    || result.stdout.truncated
-                    || !result.stdout.complete
-                {
-                    return Err(Error::Authority);
-                }
+                let output = query(
+                    backend.ssh.helper(&["slurm-helper", "--capacity"]),
+                    baremetal_budget,
+                )?;
                 let value: Value =
-                    serde_json::from_slice(&result.stdout.bytes).map_err(why!(Error::Authority))?;
+                    serde_json::from_slice(&output).map_err(why!(Error::Authority))?;
                 if !value.is_object() {
                     return Err(Error::Authority);
                 }
@@ -143,7 +134,7 @@ impl Service {
             })()
         } else {
             (|| {
-                let plan = ml_exp_core::slurm::allocation_plan(
+                let mut plan = ml_exp_core::slurm::allocation_plan(
                     &ml_exp_core::slurm::SshConnection {
                         ssh_binary: backend.ssh.ssh_binary.to_string_lossy().into_owned(),
                         alias: backend.ssh.target_alias.clone(),
@@ -153,39 +144,9 @@ impl Service {
                     &backend.profile.qos,
                 )
                 .map_err(why!(Error::Configuration))?;
-                let mut argv = backend.ssh.argv();
-                let at = argv
-                    .iter()
-                    .position(|s| s == &backend.ssh.helper_path)
-                    .ok_or(Error::Configuration)?;
-                argv.truncate(at);
-                argv.push(plan.argv.last().ok_or(Error::Configuration)?.clone());
-                let environment = backend.ssh.environment();
-                let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-                    argv: &argv,
-                    cwd: &backend.ssh.local_cwd,
-                    environment: ml_exp_io::process::Environment::Replace(&environment),
-                    stdin: ml_exp_io::process::Input::Null,
-                    stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
-                    stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-                    deadline: std::time::Instant::now()
-                        + std::time::Duration::from_secs(u64::from(plan.timeout_seconds)),
-                    termination_grace: std::time::Duration::from_secs(2),
-                    drain_grace: std::time::Duration::from_secs(2),
-                    cancelled: &std::sync::atomic::AtomicBool::new(false),
-                })
-                .map_err(why!(Error::Authority))?;
-                if result.exit_code != Some(0)
-                    || result.timed_out
-                    || result.cancelled
-                    || result.failure.is_some()
-                    || result.stdout.truncated
-                    || !result.stdout.complete
-                {
-                    return Err(Error::Authority);
-                }
-                let output =
-                    std::str::from_utf8(&result.stdout.bytes).map_err(why!(Error::Authority))?;
+                let remote = plan.argv.pop().ok_or(Error::Configuration)?;
+                let output = query(vec![remote], u64::from(plan.timeout_seconds))?;
+                let output = std::str::from_utf8(&output).map_err(why!(Error::Authority))?;
                 ml_exp_core::slurm::parse_capacity(output, &backend.profile.partition)
                     .map_err(why!(Error::Authority))
             })()

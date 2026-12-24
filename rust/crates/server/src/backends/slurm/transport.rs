@@ -191,7 +191,44 @@ impl SshConfig {
         }
         argv
     }
+    /// Run one command on the gateway within this budget. OpenSSH joins `remote` into
+    /// shell text, so the caller passes only plain words or text that it quoted itself.
+    pub(crate) fn run(
+        &self,
+        remote: impl IntoIterator<Item = String>,
+        stdin: Input<'_>,
+        (stdout, stderr): (usize, usize),
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<process::Outcome> {
+        let mut argv = self.connection();
+        argv.extend(remote);
+        process::execute(process::Request {
+            argv: &argv,
+            cwd: &self.local_cwd,
+            environment: Environment::Replace(&self.environment()),
+            stdin,
+            stdout: Capture::Memory { limit: stdout },
+            stderr: Capture::Memory { limit: stderr },
+            deadline: Instant::now() + self.budget.timeout,
+            termination_grace: self.budget.termination_grace,
+            drain_grace: self.budget.drain_grace,
+            cancelled,
+        })
+    }
+    /// A command of the helper on the gateway, with its configuration.
+    pub(crate) fn helper(&self, command: &[&str]) -> Vec<String> {
+        let mut argv = vec![self.helper_path.clone()];
+        argv.extend(command.iter().map(|word| (*word).to_owned()));
+        argv.extend(["--config".into(), self.helper_config_path.clone()]);
+        argv
+    }
     pub(crate) fn argv(&self) -> Vec<String> {
+        let mut argv = self.connection();
+        argv.extend(self.helper(&["slurm-helper", "--stdio"]));
+        argv
+    }
+    /// The SSH command up to the gateway's alias.
+    fn connection(&self) -> Vec<String> {
         let mut argv = vec![
             self.ssh_binary.to_string_lossy().into_owned(),
             "-F".into(),
@@ -220,16 +257,7 @@ impl SshConfig {
         ] {
             argv.extend(["-o".into(), option]);
         }
-        argv.extend([
-            "-T".into(),
-            "--".into(),
-            self.target_alias.clone(),
-            self.helper_path.clone(),
-            "slurm-helper".into(),
-            "--stdio".into(),
-            "--config".into(),
-            self.helper_config_path.clone(),
-        ]);
+        argv.extend(["-T".into(), "--".into(), self.target_alias.clone()]);
         argv
     }
     pub(crate) fn environment(&self) -> BTreeMap<String, String> {

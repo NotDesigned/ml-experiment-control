@@ -67,28 +67,15 @@ impl Service {
             .ok_or(Error::Authority)?;
         let mut ssh = backend.ssh.clone();
         ssh.budget.timeout = std::time::Duration::from_secs(900);
-        let mut argv = ssh.argv();
-        let at = argv
-            .iter()
-            .position(|s| s == "slurm-helper")
-            .ok_or(Error::Authority)?;
-        argv[at] = "storage-maintain".into();
-        argv.remove(at + 1);
         let body = serde_json::to_vec(plan).map_err(why!(Error::Authority))?;
-        let environment = ssh.environment();
-        let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: ml_exp_io::process::Environment::Replace(&environment),
-            stdin: ml_exp_io::process::Input::Bytes(&body),
-            stdout: ml_exp_io::process::Capture::Memory { limit: 65536 },
-            stderr: ml_exp_io::process::Capture::Memory { limit: 65536 },
-            deadline: std::time::Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled: &AtomicBool::new(false),
-        })
-        .map_err(why!(Error::Authority))?;
+        let result = ssh
+            .run(
+                ssh.helper(&["storage-maintain"]),
+                ml_exp_io::process::Input::Bytes(&body),
+                (65536, 65536),
+                &AtomicBool::new(false),
+            )
+            .map_err(why!(Error::Authority))?;
         if result.exit_code != Some(0)
             || result.timed_out
             || result.cancelled

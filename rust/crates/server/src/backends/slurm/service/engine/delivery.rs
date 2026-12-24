@@ -62,10 +62,10 @@ fn decode_failure(bytes: &[u8], slot: &str, action: &str) -> Option<DeliveryFail
     }
 }
 use ml_exp_core::slurm::delivery::{self, Frozen, Settings};
-use ml_exp_io::process::{self, Capture, Environment, Input};
+use ml_exp_io::process::{self, Input};
 use std::{
     io::{Seek, Write},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod code;
@@ -225,38 +225,20 @@ impl Service {
         timeout: Duration,
         cancelled: &AtomicBool,
     ) -> Result<Answer> {
-        let ssh = &backend.ssh;
+        let mut ssh = backend.ssh.clone();
         ssh.validate().map_err(why!(Error::Configuration))?;
-        let mut argv = ssh.argv();
-        let at = argv
-            .iter()
-            .position(|arg| arg == &ssh.helper_path)
-            .ok_or(Error::Configuration)?;
-        argv.truncate(at);
-        argv.extend(tail);
-        let environment = ssh.environment();
-        let outcome = process::execute(process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: Environment::Replace(&environment),
-            stdin,
-            stdout: Capture::Memory {
-                limit: if argv
-                    .last()
-                    .is_some_and(|arg| arg == ml_exp_core::slurm::staging::CHECKPOINT_SYNC)
-                {
-                    ml_exp_core::slurm::staging::TRANSFER_LIMIT as usize
-                } else {
-                    4096
-                },
-            },
-            stderr: Capture::Memory { limit: 8192 },
-            deadline: Instant::now() + timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled,
-        })
-        .map_err(why!(Error::DeliveryUnavailable))?;
+        ssh.budget.timeout = timeout;
+        let stdout = if tail
+            .last()
+            .is_some_and(|arg| arg == ml_exp_core::slurm::staging::CHECKPOINT_SYNC)
+        {
+            ml_exp_core::slurm::staging::TRANSFER_LIMIT as usize
+        } else {
+            4096
+        };
+        let outcome = ssh
+            .run(tail, stdin, (stdout, 8192), cancelled)
+            .map_err(why!(Error::DeliveryUnavailable))?;
         if outcome.exit_code == Some(255)
             && outcome.termination_signal.is_none()
             && !outcome.timed_out

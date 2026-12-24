@@ -2,6 +2,7 @@
 //! Runs directly on the shared-filesystem gateway with `--mount-run` symlinks
 //! pointing to read-only run `state/` directories; never creates a Run record.
 use super::*;
+use ml_exp_io::process::Input;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -59,28 +60,15 @@ impl Service {
             .ok_or_else(|| format!("unknown slurm executor: {executor}"))?;
         let mut ssh = backend.ssh.clone();
         ssh.budget.timeout = std::time::Duration::from_secs(timeout_secs);
-        let mut argv = ssh.argv();
-        let sep = argv
-            .iter()
-            .position(|s| s == "--")
-            .ok_or_else(|| "invalid ssh argv".to_owned())?;
-        argv.truncate(sep + 2);
         let quoted = format!("'{}'", py_script.replace('\'', "'\"'\"'"));
-        argv.push(format!("python3 -u -c {quoted}"));
-        let env = ssh.environment();
-        let res = ml_exp_io::process::execute(ml_exp_io::process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: ml_exp_io::process::Environment::Replace(&env),
-            stdin: ml_exp_io::process::Input::Bytes(stdin_json),
-            stdout: ml_exp_io::process::Capture::Memory { limit: 256 * 1024 },
-            stderr: ml_exp_io::process::Capture::Memory { limit: 256 * 1024 },
-            deadline: std::time::Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled: &AtomicBool::new(false),
-        })
-        .map_err(|e| format!("ssh execute error: {e}"))?;
+        let res = ssh
+            .run(
+                [format!("python3 -u -c {quoted}")],
+                Input::Bytes(stdin_json),
+                (256 * 1024, 256 * 1024),
+                &AtomicBool::new(false),
+            )
+            .map_err(|e| format!("ssh execute error: {e}"))?;
         Ok((
             res.exit_code.unwrap_or(1),
             String::from_utf8_lossy(&res.stdout.bytes).into_owned(),
@@ -229,28 +217,14 @@ impl Service {
         let mut ssh = backend.ssh.clone();
         let timeout_secs = req.max_time_seconds.clamp(10, 1800);
         ssh.budget.timeout = std::time::Duration::from_secs(timeout_secs);
-        // Strip helper invocation after `-- <alias>` and invoke python3 reading JSON config from stdin.
-        let mut argv = ssh.argv();
-        let sep = argv
-            .iter()
-            .position(|s| s == "--")
-            .ok_or(Error::Authority)?;
-        argv.truncate(sep + 2); // keep up to `-- <alias>`
-        argv.push(SLURM_EXEC_LAUNCHER.into());
-        let environment = ssh.environment();
-        let result = ml_exp_io::process::execute(ml_exp_io::process::Request {
-            argv: &argv,
-            cwd: &ssh.local_cwd,
-            environment: ml_exp_io::process::Environment::Replace(&environment),
-            stdin: ml_exp_io::process::Input::Bytes(&payload),
-            stdout: ml_exp_io::process::Capture::Memory { limit: 1024 * 1024 },
-            stderr: ml_exp_io::process::Capture::Memory { limit: 256 * 1024 },
-            deadline: std::time::Instant::now() + ssh.budget.timeout,
-            termination_grace: ssh.budget.termination_grace,
-            drain_grace: ssh.budget.drain_grace,
-            cancelled,
-        })
-        .map_err(why!(Error::Authority))?;
+        let result = ssh
+            .run(
+                [SLURM_EXEC_LAUNCHER.to_owned()],
+                Input::Bytes(&payload),
+                (1024 * 1024, 256 * 1024),
+                cancelled,
+            )
+            .map_err(why!(Error::Authority))?;
 
         let mut logs = Vec::new();
         let mut parsed_exit = None;
