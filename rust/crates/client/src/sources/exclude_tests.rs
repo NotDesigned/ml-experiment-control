@@ -8,6 +8,7 @@ fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
     std::fs::create_dir_all(root.join("scratch/big")).unwrap();
     std::fs::create_dir_all(root.join("paper/figs")).unwrap();
     std::fs::write(root.join("src/train.py"), vec![b'a'; 2048]).unwrap();
+    std::fs::write(root.join("src/metrics.jsonl"), b"source metrics").unwrap();
     std::fs::write(root.join("scratch/big/dump.bin"), vec![b'x'; 8192]).unwrap();
     std::fs::write(root.join("paper/figs/plot.png"), vec![b'p'; 4096]).unwrap();
     std::fs::write(root.join("paper/keep.png"), vec![b'k'; 512]).unwrap();
@@ -20,6 +21,7 @@ fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
 
     let packed = pack_directory(root).unwrap();
     assert!(packed.paths.contains(&"src/train.py".to_owned()));
+    assert!(!packed.paths.contains(&"src/metrics.jsonl".to_owned()));
     assert!(packed.paths.contains(&"paper/keep.png".to_owned()));
     assert!(packed.paths.contains(&"paper/notes.md".to_owned()));
     assert!(!packed.paths.iter().any(|p| p.starts_with("scratch/")));
@@ -32,6 +34,36 @@ fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
 
     let packed2 = pack_directory_with_excludes(root, &["paper/".to_owned()]).unwrap();
     assert!(!packed2.paths.iter().any(|p| p.starts_with("paper/")));
+}
+
+#[test]
+fn literal_directory_exclude_is_root_scoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("src/data")).unwrap();
+    std::fs::write(root.join("data/input.bin"), b"root").unwrap();
+    std::fs::write(root.join("src/data/schema.rs"), b"source").unwrap();
+
+    let packed = pack_directory_with_excludes(root, &["data".to_owned()]).unwrap();
+
+    assert!(!packed.paths.contains(&"data/input.bin".to_owned()));
+    assert!(packed.paths.contains(&"src/data/schema.rs".to_owned()));
+}
+
+#[test]
+fn mlexpignore_literal_basename_is_recursive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::write(root.join("src/nested/ignored.txt"), b"ignored").unwrap();
+    std::fs::write(root.join("src/nested/kept.rs"), b"kept").unwrap();
+    std::fs::write(root.join(".mlexpignore"), "ignored.txt\n").unwrap();
+
+    let packed = pack_directory(root).unwrap();
+
+    assert!(!packed.paths.contains(&"src/nested/ignored.txt".to_owned()));
+    assert!(packed.paths.contains(&"src/nested/kept.rs".to_owned()));
 }
 
 #[test]

@@ -24,13 +24,20 @@ impl ExcludeMatcher {
                 }
             }
         }
-        for pat in extra {
-            lines.push(pat.clone());
-        }
-        Self::from_lines(&lines)
+        let mut matcher = Self::from_lines(&lines);
+        matcher.rules.extend(Self::from_extra_lines(extra).rules);
+        matcher
     }
 
     pub(super) fn from_lines(lines: &[String]) -> Self {
+        Self::from_lines_with_literal_scope(lines, false)
+    }
+
+    fn from_extra_lines(lines: &[String]) -> Self {
+        Self::from_lines_with_literal_scope(lines, true)
+    }
+
+    fn from_lines_with_literal_scope(lines: &[String], literal_root_scoped: bool) -> Self {
         let mut rules = Vec::new();
         for raw in lines {
             let trimmed = raw.trim();
@@ -50,7 +57,11 @@ impl ExcludeMatcher {
                 Some(c) => (true, c),
                 None => {
                     let clean = stripped_end.strip_prefix("./").unwrap_or(stripped_end);
-                    (clean.contains('/'), clean)
+                    (
+                        clean.contains('/')
+                            || (literal_root_scoped && !clean.contains(['*', '?', '['])),
+                        clean,
+                    )
                 }
             };
             if clean.is_empty() {
