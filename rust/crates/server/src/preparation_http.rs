@@ -34,6 +34,9 @@ fn external(slurm: &Option<Arc<slurm::Service>>) -> Option<ExternalExecutors> {
         code_delivery: service.code_executors(),
     })
 }
+pub(crate) fn state_source_failure(cause: slurm::Error) -> Error {
+    cause.into()
+}
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/runs/{project}/{run}/preparation", get(discover))
@@ -123,7 +126,7 @@ async fn prepare(
             if slurm.accepts(&run.executor) {
                 slurm
                     .check_state_sources(&project, &run)
-                    .map_err(crate::submission_http::creation_failure)?;
+                    .map_err(state_source_failure)?;
             }
         }
         if let Some(cloud) = api.cloud() {

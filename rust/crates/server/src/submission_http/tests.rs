@@ -93,3 +93,24 @@ fn dataset_manifests_over_their_budget_keep_their_code_through_run_creation() {
     assert_eq!((other.status, other.code), (422, "RUN_CREATION_REJECTED"));
     assert_eq!(other.detail, "Run runtime or executor");
 }
+
+#[test]
+fn preparation_state_source_errors_keep_submission_codes() {
+    let admission = crate::preparation_http::state_source_failure(slurm::Error::Admission(
+        native::Error("state source is unavailable"),
+    ));
+    assert_eq!(
+        (admission.status, admission.code, admission.detail),
+        (
+            422,
+            "SUBMISSION_ADMISSION_REJECTED",
+            "state source is unavailable"
+        )
+    );
+
+    let missing = crate::preparation_http::state_source_failure(slurm::Error::Missing);
+    assert_eq!(
+        (missing.status, missing.code),
+        (404, "SUBMISSION_NOT_FOUND")
+    );
+}
