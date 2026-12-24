@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.26 (2026-12-24)
+
+- `ml-exp submit --exclude data` warns when it also leaves out a nested directory such as `src/data`. Write `/data` to exclude only the top-level one. FB-ce44e652454801fc.
+- Automatic reports name a cancellation that the backend did not confirm and a batch with failed submissions. FB-dc25ae5135a8e352.
+
 ## 0.45.25 (2026-12-24)
 
 - `ml-exp submit --data` checks a new submission's datasets first and lists the usable ones when a name is wrong. Datasets that the operator configured for import are listed too. FB-86d2563a9620c76f.
