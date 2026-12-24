@@ -78,19 +78,13 @@ async fn discover(
         if let Some(value) = preparation {
             return Ok(value);
         }
-        let now = timestamp(now)?;
+        let now = http_effect::rfc3339(now, invalid())?;
         match api.run_owner(&project, &run)? {
             Owner::Cloud(cloud) => cloud.for_run(&project, &run, &now).map_err(Into::into),
             Owner::Slurm(slurm) => slurm.for_run(&project, &run, &now).map_err(Into::into),
         }
     })
     .await
-}
-fn timestamp(now: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
 }
 async fn prepare(
     State(state): State<Arc<AppState>>,
@@ -101,10 +95,7 @@ async fn prepare(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let request: ml_exp_core::preparation::Request = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value(Value::Object(m)).ok())
-    {
+    let request: ml_exp_core::preparation::Request = match ml_exp_core::json::object(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };

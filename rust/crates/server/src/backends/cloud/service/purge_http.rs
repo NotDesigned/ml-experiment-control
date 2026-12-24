@@ -76,10 +76,7 @@ fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<Purg
     {
         return Err(invalid());
     }
-    let request: Request = ml_exp_core::json::mapping(body)
-        .ok()
-        .and_then(|mapping| serde_json::from_value(serde_json::Value::Object(mapping)).ok())
-        .ok_or_else(invalid)?;
+    let request: Request = ml_exp_core::json::object(body).ok_or_else(invalid)?;
     if request.confirmation == confirmation(project, run, attempt) {
         Ok(PurgeMode::Standard)
     } else if request.confirmation == unfinished_confirmation(project, run, attempt) {
@@ -89,13 +86,6 @@ fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<Purg
     } else {
         Err(invalid())
     }
-}
-
-fn clock(now: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
 }
 
 async fn purge(
@@ -124,7 +114,13 @@ async fn purge(
         std::time::Duration::from_secs(180),
         move |api, now| {
             api.cloud_only()?
-                .purge_state_mode(&project, &run, &attempt, mode, &clock(now)?)
+                .purge_state_mode(
+                    &project,
+                    &run,
+                    &attempt,
+                    mode,
+                    &http_effect::rfc3339(now, invalid())?,
+                )
                 .map_err(Into::into)
         },
     )
@@ -152,14 +148,18 @@ async fn keep_state(
     let Ok(body) = body else {
         return http_effect::failure(invalid());
     };
-    let Some(req) = ml_exp_core::json::mapping(&body).ok().and_then(|m| {
-        serde_json::from_value::<KeepStateRequest>(serde_json::Value::Object(m)).ok()
-    }) else {
+    let Some(req) = ml_exp_core::json::object::<KeepStateRequest>(&body) else {
         return http_effect::failure(invalid());
     };
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         api.cloud_only()?
-            .set_keep_state(&project, &run, &attempt, req.keep_state, &clock(now)?)
+            .set_keep_state(
+                &project,
+                &run,
+                &attempt,
+                req.keep_state,
+                &http_effect::rfc3339(now, invalid())?,
+            )
             .map_err(Into::into)
     })
     .await
@@ -183,12 +183,8 @@ async fn continue_run(
     let Ok(body) = body else {
         return http_effect::failure(invalid());
     };
-    let Some(req) = ml_exp_core::json::mapping(&body).ok().and_then(|m| {
-        serde_json::from_value::<crate::runs::continuation::ContinueRequest>(
-            serde_json::Value::Object(m),
-        )
-        .ok()
-    }) else {
+    let Some(req) = ml_exp_core::json::object::<crate::runs::continuation::ContinueRequest>(&body)
+    else {
         return http_effect::failure(invalid());
     };
     http_effect::execute_timeout(
@@ -196,8 +192,12 @@ async fn continue_run(
         OnTimeout::Effect,
         std::time::Duration::from_secs(60),
         move |api, now| {
-            api.run_owner(&project, &run)?
-                .continue_run(&project, &run, req, &clock(now)?)
+            api.run_owner(&project, &run)?.continue_run(
+                &project,
+                &run,
+                req,
+                &http_effect::rfc3339(now, invalid())?,
+            )
         },
     )
     .await

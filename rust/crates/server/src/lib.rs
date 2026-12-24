@@ -89,16 +89,8 @@ impl Auth {
 /// Pure HTTP-boundary policy. It never reads configuration or dispatches a request.
 /// Exactly one Authorization header, compared in constant time.
 fn authorized(token: &str, headers: &HeaderMap) -> bool {
-    let authorization: Vec<_> = headers.get_all("authorization").iter().collect();
-    let supplied = if authorization.len() == 1 {
-        authorization[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-    } else {
-        None
-    };
-    supplied.is_some_and(|supplied| bool::from(supplied.as_bytes().ct_eq(token.as_bytes())))
+    http_effect::bearer(headers)
+        .is_some_and(|supplied| bool::from(supplied.as_bytes().ct_eq(token.as_bytes())))
 }
 
 pub(crate) struct AppState {

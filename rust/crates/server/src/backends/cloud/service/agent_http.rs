@@ -62,17 +62,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<String, Error> {
-    let values: Vec<_> = headers.get_all("authorization").iter().collect();
-    if values.len() == 1 {
-        if let Some(tok) = values[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-        {
-            return Ok(tok.to_owned());
-        }
-    }
-    Err(error(
+    http_effect::bearer(headers).map(str::to_owned).ok_or(error(
         401,
         "AGENT_AUTH_REQUIRED",
         "Scoped agent bearer authentication required",

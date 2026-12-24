@@ -95,9 +95,7 @@ fn get(
     }
 }
 fn parse(bytes: &[u8], source: &str) -> Result<CodeManifest> {
-    let manifest: Option<CodeManifest> = ml_exp_core::json::mapping(bytes)
-        .ok()
-        .and_then(|value| serde_json::from_value(serde_json::Value::Object(value)).ok());
+    let manifest: Option<CodeManifest> = ml_exp_core::json::object(bytes);
     let manifest =
         manifest.ok_or_else(|| refused!("the code listing cannot be read; {NOT_STARTED}"))?;
     manifest

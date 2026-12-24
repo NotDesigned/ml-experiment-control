@@ -27,12 +27,6 @@ fn service(api: &api::Api) -> Result<Arc<crate::administration::Service>, Error>
         detail: "administrative deletion is not configured",
     })
 }
-fn now(value: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(value as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
-}
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/admin/submissions/{action}/maintenance", post(prepare))
@@ -54,9 +48,7 @@ async fn prepare(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let request = match ml_exp_core::json::mapping(&body).ok().and_then(|m| {
-        serde_json::from_value::<crate::administration::Request>(Value::Object(m)).ok()
-    }) {
+    let request = match ml_exp_core::json::object::<crate::administration::Request>(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };
@@ -64,7 +56,9 @@ async fn prepare(
         state,
         OnTimeout::Effect,
         std::time::Duration::from_secs(180),
-        move |api, time| service(api)?.prepare(&action, request, &now(time)?),
+        move |api, time| {
+            service(api)?.prepare(&action, request, &http_effect::rfc3339(time, invalid())?)
+        },
     )
     .await
 }
@@ -123,7 +117,14 @@ async fn retire(
         state,
         OnTimeout::Effect,
         std::time::Duration::from_secs(180),
-        move |api, time| service(api)?.retire(&project, &run, &confirmation, &now(time)?),
+        move |api, time| {
+            service(api)?.retire(
+                &project,
+                &run,
+                &confirmation,
+                &http_effect::rfc3339(time, invalid())?,
+            )
+        },
     )
     .await
 }
@@ -137,17 +138,7 @@ async fn receive(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let values: Vec<_> = headers.get_all("authorization").iter().collect();
-    let token = if values.len() == 1 {
-        values[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let Some(token) = token else {
+    let Some(token) = http_effect::bearer(&headers).map(str::to_owned) else {
         return http_effect::failure(Error {
             status: 401,
             code: "WORKER_AUTH_REQUIRED",
@@ -164,9 +155,14 @@ async fn receive(
         // Its own failure never stops an administrative receipt: a purge receipt that
         // fails here is refused there too, and the purge runs its plan again.
         if let Some(cloud) = api.cloud() {
-            if let Ok(Some(value)) =
-                cloud.receive_purge(&project, &run, &attempt, &token, &receipt, &now(time)?)
-            {
+            if let Ok(Some(value)) = cloud.receive_purge(
+                &project,
+                &run,
+                &attempt,
+                &token,
+                &receipt,
+                &http_effect::rfc3339(time, invalid())?,
+            ) {
                 return Ok(value);
             }
         }

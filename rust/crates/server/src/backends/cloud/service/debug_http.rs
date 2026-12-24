@@ -33,12 +33,6 @@ fn service(api: &api::Api) -> Result<Arc<super::Service>, Error> {
         detail: "debug machines are not configured",
     })
 }
-fn timestamp(now: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
-}
 async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
@@ -69,11 +63,7 @@ async fn create(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let request = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| {
-            serde_json::from_value::<ml_exp_core::cloud::debug::Create>(Value::Object(m)).ok()
-        })
+    let request = match ml_exp_core::json::object::<ml_exp_core::cloud::debug::Create>(&body)
         .filter(|v| v.validate().is_ok())
     {
         Some(r) => r,
@@ -85,7 +75,7 @@ async fn create(
         std::time::Duration::from_secs(180),
         move |api, now| {
             service(api)?
-                .debug_create(request, &timestamp(now)?)
+                .debug_create(request, &http_effect::rfc3339(now, invalid())?)
                 .map_err(Into::into)
         },
     )
@@ -118,7 +108,7 @@ async fn change(
         std::time::Duration::from_secs(180),
         move |api, now| {
             let service = service(api)?;
-            let now = timestamp(now)?;
+            let now = http_effect::rfc3339(now, invalid())?;
             if op == "refresh" {
                 service.debug_refresh(&id, &now)
             } else {

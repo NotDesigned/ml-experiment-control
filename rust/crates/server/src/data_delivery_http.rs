@@ -61,10 +61,7 @@ fn direct_part(query: Option<&str>, asset: &str, body: &[u8]) -> Result<(DirectP
     if !ml_exp_core::datasets::asset_id(asset) {
         return Err(invalid());
     }
-    let request: DirectPart = ml_exp_core::json::mapping(body)
-        .ok()
-        .and_then(|m| serde_json::from_value(Value::Object(m)).ok())
-        .ok_or_else(invalid)?;
+    let request: DirectPart = ml_exp_core::json::object(body).ok_or_else(invalid)?;
     let crc64 = request.crc64.ok_or_else(unsupported)?;
     Ok((request, crc64))
 }
@@ -142,10 +139,7 @@ async fn download(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let request: Request = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value(Value::Object(m)).ok())
-    {
+    let request: Request = match ml_exp_core::json::object(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };
@@ -171,17 +165,7 @@ async fn exchange(
     {
         return http_effect::failure(invalid());
     }
-    let values: Vec<_> = headers.get_all("authorization").iter().collect();
-    let token = if values.len() == 1 {
-        values[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let Some(token) = token else {
+    let Some(token) = http_effect::bearer(&headers).map(str::to_owned) else {
         return http_effect::failure(Error {
             status: 401,
             code: "DATASET_AUTH_REQUIRED",
@@ -245,10 +229,7 @@ async fn publish(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let request: Request = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value(Value::Object(m)).ok())
-    {
+    let request: Request = match ml_exp_core::json::object(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };

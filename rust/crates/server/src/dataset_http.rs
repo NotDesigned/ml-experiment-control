@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post, put},
 };
 use ml_exp_core::datasets::{self, Command, Definition};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -60,9 +60,7 @@ async fn import_oss(
         Ok(value) => value,
         Err(e) => return http_effect::failure(e),
     };
-    let source = ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|v| serde_json::from_value::<datasets::oss::Import>(Value::Object(v)).ok());
+    let source = ml_exp_core::json::object::<datasets::oss::Import>(&body);
     let Some(source) = source.filter(|v| v.validate().is_ok()) else {
         return http_effect::failure(invalid());
     };
@@ -220,9 +218,7 @@ async fn begin(
         Ok(v) => v,
         Err(e) => return http_effect::failure(e),
     };
-    let definition = ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|value| serde_json::from_value::<Definition>(Value::Object(value)).ok());
+    let definition = ml_exp_core::json::object::<Definition>(&body);
     let Some(definition) = definition.filter(|d| d.validate().is_ok()) else {
         return http_effect::failure(invalid());
     };
@@ -332,10 +328,7 @@ async fn set_alias(
     let Ok(bytes) = bytes else {
         return http_effect::failure(invalid());
     };
-    let Some(req) = ml_exp_core::json::mapping(&bytes)
-        .ok()
-        .and_then(|m| serde_json::from_value::<AliasRequest>(Value::Object(m)).ok())
-    else {
+    let Some(req) = ml_exp_core::json::object::<AliasRequest>(&bytes) else {
         return http_effect::failure(invalid());
     };
     if ml_exp_core::identity::validate_id(&req.alias).is_err()

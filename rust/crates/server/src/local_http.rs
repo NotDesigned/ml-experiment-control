@@ -35,10 +35,7 @@ async fn register(
     if api::no_parameters(query.as_deref()).is_err() || body.len() > 131072 {
         return http_effect::failure(invalid());
     }
-    let Some(request) = ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value::<Registration>(m.into()).ok())
-    else {
+    let Some(request) = ml_exp_core::json::object::<Registration>(&body) else {
         return http_effect::failure(invalid());
     };
     http_effect::execute(state, OnTimeout::RunCreate, move |api, _| {
@@ -69,10 +66,7 @@ async fn ingest(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let Some(packet) = ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value::<Packet>(m.into()).ok())
-    else {
+    let Some(packet) = ml_exp_core::json::object::<Packet>(&body) else {
         return http_effect::failure(invalid());
     };
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {

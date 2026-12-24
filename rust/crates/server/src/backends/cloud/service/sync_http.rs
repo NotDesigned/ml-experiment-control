@@ -122,7 +122,12 @@ async fn diagnose_sync(
         std::time::Duration::from_secs(120),
         move |api, now| {
             api.cloud_only()?
-                .sync_diagnostic(&action, &request, execute, &clock(now)?)
+                .sync_diagnostic(
+                    &action,
+                    &request,
+                    execute,
+                    &http_effect::rfc3339(now, invalid())?,
+                )
                 .map_err(Into::into)
         },
     )
@@ -149,7 +154,14 @@ async fn diagnose_data(
         std::time::Duration::from_secs(120),
         move |api, now| {
             api.cloud_only()?
-                .data_diagnostic(&project, &executor, &asset, &request, execute, &clock(now)?)
+                .data_diagnostic(
+                    &project,
+                    &executor,
+                    &asset,
+                    &request,
+                    execute,
+                    &http_effect::rfc3339(now, invalid())?,
+                )
                 .map_err(Into::into)
         },
     )
@@ -160,12 +172,6 @@ fn empty(body: &[u8], execute: bool) -> bool {
         return body.is_empty();
     }
     ml_exp_core::json::mapping(body).is_ok_and(|m| m.is_empty())
-}
-fn clock(now: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
 }
 async fn show(
     State(state): State<Arc<AppState>>,
@@ -184,7 +190,7 @@ async fn show(
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         api.cloud_only()?
-            .sync_status(&action, &request, &clock(now)?)
+            .sync_status(&action, &request, &http_effect::rfc3339(now, invalid())?)
             .map_err(Into::into)
     })
     .await
@@ -198,10 +204,7 @@ async fn retry(
     if api::no_parameters(query.as_deref()).is_err() {
         return http_effect::failure(invalid());
     }
-    let retry: ml_exp_core::cloud::exchange::SyncRetry = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|m| serde_json::from_value(serde_json::Value::Object(m)).ok())
-    {
+    let retry: ml_exp_core::cloud::exchange::SyncRetry = match ml_exp_core::json::object(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };
@@ -218,7 +221,7 @@ async fn retry(
                     &action,
                     &request,
                     &retry,
-                    &clock(now)?,
+                    &http_effect::rfc3339(now, invalid())?,
                     &AtomicBool::new(false),
                 )
                 .map_err(Into::into)

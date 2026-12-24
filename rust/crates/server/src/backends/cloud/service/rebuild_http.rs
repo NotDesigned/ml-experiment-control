@@ -71,10 +71,7 @@ fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<Requ
     {
         return Err(invalid());
     }
-    let request: Request = ml_exp_core::json::mapping(body)
-        .ok()
-        .and_then(|mapping| serde_json::from_value(serde_json::Value::Object(mapping)).ok())
-        .ok_or_else(invalid)?;
+    let request: Request = ml_exp_core::json::object(body).ok_or_else(invalid)?;
     if request.confirmation != confirmation(project, run, attempt) {
         return Err(invalid());
     }
@@ -89,13 +86,6 @@ fn validate(project: &str, run: &str, attempt: &str, body: &[u8]) -> Result<Requ
         });
     }
     Ok(request)
-}
-
-fn clock(now: f64) -> Result<String, Error> {
-    time::OffsetDateTime::from_unix_timestamp(now as i64)
-        .map_err(|_| invalid())?
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid())
 }
 
 async fn rebuild(
@@ -130,7 +120,7 @@ async fn rebuild(
                 &attempt,
                 &request.sha256,
                 &request.names,
-                &clock(now)?,
+                &http_effect::rfc3339(now, invalid())?,
             )
             .map_err(Into::into)
     })

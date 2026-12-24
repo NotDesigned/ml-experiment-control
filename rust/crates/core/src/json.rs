@@ -24,6 +24,10 @@ use std::fmt;
 pub fn mapping(bytes: &[u8]) -> Result<Map<String, Value>, Error> {
     parse(bytes, MAX_NODES)
 }
+/// The same mapping as a `T`, for a caller that answers every fault alike.
+pub fn object<T: de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    serde_json::from_value(Value::Object(mapping(bytes).ok()?)).ok()
+}
 /// One mapping from a file this service wrote and reads with `read_whole`. It has
 /// no node budget because a refusal here would strand a record already committed.
 pub fn own_mapping(bytes: &[u8]) -> Result<Map<String, Value>, Error> {

@@ -4,7 +4,7 @@
 use crate::{AppState, api, error::Error};
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -24,6 +24,21 @@ pub(crate) fn failure(error: Error) -> Response {
         axum::http::HeaderValue::from_static(error.code),
     );
     response
+}
+/// The one bearer token of a request. A second Authorization header voids the first.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all("authorization").iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok()?.strip_prefix("Bearer "),
+        _ => None,
+    }
+}
+/// The time a handler was given, as every record writes it.
+pub(crate) fn rfc3339(now: f64, invalid: Error) -> Result<String, Error> {
+    time::OffsetDateTime::from_unix_timestamp(now as i64)
+        .map_err(|_| invalid)?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| invalid)
 }
 /// What the caller may conclude when no result can be delivered: the deadline
 /// passed, the blocking task died, or the result cannot leave this process. The

@@ -30,6 +30,18 @@ use super::engine::startup_failure as startup;
 mod handlers;
 use handlers::{artifact, checkpoint_archive, dataset, exec_output, receive, startup_failure};
 
+/// Project, Run and Attempt, as a worker names its own.
+type Attempt = (String, String, String);
+fn worker_token(headers: &HeaderMap) -> Result<String, Error> {
+    http_effect::bearer(headers)
+        .map(str::to_owned)
+        .ok_or(Error {
+            status: 401,
+            code: "WORKER_AUTH_REQUIRED",
+            detail: "Attempt worker authentication required",
+        })
+}
+
 type Chunks<'a> = &'a mut dyn FnMut(Vec<u8>) -> io::Result<()>;
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -94,22 +106,9 @@ async fn worker_read(
             detail: "worker reads take no query parameters",
         });
     }
-    let values: Vec<_> = headers.get_all("authorization").iter().collect();
-    let token = if values.len() == 1 {
-        values[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let Some(token) = token else {
-        return http_effect::failure(Error {
-            status: 401,
-            code: "WORKER_AUTH_REQUIRED",
-            detail: "Attempt worker authentication required",
-        });
+    let token = match worker_token(&headers) {
+        Ok(token) => token,
+        Err(error) => return http_effect::failure(error),
     };
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let cloud = api.cloud_only()?;
@@ -243,22 +242,9 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
             detail: "worker reads take no query parameters",
         });
     }
-    let values: Vec<_> = headers.get_all("authorization").iter().collect();
-    let token = if values.len() == 1 {
-        values[0]
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::to_owned)
-    } else {
-        None
-    };
-    let Some(token) = token else {
-        return http_effect::failure(Error {
-            status: 401,
-            code: "WORKER_AUTH_REQUIRED",
-            detail: "Attempt worker authentication required",
-        });
+    let token = match worker_token(&headers) {
+        Ok(token) => token,
+        Err(error) => return http_effect::failure(error),
     };
     let Some(api) = state.api.clone() else {
         return http_effect::failure(Error {

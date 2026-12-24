@@ -60,10 +60,7 @@ async fn prepare(
     {
         return http_effect::failure(invalid());
     }
-    let request: ml_exp_core::cloud::build::Definition = match ml_exp_core::json::mapping(&body)
-        .ok()
-        .and_then(|v| serde_json::from_value(Value::Object(v)).ok())
-    {
+    let request: ml_exp_core::cloud::build::Definition = match ml_exp_core::json::object(&body) {
         Some(r) => r,
         None => return http_effect::failure(invalid()),
     };
