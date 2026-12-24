@@ -1,6 +1,8 @@
 //! Register or resume an agent session.
 use super::*;
 
+const AGENT_RESTARTED_REASON: &str = "AGENT_RESTARTED";
+
 impl AgentBroker {
     // ---- Agent Data Plane (`/api/agent/v1/*`) ----
 
@@ -161,7 +163,7 @@ impl AgentBroker {
                         job.worker_receipt_delivered = true;
                     } else {
                         job.provider_state = "Preempted".into();
-                        job.reason = Some("agent host re-registered new session".into());
+                        job.reason = Some(AGENT_RESTARTED_REASON.into());
                     }
                     job.updated_at = now_rfc.clone();
                     job.updated_unix = now_unix;
@@ -274,5 +276,113 @@ impl AgentBroker {
             draining: saved_exec.draining,
         };
         Ok((resp, newly_created))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_host_reregister_marks_unadopted_jobs_and_preserves_terminal_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let broker = AgentBroker::open(root.path()).unwrap();
+        let profile = agent::Profile {
+            executor: "local-synthetic".into(),
+            work_root: "/synthetic/work".into(),
+            max_gpus: 1,
+            max_cpus: 1,
+            max_memory_gb: 1,
+            max_walltime_seconds: 60,
+            ephemeral: false,
+            require_gpu_model: None,
+            max_sessions: 2,
+            lease_ttl_secs: agent::DEFAULT_LEASE_TTL_SECS,
+        };
+        broker.ensure_static_executor(&profile).unwrap();
+
+        let (now, stamp) = now_utc();
+        let old_session: LiveSession = serde_json::from_value(json!({
+            "session_id":"old-session","executor_id":"local-synthetic","token_id":"token",
+            "hostname":"synthetic-host","agent_version":"0.40.0",
+            "worker_sha256":"worker","work_root":"/synthetic/work",
+            "registered_at":stamp,"last_heartbeat_at":stamp,"last_heartbeat_unix":now
+        }))
+        .unwrap();
+        let running: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":"running-job","executor":"local-synthetic","project":"synthetic-project",
+            "run_id":"synthetic-run","attempt_id":"attempt-001","submission_token":"fixture",
+            "gpus":1,"cpus":1,"memory_gb":1,"max_time_seconds":60,"priority":1,
+            "provider_state":"Running","enqueued_at":stamp,"updated_at":stamp,
+            "updated_unix":now,"session_id":"old-session","lease_id":"lease-001"
+        }))
+        .unwrap();
+        let finished: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":"finished-job","executor":"local-synthetic","project":"synthetic-project",
+            "run_id":"synthetic-run","attempt_id":"attempt-002","submission_token":"fixture",
+            "gpus":1,"cpus":1,"memory_gb":1,"max_time_seconds":60,"priority":1,
+            "provider_state":"Succeeded","enqueued_at":stamp,"updated_at":stamp,
+            "updated_unix":now,"session_id":"old-session","exit_code":0,
+            "reason":"worker receipt","worker_receipt_delivered":true
+        }))
+        .unwrap();
+        {
+            let mut state = broker.state.lock().unwrap();
+            state
+                .sessions
+                .insert(old_session.session_id.clone(), old_session);
+            state.jobs.insert(running.job_id.clone(), running);
+            state.jobs.insert(finished.job_id.clone(), finished);
+        }
+
+        let auth = AuthorizedToken {
+            token_id: "token".into(),
+            executor: Some("local-synthetic".into()),
+            executor_prefix: None,
+            template: AgentExecutorTemplate {
+                work_root: "/synthetic/work".into(),
+                max_gpus: 1,
+                max_cpus: 1,
+                max_memory_gb: 1,
+                max_walltime_seconds: 60,
+                ephemeral: false,
+                require_gpu_model: None,
+                max_sessions: 2,
+                lease_ttl_secs: agent::DEFAULT_LEASE_TTL_SECS,
+            },
+        };
+        let request = RegisterRequest {
+            executor_id: "local-synthetic".into(),
+            hostname: "synthetic-host".into(),
+            agent_version: "0.41.0".into(),
+            worker_sha256: "worker".into(),
+            work_root: "/synthetic/work".into(),
+            ephemeral: false,
+            max_concurrent_jobs: 1,
+            gpus: Vec::new(),
+            cpu_count: 1,
+            memory_total_mb: 1024,
+            disk_total_bytes: 4096,
+            disk_avail_bytes: 2048,
+            runtimes: Vec::new(),
+            shared_datasets: Vec::new(),
+            session_deadline_unix: None,
+            labels: BTreeMap::new(),
+            active_leases: Vec::new(),
+        };
+
+        broker.register(&auth, request, None, |_| false).unwrap();
+
+        let state = broker.state.lock().unwrap();
+        assert!(!state.sessions.contains_key("old-session"));
+        assert_eq!(state.sessions.len(), 1);
+        let restarted = &state.jobs["running-job"];
+        assert_eq!(restarted.provider_state, "Preempted");
+        assert_eq!(restarted.reason.as_deref(), Some(AGENT_RESTARTED_REASON));
+        assert!(!restarted.worker_receipt_delivered);
+        let preserved = &state.jobs["finished-job"];
+        assert_eq!(preserved.provider_state, "Succeeded");
+        assert_eq!(preserved.reason.as_deref(), Some("worker receipt"));
+        assert!(preserved.worker_receipt_delivered);
     }
 }
