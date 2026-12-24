@@ -206,11 +206,11 @@ pub(super) fn validate_glob_executor(
 
 // Only consult the already fetched catalog for a frozen, unsent preparation.
 // A family prefix may now resolve to a different executor.
-pub(super) fn validate_saved_executor_inputs(
+pub(super) fn validate_saved_executor_inputs<'a>(
     spec: &Spec,
     id: &str,
-    catalog: Option<&[Value]>,
-) -> Result<&Value, Error> {
+    catalog: Option<&'a [Value]>,
+) -> Result<&'a Value, Error> {
     let executor = catalog
         .and_then(|rows| rows.iter().find(|row| row["executor_id"] == id))
         .filter(|row| row["kind"].as_str().is_some_and(|kind| !kind.is_empty()))
