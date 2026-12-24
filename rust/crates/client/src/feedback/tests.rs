@@ -116,12 +116,9 @@ fn submit_validation_names_the_option_and_hides_its_value() {
 }
 
 #[test]
-fn classify_final_outcome_without_forwarding_details() {
+fn recovered_http_events_do_not_report_a_successful_command() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
-    assert_eq!(
-        classify("wait", event.clone(), None).unwrap().1,
-        "recovered: HTTP 503 API_ERROR"
-    );
+    assert_eq!(classify("wait", event.clone(), None), None);
     assert_eq!(
         classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
         "WAIT_TIMEOUT after HTTP 503 API_ERROR"
@@ -137,6 +134,18 @@ fn classify_final_outcome_without_forwarding_details() {
         "SUBMIT_VALIDATION"
     );
     assert_eq!(classify("wait", None, None), None);
+}
+
+#[test]
+fn attach_eval_recovery_is_not_reported_without_a_command_error() {
+    assert_eq!(
+        classify("attach-eval", Some("HTTP 503 API_ERROR".to_owned()), None,),
+        None
+    );
+    assert_eq!(
+        classify("attach-eval", Some("BLOCKED WAITING".to_owned()), None),
+        Some(("friction", "BLOCKED WAITING".to_owned()))
+    );
 }
 
 #[test]

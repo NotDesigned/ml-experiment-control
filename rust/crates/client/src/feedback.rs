@@ -116,13 +116,9 @@ fn classify(
     err: Option<&(dyn std::error::Error + 'static)>,
 ) -> Option<(&'static str, String)> {
     let Some(err) = err else {
-        return event.map(|s| {
-            if s.starts_with("HTTP ") {
-                ("friction", format!("recovered: {s}"))
-            } else {
-                ("friction", s)
-            }
-        });
+        // A transient server response that was recovered by the request layer is
+        // not a command outcome and must not create an automatic feedback report.
+        return event.filter(|s| !s.starts_with("HTTP "));
     };
     let (kind, mut message) = if command == "cancel"
         && err.to_string() == "cancel could not be confirmed on remote backend"
