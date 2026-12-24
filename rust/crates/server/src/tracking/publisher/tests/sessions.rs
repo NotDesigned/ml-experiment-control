@@ -284,7 +284,7 @@ pub(super) fn exercise_derived_batch(state: &str, remote_state: &str) {
     );
     assert_eq!(after["runs"][&id]["state"], remote_state);
     assert_eq!(after["finishes"], 2);
-    assert_eq!(after["inits"], before["inits"].as_i64().unwrap() + 1);
+    assert_eq!(after["inits"], before["inits"].as_i64().unwrap() + 2);
     assert_eq!(after["logs"], before["logs"].as_i64().unwrap() + 2);
     let rows = fixture.rows(&scope);
     assert_eq!(rows.len(), 5);

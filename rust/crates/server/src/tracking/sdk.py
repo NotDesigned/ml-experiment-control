@@ -62,7 +62,12 @@ def close(identity):
         directory.cleanup()
 
 
-def session(sdk, api, job):
+def session(sdk, api, job, ends=False):
+    """The open handle of a Run. Only one opened with `ends` tells W&B how the Run ended.
+
+    Any other session closes without a final state, because a restart, an eviction or a
+    retry closes it while the job still runs. W&B then waits for the next heartbeat.
+    """
     identity = job["wandb_id"]
     if identity in sessions:
         sessions[identity] = sessions.pop(identity)
@@ -114,7 +119,8 @@ def session(sdk, api, job):
                 root_dir=directory.name, disable_git=True, disable_code=True,
                 x_disable_stats=True, x_disable_meta=True,
                 x_disable_machine_info=True, console="off", quiet=True,
-                init_timeout=30, x_file_stream_transmit_interval=5)))
+                init_timeout=30, x_file_stream_transmit_interval=5,
+                x_update_finish_state=ends)))
         if (handle.id, handle.entity, handle.project) != (
                 identity, route["entity"], route["project"]):
             raise ValueError("SDK identity differs")
@@ -197,7 +203,9 @@ def dispatch(job):
             raise RequestFailed('WANDB_WRITE_FAILED')
         return {"applied": True, "rows": step - start}
     if operation == "finish":
-        handle = session(sdk, api, job)
+        if job["wandb_id"] in sessions:
+            request('WRITE', lambda: close(job["wandb_id"]))
+        handle = session(sdk, api, job, ends=True)
         # Forget it first: a failed finish must not leave a dead handle that
         # every later request for this Run would be sent to.
         _, directory = sessions.pop(job["wandb_id"])

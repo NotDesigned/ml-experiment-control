@@ -320,7 +320,7 @@ fn drained_on_metric_journals_close_without_opening_and_keep_late_first_metrics(
         until_finished(&mut fixture, &scope);
         assert_eq!(fixture.status(&scope)["confirmed"], 2);
         assert!(fixture.state(&scope).get("skipped_through").is_none());
-        assert_eq!(fixture.cloud()["inits"], 1);
+        assert_eq!(fixture.cloud()["inits"], 2);
         assert!(!candidate_scopes(&fixture.store).unwrap().contains(&scope));
     }
 }

@@ -3,7 +3,8 @@
 A logged row lands in the Run's history at once; a row logged below the Run's
 next step is dropped, as W&B drops it. `fail_logs` lists the log calls (by the
 total count of calls so far) that raise once, and `finish_failures` is how
-many finish calls raise. `resume_step_lag` makes a resumed handle report a
+many calls that end a Run raise. Like the real SDK, a session opened with
+`x_update_finish_state=False` flushes on finish and leaves the Run's state alone. `resume_step_lag` makes a resumed handle report a
 `step` that many rows behind its history until its first accepted row, as the
 real SDK can after a resume; the public API's `lastHistoryStep` stays exact.
 """
@@ -22,8 +23,8 @@ def write(value):
 
 
 class Settings:
-    def __init__(self, **kwargs):
-        pass
+    def __init__(self, x_update_finish_state=True, **kwargs):
+        self.ends = x_update_finish_state
 
 
 class Summary:
@@ -54,8 +55,9 @@ class Summary:
 
 
 class Handle:
-    def __init__(self, identity, lag=0):
+    def __init__(self, identity, lag=0, ends=False):
         self.id = identity
+        self.ends = ends
         self.summary = Summary(identity)
         self.lag = lag
 
@@ -117,6 +119,8 @@ class Handle:
         write(data)
 
     def finish(self, exit_code):
+        if not self.ends:
+            return
         data = read()
         if data.get("finish_failures"):
             data["finish_failures"] -= 1
@@ -169,4 +173,4 @@ def init(**kwargs):
     data["runs"][identity]["state"] = "running"
     write(data)
     lag = data.get("resume_step_lag", 0) if kwargs["resume"] == "must" else 0
-    return Handle(identity, lag)
+    return Handle(identity, lag, kwargs["settings"].ends)

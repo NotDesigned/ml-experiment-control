@@ -256,9 +256,12 @@ The native API has no backfill route for disabled Runs, and
 publication cannot recreate observations that were never saved. Publication cursors
 live in the registry's `tracking/` directory; keep it with service state.
 
-At most 16 W&B Runs stay open in the SDK. Opening another finishes the least
-recently used one, which flushes it, and it resumes when it has more to send, so
-W&B may briefly show a running Run as `finished`. The publisher turns to the next
+At most 16 W&B Runs stay open in the SDK. Opening another closes the least
+recently used one, which resumes at its next row. A closed session never says that
+its Run ended, and neither does a restart of the server. Without new rows for a few
+minutes W&B may show such a Run as `crashed` until the next one arrives. Only the end of
+the Attempt sets `finished` or `failed`. This needs a W&B SDK with the setting
+`x_update_finish_state`, such as 0.30. The publisher turns to the next
 Run after each batch, so one large backlog cannot hold back a live Run, and a Run
 with nothing new makes no W&B request. Each journal record is one W&B row with its
 own `ml_expd/sequence` and `ml_expd/event_id`, so a repeated row can be recognised

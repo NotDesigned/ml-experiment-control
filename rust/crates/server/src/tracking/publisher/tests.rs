@@ -238,7 +238,10 @@ fn rows_are_sent_once_in_order_and_the_run_finishes() {
     let cloud = fixture.cloud();
     assert_eq!(cloud["logs"], 7);
     assert_eq!(cloud["finishes"], 1);
-    assert_eq!(cloud["inits"], 1, "one session for the whole Run");
+    assert_eq!(
+        cloud["inits"], 2,
+        "one session for the rows, one for the end"
+    );
     assert_eq!(cloud["runs"][&id]["state"], "finished");
     assert_eq!(cloud["runs"][&id]["summary"]["loss"], 1.5);
     assert_eq!(cloud["runs"][&id]["summary"]["curves/client-owned"], 123.0);
@@ -359,6 +362,38 @@ fn a_lineage_continuation_preserves_the_existing_wandb_name() {
     assert_eq!(f.cloud()["runs"][&id]["name"], "train");
 }
 
+/// A restart, or a Run that others push out of the few open sessions, says nothing about
+/// the job. Only its own end may change what W&B shows.
+#[test]
+fn closing_a_session_leaves_a_running_run_running() {
+    let mut fixture = Fixture::new(json!({}));
+    let state = |fixture: &Fixture, scope: &str| {
+        let id = fixture.status(scope)["wandb_id"].clone();
+        fixture.cloud()["runs"][id.as_str().unwrap()]["state"].clone()
+    };
+    let first = fixture.scope("train");
+    fixture.append(&first, 1..=2);
+    settle(&mut fixture, &first);
+    // One more than the sessions that stay open, so the first one is closed.
+    for index in 0..16 {
+        let other = fixture.scope(&format!("other-{index}"));
+        fixture.append(&other, 1..=1);
+        settle(&mut fixture, &other);
+    }
+    assert_eq!(state(&fixture, &first), "running");
+    fixture.session.shutdown();
+    fixture.restart();
+    assert_eq!(state(&fixture, &first), "running");
+    assert_eq!(fixture.cloud()["finishes"], 0);
+
+    fixture.append(&first, 3..=3);
+    fixture.succeed(&first);
+    until_finished(&mut fixture, &first);
+    assert_eq!(state(&fixture, &first), "finished");
+    assert_eq!(fixture.cloud()["finishes"], 1);
+    fixture.assert_each_record_once(&first, 3);
+}
+
 #[test]
 fn a_restart_continues_from_the_cursor_without_resending_accepted_rows() {
     let mut fixture = Fixture::new(json!({}));
@@ -376,7 +411,10 @@ fn a_restart_continues_from_the_cursor_without_resending_accepted_rows() {
     until_finished(&mut fixture, &scope);
     let cloud = fixture.cloud();
     assert_eq!(cloud["logs"], 11, "no accepted row is sent again");
-    assert_eq!(cloud["inits"], 2, "the same W&B Run, resumed");
+    assert_eq!(
+        cloud["inits"], 3,
+        "the same W&B Run, resumed and then ended"
+    );
     assert_eq!(cloud["runs"][id.as_str().unwrap()]["name"], "custom");
     assert_eq!(cloud["runs"].as_object().unwrap().len(), 1);
     assert_eq!(fixture.status(&scope)["status"], "FINISHED");

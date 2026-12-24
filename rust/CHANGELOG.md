@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.34 (2026-12-24)
+
+- W&B no longer shows a running Run as `finished` after a server restart or while more than 16 Runs publish at once. Only the end of the Attempt sets the final state. FB-c3441e93d956c54c.
+
 ## 0.45.33 (2026-12-24)
 
 - A dataset copy whose PAI job was preempted fails at once. It used to wait up to two hours before it said so.
