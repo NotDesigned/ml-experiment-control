@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.31 (2026-12-24)
+
+- A Run is continued after a server restart only within 24 hours of the automatic cancellation. 0.45.30 had no limit and submitted jobs for Runs that were cancelled weeks earlier.
+
 ## 0.45.30 (2026-12-24)
 
 - A Run whose job the service cancelled to change its GPUs or allocation (`--min-gpus`, `--target-gpus`, `--auto-upscale`, `--allocation auto`) is now continued after a server restart. Before, a restart between the two steps left the Run cancelled.

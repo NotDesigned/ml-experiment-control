@@ -6,6 +6,18 @@ pub(super) const GPU_FALLBACK: &str = ".gpu-fallback.json";
 pub(super) const ALLOCATION_FALLBACK: &str = ".alloc-fallback.json";
 pub(super) const GPU_UPSCALE: &str = ".gpu-upscale.json";
 
+/// How long after its cancellation a job may still be continued without being asked for.
+const CONTINUE_WITHIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn recent(triggered_at: &Value) -> bool {
+    triggered_at
+        .as_str()
+        .and_then(|at| {
+            time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_some_and(|at| time::OffsetDateTime::now_utc() - at <= CONTINUE_WITHIN)
+}
+
 impl Service {
     /// The saved Attempt, when this service may change its job by itself.
     pub(super) fn automatic(&self, action: &str) -> cloud::Result<Option<Prepared>> {
@@ -128,6 +140,7 @@ impl Service {
 
     /// Actions this service cancelled itself to change their GPUs or allocation, and whose
     /// next job was not sent yet. A restart between the two steps leaves one behind.
+    /// Nobody expects a job from a change that is older than `CONTINUE_WITHIN`.
     pub fn pending_continuations(&self) -> cloud::Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         if !self.enabled || !self.creation {
@@ -147,9 +160,15 @@ impl Service {
             else {
                 continue;
             };
+            let Ok(marker) = read(&self.slots, name) else {
+                continue;
+            };
+            if !recent(&marker["triggered_at"]) {
+                continue;
+            }
             let b = &prepared.execution.binding;
             let waiting = if kind == GPU_UPSCALE {
-                read(&self.slots, name).is_ok_and(|marker| marker["dispatched"] != true)
+                marker["dispatched"] != true
             } else {
                 self.next_dispatched(b) == Some(false)
             };

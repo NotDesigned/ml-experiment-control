@@ -280,19 +280,37 @@ fn state(f: &Fixture, service: &Service, action: &str) -> Value {
 #[test]
 fn a_restart_after_a_queue_fallback_still_sends_the_smaller_attempt() {
     let f = Fixture::new(Kind::Pai);
-    let service = f.open();
-    let action = queued(&f, &service);
-    service
-        .maybe_fallback_queued_gpus(&action, T_GATE_EXPIRED, &AtomicBool::new(false))
-        .unwrap();
-    assert_eq!(state(&f, &service, &action), "CANCELLED");
-    assert_eq!(f.provider.creates(), 1);
-    drop(service);
-
-    let mut observer = observer(Arc::new(f.open()));
-    observer.walk(0..120);
+    restart_after_fallback(&f, &now(0));
     assert_eq!(f.saved("train", "attempt-002").job.gpus, 1);
     assert_eq!(f.provider.creates(), 2);
+}
+
+/// A daemon that finds a step which was cut off long ago leaves the Run cancelled. Its
+/// owner has moved on, and a new job would take GPUs that nobody asked for.
+#[test]
+fn an_old_queue_fallback_is_never_continued() {
+    let f = Fixture::new(Kind::Pai);
+    restart_after_fallback(&f, &now(25));
+    assert_eq!(f.provider.creates(), 1);
+}
+
+fn now(hours_ago: u64) -> String {
+    (time::OffsetDateTime::now_utc() - Duration::from_secs(hours_ago * 3600))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+/// Cancel the queued job for a step to fewer GPUs at `at`, then run a new daemon.
+fn restart_after_fallback(f: &Fixture, at: &str) {
+    let service = f.open();
+    let action = queued(f, &service);
+    service
+        .maybe_fallback_queued_gpus(&action, at, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(state(f, &service, &action), "CANCELLED");
+    assert_eq!(f.provider.creates(), 1);
+    drop(service);
+    let mut observer = observer(Arc::new(f.open()));
+    observer.walk(0..120);
 }
 
 /// A step to fewer GPUs that could not cancel the job leaves nothing behind. When a user
