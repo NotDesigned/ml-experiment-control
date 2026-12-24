@@ -63,6 +63,49 @@ fn repeating_the_command_after_it_was_sent_sends_nothing_new() {
 }
 
 #[test]
+fn a_dataset_is_checked_before_a_new_job_but_never_hides_a_sent_one() {
+    let files = Files::new();
+    let definition = ml_exp_core::datasets::Definition {
+        sha256: "a".repeat(64),
+        archive_bytes: 4096,
+        files: vec![ml_exp_core::artifacts::FileReceipt {
+            path: "train.bin".into(),
+            bytes: 5,
+            sha256: "b".repeat(64),
+        }],
+    };
+    let parts = definition.part_count().unwrap();
+    let row = json!({"asset_id":definition.asset_id(),"archive_bytes":4096,"file_count":1,
+        "part_count":parts,"received_parts":parts,"status":"READY"});
+    let mut spec = files.spec();
+    spec.data = vec![("train".into(), definition.asset_id())];
+    let states = files.root.path().join("states");
+    let submit = |fake: &Fake| {
+        submit::run(
+            &fake.client(),
+            &spec,
+            &states,
+            quiet(&mut |_: &str| Ok(true)),
+        )
+    };
+    let mut world = World::new();
+    world.datasets = Some(Vec::new());
+    let fake = Fake::start(world);
+    let refused = submit(&fake).unwrap_err().to_string();
+    assert!(refused.contains("was not found; available: none"));
+    assert_eq!(fake.mutations(), 0);
+
+    fake.world.lock().unwrap().datasets = Some(vec![row]);
+    let first = submit(&fake).unwrap();
+    let mutations = fake.mutations();
+    fake.world.lock().unwrap().datasets = None;
+    let again = submit(&fake).unwrap();
+    assert_eq!(again["already_submitted"], true);
+    assert_eq!(again["submission_id"], first["submission_id"]);
+    assert_eq!(fake.mutations(), mutations);
+}
+
+#[test]
 fn declining_sends_nothing() {
     let files = Files::new();
     let fake = Fake::start(World::new());

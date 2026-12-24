@@ -75,6 +75,8 @@ struct World {
     project: String,
     project_creation: bool,
     created_projects: Vec<String>,
+    /// The datasets that the executor lists. None once the list cannot be read.
+    datasets: Option<Vec<Value>>,
 }
 impl World {
     fn new() -> Self {
@@ -111,6 +113,7 @@ impl World {
             project: "demo".into(),
             project_creation: false,
             created_projects: vec!["demo".into()],
+            datasets: None,
         }
     }
     fn submission(&self) -> Value {

@@ -14,6 +14,7 @@ impl World {
                     "native-scheduler-observation.v1",
                     "native-attempt-retry.v1",
                     "native-cancellation.v1",
+                    "native-datasets.v1",
                 ];
                 if self.project_creation {
                     caps.push("project-lifecycle.v1");
@@ -55,6 +56,13 @@ impl World {
                     }}),
                 )
             }
+            ("GET", "/api/projects/demo/datasets/pai") => match &self.datasets {
+                Some(rows) => (
+                    200,
+                    json!({"project":"demo","executor":"pai","datasets":rows}),
+                ),
+                None => (503, json!({"code":"DATASETS_UNAVAILABLE"})),
+            },
             ("GET", "/api/executors") if self.no_executors => (200, json!({"executors":[]})),
             ("GET", "/api/executors") => (
                 200,

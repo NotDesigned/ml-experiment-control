@@ -89,13 +89,6 @@ pub(super) fn run_with_archive(
             }
         }
     }
-    crate::datasets::validate_submit_datasets(
-        client,
-        &spec.project,
-        &spec.executor,
-        &spec.data,
-        health,
-    )?;
     let name = spec
         .directory
         .canonicalize()
@@ -230,6 +223,13 @@ pub(super) fn run_with_archive(
                 executor,
             )?;
             let plan = resolve(spec, identity, executor)?;
+            crate::datasets::validate_submit_datasets(
+                client,
+                &spec.project,
+                &plan.executor,
+                &spec.data,
+                health,
+            )?;
             preflight_resume_check(
                 client,
                 spec,
