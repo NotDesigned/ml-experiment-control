@@ -86,9 +86,15 @@ fn classify(
     } else {
         ("bug", "COMMAND_FAILED".into())
     };
-    if let Some(previous) = event.filter(|s| s != &message) {
-        message.push_str(" after ");
-        message.push_str(&previous);
+    let timeout_after_worker_observation = err
+        .and_then(|value| value.downcast_ref::<WaitExit>())
+        .is_some_and(|exit| matches!(exit, WaitExit::Timeout))
+        && event.as_deref() == Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE");
+    if !timeout_after_worker_observation {
+        if let Some(previous) = event.filter(|s| s != &message) {
+            message.push_str(" after ");
+            message.push_str(&previous);
+        }
     }
     Some((kind, message))
 }
@@ -323,6 +329,13 @@ mod tests {
             classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
             "WAIT_TIMEOUT after HTTP 503 API_ERROR"
         );
+        let worker_event = Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".to_owned());
+        assert_eq!(
+            classify("wait", worker_event, Some(&WaitExit::Timeout))
+                .unwrap()
+                .1,
+            "WAIT_TIMEOUT"
+        );
         assert_eq!(
             classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,
             "WAIT_RUN_FAILED"
@@ -334,6 +347,28 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn worker_observation_503_does_not_become_timeout_cause() {
+        let worker_event = Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".to_owned());
+        assert_eq!(
+            classify("wait", worker_event.clone(), None).unwrap(),
+            (
+                "friction",
+                "recovered: HTTP 503 WORKER_OBSERVATION_UNAVAILABLE".into()
+            )
+        );
+        assert_eq!(
+            classify("wait", worker_event, Some(&WaitExit::Timeout)).unwrap(),
+            ("friction", "WAIT_TIMEOUT".into())
+        );
+
+        let ordinary_event = Some("HTTP 503 API_ERROR".to_owned());
+        assert_eq!(
+            classify("wait", ordinary_event, Some(&WaitExit::Timeout)).unwrap(),
+            ("friction", "WAIT_TIMEOUT after HTTP 503 API_ERROR".into())
+        );
     }
 
     #[test]
