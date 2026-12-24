@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.25 (2026-12-24)
+
+- `ml-exp submit --data` checks a new submission's datasets first and lists the usable ones when a name is wrong. Datasets that the operator configured for import are listed too. FB-86d2563a9620c76f.
+- Continuing a prepared but unsent submission checks its environment, shared data and resume source again, and says why it refuses. FB-800a95ff2cddc174, FB-071b55208d2690c6, FB-3fb451eca984c183.
+- `ml-exp backend --refresh` tries again, twice at most, when the server is briefly unavailable. FB-b1b43c9c4b447571.
+- A job that an agent lost because it restarted has the reason `AGENT_RESTARTED`. FB-288f655f466ac318.
+
 ## 0.45.24 (2026-12-23)
 
 - The reply for an API path that the server does not have names its error code in a header, so the client reports `ENDPOINT_NOT_IMPLEMENTED` instead of a general API error. FB-1135776a2726b6f3.
