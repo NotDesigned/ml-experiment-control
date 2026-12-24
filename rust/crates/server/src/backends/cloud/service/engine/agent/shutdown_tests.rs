@@ -43,10 +43,11 @@ fn publisher_shutdown_beyond_ttl_does_not_expire_sessions() {
     drop(broker);
     let restored = AgentBroker::open(root.path()).unwrap();
     let mut state = restored.state.lock().unwrap();
+    // Opening starts a new lease at its own time, which may be a second later than `now`.
+    let end = state.sessions["test"].last_heartbeat_unix + DEFAULT_LEASE_TTL_SECS as i64;
+    restored.reap_expired_locked(&mut state, end, &stamp);
     assert!(state.sessions.contains_key("test"));
-    restored.reap_expired_locked(&mut state, now + DEFAULT_LEASE_TTL_SECS as i64, &stamp);
-    assert!(state.sessions.contains_key("test"));
-    restored.reap_expired_locked(&mut state, now + DEFAULT_LEASE_TTL_SECS as i64 + 1, &stamp);
+    restored.reap_expired_locked(&mut state, end + 1, &stamp);
     assert!(state.sessions.is_empty());
 }
 
