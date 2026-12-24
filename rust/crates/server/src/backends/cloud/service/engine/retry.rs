@@ -8,6 +8,7 @@ mod allocation;
 mod larger;
 mod preemption;
 mod smaller;
+mod steps;
 pub(super) use allocation::{has_contiguous_capacity_for_upscale, should_use_allow_idle_upfront};
 #[cfg(test)]
 pub(super) use allocation::{has_idle_capacity_for_fallback, is_self_gpu_quota_blocked_queue};

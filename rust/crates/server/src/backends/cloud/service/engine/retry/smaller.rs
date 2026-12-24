@@ -11,23 +11,13 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<bool> {
-        if !self.enabled || !self.creation {
+        let Some(prepared) = self.automatic(action)? else {
             return Ok(false);
-        }
-        let prepared = self.load(action)?;
-        if self
-            .try_backend(&prepared.execution.backend_id)
-            .is_some_and(|bk| bk.adapter.profile.is_agent())
-        {
-            return Ok(false);
-        }
+        };
         let b = &prepared.execution.binding;
-        let root = self.authority(&b.project, &b.run_id)?;
-        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+        let Some(manifest) = self.run_manifest(b)? else {
             return Ok(false);
-        }
-        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
-        let manifest = read(&run_dir, "manifest.json")?;
+        };
         let Some(min_gpus) = manifest["native_cloud"]["min_gpus"]
             .as_u64()
             .map(|g| g as u32)
@@ -35,14 +25,9 @@ impl Service {
             return Ok(false);
         };
         let cur_gpus = prepared.execution.job.gpus;
-        let slot_stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
-        let marker_name = format!("{slot_stem}.gpu-fallback.json");
-        let has_marker = self
-            .slots
-            .entry_exists(OsStr::new(&marker_name))
-            .map_err(io)?;
-
-        let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
+        let Some((marker_name, has_marker, state)) =
+            self.marker(&prepared, ".gpu-fallback.json")?
+        else {
             return Ok(false);
         };
         let obs_state = state["observation"]["state"].as_str().unwrap_or("");
@@ -133,39 +118,14 @@ impl Service {
             if self.current_attempt(&b.project, &b.run_id)? != next {
                 return Ok(false);
             }
-            let parsed_now =
-                time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
-                    .map_err(why!(cloud::Error::configuration()))?;
-            let expires = (parsed_now + std::time::Duration::from_secs(1800))
-                .format(&time::format_description::well_known::Rfc3339)
-                .map_err(why!(cloud::Error::configuration()))?;
-            let (_, transition) =
-                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-            let prep_view = self.prepare(
-                &b.project,
-                &b.run_id,
+            let (_, sent) = self.dispatch_next(
+                (&b.project, &b.run_id),
                 prepared.approval.clone(),
+                "auto-fallback on queued GPUs",
                 now,
-                &expires,
-                &transition,
+                cancelled,
             )?;
-            let next_action = prep_view["submission_id"]
-                .as_str()
-                .ok_or_else(cloud::Error::evidence)?
-                .to_owned();
-            if prep_view["status"] == "PREPARED" {
-                let (_, exec_tx) =
-                    projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-                self.execute(
-                    &next_action,
-                    &format!("EXECUTE {next_action}"),
-                    "auto-fallback on queued GPUs",
-                    now,
-                    &exec_tx,
-                    cancelled,
-                )?;
-                return Ok(true);
-            }
+            return Ok(sent);
         }
         Ok(false)
     }
@@ -173,38 +133,9 @@ impl Service {
     /// Actions of CANCELLED Attempts stopped by `--target-gpus` / `--auto-upscale` that
     /// still need their upgraded continuation Run authored and dispatched.
     pub fn pending_gpu_upscales(&self) -> cloud::Result<BTreeSet<String>> {
-        let mut out = BTreeSet::new();
-        if !self.enabled || !self.creation {
-            return Ok(out);
-        }
-        for name in self.slots.entry_names().map_err(io)? {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(slot_stem) = name.strip_suffix(".gpu-upscale.json") else {
-                continue;
-            };
-            let Ok(marker) = read(&self.slots, name) else {
-                continue;
-            };
-            if marker.get("dispatched").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let slot_file = format!("{slot_stem}.json");
-            if !super::super::super::observer::preparation_slot(&slot_file) {
-                continue;
-            }
-            let Ok(prepared) = read(&self.slots, &slot_file).and_then(|v| {
-                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
-            }) else {
-                continue;
-            };
-            if let Some(action) = prepared.plan["action_id"].as_str() {
-                if !self.auto_retry_settled(action) {
-                    out.insert(action.to_owned());
-                }
-            }
-        }
-        Ok(out)
+        self.pending_after_marker(".gpu-upscale.json", |marker, _| {
+            read(&self.slots, marker)
+                .is_ok_and(|v| v.get("dispatched").and_then(Value::as_bool) != Some(true))
+        })
     }
 }

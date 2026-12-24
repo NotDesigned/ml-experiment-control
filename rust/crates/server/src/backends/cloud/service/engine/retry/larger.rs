@@ -12,23 +12,13 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<bool> {
-        if !self.enabled || !self.creation {
+        let Some(prepared) = self.automatic(action)? else {
             return Ok(false);
-        }
-        let prepared = self.load(action)?;
-        if self
-            .try_backend(&prepared.execution.backend_id)
-            .is_some_and(|bk| bk.adapter.profile.is_agent())
-        {
-            return Ok(false);
-        }
+        };
         let b = &prepared.execution.binding;
-        let root = self.authority(&b.project, &b.run_id)?;
-        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+        let Some(manifest) = self.run_manifest(b)? else {
             return Ok(false);
-        }
-        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
-        let manifest = read(&run_dir, "manifest.json")?;
+        };
         let Some(target_gpus) = manifest["native_cloud"]["target_gpus"]
             .as_u64()
             .map(|g| g as u32)
@@ -39,13 +29,8 @@ impl Service {
         if cur_gpus >= target_gpus {
             return Ok(false);
         }
-        let slot_stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
-        let marker_name = format!("{slot_stem}.gpu-upscale.json");
-        let has_marker = self
-            .slots
-            .entry_exists(OsStr::new(&marker_name))
-            .map_err(io)?;
-        let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
+        let Some((marker_name, has_marker, state)) = self.marker(&prepared, ".gpu-upscale.json")?
+        else {
             return Ok(false);
         };
         let obs_state = state["observation"]["state"].as_str().unwrap_or("");
@@ -182,43 +167,18 @@ impl Service {
                 .as_str()
                 .ok_or_else(cloud::Error::evidence)?
                 .to_owned();
-            let parsed_now =
-                time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
-                    .map_err(why!(cloud::Error::configuration()))?;
-            let expires = (parsed_now + std::time::Duration::from_secs(1800))
-                .format(&time::format_description::well_known::Rfc3339)
-                .map_err(why!(cloud::Error::configuration()))?;
-            let (_, transition) =
-                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
             let mut approval = prepared.approval.clone();
             if approval.max_gpu_hours > 0.0 && cur_gpus > 0 {
                 approval.max_gpu_hours =
                     (approval.max_gpu_hours * f64::from(wanted_gpus)) / f64::from(cur_gpus);
             }
-            let prep_view = self.prepare(
-                &b.project,
-                &new_run_id,
+            let (next_action, _) = self.dispatch_next(
+                (&b.project, &new_run_id),
                 approval,
+                &format!("auto-upscale {cur_gpus} -> {wanted_gpus} GPUs"),
                 now,
-                &expires,
-                &transition,
+                cancelled,
             )?;
-            let next_action = prep_view["submission_id"]
-                .as_str()
-                .ok_or_else(cloud::Error::evidence)?
-                .to_owned();
-            if prep_view["status"] == "PREPARED" {
-                let (_, exec_tx) =
-                    projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-                self.execute(
-                    &next_action,
-                    &format!("EXECUTE {next_action}"),
-                    &format!("auto-upscale {cur_gpus} -> {wanted_gpus} GPUs"),
-                    now,
-                    &exec_tx,
-                    cancelled,
-                )?;
-            }
             marker["dispatched"] = json!(true);
             marker["continued_run_id"] = json!(new_run_id);
             marker["continued_submission_id"] = json!(next_action);
@@ -233,39 +193,16 @@ impl Service {
     /// Actions of CANCELLED Attempts that were cancelled by `--allocation auto` fallback
     /// (after `CheckSelfQuotaFailed`) and still need their `allow_idle` Attempt dispatched.
     pub fn pending_alloc_fallbacks(&self) -> cloud::Result<BTreeSet<String>> {
-        let mut out = BTreeSet::new();
-        if !self.enabled || !self.creation {
-            return Ok(out);
-        }
-        for name in self.slots.entry_names().map_err(io)? {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(stem) = name.strip_suffix(".alloc-fallback.json") else {
-                continue;
-            };
-            let slot_file = format!("{stem}.json");
-            let Ok(prepared) = read(&self.slots, &slot_file).and_then(|v| {
-                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
-            }) else {
-                continue;
-            };
+        self.pending_after_marker(".alloc-fallback.json", |_, prepared| {
             let b = &prepared.execution.binding;
-            if self.current_attempt(&b.project, &b.run_id).ok().as_deref()
-                != Some(b.attempt_id.as_str())
-            {
-                continue;
-            }
-            if let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) {
-                if state["observation"]["state"].as_str() == Some("CANCELLED") {
-                    if let Some(action) = prepared.plan["action_id"].as_str() {
-                        if !self.auto_retry_settled(action) {
-                            out.insert(action.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
+            self.current_attempt(&b.project, &b.run_id)
+                .is_ok_and(|current| current == b.attempt_id)
+                && self
+                    .outbox
+                    .optional_status(&prepared.execution.job)
+                    .is_ok_and(|state| {
+                        state.is_some_and(|v| v["observation"]["state"] == "CANCELLED")
+                    })
+        })
     }
 }

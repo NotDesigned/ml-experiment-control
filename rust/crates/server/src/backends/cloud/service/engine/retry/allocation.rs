@@ -13,26 +13,16 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<bool> {
-        if !self.enabled || !self.creation {
+        let Some(prepared) = self.automatic(action)? else {
             return Ok(false);
-        }
-        let prepared = self.load(action)?;
-        if self
-            .try_backend(&prepared.execution.backend_id)
-            .is_some_and(|bk| bk.adapter.profile.is_agent())
-        {
-            return Ok(false);
-        }
+        };
         if prepared.execution.allocation != ml_exp_core::cloud::pai::Allocation::Guaranteed {
             return Ok(false);
         }
         let b = &prepared.execution.binding;
-        let root = self.authority(&b.project, &b.run_id)?;
-        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+        let Some(manifest) = self.run_manifest(b)? else {
             return Ok(false);
-        }
-        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
-        let manifest = read(&run_dir, "manifest.json")?;
+        };
         let manifest_alloc = manifest["native_cloud"]["scheduling"]["allocation"].as_str();
         let backend_default_auto = self
             .try_backend(&prepared.execution.backend_id)
@@ -44,13 +34,9 @@ impl Service {
         if !is_auto {
             return Ok(false);
         }
-        let slot_stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
-        let marker_name = format!("{slot_stem}.alloc-fallback.json");
-        let has_marker = self
-            .slots
-            .entry_exists(OsStr::new(&marker_name))
-            .map_err(io)?;
-        let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
+        let Some((marker_name, has_marker, state)) =
+            self.marker(&prepared, ".alloc-fallback.json")?
+        else {
             return Ok(false);
         };
         let obs_state = state["observation"]["state"].as_str().unwrap_or("");
@@ -111,39 +97,14 @@ impl Service {
             if self.current_attempt(&b.project, &b.run_id)? != next {
                 return Ok(false);
             }
-            let parsed_now =
-                time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
-                    .map_err(why!(cloud::Error::configuration()))?;
-            let expires = (parsed_now + std::time::Duration::from_secs(1800))
-                .format(&time::format_description::well_known::Rfc3339)
-                .map_err(why!(cloud::Error::configuration()))?;
-            let (_, transition) =
-                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-            let prep_view = self.prepare(
-                &b.project,
-                &b.run_id,
+            let (_, sent) = self.dispatch_next(
+                (&b.project, &b.run_id),
                 prepared.approval.clone(),
+                "auto-fallback guaranteed -> allow_idle",
                 now,
-                &expires,
-                &transition,
+                cancelled,
             )?;
-            let next_action = prep_view["submission_id"]
-                .as_str()
-                .ok_or_else(cloud::Error::evidence)?
-                .to_owned();
-            if prep_view["status"] == "PREPARED" {
-                let (_, exec_tx) =
-                    projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-                self.execute(
-                    &next_action,
-                    &format!("EXECUTE {next_action}"),
-                    "auto-fallback guaranteed -> allow_idle",
-                    now,
-                    &exec_tx,
-                    cancelled,
-                )?;
-                return Ok(true);
-            }
+            return Ok(sent);
         }
         Ok(false)
     }

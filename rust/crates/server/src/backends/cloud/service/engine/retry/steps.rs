@@ -1,0 +1,123 @@
+//! The steps that every automatic change of a job shares.
+use super::*;
+
+impl Service {
+    /// The saved Attempt, when this service may change its job by itself.
+    pub(super) fn automatic(&self, action: &str) -> cloud::Result<Option<Prepared>> {
+        if !self.enabled || !self.creation {
+            return Ok(None);
+        }
+        let prepared = self.load(action)?;
+        let agent = self
+            .try_backend(&prepared.execution.backend_id)
+            .is_some_and(|bk| bk.adapter.profile.is_agent());
+        Ok((!agent).then_some(prepared))
+    }
+
+    /// The manifest of a Run whose directory still exists.
+    pub(super) fn run_manifest(&self, b: &Binding) -> cloud::Result<Option<Value>> {
+        let root = self.authority(&b.project, &b.run_id)?;
+        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+            return Ok(None);
+        }
+        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
+        read(&run_dir, "manifest.json").map(Some)
+    }
+
+    /// The marker written before this service cancels a job, whether it exists, and the
+    /// job's saved state. None before the job has a state.
+    pub(super) fn marker(
+        &self,
+        prepared: &Prepared,
+        suffix: &str,
+    ) -> cloud::Result<Option<(String, bool, Value)>> {
+        let b = &prepared.execution.binding;
+        let stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
+        let name = format!("{stem}{suffix}");
+        let exists = self.slots.entry_exists(OsStr::new(&name)).map_err(io)?;
+        let state = self.outbox.optional_status(&prepared.execution.job)?;
+        Ok(state.map(|state| (name, exists, state)))
+    }
+
+    /// Prepare the current Attempt of a Run and send it once. The Submission, and whether
+    /// it was sent now.
+    pub(super) fn dispatch_next(
+        &self,
+        (project, run): (&str, &str),
+        approval: Approval,
+        reason: &str,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<(String, bool)> {
+        let configuration = || cloud::Error::configuration();
+        let expires =
+            (time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+                .map_err(why!(configuration()))?
+                + std::time::Duration::from_secs(1800))
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(why!(configuration()))?;
+        let (_, transition) = projects::transition_context().map_err(why!(configuration()))?;
+        let view = self.prepare(project, run, approval, now, &expires, &transition)?;
+        let action = view["submission_id"]
+            .as_str()
+            .ok_or_else(cloud::Error::evidence)?
+            .to_owned();
+        let prepared = view["status"] == "PREPARED";
+        if prepared {
+            let (_, transition) = projects::transition_context().map_err(why!(configuration()))?;
+            let confirmation = format!("EXECUTE {action}");
+            self.execute(&action, &confirmation, reason, now, &transition, cancelled)?;
+        }
+        Ok((action, prepared))
+    }
+
+    /// Whether the Attempt after this one was already sent. None when it can have no next.
+    pub(super) fn next_dispatched(&self, b: &Binding) -> Option<bool> {
+        let next = common::next(&b.attempt_id).ok()?;
+        let sent = || {
+            let saved = self.saved_attempt(&b.project, &b.run_id, &next).ok()??;
+            let seen = self
+                .actions
+                .observe(saved.plan["action_id"].as_str()?)
+                .ok()?;
+            Some(seen["execution"]["status"] == "VERIFIED")
+        };
+        Some(sent().unwrap_or(false))
+    }
+
+    /// Actions beside a marker of this kind that still need their next step.
+    pub(super) fn pending_after_marker(
+        &self,
+        suffix: &str,
+        waiting: impl Fn(&str, &Prepared) -> bool,
+    ) -> cloud::Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        if !self.enabled || !self.creation {
+            return Ok(out);
+        }
+        for name in self.slots.entry_names().map_err(io)? {
+            let Some((marker, stem)) = name
+                .to_str()
+                .and_then(|name| Some((name, name.strip_suffix(suffix)?)))
+            else {
+                continue;
+            };
+            let slot = format!("{stem}.json");
+            if !super::super::super::observer::preparation_slot(&slot) {
+                continue;
+            }
+            let Some(prepared) = read(&self.slots, &slot)
+                .ok()
+                .and_then(|v| serde_json::from_value::<Prepared>(v).ok())
+            else {
+                continue;
+            };
+            if let Some(action) = prepared.plan["action_id"].as_str() {
+                if waiting(marker, &prepared) && !self.auto_retry_settled(action) {
+                    out.insert(action.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+}

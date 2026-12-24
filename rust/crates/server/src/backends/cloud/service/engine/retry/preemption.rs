@@ -10,6 +10,11 @@ impl Service {
         if !self.enabled || !self.creation {
             return Ok(out);
         }
+        let settle = |name: &str| {
+            if let Ok(mut guard) = self.settled_preempt_slots.lock() {
+                guard.insert(name.to_owned());
+            }
+        };
         for name in self.slots.entry_names().map_err(io)? {
             let Some(name) = name.to_str() else {
                 continue;
@@ -36,9 +41,7 @@ impl Service {
             if matches!(obs_state, "SUCCEEDED" | "CANCELLED")
                 || state["cancellation_started"] == true
             {
-                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
-                    guard.insert(name.to_owned());
-                }
+                settle(name);
                 continue;
             }
             if !matches!(obs_state, "PREEMPTED" | "FAILED" | "TIMEOUT") {
@@ -48,9 +51,7 @@ impl Service {
                 .as_str()
                 .is_some_and(|act| self.auto_retry_settled(act))
             {
-                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
-                    guard.insert(name.to_owned());
-                }
+                settle(name);
                 continue;
             }
             let b = &prepared.execution.binding;
@@ -61,9 +62,7 @@ impl Service {
                 continue;
             };
             if !root.entry_exists(OsStr::new(&b.run_id)).unwrap_or(false) {
-                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
-                    guard.insert(name.to_owned());
-                }
+                settle(name);
                 continue;
             }
             let Ok(run_dir) = root.child(OsStr::new(&b.run_id), false) else {
@@ -85,36 +84,19 @@ impl Service {
                 let exchange_known = obs_state != "FAILED"
                     || self.exchange_saved(&prepared).ok().flatten().is_some();
                 if no_auto_policy || exchange_known {
-                    let _ = self
-                        .settled_preempt_slots
-                        .lock()
-                        .map(|mut guard| guard.insert(name.to_owned()));
+                    settle(name);
                 }
                 continue;
             };
             if max_allowed == 0 || attempt_num > max_allowed {
-                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
-                    guard.insert(name.to_owned());
-                }
+                settle(name);
                 continue;
             }
-            let Ok(next) = common::next(&b.attempt_id) else {
+            let Some(already_dispatched) = self.next_dispatched(b) else {
                 continue;
             };
-            let already_dispatched = self
-                .saved_attempt(&b.project, &b.run_id, &next)
-                .ok()
-                .flatten()
-                .and_then(|next_prep| {
-                    let act = next_prep.plan["action_id"].as_str()?;
-                    let obs = self.actions.observe(act).ok()?;
-                    Some(obs["execution"]["status"] == "VERIFIED")
-                })
-                .unwrap_or(false);
             if already_dispatched {
-                if let Ok(mut guard) = self.settled_preempt_slots.lock() {
-                    guard.insert(name.to_owned());
-                }
+                settle(name);
             } else if let Some(action) = prepared.plan["action_id"].as_str() {
                 out.insert(action.to_owned());
             }
@@ -131,24 +113,14 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<bool> {
-        if !self.enabled || !self.creation {
+        let Some(prepared) = self.automatic(action)? else {
             return Ok(false);
-        }
-        let prepared = self.load(action)?;
-        if self
-            .try_backend(&prepared.execution.backend_id)
-            .is_some_and(|bk| bk.adapter.profile.is_agent())
-        {
-            return Ok(false);
-        }
+        };
         let b = &prepared.execution.binding;
         let attempt_num = common::number(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
-        let root = self.authority(&b.project, &b.run_id)?;
-        if !root.entry_exists(OsStr::new(&b.run_id)).map_err(io)? {
+        let Some(manifest) = self.run_manifest(b)? else {
             return Ok(false);
-        }
-        let run_dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
-        let manifest = read(&run_dir, "manifest.json")?;
+        };
         self.require_live(&b.project, &b.run_id)?;
         let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
             return Ok(false);
@@ -196,87 +168,21 @@ impl Service {
         if self.current_attempt(&b.project, &b.run_id)? != next {
             return Ok(false);
         }
-        let parsed_now =
-            time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
-                .map_err(why!(cloud::Error::configuration()))?;
-        let expires = (parsed_now + std::time::Duration::from_secs(1800))
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(why!(cloud::Error::configuration()))?;
-        let (_, transition) =
-            projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-        let prep_view = self.prepare(
-            &b.project,
-            &b.run_id,
+        let (_, sent) = self.dispatch_next(
+            (&b.project, &b.run_id),
             prepared.approval.clone(),
+            &format!("auto-continue on {trigger}"),
             now,
-            &expires,
-            &transition,
+            cancelled,
         )?;
-        let next_action = prep_view["submission_id"]
-            .as_str()
-            .ok_or_else(cloud::Error::evidence)?
-            .to_owned();
-        if prep_view["status"] == "PREPARED" {
-            let (_, exec_tx) =
-                projects::transition_context().map_err(why!(cloud::Error::configuration()))?;
-            self.execute(
-                &next_action,
-                &format!("EXECUTE {next_action}"),
-                &format!("auto-continue on {trigger}"),
-                now,
-                &exec_tx,
-                cancelled,
-            )?;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(sent)
     }
 
     /// Actions of CANCELLED Attempts that were stopped by our own `--min-gpus` fallback
     /// controller and still need their scaled-down continuation Attempt dispatched.
     pub fn pending_gpu_fallbacks(&self) -> cloud::Result<BTreeSet<String>> {
-        let mut out = BTreeSet::new();
-        if !self.enabled || !self.creation {
-            return Ok(out);
-        }
-        for name in self.slots.entry_names().map_err(io)? {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(slot_stem) = name.strip_suffix(".gpu-fallback.json") else {
-                continue;
-            };
-            let slot_file = format!("{slot_stem}.json");
-            if !super::super::super::observer::preparation_slot(&slot_file) {
-                continue;
-            }
-            let Ok(prepared) = read(&self.slots, &slot_file).and_then(|v| {
-                serde_json::from_value::<Prepared>(v).map_err(|_| cloud::Error::evidence())
-            }) else {
-                continue;
-            };
-            let b = &prepared.execution.binding;
-            let Ok(next) = common::next(&b.attempt_id) else {
-                continue;
-            };
-            let already_dispatched = self
-                .saved_attempt(&b.project, &b.run_id, &next)
-                .ok()
-                .flatten()
-                .and_then(|next_prep| {
-                    let act = next_prep.plan["action_id"].as_str()?;
-                    let obs = self.actions.observe(act).ok()?;
-                    Some(obs["execution"]["status"] == "VERIFIED")
-                })
-                .unwrap_or(false);
-            if !already_dispatched {
-                if let Some(action) = prepared.plan["action_id"].as_str() {
-                    if !self.auto_retry_settled(action) {
-                        out.insert(action.to_owned());
-                    }
-                }
-            }
-        }
-        Ok(out)
+        self.pending_after_marker(".gpu-fallback.json", |_, prepared| {
+            self.next_dispatched(&prepared.execution.binding) == Some(false)
+        })
     }
 }
