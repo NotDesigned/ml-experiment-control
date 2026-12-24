@@ -104,14 +104,11 @@ impl Command {
     }
 }
 pub fn execute(client: &Client, plan: Plan, health: &Value) -> Result<Value, Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-debug-machines.v1"))
-    {
-        return Err(Error::Observation(
-            "server has not configured native debug machines",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-debug-machines.v1",
+        "server has not configured native debug machines",
+    )?;
     let value = if let Some(body) = plan.body {
         client.post(&plan.path, &body)?
     } else {

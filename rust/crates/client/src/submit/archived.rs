@@ -32,9 +32,7 @@ pub(super) fn run_with_archive(
         );
     }
     // Pre-submit storage & gateway health check (fast cached capacity read; 0 provider calls).
-    let has_capacity = health["capabilities"]
-        .as_array()
-        .is_some_and(|values| values.iter().any(|v| v == "backend-capacity.v1"));
+    let has_capacity = crate::session::offers(health, "backend-capacity.v1");
     if has_capacity {
         if let Ok(cap_doc) = client.get(&format!("/api/backends/{}/capacity", spec.executor)) {
             if std::env::var("ML_EXP_ALLOW_OFFLINE").as_deref() != Ok("1")
@@ -79,14 +77,6 @@ pub(super) fn run_with_archive(
                     }
                 }
             }
-            if !spec.shared_datasets.is_empty() {
-                if let Some(old_ver) = pre_029_agent_session_version(&cap_doc) {
-                    return Err(Error::Submit(format!(
-                        "executor '{}' is currently running ml-exp-worker-rs {old_ver} (< 0.29.0), which predates --shared-data mounting (DATASETS_JSON & ./data/<name>); upgrade ml-exp-worker-rs to >= 0.29.0 on that host and retry",
-                        spec.executor
-                    )));
-                }
-            }
         }
     }
     let name = spec
@@ -106,9 +96,7 @@ pub(super) fn run_with_archive(
     // The identity leaves the server out, and this state file belongs to one server.
     let server = canonical::digest(&json!(client.base_url())).map_err(|_| Error::Response)?;
     let state = state_directory.join(format!("{}-{}.json", identity.preparation_id, &server[..8]));
-    let can_create_project = health["capabilities"]
-        .as_array()
-        .is_some_and(|values| values.iter().any(|v| v == "project-creation.v1"));
+    let can_create_project = crate::session::offers(health, "project-creation.v1");
     let new_project = if can_create_project {
         let listed = client.get("/api/projects")?;
         !listed

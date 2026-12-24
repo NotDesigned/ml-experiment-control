@@ -262,10 +262,7 @@ pub fn cancel_named(
         NamedRun::Unsubmitted { project, run, .. } => (project, run),
     };
     let health = client.health()?;
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-preparation-cancel.v1"))
-    {
+    if !crate::session::offers(&health, "native-preparation-cancel.v1") {
         return Err(Error::Submit(
             "server does not support cancelling a preparation before submission".into(),
         ));

@@ -178,3 +178,60 @@ backend_timeout = "3s"
     assert!(!b_cfg.allows_executor_in_listing("wyd-h100"));
     assert!(!b_cfg.allows_executor_in_listing("colab-a100"));
 }
+
+#[test]
+fn every_spelling_of_a_table_sets_the_same_settings() {
+    let body = |tables: [&str; 5]| {
+        let [top, env, data, executor, profile] = tables;
+        format!(
+            "{top}\ngpus = 2\n{env}\nA = \"1\"\n{data}\nd = \"asset.{}\"\n\
+             {executor}\nB = \"2\"\n{profile}\ncpus = 3\n",
+            "a".repeat(64)
+        )
+    };
+    let expected = RepoConfig::parse_ml_exp_toml(&body([
+        "",
+        "[env]",
+        "[data]",
+        "[executors.x.env]",
+        "[profiles.y]",
+    ]))
+    .unwrap();
+    assert_eq!(expected.gpus, Some(2));
+    assert_eq!(expected.executors["x"].env["B"], "2");
+    assert_eq!(expected.profiles["y"].cpus, Some(3));
+    for name in ["ml-exp", "ml_exp"] {
+        for (executor, profile) in [("executors", "profiles"), ("executor", "profile")] {
+            let tables = |prefix: &str| {
+                body([
+                    &format!("[{prefix}]"),
+                    &format!("[{prefix}.env]"),
+                    &format!("[{prefix}.data]"),
+                    &format!("[{prefix}.{executor}.x.env]"),
+                    &format!("[{prefix}.{profile}.y]"),
+                ])
+            };
+            assert_eq!(
+                RepoConfig::parse_ml_exp_toml(&tables(name)).unwrap(),
+                expected
+            );
+            let project = tables(&format!("tool.{name}"));
+            assert_eq!(
+                RepoConfig::parse_pyproject_toml(&project).unwrap(),
+                Some(expected.clone())
+            );
+        }
+    }
+    let other = body([
+        "[ml-exp.ml-exp]",
+        "[x.env]",
+        "[tool.env]",
+        "[executors.]",
+        "[a.b]",
+    ]);
+    assert_eq!(
+        RepoConfig::parse_ml_exp_toml(&other).unwrap(),
+        RepoConfig::default()
+    );
+    assert_eq!(RepoConfig::parse_pyproject_toml(&other).unwrap(), None);
+}

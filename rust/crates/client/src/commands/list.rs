@@ -41,10 +41,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ListArgs) -> CommandResult {
         ml_exp_core::identity::validate_id(ex)?;
     }
     Ok(if all_projects {
-        let health = client.health()?;
+        client.health()?;
         let value = fetch_active_runs(
             client,
-            &health,
             limit,
             state.as_deref(),
             !active && state.is_none(),

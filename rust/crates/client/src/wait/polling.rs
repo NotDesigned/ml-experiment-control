@@ -20,10 +20,7 @@ pub fn run(
     let mut latest_status: Vec<Value> = vec![Value::Null; targets.len()];
     let mut outcomes: Vec<RunOutcome> = vec![RunOutcome::Pending; targets.len()];
 
-    let can_refresh = health
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .is_some_and(|caps| caps.iter().any(|v| v == "native-scheduler-observation.v1"));
+    let can_refresh = crate::session::offers(health, "native-scheduler-observation.v1");
     let mut submission_ids: Vec<Option<Option<String>>> = vec![None; targets.len()];
     let mut poll_round: u64 = 0;
     // Per Run, so a healthy sibling cannot hide one that never recovers.

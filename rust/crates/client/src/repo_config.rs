@@ -1,6 +1,12 @@
 //! Repository-level defaults from `ml-exp.toml` or `pyproject.toml` (`[tool.ml-exp]`).
 //! Eliminates repetitive CLI flags while letting explicit CLI flags always win.
-use crate::{Error, submit};
+use crate::{
+    Error, submit,
+    toml_lite::{
+        parse_bool, parse_inline_table, parse_scalar_as_string, parse_string, parse_string_list,
+        strip_comment, unquote_key,
+    },
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -11,10 +17,7 @@ mod periodic_tests;
 mod sections;
 mod values;
 use sections::parse_sections;
-use values::{
-    apply_root_key, parse_bool, parse_err, parse_scalar_as_string, parse_string,
-    strip_toml_comment, unquote_key,
-};
+use values::{apply_root_key, parse_err};
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_CONTAINER_PATH: &str =
@@ -308,58 +311,6 @@ fn read_bounded(path: &Path) -> Result<String, Error> {
     }
     std::fs::read_to_string(path)
         .map_err(|e| Error::Submit(format!("cannot read {}: {e}", path.display())))
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Section {
-    Workspace,
-    Display(String),
-    Periodic,
-    Root,
-    Env,
-    Data,
-    ExecutorRoot(String),
-    ExecutorEnv(String),
-    ExecutorData(String),
-    ProfileRoot(String),
-    ProfileEnv(String),
-    ProfileData(String),
-    Ignored,
-}
-
-fn parse_named_section(rest: &str, is_profile: bool) -> Section {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return Section::Ignored;
-    }
-    if let Some(sub) = trimmed.strip_suffix(".env") {
-        let name = unquote_key(sub.trim());
-        return if name.is_empty() {
-            Section::Ignored
-        } else if is_profile {
-            Section::ProfileEnv(name)
-        } else {
-            Section::ExecutorEnv(name)
-        };
-    }
-    if let Some(sub) = trimmed.strip_suffix(".data") {
-        let name = unquote_key(sub.trim());
-        return if name.is_empty() {
-            Section::Ignored
-        } else if is_profile {
-            Section::ProfileData(name)
-        } else {
-            Section::ExecutorData(name)
-        };
-    }
-    let name = unquote_key(trimmed);
-    if name.is_empty() || name.contains('.') {
-        Section::Ignored
-    } else if is_profile {
-        Section::ProfileRoot(name)
-    } else {
-        Section::ExecutorRoot(name)
-    }
 }
 
 #[cfg(test)]

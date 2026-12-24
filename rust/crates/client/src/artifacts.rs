@@ -42,14 +42,11 @@ fn invalid() -> Error {
 }
 fn enabled(health: &Value) -> Result<(), Error> {
     session::validate_health(health)?;
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-artifacts.v1"))
-    {
-        return Err(Error::Observation(
-            "server has not enabled native-artifacts.v1",
-        ));
-    }
+    session::require(
+        health,
+        "native-artifacts.v1",
+        "server has not enabled native-artifacts.v1",
+    )?;
     Ok(())
 }
 pub fn plan(action: &str, operation: &str, body: Option<Value>) -> Result<Plan, Error> {

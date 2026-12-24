@@ -266,21 +266,20 @@ fn response(plan: &Plan, value: Value) -> Result<Value, Error> {
 /// whether a new request is appropriate; this function never replays it.
 pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Error> {
     session::validate_health(health)?;
-    let capabilities = health.get("capabilities").and_then(Value::as_array);
-    let required = if plan.requires_creation() {
-        "project-creation.v1"
+    let (required, missing) = if plan.requires_creation() {
+        (
+            "project-creation.v1",
+            "daemon has not enabled project-creation.v1; no project request was sent",
+        )
     } else {
-        "project-lifecycle.v1"
+        (
+            "project-lifecycle.v1",
+            "daemon has not enabled project-lifecycle.v1; no project request was sent",
+        )
     };
-    if !capabilities.is_some_and(|values| values.iter().any(|v| v == required)) {
-        return Err(Error::Observation(if plan.requires_creation() {
-            "daemon has not enabled project-creation.v1; no project request was sent"
-        } else {
-            "daemon has not enabled project-lifecycle.v1; no project request was sent"
-        }));
-    }
+    session::require(health, required, missing)?;
     client
-        .send_project(plan)
+        .send(plan.path(), plan.body(), None)
         .and_then(|value| response(plan, value))
         .map_err(|error| {
             if plan.is_mutation() && matches!(error, Error::Transport | Error::Response) {

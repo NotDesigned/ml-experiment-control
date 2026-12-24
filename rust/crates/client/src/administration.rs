@@ -106,14 +106,11 @@ impl Command {
     }
 }
 pub fn execute(client: &Client, plan: Plan, health: &Value) -> Result<Value, Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-administration.v1"))
-    {
-        return Err(Error::Observation(
-            "server administrative deletion is not enabled",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-administration.v1",
+        "server administrative deletion is not enabled",
+    )?;
     if let Some(body) = plan.body {
         client.post(&plan.path, &body)
     } else {

@@ -235,10 +235,7 @@ pub(super) fn arm_auto_submit(
     preparation_id: &str,
     health: &Value,
 ) -> bool {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-preparation-auto-submit.v1"))
-    {
+    if !crate::session::offers(health, "native-preparation-auto-submit.v1") {
         return false;
     }
     let path =

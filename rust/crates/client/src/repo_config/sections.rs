@@ -1,19 +1,93 @@
 //! Parse the sections of ml-exp.toml.
 use super::*;
 
+#[derive(PartialEq, Eq)]
+enum Section {
+    Workspace,
+    Display(String),
+    Periodic,
+    Settings(Target, Part),
+    Ignored,
+}
+/// Whose settings a table holds.
+#[derive(PartialEq, Eq)]
+enum Target {
+    Top,
+    Executor(String),
+    Profile(String),
+}
+#[derive(PartialEq, Eq)]
+enum Part {
+    Root,
+    Env,
+    Data,
+}
+
+/// Read a header without spaces. pyproject.toml needs the `tool.ml-exp` prefix, and
+/// ml-exp.toml may leave out `ml-exp`.
+fn settings_section(header: &str, pyproject: bool) -> Section {
+    let own = if pyproject {
+        header.strip_prefix("tool.").unwrap_or_default()
+    } else {
+        header
+    };
+    let prefixed = own
+        .strip_prefix("ml-exp")
+        .or_else(|| own.strip_prefix("ml_exp"));
+    if prefixed == Some("") {
+        return Section::Settings(Target::Top, Part::Root);
+    }
+    let name = match prefixed.and_then(|rest| rest.strip_prefix('.')) {
+        Some(name) => name,
+        None if pyproject => return Section::Ignored,
+        None => own,
+    };
+    let after = |plural, singular| {
+        name.strip_prefix(plural)
+            .or_else(|| name.strip_prefix(singular))
+    };
+    if name == "env" {
+        Section::Settings(Target::Top, Part::Env)
+    } else if name == "data" {
+        Section::Settings(Target::Top, Part::Data)
+    } else if let Some(rest) = after("executors.", "executor.") {
+        named_section(rest, Target::Executor)
+    } else if let Some(rest) = after("profiles.", "profile.") {
+        named_section(rest, Target::Profile)
+    } else {
+        Section::Ignored
+    }
+}
+
+fn named_section(rest: &str, target: fn(String) -> Target) -> Section {
+    let (name, part) = if let Some(name) = rest.strip_suffix(".env") {
+        (name, Part::Env)
+    } else if let Some(name) = rest.strip_suffix(".data") {
+        (name, Part::Data)
+    } else {
+        (rest, Part::Root)
+    };
+    let name = unquote_key(name);
+    if name.is_empty() || part == Part::Root && name.contains('.') {
+        Section::Ignored
+    } else {
+        Section::Settings(target(name), part)
+    }
+}
+
 pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoConfig), Error> {
     let mut cfg = RepoConfig::default();
     let mut section = if pyproject {
         Section::Ignored
     } else {
-        Section::Root
+        Section::Settings(Target::Top, Part::Root)
     };
     let mut found_tool = !pyproject;
     let mut workspace = None;
 
     let mut lines = text.lines().enumerate().peekable();
     while let Some((lineno, raw_line)) = lines.next() {
-        let line = strip_toml_comment(raw_line).trim();
+        let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -60,78 +134,8 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
                 section = Section::Display(name);
                 continue;
             }
-            section = if pyproject {
-                match norm.as_str() {
-                    "tool.ml-exp" | "tool.ml_exp" => {
-                        found_tool = true;
-                        Section::Root
-                    }
-                    "tool.ml-exp.env" | "tool.ml_exp.env" => {
-                        found_tool = true;
-                        Section::Env
-                    }
-                    "tool.ml-exp.data" | "tool.ml_exp.data" => {
-                        found_tool = true;
-                        Section::Data
-                    }
-                    other => {
-                        if let Some(rest) = other
-                            .strip_prefix("tool.ml-exp.executors.")
-                            .or_else(|| other.strip_prefix("tool.ml_exp.executors."))
-                            .or_else(|| other.strip_prefix("tool.ml-exp.executor."))
-                            .or_else(|| other.strip_prefix("tool.ml_exp.executor."))
-                        {
-                            let s = parse_named_section(rest, false);
-                            if s != Section::Ignored {
-                                found_tool = true;
-                            }
-                            s
-                        } else if let Some(rest) = other
-                            .strip_prefix("tool.ml-exp.profiles.")
-                            .or_else(|| other.strip_prefix("tool.ml_exp.profiles."))
-                            .or_else(|| other.strip_prefix("tool.ml-exp.profile."))
-                            .or_else(|| other.strip_prefix("tool.ml_exp.profile."))
-                        {
-                            let s = parse_named_section(rest, true);
-                            if s != Section::Ignored {
-                                found_tool = true;
-                            }
-                            s
-                        } else {
-                            Section::Ignored
-                        }
-                    }
-                }
-            } else {
-                match norm.as_str() {
-                    "ml-exp" | "ml_exp" => Section::Root,
-                    "env" | "ml-exp.env" | "ml_exp.env" => Section::Env,
-                    "data" | "ml-exp.data" | "ml_exp.data" => Section::Data,
-                    other => {
-                        if let Some(rest) = other
-                            .strip_prefix("executors.")
-                            .or_else(|| other.strip_prefix("executor."))
-                            .or_else(|| other.strip_prefix("ml-exp.executors."))
-                            .or_else(|| other.strip_prefix("ml_exp.executors."))
-                            .or_else(|| other.strip_prefix("ml-exp.executor."))
-                            .or_else(|| other.strip_prefix("ml_exp.executor."))
-                        {
-                            parse_named_section(rest, false)
-                        } else if let Some(rest) = other
-                            .strip_prefix("profiles.")
-                            .or_else(|| other.strip_prefix("profile."))
-                            .or_else(|| other.strip_prefix("ml-exp.profiles."))
-                            .or_else(|| other.strip_prefix("ml_exp.profiles."))
-                            .or_else(|| other.strip_prefix("ml-exp.profile."))
-                            .or_else(|| other.strip_prefix("ml_exp.profile."))
-                        {
-                            parse_named_section(rest, true)
-                        } else {
-                            Section::Ignored
-                        }
-                    }
-                }
-            };
+            section = settings_section(&norm, pyproject);
+            found_tool |= section != Section::Ignored;
             continue;
         }
         if section == Section::Ignored {
@@ -148,7 +152,7 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
             let Some((_, next_raw)) = lines.next() else {
                 return Err(parse_err(lineno + 1, "unclosed array or inline table"));
             };
-            let piece = strip_toml_comment(next_raw).trim();
+            let piece = strip_comment(next_raw).trim();
             if !piece.is_empty() {
                 rhs.push(' ');
                 rhs.push_str(piece);
@@ -176,9 +180,7 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
             Section::Periodic => {
                 let bad = || parse_err(lineno + 1, "invalid periodic_eval option");
                 let value = match key.as_str() {
-                    "command" => serde_json::json!(
-                        crate::toml_lite::parse_string_list(&rhs).ok_or_else(bad)?
-                    ),
+                    "command" => serde_json::json!(parse_string_list(&rhs).ok_or_else(bad)?),
                     "executor" | "runtime" | "runtime_id" | "label" => {
                         serde_json::json!(parse_string(&rhs).ok_or_else(bad)?)
                     }
@@ -205,63 +207,28 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
                     _ => return Err(bad()),
                 }
             }
-            Section::Env => {
-                let val = parse_scalar_as_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
-                cfg.env.insert(key, val);
-            }
-            Section::Data => {
-                let val = parse_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
-                let parsed = submit::parse_data(&format!("{key}={val}"))
-                    .map_err(|e| parse_err(lineno + 1, &e))?;
-                cfg.data.retain(|(n, _)| n != &parsed.0);
-                cfg.data.push(parsed);
-            }
-            Section::Root => apply_root_key(&mut cfg, &key, &rhs, lineno + 1)?,
-            Section::ExecutorRoot(name) => {
-                let entry = cfg.executors.entry(name.clone()).or_default();
-                apply_root_key(entry, &key, &rhs, lineno + 1)?;
-            }
-            Section::ExecutorEnv(name) => {
-                let val = parse_scalar_as_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
-                cfg.executors
-                    .entry(name.clone())
-                    .or_default()
-                    .env
-                    .insert(key, val);
-            }
-            Section::ExecutorData(name) => {
-                let val = parse_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
-                let parsed = submit::parse_data(&format!("{key}={val}"))
-                    .map_err(|e| parse_err(lineno + 1, &e))?;
-                let entry = cfg.executors.entry(name.clone()).or_default();
-                entry.data.retain(|(n, _)| n != &parsed.0);
-                entry.data.push(parsed);
-            }
-            Section::ProfileRoot(name) => {
-                let entry = cfg.profiles.entry(name.clone()).or_default();
-                apply_root_key(entry, &key, &rhs, lineno + 1)?;
-            }
-            Section::ProfileEnv(name) => {
-                let val = parse_scalar_as_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
-                cfg.profiles
-                    .entry(name.clone())
-                    .or_default()
-                    .env
-                    .insert(key, val);
-            }
-            Section::ProfileData(name) => {
-                let val = parse_string(&rhs)
-                    .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
-                let parsed = submit::parse_data(&format!("{key}={val}"))
-                    .map_err(|e| parse_err(lineno + 1, &e))?;
-                let entry = cfg.profiles.entry(name.clone()).or_default();
-                entry.data.retain(|(n, _)| n != &parsed.0);
-                entry.data.push(parsed);
+            Section::Settings(target, part) => {
+                let config = match target {
+                    Target::Top => &mut cfg,
+                    Target::Executor(name) => cfg.executors.entry(name.clone()).or_default(),
+                    Target::Profile(name) => cfg.profiles.entry(name.clone()).or_default(),
+                };
+                match part {
+                    Part::Root => apply_root_key(config, &key, &rhs, lineno + 1)?,
+                    Part::Env => {
+                        let val = parse_scalar_as_string(&rhs)
+                            .ok_or_else(|| parse_err(lineno + 1, "invalid env string"))?;
+                        config.env.insert(key, val);
+                    }
+                    Part::Data => {
+                        let val = parse_string(&rhs)
+                            .ok_or_else(|| parse_err(lineno + 1, "data target must be a string"))?;
+                        let parsed = submit::parse_data(&format!("{key}={val}"))
+                            .map_err(|e| parse_err(lineno + 1, &e))?;
+                        config.data.retain(|(n, _)| n != &parsed.0);
+                        config.data.push(parsed);
+                    }
+                }
             }
             Section::Ignored => {}
         }

@@ -63,6 +63,20 @@ pub fn validate_health(value: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether this daemon lists the capability.
+pub(crate) fn offers(health: &Value, name: &str) -> bool {
+    health["capabilities"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|v| v == name))
+}
+pub(crate) fn require(health: &Value, name: &str, missing: &'static str) -> Result<(), Error> {
+    if offers(health, name) {
+        Ok(())
+    } else {
+        Err(Error::Observation(missing))
+    }
+}
+
 /// Saved state can contain signed capabilities. Require a bounded private
 /// regular file; do not echo its contents or path on failure.
 pub fn load_saved(path: &Path) -> Result<Value, Error> {

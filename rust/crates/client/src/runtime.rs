@@ -161,14 +161,11 @@ impl Command {
     }
 }
 pub fn execute(client: &Client, plan: Plan, health: &Value) -> Result<Value, Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-runtime-builds.v1"))
-    {
-        return Err(Error::Observation(
-            "server has not configured native runtime builds",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-runtime-builds.v1",
+        "server has not configured native runtime builds",
+    )?;
     let value = match plan.body {
         Some(body) => client.post(&plan.path, &body)?,
         None => client.get(&plan.path)?,
@@ -198,14 +195,11 @@ pub fn build(
     wait: bool,
     mut on_status: impl FnMut(&str),
 ) -> Result<Value, Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-runtime-builds.v1"))
-    {
-        return Err(Error::Observation(
-            "server has not configured native runtime builds",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-runtime-builds.v1",
+        "server has not configured native runtime builds",
+    )?;
     ml_exp_core::identity::validate_id(project).map_err(|_| invalid())?;
     ml_exp_core::identity::validate_id(executor).map_err(|_| invalid())?;
     let df_path = dir.join(dockerfile);

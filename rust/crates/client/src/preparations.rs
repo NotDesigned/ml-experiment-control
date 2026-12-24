@@ -69,14 +69,11 @@ pub fn prepare(
     state: &Path,
     health: &Value,
 ) -> Result<Value, Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-experiment-preparations.v1"))
-    {
-        return Err(Error::Observation(
-            "server has not configured experiment preparations",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-experiment-preparations.v1",
+        "server has not configured experiment preparations",
+    )?;
     let id = request.id(project).map_err(|_| invalid())?;
     let recovery = format!("/api/projects/{project}/experiment-preparations/{id}");
     let seed = json!({"server":client.base_url(),"config_sha256":ml_exp_core::canonical::protocol_identity(&json!(request)).map_err(|_|invalid())?,"project":project,"run_id":request.run.get("run_id"),"preparation":{"preparation_id":id},"request":request,"recovery_path":recovery});

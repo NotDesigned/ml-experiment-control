@@ -230,14 +230,11 @@ pub fn set_alias(
     )
 }
 fn capability(health: &Value) -> Result<(), Error> {
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|s| s == "native-datasets.v1"))
-    {
-        return Err(Error::Observation(
-            "native dataset delivery is not configured on this server",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-datasets.v1",
+        "native dataset delivery is not configured on this server",
+    )?;
     Ok(())
 }
 fn state(mut value: Value, project: &str, executor: &str, asset: &str) -> Result<State, Error> {
@@ -325,14 +322,11 @@ pub fn import_oss(
     validate(project, executor, None)?;
     source.validate().map_err(|_| Error::Path)?;
     capability(health)?;
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-oss-dataset-import.v2"))
-    {
-        return Err(Error::Observation(
-            "in-region OSS import requires the upgraded client and server (native-oss-dataset-import.v2)",
-        ));
-    }
+    crate::session::require(
+        health,
+        "native-oss-dataset-import.v2",
+        "in-region OSS import requires the upgraded client and server (native-oss-dataset-import.v2)",
+    )?;
     let asset = source.asset_id();
     let outcome = (|| {
         let value = send(

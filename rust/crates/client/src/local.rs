@@ -263,14 +263,11 @@ pub fn attach(
     }
     save(&state, &saved)?;
     let health = client.health()?;
-    if !health["capabilities"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v == "native-local-metrics.v1"))
-    {
-        return Err(Error::Observation(
-            "server does not support native-local-metrics.v1",
-        ));
-    }
+    crate::session::require(
+        &health,
+        "native-local-metrics.v1",
+        "server does not support native-local-metrics.v1",
+    )?;
     let mut value = client.post(
         &format!("/api/projects/{project}/local-runs"),
         &json!(saved.request),

@@ -104,13 +104,6 @@ pub fn preflight_with_seeds(
             }));
         }
     }
-    if !spec.shared_datasets.is_empty() {
-        if let Some(old_ver) = backend.as_ref().and_then(pre_029_agent_session_version) {
-            warnings.push(format!(
-                "shared dataset mount on {chosen_id} requires ml-exp-worker-rs >= 0.29.0, but online agent session reports {old_ver}; upgrade ml-exp-worker-rs on {chosen_id} before submitting"
-            ));
-        }
-    }
     if let Ok(preflight_archive) =
         sources::pack_directory_with_excludes(&spec.directory, &spec.exclude)
     {

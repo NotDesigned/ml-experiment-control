@@ -307,14 +307,14 @@ pub(super) fn apply_root_key(
             }
         }
         "env" => {
-            for (k, v) in parse_inline_table(rhs)
+            for (k, v) in parse_inline_table(rhs, true)
                 .ok_or_else(|| parse_err(line, "invalid inline env table"))?
             {
                 cfg.env.insert(k, v);
             }
         }
         "data" => {
-            for (k, v) in parse_inline_table(rhs)
+            for (k, v) in parse_inline_table(rhs, true)
                 .ok_or_else(|| parse_err(line, "invalid inline data table"))?
             {
                 let parsed =
@@ -337,26 +337,6 @@ pub(super) fn parse_err(line: usize, msg: &str) -> Error {
     Error::Submit(format!("ml-exp repo config line {line}: {msg}"))
 }
 
-pub(super) fn strip_toml_comment(line: &str) -> &str {
-    crate::toml_lite::strip_comment(line)
-}
-
-pub(super) fn unquote_key(raw: &str) -> String {
-    crate::toml_lite::unquote_key(raw)
-}
-
-pub(super) fn parse_bool(raw: &str) -> Option<bool> {
-    crate::toml_lite::parse_bool(raw)
-}
-
-pub(super) fn parse_string(raw: &str) -> Option<String> {
-    crate::toml_lite::parse_string(raw)
-}
-
-pub(super) fn parse_scalar_as_string(raw: &str) -> Option<String> {
-    crate::toml_lite::parse_scalar_as_string(raw)
-}
-
 pub(super) fn parse_string_array(raw: &str) -> Option<Vec<String>> {
     if let Some(single) = parse_string(raw) {
         return Some(
@@ -369,8 +349,4 @@ pub(super) fn parse_string_array(raw: &str) -> Option<Vec<String>> {
         );
     }
     crate::toml_lite::parse_string_list(raw)
-}
-
-pub(super) fn parse_inline_table(raw: &str) -> Option<Vec<(String, String)>> {
-    crate::toml_lite::parse_inline_table(raw, true)
 }

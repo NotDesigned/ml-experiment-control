@@ -124,22 +124,4 @@ fn shared_datasets_populate_request_shared_data_and_check_agent_version() {
         sd_req.run.get("shared_data"),
         Some(&json!(["fineweb_500m"]))
     );
-
-    let old_cap = json!({
-        "data": {
-            "kind": "agent",
-            "agent": { "sessions": [{"agent_version": "0.28.0"}] }
-        }
-    });
-    assert_eq!(
-        pre_029_agent_session_version(&old_cap).as_deref(),
-        Some("0.28.0")
-    );
-    let new_cap = json!({
-        "data": {
-            "kind": "agent",
-            "agent": { "sessions": [{"agent_version": "0.29.0"}] }
-        }
-    });
-    assert_eq!(pre_029_agent_session_version(&new_cap), None);
 }

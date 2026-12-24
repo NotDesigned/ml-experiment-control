@@ -16,10 +16,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PsArgs) -> CommandResult {
     if !(1..=500).contains(&limit) {
         return Err("ps --limit must be 1..500".into());
     }
-    let health = client.health()?;
+    client.health()?;
     let value = fetch_active_runs(
         client,
-        &health,
         limit,
         state.as_deref(),
         all,

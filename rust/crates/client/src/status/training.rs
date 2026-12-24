@@ -326,7 +326,9 @@ pub fn observe(
     loop {
         step = match step {
             Step::Complete(mut value) => {
-                if capability(health, "metric-health.v1") && value["attempt_id"].is_string() {
+                if crate::session::offers(health, "metric-health.v1")
+                    && value["attempt_id"].is_string()
+                {
                     let path = format!(
                         "/api/runs/{}/{}/tracking",
                         observation::segment(value["project"].as_str().ok_or(Error::Response)?)?,

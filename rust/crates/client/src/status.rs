@@ -55,13 +55,6 @@ fn checked(value: &Value, project: &str, run: &str, attempt: Option<&str>) -> Re
     )?;
     Ok(())
 }
-fn capability(health: &Value, name: &str) -> bool {
-    health
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(name)))
-}
-
 pub enum Step {
     Read(Read),
     Complete(Value),
@@ -149,8 +142,11 @@ fn identity_step(
                 progress: json!({"availability":"NOT_OBSERVED","diagnostic":null}),
                 collection: json!({}),
                 collection_error: None,
-                progress_enabled: capability(&health, "execution-progress.v1"),
-                preparations_enabled: capability(&health, "native-experiment-preparations.v1"),
+                progress_enabled: crate::session::offers(&health, "execution-progress.v1"),
+                preparations_enabled: crate::session::offers(
+                    &health,
+                    "native-experiment-preparations.v1",
+                ),
                 details,
                 saved,
             }

@@ -176,35 +176,27 @@ pub fn execute(client: &Client, plan: &Plan, health: &Value) -> Result<Value, Er
         "native-submissions.v1"
     };
     let scheduler_refresh = plan.path.ends_with("/refresh")
-        && health["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == "native-scheduler-observation.v1"));
+        && session::offers(health, "native-scheduler-observation.v1");
     let checkpoint_read = matches!(plan.expected, Expected::Checkpoints { .. })
-        && health["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == "checkpoint-record-read.v1"));
-    if !(health["capabilities"]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|v| v == capability))
-        || scheduler_refresh
-        || checkpoint_read)
+        && session::offers(health, "checkpoint-record-read.v1");
+    if !(session::offers(health, capability) || scheduler_refresh || checkpoint_read)
         || plan.executes && health["scheduler_mutations"] != true
     {
         return Err(Error::Observation(
             "daemon has not enabled this native submission operation; no request sent",
         ));
     }
-    if leaves_attempt(plan)
-        && !health["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == RUN_CENTRIC))
-    {
+    if leaves_attempt(plan) && !session::offers(health, RUN_CENTRIC) {
         return Err(Error::Observation(
             "this server cannot choose the Attempt; name it with --attempt or its attempt_id; no request sent",
         ));
     }
     client
-        .send_submission(plan)
+        .send(
+            plan.path(),
+            plan.body(),
+            Some(std::time::Duration::from_secs(150)),
+        )
         .and_then(|value| response(plan, value))
         .map_err(|error| {
             if plan.is_mutation()

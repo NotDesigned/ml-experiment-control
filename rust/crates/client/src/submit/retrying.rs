@@ -154,10 +154,7 @@ pub fn retry(
             // refuses a checkpoint of another Attempt by saying so.
             resume_from: checkpoint.map(|checkpoint_id| Reference {
                 run_id: latest.run_id.clone(),
-                attempt_id: if health["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|v| v == submissions::RUN_CENTRIC))
-                {
+                attempt_id: if crate::session::offers(&health, submissions::RUN_CENTRIC) {
                     String::new()
                 } else {
                     attempt.clone()

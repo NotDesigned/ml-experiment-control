@@ -101,9 +101,7 @@ pub fn upload_with(
             base: format!("{base}/{asset}"),
             tail: format!("/datasets/{project}/{executor}/{}/parts", definition.sha256),
         };
-        let offered = health["capabilities"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|name| name == DIRECT_UPLOAD));
+        let offered = crate::session::offers(health, DIRECT_UPLOAD);
         let mut use_direct = !via_server && offered;
         let mut sent_directly = false;
         if !via_server && !offered {

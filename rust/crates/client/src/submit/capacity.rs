@@ -141,36 +141,6 @@ pub(super) fn preflight_capacity_warnings(
     warnings
 }
 
-pub(super) fn agent_version_supports_shared_mounts(ver: &str) -> bool {
-    let mut parts = ver.trim().trim_start_matches('v').split('.');
-    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-    match (major, minor) {
-        (Some(maj), Some(min)) => (maj, min) >= (0, 29),
-        _ => false,
-    }
-}
-
-pub(super) fn pre_029_agent_session_version(cap_doc: &Value) -> Option<String> {
-    if cap_doc.pointer("/data/kind").and_then(Value::as_str) != Some("agent") {
-        return None;
-    }
-    let sessions = cap_doc
-        .pointer("/data/agent/sessions")
-        .and_then(Value::as_array)
-        .filter(|arr| !arr.is_empty())?;
-    if sessions.iter().any(|s| {
-        s["agent_version"]
-            .as_str()
-            .is_some_and(agent_version_supports_shared_mounts)
-    }) {
-        return None;
-    }
-    sessions
-        .iter()
-        .find_map(|s| s["agent_version"].as_str().map(str::to_owned))
-}
-
 pub(super) fn validate_environment(spec: &Spec) -> Result<(), Error> {
     if let Some(key) = ml_exp_core::environment::invalid_key(&spec.env) {
         let key = if key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

@@ -162,22 +162,34 @@ impl Client {
         body: &serde_json::Value,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, Error> {
-        let endpoint = api_url(&self.base, path)?;
         let bytes = serde_json::to_vec(body).map_err(|_| Error::Response)?;
         if bytes.len() > 8 * 1024 * 1024 {
             return Err(Error::Response);
         }
-        let mut req = self
+        self.send(path, Some(&bytes), timeout)
+    }
+
+    /// Post a JSON body once, or read the path when there is none. Only a read is retried.
+    pub(crate) fn send(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value, Error> {
+        let endpoint = api_url(&self.base, path)?;
+        let Some(body) = body else {
+            return self.get_with_retry(endpoint, timeout);
+        };
+        let mut request = self
             .http
             .post(endpoint)
             .bearer_auth(&self.token)
-            .header("content-type", "application/json")
-            .body(bytes);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec());
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
         }
-        let response = req.send().map_err(|_| Error::Transport)?;
-        self.decode(response)
+        self.decode(request.send().map_err(|_| Error::Transport)?)
     }
 
     pub fn delete(&self, path: &str) -> Result<serde_json::Value, Error> {
@@ -189,50 +201,6 @@ impl Client {
             .send()
             .map_err(|_| Error::Transport)?;
         self.decode(response)
-    }
-
-    pub(crate) fn send_project(
-        &self,
-        plan: &crate::projects::Plan,
-    ) -> Result<serde_json::Value, Error> {
-        let endpoint = api_url(&self.base, plan.path())?;
-        if let Some(body) = plan.body() {
-            if body.len() > crate::projects::MAX_REQUEST_BYTES {
-                return Err(Error::Response);
-            }
-            let response = self
-                .http
-                .post(endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_vec())
-                .bearer_auth(&self.token)
-                .send()
-                .map_err(|_| Error::Transport)?;
-            self.decode(response)
-        } else {
-            self.get_with_retry(endpoint, None)
-        }
-    }
-
-    pub(crate) fn send_submission(
-        &self,
-        plan: &crate::submissions::Plan,
-    ) -> Result<serde_json::Value, Error> {
-        let endpoint = api_url(&self.base, plan.path())?;
-        if let Some(body) = plan.body() {
-            let response = self
-                .http
-                .post(endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_vec())
-                .bearer_auth(&self.token)
-                .timeout(Duration::from_secs(150))
-                .send()
-                .map_err(|_| Error::Transport)?;
-            self.decode(response)
-        } else {
-            self.get_with_retry(endpoint, Some(Duration::from_secs(150)))
-        }
     }
 
     /// Consume one finite source archive; only a validated typed plan can pick
@@ -259,21 +227,7 @@ impl Client {
         &self,
         plan: &crate::artifacts::Plan,
     ) -> Result<serde_json::Value, Error> {
-        let endpoint = api_url(&self.base, plan.path())?;
-        if let Some(body) = plan.body() {
-            let response = self
-                .http
-                .post(endpoint)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.to_vec())
-                .bearer_auth(&self.token)
-                .timeout(Duration::from_secs(330))
-                .send()
-                .map_err(|_| Error::Transport)?;
-            self.decode(response)
-        } else {
-            self.get_with_retry(endpoint, Some(Duration::from_secs(330)))
-        }
+        self.send(plan.path(), plan.body(), Some(Duration::from_secs(330)))
     }
 
     pub(crate) fn download_artifact(
