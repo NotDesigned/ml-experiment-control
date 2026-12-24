@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.32 (2026-12-24)
+
+- Automatic reports of `attach-eval` name the cause, such as a missing metric or an unreadable file. Reports of an observation keep the fixed text of the message. FB-db6e614e1c0f507e, FB-2ea4a2ec1cc6a1fd.
+- Asking for results that are not published yet is reported as waiting, not as a bug. FB-c0f4b9f53c549fb8, FB-964bedb71b256acd, FB-ac495ee8639e91db.
+- Slurm and PAI write and read the options of a Run through the same code. Existing Runs and their worker configurations keep the same bytes.
+
 ## 0.45.31 (2026-12-24)
 
 - A Run is continued after a server restart only within 24 hours of the automatic cancellation. 0.45.30 had no limit and submitted jobs for Runs that were cancelled weeks earlier.
