@@ -144,9 +144,21 @@ fn classify(
             Error::Http(f) => {
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
+                let submit_conflicts = [
+                    "PREPARATION_ID_REQUIRED",
+                    "SHARED_DATASET_NOT_FOUND",
+                    "RUN_ALREADY_EXISTS",
+                ];
                 let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                let submit_conflict = command == "submit"
+                    && f.status == 409
+                    && submit_conflicts.contains(&f.error_code.as_str());
                 (
-                    if waits { "friction" } else { "bug" },
+                    if waits || submit_conflict {
+                        "friction"
+                    } else {
+                        "bug"
+                    },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
