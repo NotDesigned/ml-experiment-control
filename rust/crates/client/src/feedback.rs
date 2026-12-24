@@ -80,7 +80,7 @@ fn classify(
         match error {
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
             Error::Submit(s) => ("friction", validation_label(command, s)),
-            Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
+            Error::Observation(detail) => ("bug", format!("OBSERVATION_ERROR: {detail}")),
             _ => ("bug", code(&error.code()).to_owned()),
         }
     } else {
@@ -267,6 +267,19 @@ mod tests {
         assert_eq!(
             classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
             Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
+        );
+    }
+
+    #[test]
+    fn observation_errors_keep_the_cause_and_prior_event() {
+        let observed =
+            Error::Observation("this Run is still being prepared, so it has no results yet");
+        assert_eq!(
+            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&observed)),
+            Some((
+                "bug",
+                "OBSERVATION_ERROR: this Run is still being prepared, so it has no results yet after HTTP 503 API_ERROR".into()
+            ))
         );
     }
 
