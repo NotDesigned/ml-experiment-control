@@ -79,7 +79,37 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
-            Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Submit(s) => {
+                let attach_eval_label = if command == "attach-eval" {
+                    if s.starts_with(
+                        "evaluation finished with exit code 0, but no numeric metrics were found",
+                    ) {
+                        Some("ATTACH_EVAL_NO_METRICS")
+                    } else if s.starts_with("evaluation produced ")
+                        && s.contains("metric records (limit")
+                    {
+                        Some("ATTACH_EVAL_METRIC_LIMIT")
+                    } else if s == "derived evaluation batch exceeds 2 MiB limit" {
+                        Some("ATTACH_EVAL_BATCH_TOO_LARGE")
+                    } else if s.starts_with("invalid JSON on line ") && s.contains(" of ") {
+                        Some("ATTACH_EVAL_METRICS_FILE_INVALID")
+                    } else if s.starts_with("--metrics-file ") && s.ends_with(" is empty") {
+                        Some("ATTACH_EVAL_METRICS_FILE_EMPTY")
+                    } else if s.starts_with("cannot read --metrics-file ") {
+                        Some("ATTACH_EVAL_METRICS_FILE_READ")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    "friction",
+                    attach_eval_label
+                        .unwrap_or_else(|| validation_label(command, s))
+                        .into(),
+                )
+            }
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
             _ => ("bug", code(&error.code()).to_owned()),
         }
@@ -334,6 +364,58 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn attach_eval_submit_validation_preserves_specific_causes() {
+        let cases = [
+            (
+                "evaluation finished with exit code 0, but no numeric metrics were found in output",
+                "ATTACH_EVAL_NO_METRICS",
+            ),
+            (
+                "evaluation produced 129 metric records (limit 128)",
+                "ATTACH_EVAL_METRIC_LIMIT",
+            ),
+            (
+                "derived evaluation batch exceeds 2 MiB limit",
+                "ATTACH_EVAL_BATCH_TOO_LARGE",
+            ),
+            (
+                "invalid JSON on line 3 of synthetic-results.json: expected value",
+                "ATTACH_EVAL_METRICS_FILE_INVALID",
+            ),
+            (
+                "--metrics-file synthetic.json is empty",
+                "ATTACH_EVAL_METRICS_FILE_EMPTY",
+            ),
+            (
+                "cannot read --metrics-file synthetic.json: permission denied",
+                "ATTACH_EVAL_METRICS_FILE_READ",
+            ),
+        ];
+        for (detail, label) in cases {
+            assert_eq!(
+                classify("attach-eval", None, Some(&Error::Submit(detail.into())))
+                    .unwrap()
+                    .1,
+                label
+            );
+        }
+
+        assert_eq!(
+            classify(
+                "submit",
+                None,
+                Some(&Error::Submit(
+                    "evaluation finished with exit code 0, but no numeric metrics were found"
+                        .into()
+                ))
+            )
+            .unwrap()
+            .1,
+            "SUBMIT_VALIDATION"
+        );
     }
 
     #[test]
