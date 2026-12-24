@@ -259,6 +259,16 @@ pub(super) fn validate_executor_inputs(
             "{executor_id} uses ht-run, which cannot bind --shared-data read-only. Use --data on an executor with managed dataset support"
         )));
     }
+    let slurm_non_apptainer = executor["kind"] == "slurm"
+        && executor
+            .pointer("/capabilities/launcher")
+            .and_then(Value::as_str)
+            != Some("apptainer");
+    if slurm_non_apptainer && !spec.shared_datasets.is_empty() {
+        return Err(Error::Submit(format!(
+            "{executor_id} Slurm launcher cannot enforce --shared-data read-only mounts; use an Apptainer executor"
+        )));
+    }
     validate_glob_executor(spec, executor_id, executor)?;
     if spec.shared_datasets.is_empty() {
         return Ok(());
