@@ -177,12 +177,4 @@ impl Service {
         )?;
         Ok(sent)
     }
-
-    /// Actions of CANCELLED Attempts that were stopped by our own `--min-gpus` fallback
-    /// controller and still need their scaled-down continuation Attempt dispatched.
-    pub fn pending_gpu_fallbacks(&self) -> cloud::Result<BTreeSet<String>> {
-        self.pending_after_marker(".gpu-fallback.json", |_, prepared| {
-            self.next_dispatched(&prepared.execution.binding) == Some(false)
-        })
-    }
 }

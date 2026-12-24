@@ -102,17 +102,24 @@ impl Service {
         if let Some(img) = explicit.filter(|s| !s.trim().is_empty()) {
             return Ok(img.trim().to_owned());
         }
+        let pinned = |saved: &Value| {
+            let image = saved["execution"]["job"]["image"].as_str()?;
+            image.contains("@sha256:").then(|| image.to_owned())
+        };
         // Check mounted runs' slots first (highest chance of matching torch/safetensors/etc.)
-        for (proj, run_id, attempt_id) in mounted_targets {
-            if let Ok(stem) = Self::attempt_slot(proj, run_id, attempt_id) {
-                let slot_file = format!("{stem}.json");
-                if let Ok(v) = read(&self.slots, &slot_file) {
-                    if let Some(img) = v["execution"]["job"]["image"].as_str() {
-                        if img.contains("@sha256:") {
-                            return Ok(img.to_owned());
-                        }
-                    }
-                }
+        for (project, run, attempt) in mounted_targets {
+            let saved = Self::attempt_slot(project, run, attempt)
+                .and_then(|slot| read(&self.slots, &slot))
+                .ok()
+                // An agent's image is only a name. No provider can pull it.
+                .filter(|v| {
+                    v["execution"]["backend_id"]
+                        .as_str()
+                        .and_then(|id| self.try_backend(id))
+                        .is_some_and(|bk| !bk.adapter.profile.is_agent())
+                });
+            if let Some(image) = saved.as_ref().and_then(pinned) {
+                return Ok(image);
             }
         }
         // Fallback: most recently modified prepared slot on this executor.
@@ -138,10 +145,8 @@ impl Service {
         for (_, name) in recent.into_iter().take(32) {
             if let Ok(v) = read(&self.slots, &name) {
                 if v["execution"]["backend_id"].as_str() == Some(executor) {
-                    if let Some(img) = v["execution"]["job"]["image"].as_str() {
-                        if img.contains("@sha256:") {
-                            return Ok(img.to_owned());
-                        }
+                    if let Some(image) = pinned(&v) {
+                        return Ok(image);
                     }
                 }
             }

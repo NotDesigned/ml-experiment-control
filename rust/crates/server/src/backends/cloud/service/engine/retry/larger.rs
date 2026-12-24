@@ -29,7 +29,7 @@ impl Service {
         if cur_gpus >= target_gpus {
             return Ok(false);
         }
-        let Some((marker_name, has_marker, state)) = self.marker(&prepared, ".gpu-upscale.json")?
+        let Some((marker_name, has_marker, state)) = self.marker(&prepared, steps::GPU_UPSCALE)?
         else {
             return Ok(false);
         };
@@ -188,21 +188,5 @@ impl Service {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Actions of CANCELLED Attempts that were cancelled by `--allocation auto` fallback
-    /// (after `CheckSelfQuotaFailed`) and still need their `allow_idle` Attempt dispatched.
-    pub fn pending_alloc_fallbacks(&self) -> cloud::Result<BTreeSet<String>> {
-        self.pending_after_marker(".alloc-fallback.json", |_, prepared| {
-            let b = &prepared.execution.binding;
-            self.current_attempt(&b.project, &b.run_id)
-                .is_ok_and(|current| current == b.attempt_id)
-                && self
-                    .outbox
-                    .optional_status(&prepared.execution.job)
-                    .is_ok_and(|state| {
-                        state.is_some_and(|v| v["observation"]["state"] == "CANCELLED")
-                    })
-        })
     }
 }

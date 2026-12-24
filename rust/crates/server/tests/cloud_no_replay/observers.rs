@@ -226,16 +226,7 @@ fn a_retried_attempt_is_observed_with_reads_only() {
         let prepared = f.prepare(&service, "train");
         let action = prepared["submission_id"].as_str().unwrap().to_owned();
         assert_ne!(action, first);
-        let slot = f
-            .settings
-            .registry_root
-            .join("cloud-submissions/slots")
-            .join(format!(
-                "{}.json",
-                native::attempt_slot("demo", "train", "attempt-002").unwrap()
-            ));
-        let saved: Value = serde_json::from_slice(&fs::read(slot).unwrap()).unwrap();
-        let execution: Execution = serde_json::from_value(saved["execution"].clone()).unwrap();
+        let execution = f.saved("train", "attempt-002");
         assert_eq!(execution.job.attempt_id, "attempt-002");
         f.provider.bind(&execution.job);
         f.provider.world().terminal = false;
@@ -264,6 +255,68 @@ fn a_retried_attempt_is_observed_with_reads_only() {
         assert_eq!(f.provider.reads(), reads + 3);
         assert_eq!(f.provider.creates(), 2);
     }
+}
+
+/// The step to fewer GPUs cancels the queued job first. A restart before the next job is
+/// sent must not leave the Run cancelled: the new daemon sends the smaller Attempt, once.
+#[test]
+fn a_restart_after_a_queue_fallback_still_sends_the_smaller_attempt() {
+    let f = Fixture::new(Kind::Pai);
+    let service = f.open();
+    let mut request = f.run_request("train");
+    request.resources.gpus = 2;
+    request.min_gpus = Some(1);
+    service.create_run("demo", request, T_CREATE).unwrap();
+    let prepared = f.prepare(&service, "train");
+    let action = prepared["submission_id"].as_str().unwrap().to_owned();
+    f.provider.bind(&f.saved("train", "attempt-001").job);
+    f.provider.world().status_override = Some("Queuing".into());
+    f.execute(&service, &action).unwrap();
+    let state = |service: &Service| {
+        f.get(service, &action)["cloud_observation"]["observation"]["state"].clone()
+    };
+    assert_eq!(state(&service), "QUEUED");
+    service
+        .maybe_fallback_queued_gpus(&action, T_GATE_EXPIRED, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(state(&service), "CANCELLED");
+    assert_eq!(f.provider.creates(), 1);
+    drop(service);
+
+    let mut observer = observer(Arc::new(f.open()));
+    observer.walk(0..120);
+    assert_eq!(f.saved("train", "attempt-002").job.gpus, 1);
+    assert_eq!(f.provider.creates(), 2);
+}
+
+/// `exec --image` says that it defaults to the mounted Run's image. Another Run prepared
+/// later on the same executor must not decide it.
+#[test]
+fn a_diagnostic_uses_the_image_of_the_run_it_mounts() {
+    let mut f = Fixture::new(Kind::Pai);
+    let mut newer = f.runtime.clone();
+    newer.runtime_id = format!("runtime.{}", "4".repeat(64));
+    newer.image = format!("registry.example/team/code@sha256:{}", "5".repeat(64));
+    let mut config: Value = serde_json::from_slice(&f.config).unwrap();
+    config["backends"][0]["runtimes"][&newer.runtime_id] = serde_json::to_value(&newer).unwrap();
+    f.config = serde_json::to_vec(&config).unwrap();
+    let service = f.open();
+    f.ready(&service, "mounted");
+    let mut request = f.run_request("later");
+    request.runtime_id = newer.runtime_id.clone();
+    service.create_run("demo", request, T_CREATE).unwrap();
+    f.prepare(&service, "later");
+    let image = |run: &str| {
+        let request = serde_json::from_value(json!({"executor":f.executor,"project":"demo",
+            "mount_runs":[["", run]],"command":["true"]}))
+        .unwrap();
+        service
+            .start_ephemeral_exec(request, T_EXECUTE, &AtomicBool::new(false))
+            .unwrap()["image"]
+            .clone()
+    };
+    assert_eq!(image("mounted"), f.runtime.image);
+    assert_eq!(image("later"), newer.image);
 }
 
 /// One Slurm backend's configuration over the fixture's registry and source.

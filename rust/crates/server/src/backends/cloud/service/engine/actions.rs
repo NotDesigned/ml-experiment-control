@@ -303,7 +303,7 @@ impl Service {
         };
         drop(lock);
         // Ensure the background observer never skips this slot while cancellation is settling.
-        if let Ok(slot_stem) = Self::attempt_slot(
+        if let Ok(slot) = Self::attempt_slot(
             &execution.job.project,
             &execution.job.run_id,
             &execution.job.attempt_id,
@@ -311,7 +311,7 @@ impl Service {
             self.settled_slots
                 .lock()
                 .ok()
-                .map(|mut settled| settled.remove(&format!("{slot_stem}.json")));
+                .map(|mut settled| settled.remove(&slot));
         }
         // PAI DLC commonly reports "Stopping" on the immediate post-stop GetJob
         // and transitions to "Stopped" within 5-15s while PyTorch/NCCL tears down.

@@ -25,8 +25,7 @@ impl Service {
             return Ok(false);
         };
         let cur_gpus = prepared.execution.job.gpus;
-        let Some((marker_name, has_marker, state)) =
-            self.marker(&prepared, ".gpu-fallback.json")?
+        let Some((marker_name, has_marker, state)) = self.marker(&prepared, steps::GPU_FALLBACK)?
         else {
             return Ok(false);
         };
@@ -128,14 +127,5 @@ impl Service {
             return Ok(sent);
         }
         Ok(false)
-    }
-
-    /// Actions of CANCELLED Attempts stopped by `--target-gpus` / `--auto-upscale` that
-    /// still need their upgraded continuation Run authored and dispatched.
-    pub fn pending_gpu_upscales(&self) -> cloud::Result<BTreeSet<String>> {
-        self.pending_after_marker(".gpu-upscale.json", |marker, _| {
-            read(&self.slots, marker)
-                .is_ok_and(|v| v.get("dispatched").and_then(Value::as_bool) != Some(true))
-        })
     }
 }

@@ -1,6 +1,11 @@
 //! The steps that every automatic change of a job shares.
 use super::*;
 
+/// Marker suffixes, one for each change that cancels a job before it sends the next.
+pub(super) const GPU_FALLBACK: &str = ".gpu-fallback.json";
+pub(super) const ALLOCATION_FALLBACK: &str = ".alloc-fallback.json";
+pub(super) const GPU_UPSCALE: &str = ".gpu-upscale.json";
+
 impl Service {
     /// The saved Attempt, when this service may change its job by itself.
     pub(super) fn automatic(&self, action: &str) -> cloud::Result<Option<Prepared>> {
@@ -29,11 +34,11 @@ impl Service {
     pub(super) fn marker(
         &self,
         prepared: &Prepared,
-        suffix: &str,
+        kind: &str,
     ) -> cloud::Result<Option<(String, bool, Value)>> {
         let b = &prepared.execution.binding;
-        let stem = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
-        let name = format!("{stem}{suffix}");
+        let slot = Self::attempt_slot(&b.project, &b.run_id, &b.attempt_id)?;
+        let name = format!("{slot}{kind}");
         let exists = self.slots.entry_exists(OsStr::new(&name)).map_err(io)?;
         let state = self.outbox.optional_status(&prepared.execution.job)?;
         Ok(state.map(|state| (name, exists, state)))
@@ -85,35 +90,42 @@ impl Service {
         Some(sent().unwrap_or(false))
     }
 
-    /// Actions beside a marker of this kind that still need their next step.
-    pub(super) fn pending_after_marker(
-        &self,
-        suffix: &str,
-        waiting: impl Fn(&str, &Prepared) -> bool,
-    ) -> cloud::Result<BTreeSet<String>> {
+    /// Actions this service cancelled itself to change their GPUs or allocation, and whose
+    /// next job was not sent yet. A restart between the two steps leaves one behind.
+    pub fn pending_continuations(&self) -> cloud::Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         if !self.enabled || !self.creation {
             return Ok(out);
         }
         for name in self.slots.entry_names().map_err(io)? {
-            let Some((marker, stem)) = name
-                .to_str()
-                .and_then(|name| Some((name, name.strip_suffix(suffix)?)))
+            // A marker is named after the whole slot file, `.json` included.
+            let Some((name, slot, kind)) = name.to_str().and_then(|name| {
+                [GPU_FALLBACK, ALLOCATION_FALLBACK, GPU_UPSCALE]
+                    .into_iter()
+                    .find_map(|kind| Some((name, name.strip_suffix(kind)?, kind)))
+            }) else {
+                continue;
+            };
+            let saved = read(&self.slots, slot).ok();
+            let Some(prepared) = saved.and_then(|v| serde_json::from_value::<Prepared>(v).ok())
             else {
                 continue;
             };
-            let slot = format!("{stem}.json");
-            if !super::super::super::observer::preparation_slot(&slot) {
+            let b = &prepared.execution.binding;
+            let waiting = if kind == GPU_UPSCALE {
+                read(&self.slots, name).is_ok_and(|marker| marker["dispatched"] != true)
+            } else {
+                self.next_dispatched(b) == Some(false)
+            };
+            let cancelled = self
+                .outbox
+                .optional_status(&prepared.execution.job)
+                .is_ok_and(|v| v.is_some_and(|v| v["observation"]["state"] == "CANCELLED"));
+            if !waiting || !cancelled || !matches!(self.run_manifest(b), Ok(Some(_))) {
                 continue;
             }
-            let Some(prepared) = read(&self.slots, &slot)
-                .ok()
-                .and_then(|v| serde_json::from_value::<Prepared>(v).ok())
-            else {
-                continue;
-            };
             if let Some(action) = prepared.plan["action_id"].as_str() {
-                if waiting(marker, &prepared) && !self.auto_retry_settled(action) {
+                if !self.auto_retry_settled(action) {
                     out.insert(action.to_owned());
                 }
             }

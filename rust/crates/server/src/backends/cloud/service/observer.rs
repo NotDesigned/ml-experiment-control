@@ -20,14 +20,8 @@ impl Polled for Polling {
         if let Ok(extra) = self.0.pending_preempt_retries() {
             found.extend(extra);
         }
-        if let Ok(fallbacks) = self.0.pending_gpu_fallbacks() {
-            found.extend(fallbacks);
-        }
-        if let Ok(alloc_fallbacks) = self.0.pending_alloc_fallbacks() {
-            found.extend(alloc_fallbacks);
-        }
-        if let Ok(upscales) = self.0.pending_gpu_upscales() {
-            found.extend(upscales);
+        if let Ok(continuations) = self.0.pending_continuations() {
+            found.extend(continuations);
         }
         if let Ok((now, _)) = crate::projects::transition_context() {
             let _ = self.0.debug_expire(&now);

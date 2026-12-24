@@ -35,7 +35,7 @@ impl Service {
             return Ok(false);
         }
         let Some((marker_name, has_marker, state)) =
-            self.marker(&prepared, ".alloc-fallback.json")?
+            self.marker(&prepared, steps::ALLOCATION_FALLBACK)?
         else {
             return Ok(false);
         };

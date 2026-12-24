@@ -129,18 +129,22 @@ impl Fixture {
         let prepared = self.prepare(service, run);
         assert_eq!(prepared["status"], "PREPARED");
         let action = prepared["submission_id"].as_str().unwrap().to_owned();
+        let execution = self.saved(run, "attempt-001");
+        self.provider.bind(&execution.job);
+        (action, execution)
+    }
+    /// What the service saved for this Attempt before it sent anything.
+    pub(super) fn saved(&self, run: &str, attempt: &str) -> Execution {
         let slot = self
             .settings
             .registry_root
             .join("cloud-submissions/slots")
             .join(format!(
                 "{}.json",
-                native::attempt_slot("demo", run, "attempt-001").unwrap()
+                native::attempt_slot("demo", run, attempt).unwrap()
             ));
         let saved: Value = serde_json::from_slice(&fs::read(slot).unwrap()).unwrap();
-        let execution: Execution = serde_json::from_value(saved["execution"].clone()).unwrap();
-        self.provider.bind(&execution.job);
-        (action, execution)
+        serde_json::from_value(saved["execution"].clone()).unwrap()
     }
     pub(super) fn prepare(&self, service: &Service, run: &str) -> Value {
         service

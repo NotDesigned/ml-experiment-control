@@ -240,6 +240,7 @@ impl Service {
         }
     }
 
+    /// The name of the file that holds an Attempt, with its `.json`.
     pub(super) fn attempt_slot(project: &str, run: &str, attempt: &str) -> cloud::Result<String> {
         Ok(format!(
             "{}.json",

@@ -228,6 +228,7 @@ impl Transport for FakeProvider {
                 uncertain: false,
             }),
             "GetJobEvents" => Ok(json!({"Events":["scheduled"]})),
+            "ListQuotaWorkloads" => Ok(json!({"TotalCount":0,"Workloads":[]})),
             "ListWorkers" => Ok(json!({"workers":[]})),
             "ListTrainingJobEvents" => Ok(json!({"events":[]})),
             other => panic!("unexpected provider operation {other}"),

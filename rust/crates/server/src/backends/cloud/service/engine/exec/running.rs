@@ -95,19 +95,6 @@ impl Service {
             None
         };
 
-        let inferred_runtime_name = mounted_targets
-            .iter()
-            .find_map(|(proj, run_id, attempt_id)| {
-                let stem = Self::attempt_slot(proj, run_id, attempt_id).ok()?;
-                let v = read(&self.slots, &format!("{stem}.json")).ok()?;
-                let img = v["execution"]["job"]["image"].as_str()?;
-                img.strip_prefix("agent-runtime/")
-                    .and_then(|rest| rest.split('@').next())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "host".to_owned());
-
         if backend.adapter.profile.is_agent() {
             let (any_online, any_exec) = self.agent_broker.exec_online_status(&req.executor);
             if !any_online {
@@ -136,7 +123,7 @@ impl Service {
             self.agent_broker.enqueue_exec(
                 exec_id.clone(),
                 req.executor.clone(),
-                inferred_runtime_name,
+                "host".to_owned(),
                 req.gpus,
                 req.cpus.clamp(1, 32),
                 req.memory_gb.clamp(1, 256),
