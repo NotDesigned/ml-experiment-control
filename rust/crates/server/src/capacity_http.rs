@@ -7,7 +7,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use std::sync::Arc;
@@ -35,9 +34,9 @@ fn mark_hidden(rows: &mut [serde_json::Value], ids: &str) {
     }
 }
 
-async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
+async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let mut rows = api.submissions().map(|s| s.catalogue()).unwrap_or_default();
@@ -67,7 +66,7 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path(executor): Path<String>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     observe(state, executor, query, false).await
 }
 async fn refresh(
@@ -75,9 +74,9 @@ async fn refresh(
     Path(executor): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if body.as_ref() != b"{}" {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     observe(state, executor, query, true).await
 }
@@ -86,11 +85,11 @@ async fn observe(
     executor: String,
     query: Option<String>,
     refresh: bool,
-) -> Response {
+) -> http_effect::Reply {
     if ml_exp_core::identity::validate_id(&executor).is_err()
         || api::no_parameters(query.as_deref()).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,

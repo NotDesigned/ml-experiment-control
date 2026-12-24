@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse;
 use ml_exp_core::first_submission::native;
 #[tokio::test]
 async fn a_timed_out_collect_or_acknowledge_is_uncertain_and_a_local_refresh_is_not() {
@@ -34,7 +35,8 @@ async fn a_timed_out_collect_or_acknowledge_is_uncertain_and_a_local_refresh_is_
                 Ok(Value::Null)
             },
         )
-        .await;
+        .await
+        .into_response();
         assert_eq!(response.status().as_u16(), status);
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await

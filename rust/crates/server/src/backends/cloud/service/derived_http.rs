@@ -14,7 +14,6 @@ use axum::{
         rejection::{BytesRejection, PathRejection},
     },
     http::StatusCode,
-    response::Response,
     routing::post,
 };
 use ml_exp_core::records::DERIVED_MAX_BYTES;
@@ -92,24 +91,19 @@ async fn append(
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| invalid())?;
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let body = match body {
         Ok(body) => body,
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return http_effect::failure(too_large());
+            return Err(too_large());
         }
-        Err(_) => return http_effect::failure(invalid()),
+        Err(_) => return Err(invalid()),
     };
-    let request = match validate(&project, &run, &attempt, &body) {
-        Ok(request) => request,
-        Err(error) => return http_effect::failure(error),
-    };
+    let request = validate(&project, &run, &attempt, &body)?;
     // Repeating the same file is safe: an accepted batch is returned, not added.
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         let res = api.append_derived(

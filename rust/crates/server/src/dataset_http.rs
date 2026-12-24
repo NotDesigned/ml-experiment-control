@@ -10,7 +10,6 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Path, RawQuery, Request, State},
-    response::Response,
     routing::{get, post, put},
 };
 use ml_exp_core::datasets::{self, Command, Definition};
@@ -52,18 +51,13 @@ async fn import_oss(
     Path((project, executor)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, None, raw.as_deref()) {
-        return http_effect::failure(e);
-    }
-    let (body, permit) = match ingress(&state, request, 8192).await {
-        Ok(value) => value,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    scope(&project, &executor, None, raw.as_deref())?;
+    let (body, permit) = ingress(&state, request, 8192).await?;
     let source = ml_exp_core::json::object::<datasets::oss::Import>(&body);
-    let Some(source) = source.filter(|v| v.validate().is_ok()) else {
-        return http_effect::failure(invalid());
-    };
+    let source = source
+        .filter(|v| v.validate().is_ok())
+        .ok_or_else(invalid)?;
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
@@ -93,10 +87,8 @@ async fn list(
     State(state): State<Arc<AppState>>,
     Path((project, executor)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, None, raw.as_deref()) {
-        return http_effect::failure(e);
-    }
+) -> http_effect::Reply {
+    scope(&project, &executor, None, raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.ensure_active(&project)?;
         if let Some(cloud) = api.cloud().filter(|c| c.accepts(&executor)) {
@@ -126,10 +118,8 @@ async fn status(
     State(state): State<Arc<AppState>>,
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, Some(&asset), raw.as_deref()) {
-        return http_effect::failure(e);
-    }
+) -> http_effect::Reply {
+    scope(&project, &executor, Some(&asset), raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         if let Some(cloud) = api.cloud().filter(|c| c.accepts(&executor)) {
             return cloud
@@ -181,7 +171,7 @@ async fn transfer(
     command: Command,
     payload: Vec<u8>,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Response {
+) -> http_effect::Reply {
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
@@ -210,18 +200,13 @@ async fn begin(
     Path((project, executor)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, None, raw.as_deref()) {
-        return http_effect::failure(e);
-    }
-    let (body, permit) = match ingress(&state, request, datasets::MAX_METADATA / 2).await {
-        Ok(v) => v,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    scope(&project, &executor, None, raw.as_deref())?;
+    let (body, permit) = ingress(&state, request, datasets::MAX_METADATA / 2).await?;
     let definition = ml_exp_core::json::object::<Definition>(&body);
-    let Some(definition) = definition.filter(|d| d.validate().is_ok()) else {
-        return http_effect::failure(invalid());
-    };
+    let definition = definition
+        .filter(|d| d.validate().is_ok())
+        .ok_or_else(invalid)?;
     transfer(
         state,
         project,
@@ -237,20 +222,15 @@ async fn part(
     Path((project, executor, asset, number, sha256)): Path<(String, String, String, u64, String)>,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, Some(&asset), raw.as_deref()) {
-        return http_effect::failure(e);
-    }
+) -> http_effect::Reply {
+    scope(&project, &executor, Some(&asset), raw.as_deref())?;
     if number >= ml_exp_core::multipart::MAX_PARTS
         || ml_exp_core::sources::validate_archive_digest(&sha256).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let (body, permit) =
-        match ingress(&state, request, ml_exp_core::multipart::PART_BYTES as usize).await {
-            Ok(v) => v,
-            Err(e) => return http_effect::failure(e),
-        };
+        ingress(&state, request, ml_exp_core::multipart::PART_BYTES as usize).await?;
     let command = Command::Part {
         asset_id: asset,
         number,
@@ -264,16 +244,11 @@ async fn complete(
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> Response {
-    if let Err(e) = scope(&project, &executor, Some(&asset), raw.as_deref()) {
-        return http_effect::failure(e);
-    }
-    let (body, permit) = match ingress(&state, request, 1).await {
-        Ok(v) => v,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    scope(&project, &executor, Some(&asset), raw.as_deref())?;
+    let (body, permit) = ingress(&state, request, 1).await?;
     if !body.is_empty() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     transfer(
         state,
@@ -297,11 +272,11 @@ async fn aliases(
     State(state): State<Arc<AppState>>,
     Path(project): Path<String>,
     RawQuery(raw): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if ml_exp_core::identity::validate_id(&project).is_err()
         || api::no_parameters(raw.as_deref()).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.dataset_aliases(&project)
@@ -314,30 +289,24 @@ async fn set_alias(
     Path(project): Path<String>,
     RawQuery(raw): RawQuery,
     request: Request,
-) -> Response {
+) -> http_effect::Reply {
     if ml_exp_core::identity::validate_id(&project).is_err()
         || api::no_parameters(raw.as_deref()).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(bytes) =
-        tokio::time::timeout(Duration::from_secs(15), to_bytes(request.into_body(), 4096)).await
-    else {
-        return http_effect::failure(invalid());
-    };
-    let Ok(bytes) = bytes else {
-        return http_effect::failure(invalid());
-    };
-    let Some(req) = ml_exp_core::json::object::<AliasRequest>(&bytes) else {
-        return http_effect::failure(invalid());
-    };
+    let bytes = tokio::time::timeout(Duration::from_secs(15), to_bytes(request.into_body(), 4096))
+        .await
+        .map_err(|_| invalid())?;
+    let bytes = bytes.map_err(|_| invalid())?;
+    let req = ml_exp_core::json::object::<AliasRequest>(&bytes).ok_or_else(invalid)?;
     if ml_exp_core::identity::validate_id(&req.alias).is_err()
         || req
             .asset_id
             .as_deref()
             .is_some_and(|a| !datasets::asset_id(a))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         api.set_dataset_alias(&project, &req.alias, req.asset_id.as_deref())

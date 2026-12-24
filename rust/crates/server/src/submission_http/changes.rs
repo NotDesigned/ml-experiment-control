@@ -53,16 +53,10 @@ pub(super) async fn existing(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = identities(&project, &run) {
-        return http_effect::failure(error);
-    }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
+    identities(&project, &run)?;
+    api::no_parameters(raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         let now = clock(now)?;
         match api.run_owner(&project, &run)? {
@@ -78,20 +72,11 @@ pub(super) async fn prepare(
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = identities(&project, &run) {
-        return http_effect::failure(error);
-    }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
-    let approval: Approval = match decode(body) {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
+    identities(&project, &run)?;
+    api::no_parameters(raw.as_deref())?;
+    let approval: Approval = decode(body)?;
     http_effect::execute(state, OnTimeout::Submission, move |api, now| {
         let now = clock(now)?;
         let expires = OffsetDateTime::parse(&now, &Rfc3339)
@@ -171,16 +156,12 @@ pub(super) async fn change(
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((identity, operation))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((identity, operation)) = path.map_err(|_| invalid())?;
     if validate_action_id(&identity).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+    api::no_parameters(raw.as_deref())?;
     let operation = match operation.as_str() {
         "download-ticket" => decode::<Part>(body).map(|r| Operation::DownloadTicket(r.part)),
         "sync" => decode::<ml_exp_core::cloud::exchange::Sync>(body).and_then(|r| {
@@ -225,10 +206,7 @@ pub(super) async fn change(
         "acknowledge" => decode::<Acknowledge>(body).map(Operation::Acknowledge),
         _ => Err(invalid()),
     };
-    let operation = match operation {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let operation = operation?;
     http_effect::execute_timeout(
         state,
         on_timeout(&operation),
@@ -256,16 +234,12 @@ pub(super) async fn artifact_metadata(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path(identity)) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path(identity) = path.map_err(|_| invalid())?;
     if validate_action_id(&identity).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    if let Err(e) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(e);
-    }
+    api::no_parameters(raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         match api.action_owner(&identity)? {
             Owner::Cloud(cloud) => cloud.artifacts(&identity).map_err(Into::into),

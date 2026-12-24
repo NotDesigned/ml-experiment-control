@@ -8,7 +8,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    response::Response,
     routing::get,
 };
 use ml_exp_core::feedback::Report;
@@ -21,19 +20,17 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/feedback", get(list).post(post))
         .layer(DefaultBodyLimit::max(16384))
 }
-async fn list(State(state): State<Arc<AppState>>) -> Response {
+async fn list(State(state): State<Arc<AppState>>) -> http_effect::Reply {
     http_effect::execute(state, OnTimeout::NoEffect, |api, _| {
         Ok(json!({"feedback":load(&api.registry)?}))
     })
     .await
 }
-async fn post(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let Some(report) = serde_json::from_slice::<Report>(&body)
+async fn post(State(state): State<Arc<AppState>>, body: Bytes) -> http_effect::Reply {
+    let report = serde_json::from_slice::<Report>(&body)
         .ok()
         .and_then(|r| r.sanitize(&state.auth.token))
-    else {
-        return http_effect::failure(error(400, "INVALID_FEEDBACK", "Invalid feedback fields"));
-    };
+        .ok_or_else(|| error(400, "INVALID_FEEDBACK", "Invalid feedback fields"))?;
     http_effect::execute(state, OnTimeout::Effect, move |api: &Api, now| {
         record(&api.registry, report, now as i64)
     })

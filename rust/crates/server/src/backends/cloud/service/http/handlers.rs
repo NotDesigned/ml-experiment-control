@@ -26,17 +26,14 @@ pub(super) async fn artifact(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = Error {
         status: 422,
         code: "INVALID_ARTIFACT_EXCHANGE",
         detail: "invalid cloud artifact request",
     };
     let (token, request): (_, ml_exp_core::cloud::exchange::ArtifactRequest) =
-        match packet(&of, raw.as_deref(), &headers, &body, invalid) {
-            Ok(value) => value,
-            Err(error) => return http_effect::failure(error),
-        };
+        packet(&of, raw.as_deref(), &headers, &body, invalid)?;
     let (project, run, attempt) = of;
     http_effect::execute_timeout(
         state,
@@ -61,17 +58,14 @@ pub(super) async fn checkpoint_archive(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = Error {
         status: 422,
         code: "INVALID_CHECKPOINT_ARCHIVE_EXCHANGE",
         detail: "invalid checkpoint archive request",
     };
     let (token, request): (_, ml_exp_core::checkpoints::archive::Request) =
-        match packet(&of, raw.as_deref(), &headers, &body, invalid) {
-            Ok(value) => value,
-            Err(error) => return http_effect::failure(error),
-        };
+        packet(&of, raw.as_deref(), &headers, &body, invalid)?;
     let (project, run, attempt) = of;
     http_effect::execute_timeout(
         state,
@@ -94,16 +88,13 @@ pub(super) async fn receive(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = Error {
         status: 422,
         code: "INVALID_WORKER_EXCHANGE",
         detail: "invalid bounded worker packet",
     };
-    let (token, packet): (_, Packet) = match packet(&of, raw.as_deref(), &headers, &body, invalid) {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let (token, packet): (_, Packet) = packet(&of, raw.as_deref(), &headers, &body, invalid)?;
     let (project, run, attempt) = of;
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         let cloud = api.cloud_only()?;
@@ -121,17 +112,14 @@ pub(super) async fn startup_failure(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = Error {
         status: 422,
         code: "INVALID_STARTUP_FAILURE",
         detail: "invalid bounded startup failure report",
     };
     let (token, report): (_, startup::Report) =
-        match packet(&of, raw.as_deref(), &headers, &body, invalid) {
-            Ok(value) => value,
-            Err(error) => return http_effect::failure(error),
-        };
+        packet(&of, raw.as_deref(), &headers, &body, invalid)?;
     let (project, run, attempt) = of;
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         let cloud = api.cloud_only()?;
@@ -149,7 +137,7 @@ pub(super) async fn dataset(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = || Error {
         status: 422,
         code: "INVALID_DATA_TICKET",
@@ -159,12 +147,9 @@ pub(super) async fn dataset(
         || body.as_ref() != b"{}"
         || !ml_exp_core::datasets::asset_id(&asset)
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let token = match worker_token(&headers) {
-        Ok(token) => token,
-        Err(error) => return http_effect::failure(error),
-    };
+    let token = worker_token(&headers)?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.cloud_only()?
             .dataset_ticket(&project, &run, &attempt, &token, &asset, part)
@@ -179,23 +164,17 @@ pub(super) async fn exec_output(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let invalid = || Error {
         status: 422,
         code: "INVALID_EXEC_OUTPUT",
         detail: "invalid ephemeral exec output payload",
     };
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let token = match worker_token(&headers) {
-        Ok(token) => token,
-        Err(error) => return http_effect::failure(error),
-    };
-    let payload: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return http_effect::failure(invalid()),
-    };
+    let token = worker_token(&headers)?;
+    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         api.cloud_only()?
             .receive_exec_output(&project, &run, &attempt, &token, &payload)

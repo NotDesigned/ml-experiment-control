@@ -12,7 +12,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::{delete, get, post},
 };
 use ml_exp_core::cloud::agent::{
@@ -98,30 +98,23 @@ fn cloud_from_state(
 
 // ---- Agent Data Plane ----
 
-async fn register(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(e) => return http_effect::failure(e),
-    };
-    let req: RegisterRequest = match parse_body(&body) {
-        Ok(r) => r,
-        Err(e) => return http_effect::failure(e),
-    };
-    let cloud = match cloud_from_state(&state) {
-        Ok(c) => c,
-        Err(e) => return http_effect::failure(e),
-    };
+async fn register(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> http_effect::Reply {
+    let token = bearer_token(&headers)?;
+    let req: RegisterRequest = parse_body(&body)?;
+    let cloud = cloud_from_state(&state)?;
     match tokio::task::spawn_blocking(move || {
         let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_register(&auth, req)
     })
     .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => http_effect::failure(err.into()),
-        Err(_) => {
-            http_effect::failure(error(500, "AGENT_INTERNAL", "agent register worker failed"))
-        }
+        Ok(Ok(resp)) => Ok((StatusCode::OK, Json(resp)).into_response()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(error(500, "AGENT_INTERNAL", "agent register worker failed")),
     }
 }
 
@@ -129,28 +122,19 @@ async fn heartbeat(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(e) => return http_effect::failure(e),
-    };
-    let req: HeartbeatRequest = match parse_body(&body) {
-        Ok(r) => r,
-        Err(e) => return http_effect::failure(e),
-    };
-    let cloud = match cloud_from_state(&state) {
-        Ok(c) => c,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    let token = bearer_token(&headers)?;
+    let req: HeartbeatRequest = parse_body(&body)?;
+    let cloud = cloud_from_state(&state)?;
     match tokio::task::spawn_blocking(move || {
         let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_heartbeat(&auth, req)
     })
     .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => http_effect::failure(err.into()),
-        Err(_) => http_effect::failure(error(
+        Ok(Ok(resp)) => Ok((StatusCode::OK, Json(resp)).into_response()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(error(
             500,
             "AGENT_INTERNAL",
             "agent heartbeat worker failed",
@@ -160,19 +144,14 @@ async fn heartbeat(
 
 /// Long-poll claim handler: holds ZERO `effect_slots` while awaiting new jobs
 /// via `tokio::sync::Notify`, so many concurrent Colab sessions idle safely.
-async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(e) => return http_effect::failure(e),
-    };
-    let req: ClaimRequest = match parse_body(&body) {
-        Ok(r) => r,
-        Err(e) => return http_effect::failure(e),
-    };
-    let cloud = match cloud_from_state(&state) {
-        Ok(c) => c,
-        Err(e) => return http_effect::failure(e),
-    };
+async fn claim(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> http_effect::Reply {
+    let token = bearer_token(&headers)?;
+    let req: ClaimRequest = parse_body(&body)?;
+    let cloud = cloud_from_state(&state)?;
     let wait_secs = req.wait_seconds.min(MAX_CLAIM_WAIT_SECONDS);
 
     let auth = match tokio::task::spawn_blocking({
@@ -182,8 +161,8 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     .await
     {
         Ok(Ok(a)) => a,
-        Ok(Err(err)) => return http_effect::failure(err.into()),
-        Err(_) => return http_effect::failure(error(500, "AGENT_INTERNAL", "agent auth failed")),
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Err(error(500, "AGENT_INTERNAL", "agent auth failed")),
     };
 
     // Fast path: try immediate claim (exec or job).
@@ -196,24 +175,20 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     .await;
     match first {
         Ok(Ok(resp)) if resp.job.is_some() || resp.exec.is_some() => {
-            return (StatusCode::OK, Json(resp)).into_response();
+            return Ok((StatusCode::OK, Json(resp)).into_response());
         }
         Ok(Ok(_)) => {}
-        Ok(Err(err)) => return http_effect::failure(err.into()),
-        Err(_) => return http_effect::failure(error(500, "AGENT_INTERNAL", "agent claim failed")),
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Err(error(500, "AGENT_INTERNAL", "agent claim failed")),
     }
 
     if wait_secs == 0 {
-        return StatusCode::NO_CONTENT.into_response();
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
-    let executor_id = match cloud
+    let executor_id = cloud
         .agent_broker()
-        .session_executor(&auth, &req.session_id)
-    {
-        Ok(id) => id,
-        Err(err) => return http_effect::failure(err.into()),
-    };
+        .session_executor(&auth, &req.session_id)?;
 
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let notify = cloud.agent_broker().notifier(&executor_id);
@@ -221,7 +196,7 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return StatusCode::NO_CONTENT.into_response();
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
         // Register waiter BEFORE checking queue to prevent missed-wakeup races.
         let notified = notify.notified();
@@ -237,17 +212,17 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
         .await;
         match recheck {
             Ok(Ok(resp)) if resp.job.is_some() || resp.exec.is_some() => {
-                return (StatusCode::OK, Json(resp)).into_response();
+                return Ok((StatusCode::OK, Json(resp)).into_response());
             }
             Ok(Ok(_)) => {}
-            Ok(Err(err)) => return http_effect::failure(err.into()),
+            Ok(Err(err)) => return Err(err.into()),
             Err(_) => {
-                return http_effect::failure(error(500, "AGENT_INTERNAL", "agent claim failed"));
+                return Err(error(500, "AGENT_INTERNAL", "agent claim failed"));
             }
         }
 
         if tokio::time::timeout(remaining, notified).await.is_err() {
-            return StatusCode::NO_CONTENT.into_response();
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
     }
 }
@@ -257,28 +232,19 @@ async fn job_state(
     Path(job_id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(e) => return http_effect::failure(e),
-    };
-    let req: JobStateReport = match parse_body(&body) {
-        Ok(r) => r,
-        Err(e) => return http_effect::failure(e),
-    };
-    let cloud = match cloud_from_state(&state) {
-        Ok(c) => c,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    let token = bearer_token(&headers)?;
+    let req: JobStateReport = parse_body(&body)?;
+    let cloud = cloud_from_state(&state)?;
     match tokio::task::spawn_blocking(move || {
         let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_broker().report_job_state(&auth, &job_id, req)
     })
     .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => http_effect::failure(err.into()),
-        Err(_) => http_effect::failure(error(500, "AGENT_INTERNAL", "agent job state failed")),
+        Ok(Ok(resp)) => Ok((StatusCode::OK, Json(resp)).into_response()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(error(500, "AGENT_INTERNAL", "agent job state failed")),
     }
 }
 
@@ -287,28 +253,19 @@ async fn exec_state(
     Path(exec_id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(e) => return http_effect::failure(e),
-    };
-    let req: ExecStateReport = match parse_body(&body) {
-        Ok(r) => r,
-        Err(e) => return http_effect::failure(e),
-    };
-    let cloud = match cloud_from_state(&state) {
-        Ok(c) => c,
-        Err(e) => return http_effect::failure(e),
-    };
+) -> http_effect::Reply {
+    let token = bearer_token(&headers)?;
+    let req: ExecStateReport = parse_body(&body)?;
+    let cloud = cloud_from_state(&state)?;
     match tokio::task::spawn_blocking(move || {
         let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_broker().report_exec_state(&auth, &exec_id, req)
     })
     .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => http_effect::failure(err.into()),
-        Err(_) => http_effect::failure(error(500, "AGENT_INTERNAL", "agent exec state failed")),
+        Ok(Ok(resp)) => Ok((StatusCode::OK, Json(resp)).into_response()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(error(500, "AGENT_INTERNAL", "agent exec state failed")),
     }
 }
 

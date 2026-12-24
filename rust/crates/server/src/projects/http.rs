@@ -13,7 +13,6 @@ use axum::{
         DefaultBodyLimit, Path, RawQuery, State,
         rejection::{BytesRejection, PathRejection},
     },
-    response::Response,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -135,15 +134,12 @@ pub(crate) async fn create_project(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> http_effect::Reply {
     let parsed = (|| {
         api::no_parameters(query.as_deref())?;
         request::<CreateRequest>(body)
     })();
-    let request = match parsed {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let request = parsed?;
     http_effect::execute(state, OnTimeout::Project, move |api, _| {
         let service = service(api)?;
         let (now, id) = transition_context().map_err(Error::from)?;
@@ -152,10 +148,8 @@ pub(crate) async fn create_project(
     .await
 }
 
-async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
-    if let Err(error) = api::no_parameters(query.as_deref()) {
-        return http_effect::failure(error);
-    }
+async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> http_effect::Reply {
+    api::no_parameters(query.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, |api, _| {
         api.project_lifecycle_read()
     })
@@ -165,15 +159,12 @@ async fn register(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> http_effect::Reply {
     let parsed = (|| {
         api::no_parameters(query.as_deref())?;
         request::<RegisterRequest>(body)?.path()
     })();
-    let (path, revision) = match parsed {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let (path, revision) = parsed?;
     http_effect::execute(state, OnTimeout::Project, move |api, _| {
         let service = service(api)?;
         let (now, id) = transition_context().map_err(Error::from)?;
@@ -187,17 +178,14 @@ async fn unregister_all(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> http_effect::Reply {
     let parsed = (|| {
         api::no_parameters(query.as_deref())?;
         let request = request::<LifecycleRequest>(body)?;
         request.validate()?;
         Ok::<_, Error>(request)
     })();
-    let request = match parsed {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let request = parsed?;
     http_effect::execute(state, OnTimeout::Project, move |api, _| {
         let service = service(api)?;
         let (now, id) = transition_context().map_err(Error::from)?;
@@ -219,7 +207,7 @@ async fn action(
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(query): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> http_effect::Reply {
     let parsed = (|| {
         let Path((project, action)) = path.map_err(|_| invalid())?;
         ml_exp_core::identity::validate_id(&project).map_err(|_| invalid())?;
@@ -246,10 +234,7 @@ async fn action(
         };
         Ok((operation, request.expected_revision))
     })();
-    let (operation, revision) = match parsed {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let (operation, revision) = parsed?;
     http_effect::execute(state, OnTimeout::Project, move |api, _| {
         let service = service(api)?;
         let (now, id) = transition_context().map_err(Error::from)?;

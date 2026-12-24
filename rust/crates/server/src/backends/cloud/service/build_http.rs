@@ -7,7 +7,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -40,9 +39,9 @@ async fn list(
     State(state): State<Arc<AppState>>,
     Path(project): Path<String>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.runtimes(&project).map_err(Into::into)
@@ -54,16 +53,14 @@ async fn prepare(
     Path(project): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if ml_exp_core::identity::validate_id(&project).is_err()
         || api::no_parameters(query.as_deref()).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request: ml_exp_core::cloud::build::Definition = match ml_exp_core::json::object(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+    let request: ml_exp_core::cloud::build::Definition =
+        ml_exp_core::json::object(&body).ok_or_else(invalid)?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         service(api)?
             .prepare_runtime(&project, request)
@@ -75,9 +72,9 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path((project, runtime)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?
@@ -90,11 +87,11 @@ async fn observe(
     State(state): State<Arc<AppState>>,
     Path((project, runtime, operation)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if !matches!(operation.as_str(), "logs" | "progress")
         || api::no_parameters(query.as_deref()).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?
@@ -108,19 +105,19 @@ async fn change(
     Path((project, runtime, operation)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let request = match ml_exp_core::json::mapping(&body) {
         Ok(m) => Value::Object(m),
-        Err(_) => return http_effect::failure(invalid()),
+        Err(_) => return Err(invalid()),
     };
     let execute = operation == "execute";
     if !(execute && request == json!({"confirmation":format!("BUILD {runtime}")})
         || matches!(operation.as_str(), "reconcile" | "materialize") && request == json!({}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         let service = service(api)?;

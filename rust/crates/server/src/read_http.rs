@@ -3,12 +3,11 @@ use crate::{
     AppState,
     api::{self, Query, View},
     error::Error,
-    http_effect::{OnTimeout, execute, failure},
+    http_effect::{OnTimeout, execute},
 };
 use axum::{
     Router,
     extract::{Path, RawQuery, State, rejection::PathRejection},
-    response::Response,
     routing::get,
 };
 use std::sync::Arc;
@@ -38,31 +37,27 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/attempts/{project}/{identity}/{view}", get(attempt))
 }
-fn bad_path() -> Response {
-    failure(Error {
+fn bad_path() -> Error {
+    Error {
         status: 422,
         code: "INVALID_EXPERIMENT_IDENTITY",
         detail: "invalid experiment identity",
-    })
-}
-async fn projects(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -> Response {
-    if let Err(e) = api::no_parameters(raw.as_deref()) {
-        return failure(e);
     }
+}
+async fn projects(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+) -> crate::http_effect::Reply {
+    api::no_parameters(raw.as_deref())?;
     execute(state, OnTimeout::NoEffect, |api, now| api.projects(now)).await
 }
 async fn project_runs(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path(project)) = path else {
-        return bad_path();
-    };
-    let query = match api::project_runs_query(raw.as_deref()) {
-        Ok(value) => value,
-        Err(e) => return failure(e),
-    };
+) -> crate::http_effect::Reply {
+    let Path(project) = path.map_err(|_| bad_path())?;
+    let query = api::project_runs_query(raw.as_deref())?;
     crate::http_effect::execute_timeout(
         state,
         OnTimeout::NoEffect,
@@ -71,11 +66,11 @@ async fn project_runs(
     )
     .await
 }
-async fn active_runs(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -> Response {
-    let query = match api::active_runs_query(raw.as_deref()) {
-        Ok(value) => value,
-        Err(e) => return failure(e),
-    };
+async fn active_runs(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+) -> crate::http_effect::Reply {
+    let query = api::active_runs_query(raw.as_deref())?;
     crate::http_effect::execute_timeout(
         state,
         OnTimeout::NoEffect,
@@ -88,13 +83,9 @@ async fn submission(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path(identity)) = path else {
-        return bad_path();
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return failure(error);
-    }
+) -> crate::http_effect::Reply {
+    let Path(identity) = path.map_err(|_| bad_path())?;
+    api::no_parameters(raw.as_deref())?;
     execute(state, OnTimeout::NoEffect, move |api, now| {
         api.submission(&identity, now)
     })
@@ -104,13 +95,9 @@ async fn submission_progress(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path(identity)) = path else {
-        return bad_path();
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return failure(error);
-    }
+) -> crate::http_effect::Reply {
+    let Path(identity) = path.map_err(|_| bad_path())?;
+    api::no_parameters(raw.as_deref())?;
     execute(state, OnTimeout::NoEffect, move |api, now| {
         api.submission_progress(&identity, now)
     })
@@ -120,10 +107,8 @@ async fn experiment_submissions(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return bad_path();
-    };
+) -> crate::http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| bad_path())?;
     execute(state, OnTimeout::NoEffect, move |api, _| {
         api.experiment_submissions(&project, &run, raw.as_deref())
     })
@@ -133,13 +118,9 @@ async fn run(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return bad_path();
-    };
-    if let Err(e) = api::no_parameters(raw.as_deref()) {
-        return failure(e);
-    }
+) -> crate::http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| bad_path())?;
+    api::no_parameters(raw.as_deref())?;
     execute(state, OnTimeout::NoEffect, move |api, now| {
         api.query(
             Query {
@@ -156,13 +137,9 @@ async fn attempts(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return bad_path();
-    };
-    if let Err(e) = api::no_parameters(raw.as_deref()) {
-        return failure(e);
-    }
+) -> crate::http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| bad_path())?;
+    api::no_parameters(raw.as_deref())?;
     execute(state, OnTimeout::NoEffect, move |api, now| {
         api.query(
             Query {
@@ -179,15 +156,11 @@ async fn collection(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return bad_path();
-    };
-    if let Err(e) = api::no_parameters(raw.as_deref()) {
-        return failure(e);
-    }
+) -> crate::http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| bad_path())?;
+    api::no_parameters(raw.as_deref())?;
     if ml_exp_core::identity::validate_attempt(&attempt).is_err() {
-        return bad_path();
+        return Err(bad_path());
     }
     execute(state, OnTimeout::NoEffect, move |api, now| {
         api.query(
@@ -205,31 +178,24 @@ async fn attempt(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, identity, view))) = path else {
-        return bad_path();
-    };
-    let (run, attempt) = match api::exact_identity(&identity) {
-        Ok(value) => value,
-        Err(e) => return failure(e),
-    };
+) -> crate::http_effect::Reply {
+    let Path((project, identity, view)) = path.map_err(|_| bad_path())?;
+    let (run, attempt) = api::exact_identity(&identity)?;
     let view = match view.as_str() {
         "show" => {
-            if let Err(e) = api::no_parameters(raw.as_deref()) {
-                return failure(e);
-            }
+            api::no_parameters(raw.as_deref())?;
             View::Show { attempt }
         }
         "logs" => match api::log_query(raw.as_deref()) {
             Ok(query) => View::Logs { attempt, query },
-            Err(e) => return failure(e),
+            Err(e) => return Err(e),
         },
         "metrics" => match api::metric_query(raw.as_deref()) {
             Ok(query) => View::Metrics { attempt, query },
-            Err(e) => return failure(e),
+            Err(e) => return Err(e),
         },
         _ => {
-            return failure(Error {
+            return Err(Error {
                 status: 404,
                 code: "UNKNOWN_ATTEMPT_VIEW",
                 detail: "unknown Attempt view",

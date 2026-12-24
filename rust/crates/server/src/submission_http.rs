@@ -15,7 +15,6 @@ use axum::{
         DefaultBodyLimit, Path, RawQuery, State,
         rejection::{BytesRejection, PathRejection},
     },
-    response::Response,
     routing::{get, post},
 };
 use ml_exp_core::{first_submission::native::Approval, operations::validate_action_id};
@@ -78,10 +77,8 @@ async fn workspace_sync(
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
     if ml_exp_core::identity::validate_id(&project).is_err()
         || ml_exp_core::identity::validate_id(&run).is_err()
         || api::no_parameters(raw.as_deref()).is_err()
@@ -90,7 +87,7 @@ async fn workspace_sync(
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             != Some(serde_json::json!({}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         let failure = || {
@@ -110,18 +107,14 @@ async fn tracking(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
     if ml_exp_core::identity::validate_id(&project).is_err()
         || ml_exp_core::identity::validate_id(&run).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+    api::no_parameters(raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let mut value = if let Some(value) = api.local_tracking_status(&project, &run)? {
             value
@@ -143,10 +136,11 @@ async fn tracking(
     })
     .await
 }
-async fn observer(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -> Response {
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+async fn observer(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+) -> http_effect::Reply {
+    api::no_parameters(raw.as_deref())?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.slurm_only()?.background_status().map_err(Into::into)
     })
@@ -157,10 +151,8 @@ async fn archive_final(
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Bytes,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| invalid())?;
     if identities(&project, &run).is_err()
         || ml_exp_core::identity::validate_attempt(&attempt).is_err()
         || api::no_parameters(raw.as_deref()).is_err()
@@ -169,7 +161,7 @@ async fn archive_final(
                 serde_json::json!({"confirmation":format!("ARCHIVE FINAL {project}/{run}/{attempt}")}),
             )
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         match api.run_owner(&project, &run)? {
@@ -189,26 +181,18 @@ async fn checkpoint_list(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+) -> http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| invalid())?;
+    api::no_parameters(raw.as_deref())?;
     checkpoint_get(state, project, run, attempt, None).await
 }
 async fn checkpoint_read(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run, attempt, id))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+) -> http_effect::Reply {
+    let Path((project, run, attempt, id)) = path.map_err(|_| invalid())?;
+    api::no_parameters(raw.as_deref())?;
     checkpoint_get(state, project, run, attempt, Some(id)).await
 }
 /// The Run's current Attempt's checkpoints, named by the Run alone.
@@ -216,13 +200,9 @@ async fn run_checkpoint_list(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
+    api::no_parameters(raw.as_deref())?;
     run_checkpoint_get(state, project, run, None).await
 }
 /// One checkpoint of the Run, in whichever Attempt registered it.
@@ -230,13 +210,9 @@ async fn run_checkpoint_read(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((project, run, id))) = path else {
-        return http_effect::failure(invalid());
-    };
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
+) -> http_effect::Reply {
+    let Path((project, run, id)) = path.map_err(|_| invalid())?;
+    api::no_parameters(raw.as_deref())?;
     run_checkpoint_get(state, project, run, Some(id)).await
 }
 async fn run_checkpoint_get(
@@ -244,13 +220,13 @@ async fn run_checkpoint_get(
     project: String,
     run: String,
     id: Option<String>,
-) -> Response {
+) -> http_effect::Reply {
     if identities(&project, &run).is_err()
         || id
             .as_ref()
             .is_some_and(|id| ml_exp_core::checkpoints::validate_checkpoint_id(id).is_err())
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         match api.run_owner(&project, &run)? {
@@ -270,7 +246,7 @@ async fn checkpoint_get(
     run: String,
     attempt: String,
     id: Option<String>,
-) -> Response {
+) -> http_effect::Reply {
     if ml_exp_core::identity::validate_id(&project).is_err()
         || ml_exp_core::identity::validate_id(&run).is_err()
         || ml_exp_core::identity::validate_attempt(&attempt).is_err()
@@ -278,7 +254,7 @@ async fn checkpoint_get(
             .as_ref()
             .is_some_and(|id| ml_exp_core::checkpoints::validate_checkpoint_id(id).is_err())
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         match api.run_owner(&project, &run)? {
@@ -325,20 +301,13 @@ async fn create(
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path(project)) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path(project) = path.map_err(|_| invalid())?;
     if ml_exp_core::identity::validate_id(&project).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
-    let request: ml_exp_core::first_submission::native::creation::Request = match decode(body) {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    api::no_parameters(raw.as_deref())?;
+    let request: ml_exp_core::first_submission::native::creation::Request = decode(body)?;
     http_effect::execute(state, OnTimeout::RunCreate, move |api, now| {
         if let Some(cloud) = api.cloud() {
             if cloud.accepts(&request.executor) {

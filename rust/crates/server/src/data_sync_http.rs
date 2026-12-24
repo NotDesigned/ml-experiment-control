@@ -15,7 +15,6 @@ use axum::{
         DefaultBodyLimit, Path, State,
         rejection::{BytesRejection, PathRejection},
     },
-    response::Response,
     routing::{get, post},
 };
 use ml_exp_core::datasets::SharedDataset;

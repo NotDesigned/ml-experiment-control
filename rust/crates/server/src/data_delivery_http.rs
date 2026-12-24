@@ -8,7 +8,6 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::HeaderMap,
-    response::Response,
     routing::post,
 };
 use serde_json::Value;
@@ -89,11 +88,8 @@ async fn upload_ticket(
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
-    let (request, _) = match direct_part(query.as_deref(), &asset, &body) {
-        Ok(request) => request,
-        Err(error) => return http_effect::failure(error),
-    };
+) -> http_effect::Reply {
+    let (request, _) = direct_part(query.as_deref(), &asset, &body)?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         direct_service(api, &executor)?
             .dataset_upload_ticket(&project, &executor, &asset, request.part, &request.sha256)
@@ -106,11 +102,8 @@ async fn part_uploaded(
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
-    let (request, crc64) = match direct_part(query.as_deref(), &asset, &body) {
-        Ok(request) => request,
-        Err(error) => return http_effect::failure(error),
-    };
+) -> http_effect::Reply {
+    let (request, crc64) = direct_part(query.as_deref(), &asset, &body)?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         direct_service(api, &executor)?
             .dataset_part_uploaded(
@@ -130,19 +123,16 @@ async fn download(
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
         part: u64,
     }
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request: Request = match ml_exp_core::json::object(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+    let request: Request = ml_exp_core::json::object(&body).ok_or_else(invalid)?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.cloud_only()?
             .dataset_download(&project, &executor, &asset, request.part)
@@ -156,25 +146,25 @@ async fn exchange(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err()
         || ml_exp_core::identity::validate_id(&project)
             .and_then(|_| ml_exp_core::identity::validate_id(&executor))
             .is_err()
         || !ml_exp_core::datasets::asset_id(&asset)
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Some(token) = http_effect::bearer(&headers).map(str::to_owned) else {
-        return http_effect::failure(Error {
+    let token = http_effect::bearer(&headers)
+        .map(str::to_owned)
+        .ok_or(Error {
             status: 401,
             code: "DATASET_AUTH_REQUIRED",
             detail: "data-only capability required",
-        });
-    };
+        })?;
     let body = match ml_exp_core::json::mapping(&body) {
         Ok(m) => Value::Object(m),
-        Err(_) => return http_effect::failure(invalid()),
+        Err(_) => return Err(invalid()),
     };
     if operation.starts_with("oss-") {
         http_effect::execute_timeout(
@@ -189,10 +179,7 @@ async fn exchange(
         )
         .await
     } else if operation == "ready" {
-        let receipt = match serde_json::from_value(body) {
-            Ok(r) => r,
-            Err(_) => return http_effect::failure(invalid()),
-        };
+        let receipt = serde_json::from_value(body).map_err(|_| invalid())?;
         http_effect::execute(state, OnTimeout::Effect, move |api, _| {
             api.cloud_only()?
                 .data_ready(&project, &executor, &asset, &token, receipt)
@@ -202,7 +189,7 @@ async fn exchange(
     } else {
         let part = match operation.parse::<u64>() {
             Ok(n) if n.to_string() == operation && body == serde_json::json!({}) => n,
-            _ => return http_effect::failure(invalid()),
+            _ => return Err(invalid()),
         };
         http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
             api.cloud_only()?
@@ -217,7 +204,7 @@ async fn publish(
     Path((project, executor, asset)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
@@ -227,14 +214,11 @@ async fn publish(
         runtime_id: Option<String>,
     }
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request: Request = match ml_exp_core::json::object(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+    let request: Request = ml_exp_core::json::object(&body).ok_or_else(invalid)?;
     if request.confirmation != format!("PUBLISH {asset}") {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         api.cloud_only()?

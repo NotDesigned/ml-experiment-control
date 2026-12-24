@@ -25,6 +25,14 @@ pub(crate) fn failure(error: Error) -> Response {
     );
     response
 }
+/// What a handler answers. An error it returns with `?` becomes the same body, status and
+/// log line as `failure`.
+pub(crate) type Reply = Result<Response, Error>;
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        failure(self)
+    }
+}
 /// The one bearer token of a request. A second Authorization header voids the first.
 pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all("authorization").iter();
@@ -86,14 +94,14 @@ impl OnTimeout {
         })
     }
 }
-fn undelivered(on_timeout: OnTimeout, plain: Error) -> Response {
-    failure(on_timeout.uncertainty().unwrap_or(plain))
+fn undelivered(on_timeout: OnTimeout, plain: Error) -> Reply {
+    Err(on_timeout.uncertainty().unwrap_or(plain))
 }
 pub(crate) async fn execute(
     state: Arc<AppState>,
     on_timeout: OnTimeout,
     effect: impl FnOnce(&api::Api, f64) -> Result<Value, Error> + Send + 'static,
-) -> Response {
+) -> Reply {
     execute_timeout(state, on_timeout, Duration::from_secs(30), effect).await
 }
 pub(crate) async fn execute_timeout(
@@ -101,14 +109,12 @@ pub(crate) async fn execute_timeout(
     on_timeout: OnTimeout,
     timeout: Duration,
     effect: impl FnOnce(&api::Api, f64) -> Result<Value, Error> + Send + 'static,
-) -> Response {
-    let Some(api) = state.api.clone() else {
-        return failure(Error {
-            status: 501,
-            code: "LOCAL_SERVICES_NOT_CONFIGURED",
-            detail: "local experiment services are not configured",
-        });
-    };
+) -> Reply {
+    let api = state.api.clone().ok_or(Error {
+        status: 501,
+        code: "LOCAL_SERVICES_NOT_CONFIGURED",
+        detail: "local experiment services are not configured",
+    })?;
     let Ok(permit) = state.effect_slots.clone().try_acquire_owned() else {
         let mut response = failure(Error {
             status: 429,
@@ -122,7 +128,7 @@ pub(crate) async fn execute_timeout(
         response
             .headers_mut()
             .insert("retry-after", axum::http::HeaderValue::from_static("1"));
-        return response;
+        return Ok(response);
     };
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -158,9 +164,9 @@ pub(crate) async fn execute_timeout(
                     },
                 );
             }
-            Json(value).into_response()
+            Ok(Json(value).into_response())
         }
-        Ok(Ok(Err(error))) => failure(error),
+        Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => undelivered(
             on_timeout,
             Error {
@@ -236,7 +242,8 @@ pub(crate) mod tests {
                     Ok(json!({"done":true}))
                 },
             )
-            .await;
+            .await
+            .into_response();
             assert_eq!(
                 response.status(),
                 if matches!(on_timeout, OnTimeout::Project) {
@@ -275,7 +282,8 @@ pub(crate) mod tests {
             std::fs::write(effect, b"committed synthetic effect").unwrap();
             panic!("synthetic post-effect worker failure")
         })
-        .await;
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(value(response).await["code"], "PROJECT_OPERATION_UNCERTAIN");
         assert_eq!(
@@ -286,7 +294,8 @@ pub(crate) mod tests {
             let response = execute(state.clone(), on_timeout, |_, _| {
                 Ok(json!({"reason":TOKEN}))
             })
-            .await;
+            .await
+            .into_response();
             assert_eq!(
                 response.status(),
                 if matches!(on_timeout, OnTimeout::Project) {
@@ -314,7 +323,8 @@ pub(crate) mod tests {
             let response = execute(state.clone(), on_timeout, |_, _| {
                 Ok(json!({"large":"x".repeat(crate::read_model::MAX_RESPONSE_BYTES)}))
             })
-            .await;
+            .await
+            .into_response();
             assert_eq!(
                 response.status(),
                 if matches!(on_timeout, OnTimeout::Project) {
@@ -346,19 +356,23 @@ pub(crate) mod tests {
                 Ok(json!({"done":true}))
             },
         )
-        .await;
+        .await
+        .into_response();
         let panicked = execute(state.clone(), OnTimeout::Effect, |_, _| {
             panic!("synthetic post-effect worker failure")
         })
-        .await;
+        .await
+        .into_response();
         let secret = execute(state.clone(), OnTimeout::Effect, |_, _| {
             Ok(json!({"reason":TOKEN}))
         })
-        .await;
+        .await
+        .into_response();
         let oversized = execute(state.clone(), OnTimeout::Effect, |_, _| {
             Ok(json!({"large":"x".repeat(crate::read_model::MAX_RESPONSE_BYTES)}))
         })
-        .await;
+        .await
+        .into_response();
         for response in [timed_out, panicked, secret, oversized] {
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let response = value(response).await;
@@ -388,7 +402,8 @@ pub(crate) mod tests {
             let response = execute(state, on_timeout, |_, _| {
                 panic!("owned failed response after possible claim")
             })
-            .await;
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let value = value(response).await;
             assert_eq!(value["code"], code);

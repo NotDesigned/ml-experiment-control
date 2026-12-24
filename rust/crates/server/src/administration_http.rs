@@ -8,7 +8,6 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::HeaderMap,
-    response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -44,14 +43,12 @@ async fn prepare(
     Path(action): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request = match ml_exp_core::json::object::<crate::administration::Request>(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+    let request =
+        ml_exp_core::json::object::<crate::administration::Request>(&body).ok_or_else(invalid)?;
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
@@ -66,9 +63,9 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path(identity): Path<String>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.status(&identity)
@@ -80,15 +77,15 @@ async fn execute(
     Path(identity): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let confirmation = format!("DELETE {identity}");
     if ml_exp_core::json::mapping(&body).ok().map(Value::Object)
         != Some(json!({"confirmation":confirmation}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -103,15 +100,15 @@ async fn retire(
     Path((project, run)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let confirmation = format!("DELETE {project}/{run}");
     if ml_exp_core::json::mapping(&body).ok().map(Value::Object)
         != Some(json!({"confirmation":confirmation}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -134,20 +131,20 @@ async fn receive(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Some(token) = http_effect::bearer(&headers).map(str::to_owned) else {
-        return http_effect::failure(Error {
+    let token = http_effect::bearer(&headers)
+        .map(str::to_owned)
+        .ok_or(Error {
             status: 401,
             code: "WORKER_AUTH_REQUIRED",
             detail: "Attempt worker authentication required",
-        });
-    };
+        })?;
     let receipt = match ml_exp_core::json::mapping(&body) {
         Ok(m) => Value::Object(m),
-        Err(_) => return http_effect::failure(invalid()),
+        Err(_) => return Err(invalid()),
     };
     http_effect::execute(state, OnTimeout::Effect, move |api, time| {
         // A state purge is the platform's own plan, kept beside its Attempt, and needs

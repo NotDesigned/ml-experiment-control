@@ -4,10 +4,8 @@ use super::*;
 pub(super) async fn get_sync(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
-) -> Response {
-    let Ok(Path(sync_id)) = path else {
-        return http_effect::failure(invalid("invalid sync_id"));
-    };
+) -> http_effect::Reply {
+    let Path(sync_id) = path.map_err(|_| invalid("invalid sync_id"))?;
     http_effect::execute_timeout(
         state,
         OnTimeout::NoEffect,

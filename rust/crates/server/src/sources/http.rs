@@ -9,7 +9,6 @@ use axum::{
     Router,
     body::Body,
     extract::{Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use http_body_util::BodyExt;
@@ -64,62 +63,41 @@ async fn upload(
     State(state): State<Arc<crate::AppState>>,
     RawQuery(raw): RawQuery,
     body: Body,
-) -> Response {
-    let (project, digest) = match query(raw.as_deref()) {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
-    let source_service = match state.api.clone().and_then(|api| service(&api).ok()) {
-        Some(value) => value,
-        None => {
-            return http_effect::failure(Error {
-                status: 501,
-                code: "SOURCE_ARCHIVE_NOT_CONFIGURED",
-                detail: "source archive storage is not enabled",
-            });
-        }
-    };
+) -> http_effect::Reply {
+    let (project, digest) = query(raw.as_deref())?;
+    let source_service = state
+        .api
+        .clone()
+        .and_then(|api| service(&api).ok())
+        .ok_or(Error {
+            status: 501,
+            code: "SOURCE_ARCHIVE_NOT_CONFIGURED",
+            detail: "source archive storage is not enabled",
+        })?;
     let limit = source_service.maximum_archive_bytes().min(MAX_BODY as u64);
-    if let Err(error) = source_service.authorize_upload(&project, &digest) {
-        return http_effect::failure(error);
-    }
-    let mut staged = match NamedTempFile::new() {
-        Ok(file) => file,
-        Err(_) => {
-            return http_effect::failure(Error {
-                status: 503,
-                code: "SOURCE_ARCHIVE_STAGE_UNAVAILABLE",
-                detail: "source archive could not be staged safely",
-            });
-        }
-    };
+    source_service.authorize_upload(&project, &digest)?;
+    let mut staged = NamedTempFile::new().map_err(|_| Error {
+        status: 503,
+        code: "SOURCE_ARCHIVE_STAGE_UNAVAILABLE",
+        detail: "source archive could not be staged safely",
+    })?;
     let mut received = 0u64;
     let mut body = body;
     while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(_) => {
-                return http_effect::failure(Error {
-                    status: 400,
-                    code: "SOURCE_ARCHIVE_BODY_INVALID",
-                    detail: "source archive request body could not be read",
-                });
-            }
-        };
-        let data = match frame.into_data() {
-            Ok(data) => data,
-            Err(_) => {
-                return http_effect::failure(Error {
-                    status: 400,
-                    code: "SOURCE_ARCHIVE_BODY_INVALID",
-                    detail: "source archive request body contained unsupported trailers",
-                });
-            }
-        };
+        let frame = frame.map_err(|_| Error {
+            status: 400,
+            code: "SOURCE_ARCHIVE_BODY_INVALID",
+            detail: "source archive request body could not be read",
+        })?;
+        let data = frame.into_data().map_err(|_| Error {
+            status: 400,
+            code: "SOURCE_ARCHIVE_BODY_INVALID",
+            detail: "source archive request body contained unsupported trailers",
+        })?;
         received = match received.checked_add(data.len() as u64) {
             Some(value) if value <= limit => value,
             _ => {
-                return http_effect::failure(Error {
+                return Err(Error {
                     status: 413,
                     code: "SOURCE_ARCHIVE_LIMIT",
                     detail: "source archive exceeds the configured upload limit",
@@ -127,7 +105,7 @@ async fn upload(
             }
         };
         if staged.write_all(&data).is_err() {
-            return http_effect::failure(Error {
+            return Err(Error {
                 status: 503,
                 code: "SOURCE_ARCHIVE_STAGE_UNAVAILABLE",
                 detail: "source archive could not be staged safely",
@@ -135,14 +113,14 @@ async fn upload(
         }
     }
     if staged.as_file_mut().sync_all().is_err() {
-        return http_effect::failure(Error {
+        return Err(Error {
             status: 503,
             code: "SOURCE_ARCHIVE_STAGE_UNAVAILABLE",
             detail: "source archive could not be made durable",
         });
     }
     if staged.as_file_mut().rewind().is_err() {
-        return http_effect::failure(Error {
+        return Err(Error {
             status: 503,
             code: "SOURCE_ARCHIVE_STAGE_UNAVAILABLE",
             detail: "source archive staging file could not be rewound",
@@ -168,7 +146,7 @@ async fn upload(
 async fn read(
     State(state): State<Arc<crate::AppState>>,
     Path((project, source_id)): Path<(String, String)>,
-) -> Response {
+) -> http_effect::Reply {
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.read(&project, &source_id)
     })
@@ -178,7 +156,7 @@ async fn read(
 async fn lookup(
     State(state): State<Arc<crate::AppState>>,
     Path((project, digest)): Path<(String, String)>,
-) -> Response {
+) -> http_effect::Reply {
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.lookup(&project, &digest)
     })

@@ -7,7 +7,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -33,9 +32,9 @@ fn service(api: &api::Api) -> Result<Arc<super::Service>, Error> {
         detail: "debug machines are not configured",
     })
 }
-async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
+async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.debug_list().map_err(Into::into)
@@ -46,9 +45,9 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         service(api)?.debug_status(&id).map_err(Into::into)
@@ -59,16 +58,13 @@ async fn create(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request = match ml_exp_core::json::object::<ml_exp_core::cloud::debug::Create>(&body)
+    let request = ml_exp_core::json::object::<ml_exp_core::cloud::debug::Create>(&body)
         .filter(|v| v.validate().is_ok())
-    {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+        .ok_or_else(invalid)?;
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
@@ -86,21 +82,19 @@ async fn change(
     Path((id, op)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(m) = ml_exp_core::json::mapping(&body) else {
-        return http_effect::failure(invalid());
-    };
+    let m = ml_exp_core::json::mapping(&body).map_err(|_| invalid())?;
     let expected = match op.as_str() {
         "refresh" => json!({}),
         "stop" => json!({"confirmation":format!("STOP {id}")}),
         "delete" => json!({"confirmation":format!("DELETE {id}")}),
-        _ => return http_effect::failure(invalid()),
+        _ => return Err(invalid()),
     };
     if Value::Object(m) != expected {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,

@@ -1,4 +1,5 @@
 use super::{MetricRead, list_metrics};
+use axum::response::IntoResponse;
 use serde_json::json;
 
 fn synthetic_list_api(root: &std::path::Path) -> super::Api {
@@ -164,7 +165,8 @@ async fn active_project_list_avoids_duplicate_read_timeout_but_keeps_deadline() 
                 done.send((page.clone(), elapsed, blocked)).unwrap();
                 Ok(page)
             })
-            .await;
+            .await
+            .into_response();
         let status = response.status().as_u16();
         let body: Value = serde_json::from_slice(
             &axum::body::to_bytes(response.into_body(), 64 * 1024)

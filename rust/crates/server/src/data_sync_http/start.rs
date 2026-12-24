@@ -4,20 +4,13 @@ use super::*;
 pub(super) async fn start_sync(
     State(state): State<Arc<AppState>>,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let bytes = match body {
-        Ok(b) => b,
-        Err(_) => return http_effect::failure(invalid("invalid data sync request body")),
-    };
-    let req: SyncRequest = match serde_json::from_slice(&bytes) {
-        Ok(r) => r,
-        Err(_) => return http_effect::failure(invalid("invalid JSON body for /api/data/sync")),
-    };
-    if let Err(e) = validate_dataset_name(&req.name) {
-        return http_effect::failure(e);
-    }
+) -> http_effect::Reply {
+    let bytes = body.map_err(|_| invalid("invalid data sync request body"))?;
+    let req: SyncRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("invalid JSON body for /api/data/sync"))?;
+    validate_dataset_name(&req.name)?;
     if req.from_executor == req.to_executor {
-        return http_effect::failure(invalid("from_executor and to_executor must differ"));
+        return Err(invalid("from_executor and to_executor must differ"));
     }
 
     http_effect::execute_timeout(

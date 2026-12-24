@@ -229,9 +229,11 @@ fn health_document(
     })
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Response {
+async fn health(State(state): State<Arc<AppState>>) -> crate::http_effect::Reply {
     if state.api.is_none() {
-        return Json(health_document(0, "unconfigured", false, false, None, None)).into_response();
+        return Ok(
+            Json(health_document(0, "unconfigured", false, false, None, None)).into_response(),
+        );
     }
     http_effect::execute(state, http_effect::OnTimeout::NoEffect, |api, _| {
         let mut document = health_document(
@@ -341,9 +343,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     })
     .await
 }
-async fn readiness(State(state): State<Arc<AppState>>) -> Response {
+async fn readiness(State(state): State<Arc<AppState>>) -> crate::http_effect::Reply {
     if state.api.is_none() {
-        return Json(readiness::observe(None)).into_response();
+        return Ok(Json(readiness::observe(None)).into_response());
     }
     http_effect::execute(state, http_effect::OnTimeout::NoEffect, |api, _| {
         Ok(readiness::observe(Some(api)))

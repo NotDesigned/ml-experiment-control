@@ -13,7 +13,7 @@ use axum::{
         DefaultBodyLimit, Path, RawQuery, State,
         rejection::{BytesRejection, PathRejection},
     },
-    response::Response,
+    response::IntoResponse,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -198,9 +198,9 @@ async fn recover_exec(
     State(state): State<Arc<AppState>>,
     axum::Extension(receipts): axum::Extension<SharedReceipts>,
     headers: axum::http::HeaderMap,
-) -> Response {
+) -> http_effect::Reply {
     let Ok(Some(key)) = recovery_key(&headers) else {
-        return http_effect::failure(invalid("missing or invalid exec request identifier"));
+        return Err(invalid("missing or invalid exec request identifier"));
     };
     let mut response = http_effect::execute(state, OnTimeout::NoEffect, move |_, _| {
         let bytes = locked(&receipts)?.lookup(&key)?;
@@ -210,12 +210,13 @@ async fn recover_exec(
             .map_err(|_| error(500, "EXEC_RESULT_INVALID", "invalid exec result"))?;
         Ok(serde_json::json!({"request_id":key, "result":result}))
     })
-    .await;
+    .await
+    .into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    response
+    Ok(response)
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -235,22 +236,14 @@ async fn start_exec(
     axum::Extension(receipts): axum::Extension<SharedReceipts>,
     headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let recovery = match recovery_key(&headers) {
-        Ok(key) => key,
-        Err(err) => return http_effect::failure(err),
-    };
+) -> http_effect::Reply {
+    let recovery = recovery_key(&headers)?;
     let auth = state.clone();
-    let bytes = match body {
-        Ok(b) => b,
-        Err(_) => return http_effect::failure(invalid("invalid or oversized exec request body")),
-    };
-    let req: ExecBody = match serde_json::from_slice(&bytes) {
-        Ok(r) => r,
-        Err(_) => return http_effect::failure(invalid("invalid JSON body for /api/exec")),
-    };
+    let bytes = body.map_err(|_| invalid("invalid or oversized exec request body"))?;
+    let req: ExecBody =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid JSON body for /api/exec"))?;
     if req.command.is_empty() && req.script.is_none() {
-        return http_effect::failure(invalid(
+        return Err(invalid(
             "exec requires a command (`-- <cmd>`) or `--script`",
         ));
     }
@@ -356,10 +349,8 @@ async fn poll_exec(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     RawQuery(raw_query): RawQuery,
-) -> Response {
-    let Ok(Path(exec_id)) = path else {
-        return http_effect::failure(invalid("invalid exec_id"));
-    };
+) -> http_effect::Reply {
+    let Path(exec_id) = path.map_err(|_| invalid("invalid exec_id"))?;
     let lines: u32 = raw_query
         .as_deref()
         .and_then(|q| {

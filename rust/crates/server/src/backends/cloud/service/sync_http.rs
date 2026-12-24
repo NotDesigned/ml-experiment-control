@@ -8,7 +8,6 @@ use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
     http::Method,
-    response::Response,
     routing::{get, post},
 };
 use std::sync::{Arc, atomic::AtomicBool};
@@ -58,12 +57,10 @@ async fn provider_diagnostics(
     Path((project, run, attempt)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
-    let Some(lines) = diagnostic_lines(query.as_deref()) else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let lines = diagnostic_lines(query.as_deref()).ok_or_else(invalid)?;
     if !empty(&body, true) {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -82,12 +79,10 @@ async fn data_provider_diagnostics(
     Path((project, executor, asset, request)): Path<(String, String, String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
-    let Some(lines) = diagnostic_lines(query.as_deref()) else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let lines = diagnostic_lines(query.as_deref()).ok_or_else(invalid)?;
     if !empty(&body, true) {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -107,10 +102,10 @@ async fn diagnose_sync(
     RawQuery(query): RawQuery,
     method: Method,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let execute = method == Method::POST;
     if api::no_parameters(query.as_deref()).is_err() || !empty(&body, execute) {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -139,10 +134,10 @@ async fn diagnose_data(
     RawQuery(query): RawQuery,
     method: Method,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     let execute = method == Method::POST;
     if api::no_parameters(query.as_deref()).is_err() || !empty(&body, execute) {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,
@@ -177,16 +172,16 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path((action, request)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let check = ml_exp_core::cloud::exchange::Sync {
         request_id: request.clone(),
         confirmation: format!("SYNC {action}"),
     };
     if check.validate(&action).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         api.cloud_only()?
@@ -200,16 +195,14 @@ async fn retry(
     Path((action, request)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let retry: ml_exp_core::cloud::exchange::SyncRetry = match ml_exp_core::json::object(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
+    let retry: ml_exp_core::cloud::exchange::SyncRetry =
+        ml_exp_core::json::object(&body).ok_or_else(invalid)?;
     if retry.validate(&action, &request).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute_timeout(
         state,

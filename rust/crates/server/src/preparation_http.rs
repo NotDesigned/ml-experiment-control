@@ -12,7 +12,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -63,9 +62,9 @@ async fn discover(
     State(state): State<Arc<AppState>>,
     Path((project, run)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         let preparation = match api.cloud() {
@@ -91,21 +90,17 @@ async fn prepare(
     Path(project): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let request: ml_exp_core::preparation::Request = match ml_exp_core::json::object(&body) {
-        Some(r) => r,
-        None => return http_effect::failure(invalid()),
-    };
-    if let Err(reason) = request.validate(&project) {
-        return http_effect::failure(Error {
-            status: 422,
-            code: "INVALID_EXPERIMENT_PREPARATION",
-            detail: reason,
-        });
-    }
+    let request: ml_exp_core::preparation::Request =
+        ml_exp_core::json::object(&body).ok_or_else(invalid)?;
+    request.validate(&project).map_err(|reason| Error {
+        status: 422,
+        code: "INVALID_EXPERIMENT_PREPARATION",
+        detail: reason,
+    })?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         if let Some(slurm) = api.submissions() {
             let run = request
@@ -139,9 +134,9 @@ async fn show(
     State(state): State<Arc<AppState>>,
     Path((project, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         if let Some(cloud) = api.cloud() {
@@ -161,15 +156,15 @@ async fn advance(
     Path((project, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let confirmation = format!("PREPARE {id}");
     if ml_exp_core::json::mapping(&body).ok().map(Value::Object)
         != Some(json!({"confirmation":confirmation}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::RunCreate, move |api, _| {
         let (now, transition) = crate::projects::transition_context()?;
@@ -282,13 +277,11 @@ async fn cancel(
     Path((project, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(payload) = ml_exp_core::json::mapping(&body) else {
-        return http_effect::failure(invalid());
-    };
+    let payload = ml_exp_core::json::mapping(&body).map_err(|_| invalid())?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         let _guard = Transition::claim(api, &id)?;
         let cloud = api.cloud_only()?;
@@ -315,15 +308,15 @@ async fn arm_auto_submit(
     Path((project, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     let confirmation = format!("AUTO_SUBMIT {id}");
     if ml_exp_core::json::mapping(&body).ok().map(Value::Object)
         != Some(json!({"confirmation": confirmation}))
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         api.cloud_only()?

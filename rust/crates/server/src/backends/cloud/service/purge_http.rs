@@ -14,7 +14,6 @@ use axum::{
         DefaultBodyLimit, Path, RawQuery, State,
         rejection::{BytesRejection, PathRejection},
     },
-    response::Response,
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -93,20 +92,13 @@ async fn purge(
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| invalid())?;
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(body) = body else {
-        return http_effect::failure(invalid());
-    };
-    let mode = match validate(&project, &run, &attempt, &body) {
-        Ok(value) => value,
-        Err(error) => return http_effect::failure(error),
-    };
+    let body = body.map_err(|_| invalid())?;
+    let mode = validate(&project, &run, &attempt, &body)?;
     // Repeating it is safe: the plan decides the job, so a second request observes it.
     http_effect::execute_timeout(
         state,
@@ -132,25 +124,19 @@ async fn keep_state(
     path: Result<Path<(String, String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run, attempt))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run, attempt)) = path.map_err(|_| invalid())?;
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     if ml_exp_core::identity::validate_id(&project).is_err()
         || ml_exp_core::identity::validate_id(&run).is_err()
         || ml_exp_core::identity::validate_attempt(&attempt).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(body) = body else {
-        return http_effect::failure(invalid());
-    };
-    let Some(req) = ml_exp_core::json::object::<KeepStateRequest>(&body) else {
-        return http_effect::failure(invalid());
-    };
+    let body = body.map_err(|_| invalid())?;
+    let req = ml_exp_core::json::object::<KeepStateRequest>(&body).ok_or_else(invalid)?;
     http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         api.cloud_only()?
             .set_keep_state(
@@ -170,23 +156,17 @@ async fn continue_run(
     path: Result<Path<(String, String)>, PathRejection>,
     RawQuery(raw): RawQuery,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Ok(Path((project, run))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((project, run)) = path.map_err(|_| invalid())?;
     if api::no_parameters(raw.as_deref()).is_err()
         || ml_exp_core::identity::validate_id(&project).is_err()
         || ml_exp_core::identity::validate_id(&run).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Ok(body) = body else {
-        return http_effect::failure(invalid());
-    };
-    let Some(req) = ml_exp_core::json::object::<crate::runs::continuation::ContinueRequest>(&body)
-    else {
-        return http_effect::failure(invalid());
-    };
+    let body = body.map_err(|_| invalid())?;
+    let req = ml_exp_core::json::object::<crate::runs::continuation::ContinueRequest>(&body)
+        .ok_or_else(invalid)?;
     http_effect::execute_timeout(
         state,
         OnTimeout::Effect,
@@ -206,18 +186,15 @@ async fn continue_run(
 async fn storage_inventory(
     State(state): State<Arc<AppState>>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let params = match api::parameters(raw.as_deref()) {
-        Ok(p) => p,
-        Err(error) => return http_effect::failure(error),
-    };
+) -> http_effect::Reply {
+    let params = api::parameters(raw.as_deref())?;
     let mut project: Option<String> = None;
     let mut live_only = false;
     for (key, value) in params {
         match key.as_str() {
             "project" if !value.is_empty() => {
                 if ml_exp_core::identity::validate_id(&value).is_err() {
-                    return http_effect::failure(Error {
+                    return Err(Error {
                         status: 422,
                         code: "INVALID_QUERY",
                         detail: "invalid project identifier",
@@ -229,7 +206,7 @@ async fn storage_inventory(
                 "1" | "true" | "yes" => live_only = true,
                 "0" | "false" | "no" => live_only = false,
                 _ => {
-                    return http_effect::failure(Error {
+                    return Err(Error {
                         status: 422,
                         code: "INVALID_QUERY",
                         detail: "`live` must be true or false",
@@ -237,7 +214,7 @@ async fn storage_inventory(
                 }
             },
             _ => {
-                return http_effect::failure(Error {
+                return Err(Error {
                     status: 422,
                     code: "INVALID_QUERY",
                     detail: "unknown query parameter for /api/storage (supported: project, live)",

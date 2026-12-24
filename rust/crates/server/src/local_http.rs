@@ -7,7 +7,6 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    response::Response,
     routing::{get, post},
 };
 use ml_exp_core::local::{Packet, Registration};
@@ -31,13 +30,11 @@ async fn register(
     Path(project): Path<String>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() || body.len() > 131072 {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Some(request) = ml_exp_core::json::object::<Registration>(&body) else {
-        return http_effect::failure(invalid());
-    };
+    let request = ml_exp_core::json::object::<Registration>(&body).ok_or_else(invalid)?;
     http_effect::execute(state, OnTimeout::RunCreate, move |api, _| {
         let (now, _) = crate::projects::transition_context()?;
         api.register_local(&project, request, &now)
@@ -48,9 +45,9 @@ async fn status(
     State(state): State<Arc<AppState>>,
     Path((project, run)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         api.local_status(&project, &run)
@@ -62,13 +59,11 @@ async fn ingest(
     Path((project, run)): Path<(String, String)>,
     RawQuery(query): RawQuery,
     body: Bytes,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    let Some(packet) = ml_exp_core::json::object::<Packet>(&body) else {
-        return http_effect::failure(invalid());
-    };
+    let packet = ml_exp_core::json::object::<Packet>(&body).ok_or_else(invalid)?;
     http_effect::execute(state, OnTimeout::Effect, move |api, _| {
         let (now, _) = crate::projects::transition_context()?;
         api.ingest_local(&project, &run, packet, &now)

@@ -8,7 +8,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, header},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::{get, post},
 };
 use ml_exp_core::cloud::exchange::{MAX_BYTES, Packet};
@@ -98,18 +98,15 @@ async fn worker_read(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     uri: axum::http::Uri,
-) -> Response {
+) -> http_effect::Reply {
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(Error {
+        return Err(Error {
             status: 422,
             code: "INVALID_WORKER_EXCHANGE",
             detail: "worker reads take no query parameters",
         });
     }
-    let token = match worker_token(&headers) {
-        Ok(token) => token,
-        Err(error) => return http_effect::failure(error),
-    };
+    let token = worker_token(&headers)?;
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let cloud = api.cloud_only()?;
         if uri.path().ends_with("/package") {
@@ -156,7 +153,7 @@ async fn code_content(
     path: Path<(String, String, String)>,
     raw: RawQuery,
     headers: HeaderMap,
-) -> Response {
+) -> http_effect::Reply {
     attempt_transfer(
         state,
         path,
@@ -180,7 +177,7 @@ async fn worker_binary(
     path: Path<(String, String, String)>,
     raw: RawQuery,
     headers: HeaderMap,
-) -> Response {
+) -> http_effect::Reply {
     let maintenance = headers
         .get("x-ml-exp-worker-role")
         .and_then(|v| v.to_str().ok())
@@ -226,7 +223,7 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     transfer: Transfer<G, C>,
-) -> Response {
+) -> http_effect::Reply {
     let Transfer {
         busy,
         unavailable,
@@ -236,27 +233,19 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
         send,
     } = transfer;
     if api::no_parameters(raw.as_deref()).is_err() {
-        return http_effect::failure(Error {
+        return Err(Error {
             status: 422,
             code: "INVALID_WORKER_EXCHANGE",
             detail: "worker reads take no query parameters",
         });
     }
-    let token = match worker_token(&headers) {
-        Ok(token) => token,
-        Err(error) => return http_effect::failure(error),
-    };
-    let Some(api) = state.api.clone() else {
-        return http_effect::failure(Error {
-            status: 501,
-            code: "LOCAL_SERVICES_NOT_CONFIGURED",
-            detail: "local experiment services are not configured",
-        });
-    };
-    let cloud = match api.cloud_only() {
-        Ok(cloud) => cloud,
-        Err(error) => return http_effect::failure(error),
-    };
+    let token = worker_token(&headers)?;
+    let api = state.api.clone().ok_or(Error {
+        status: 501,
+        code: "LOCAL_SERVICES_NOT_CONFIGURED",
+        detail: "local experiment services are not configured",
+    })?;
+    let cloud = api.cloud_only()?;
     // The token can only be derived from the saved Action, so anyone can make this read
     // it. It takes a slot as other worker reads do, kept until the read really ends.
     let Ok(authorizing_slot) = state.effect_slots.clone().try_acquire_owned() else {
@@ -268,7 +257,7 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
         response
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
-        return response;
+        return Ok(response);
     };
     let authorizing = cloud.clone();
     let task = tokio::task::spawn_blocking(move || {
@@ -277,9 +266,9 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
     });
     let grant = match tokio::time::timeout(Duration::from_secs(35), task).await {
         Ok(Ok(Ok(grant))) => grant,
-        Ok(Ok(Err(error))) => return http_effect::failure(error.into()),
+        Ok(Ok(Err(error))) => return Err(error.into()),
         _ => {
-            return http_effect::failure(Error {
+            return Err(Error {
                 status: 503,
                 code: unavailable,
                 detail: "the file could not be read yet; try again",
@@ -298,14 +287,14 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
         response
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
-        return response;
+        return Ok(response);
     };
     let task = tokio::task::spawn_blocking(move || open(&cloud, &grant));
     let content = match tokio::time::timeout(Duration::from_secs(35), task).await {
         Ok(Ok(Ok(content))) => content,
-        Ok(Ok(Err(error))) => return http_effect::failure(error.into()),
+        Ok(Ok(Err(error))) => return Err(error.into()),
         _ => {
-            return http_effect::failure(Error {
+            return Err(Error {
                 status: 503,
                 code: unavailable,
                 detail: "the file could not be read yet; try again",
@@ -336,5 +325,5 @@ async fn attempt_transfer<G: Send + 'static, C: Send + 'static>(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    Ok(response)
 }

@@ -5,7 +5,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, RawQuery, State},
     http::{HeaderValue, header},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
 };
 use std::{
     io,
@@ -26,32 +26,25 @@ pub(crate) async fn download(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, axum::extract::rejection::PathRejection>,
     RawQuery(raw): RawQuery,
-) -> Response {
-    let Ok(Path((identity, sha256))) = path else {
-        return http_effect::failure(invalid());
-    };
+) -> http_effect::Reply {
+    let Path((identity, sha256)) = path.map_err(|_| invalid())?;
     if ml_exp_core::operations::validate_action_id(&identity).is_err()
         || ml_exp_core::sources::validate_archive_digest(&sha256).is_err()
     {
-        return http_effect::failure(invalid());
+        return Err(invalid());
     }
-    if let Err(error) = api::no_parameters(raw.as_deref()) {
-        return http_effect::failure(error);
-    }
-    let Some(api) = state.api.clone() else {
-        return http_effect::failure(invalid());
-    };
-    let service = match api.slurm_only() {
-        Ok(s) => s,
-        Err(e) => return http_effect::failure(e),
-    };
-    let Ok(permit) = state.effect_slots.clone().try_acquire_owned() else {
-        return http_effect::failure(crate::error::Error {
+    api::no_parameters(raw.as_deref())?;
+    let api = state.api.clone().ok_or_else(invalid)?;
+    let service = api.slurm_only()?;
+    let permit = state
+        .effect_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| crate::error::Error {
             status: 429,
             code: "DOWNLOAD_BUSY",
             detail: "download concurrency limit reached",
-        });
-    };
+        })?;
     let task = tokio::task::spawn_blocking(move || {
         let metadata = service.artifacts(&identity)?;
         let bytes = metadata["state"]["bundle"]["archive"]["bytes"]
@@ -63,9 +56,9 @@ pub(crate) async fn download(
     let (download, bytes, permit) = match tokio::time::timeout(Duration::from_secs(35), task).await
     {
         Ok(Ok(Ok(v))) => v,
-        Ok(Ok(Err(e))) => return http_effect::failure(e.into()),
+        Ok(Ok(Err(e))) => return Err(e.into()),
         _ => {
-            return http_effect::failure(crate::error::Error {
+            return Err(crate::error::Error {
                 status: 503,
                 code: "ARTIFACT_STREAM_UNAVAILABLE",
                 detail: "backend stream could not be opened; no download acknowledgement was sent",
@@ -88,7 +81,7 @@ pub(crate) async fn download(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    Ok(response)
 }
 fn invalid() -> crate::error::Error {
     crate::error::Error {
