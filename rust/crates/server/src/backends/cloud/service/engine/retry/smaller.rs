@@ -65,17 +65,10 @@ impl Service {
             if elapsed_secs >= threshold {
                 let next_gpus = (cur_gpus / 2).max(min_gpus);
                 let marker = json!({
-                    "project": b.project,
-                    "run_id": b.run_id,
-                    "attempt_id": b.attempt_id,
-                    "from_gpus": cur_gpus,
-                    "next_gpus": next_gpus,
-                    "triggered_at": now,
+                                    "from_gpus": cur_gpus,
+                                    "next_gpus": next_gpus,
                 });
-                self.slots
-                    .replace_regular(OsStr::new(&marker_name), &encode(&marker)?)
-                    .map_err(io)?;
-                let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+                self.cancel_to_change((action, &prepared), &marker_name, marker, now, cancelled)?;
             }
             return Ok(false);
         }

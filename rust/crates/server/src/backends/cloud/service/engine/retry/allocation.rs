@@ -55,17 +55,16 @@ impl Service {
                     .is_none_or(|doc| has_idle_capacity_for_fallback(doc, req_gpus));
                 if should_fallback {
                     let marker = json!({
-                        "project": b.project,
-                        "run_id": b.run_id,
-                        "attempt_id": b.attempt_id,
-                        "from_allocation": "guaranteed",
-                        "next_allocation": "allow_idle",
-                        "triggered_at": now,
+                                            "from_allocation": "guaranteed",
+                                            "next_allocation": "allow_idle",
                     });
-                    self.slots
-                        .replace_regular(OsStr::new(&marker_name), &encode(&marker)?)
-                        .map_err(io)?;
-                    let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+                    self.cancel_to_change(
+                        (action, &prepared),
+                        &marker_name,
+                        marker,
+                        now,
+                        cancelled,
+                    )?;
                 }
             }
             return Ok(false);

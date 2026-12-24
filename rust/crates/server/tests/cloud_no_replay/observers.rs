@@ -257,29 +257,35 @@ fn a_retried_attempt_is_observed_with_reads_only() {
     }
 }
 
+/// A queued two-GPU job of a Run that may go down to one.
+fn queued(f: &Fixture, service: &Service) -> String {
+    let mut request = f.run_request("train");
+    request.resources.gpus = 2;
+    request.min_gpus = Some(1);
+    service.create_run("demo", request, T_CREATE).unwrap();
+    let prepared = f.prepare(service, "train");
+    let action = prepared["submission_id"].as_str().unwrap().to_owned();
+    f.provider.bind(&f.saved("train", "attempt-001").job);
+    f.provider.world().status_override = Some("Queuing".into());
+    f.execute(service, &action).unwrap();
+    assert_eq!(state(f, service, &action), "QUEUED");
+    action
+}
+fn state(f: &Fixture, service: &Service, action: &str) -> Value {
+    f.get(service, action)["cloud_observation"]["observation"]["state"].clone()
+}
+
 /// The step to fewer GPUs cancels the queued job first. A restart before the next job is
 /// sent must not leave the Run cancelled: the new daemon sends the smaller Attempt, once.
 #[test]
 fn a_restart_after_a_queue_fallback_still_sends_the_smaller_attempt() {
     let f = Fixture::new(Kind::Pai);
     let service = f.open();
-    let mut request = f.run_request("train");
-    request.resources.gpus = 2;
-    request.min_gpus = Some(1);
-    service.create_run("demo", request, T_CREATE).unwrap();
-    let prepared = f.prepare(&service, "train");
-    let action = prepared["submission_id"].as_str().unwrap().to_owned();
-    f.provider.bind(&f.saved("train", "attempt-001").job);
-    f.provider.world().status_override = Some("Queuing".into());
-    f.execute(&service, &action).unwrap();
-    let state = |service: &Service| {
-        f.get(service, &action)["cloud_observation"]["observation"]["state"].clone()
-    };
-    assert_eq!(state(&service), "QUEUED");
+    let action = queued(&f, &service);
     service
         .maybe_fallback_queued_gpus(&action, T_GATE_EXPIRED, &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(state(&service), "CANCELLED");
+    assert_eq!(state(&f, &service, &action), "CANCELLED");
     assert_eq!(f.provider.creates(), 1);
     drop(service);
 
@@ -287,6 +293,29 @@ fn a_restart_after_a_queue_fallback_still_sends_the_smaller_attempt() {
     observer.walk(0..120);
     assert_eq!(f.saved("train", "attempt-002").job.gpus, 1);
     assert_eq!(f.provider.creates(), 2);
+}
+
+/// A step to fewer GPUs that could not cancel the job leaves nothing behind. When a user
+/// cancels the job later, it stays cancelled.
+#[test]
+fn a_job_the_user_cancels_after_a_failed_fallback_is_not_sent_again() {
+    let f = Fixture::new(Kind::Pai);
+    let service = f.open();
+    let action = queued(&f, &service);
+    service
+        .maybe_fallback_queued_gpus(&action, T_GATE_EXPIRED, &AtomicBool::new(true))
+        .unwrap();
+    assert_eq!(state(&f, &service, &action), "QUEUED");
+    let (confirmation, flag) = (format!("CANCEL {action}"), AtomicBool::new(false));
+    service
+        .cancel(&action, &confirmation, T_GATE_EXPIRED, &flag)
+        .unwrap();
+    assert_eq!(state(&f, &service, &action), "CANCELLED");
+    drop(service);
+
+    let mut observer = observer(Arc::new(f.open()));
+    observer.walk(0..120);
+    assert_eq!(f.provider.creates(), 1);
 }
 
 /// `exec --image` says that it defaults to the mounted Run's image. Another Run prepared

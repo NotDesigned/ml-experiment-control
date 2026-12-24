@@ -29,8 +29,8 @@ impl Service {
         read(&run_dir, "manifest.json").map(Some)
     }
 
-    /// The marker written before this service cancels a job, whether it exists, and the
-    /// job's saved state. None before the job has a state.
+    /// The name of the marker, whether this service cancelled the job for that change, and
+    /// the job's saved state. None before the job has a state.
     pub(super) fn marker(
         &self,
         prepared: &Prepared,
@@ -41,7 +41,43 @@ impl Service {
         let name = format!("{slot}{kind}");
         let exists = self.slots.entry_exists(OsStr::new(&name)).map_err(io)?;
         let state = self.outbox.optional_status(&prepared.execution.job)?;
-        Ok(state.map(|state| (name, exists, state)))
+        Ok(state.map(|state| {
+            let cancelled = exists && state["cancellation_started"] == true;
+            (name, cancelled, state)
+        }))
+    }
+
+    /// Save the marker, then cancel the job. The marker goes away again when no cancellation
+    /// started, so that a later cancel by a user is not taken for this change.
+    pub(super) fn cancel_to_change(
+        &self,
+        (action, prepared): (&str, &Prepared),
+        name: &str,
+        mut marker: Value,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<()> {
+        let started = || {
+            let state = self.outbox.optional_status(&prepared.execution.job)?;
+            cloud::Result::Ok(state.is_some_and(|v| v["cancellation_started"] == true))
+        };
+        if started()? {
+            return Ok(());
+        }
+        let b = &prepared.execution.binding;
+        marker["project"] = json!(b.project);
+        marker["run_id"] = json!(b.run_id);
+        marker["attempt_id"] = json!(b.attempt_id);
+        marker["triggered_at"] = json!(now);
+        let name = OsStr::new(name);
+        self.slots
+            .replace_regular(name, &encode(&marker)?)
+            .map_err(io)?;
+        let _ = self.cancel(action, &format!("CANCEL {action}"), now, cancelled);
+        if !started()? {
+            self.slots.remove_non_directory(name).map_err(io)?;
+        }
+        Ok(())
     }
 
     /// Prepare the current Attempt of a Run and send it once. The Submission, and whether
