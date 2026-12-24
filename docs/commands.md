@@ -19,7 +19,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp show` | Show the frozen submission and a command that repeats it |
 | `ml-exp logs` | Stream logs of a Run |
 | `ml-exp compare` | Compare and align structured metric curves across one or more Runs by step |
-| `ml-exp results` | Verify and unpack results of Runs |
+| `ml-exp results` | Verify and unpack results of Runs, with optional bounded `--wait` for archive publication |
 | `ml-exp checkpoints` | List registered checkpoints of `<RUN>` |
 | `ml-exp wait` | Wait until one or more Runs reach a condition |
 | `ml-exp cat` | Print a single file |

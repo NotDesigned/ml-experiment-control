@@ -18,6 +18,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
         cat_file,
         max_bytes,
         no_limit,
+        wait,
         timeout,
         quiet,
     } = command;
@@ -78,6 +79,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             .ok_or(ml_exp_client::Error::Observation(
                 "this Run is still being prepared, so it has no results yet",
             ))?;
+        if wait {
+            artifacts::wait_for_archive(client, &submission, &health, timeout)?;
+        }
         if collect {
             wait_for_collection(&submission, timeout)?;
         }
@@ -129,9 +133,21 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
                 .ok_or(ml_exp_client::Error::Observation(
                     "this Run is still being prepared, so it has no results yet",
                 ))?;
+            let ready_archive = if wait {
+                Some(artifacts::wait_for_archive(
+                    client,
+                    &submission,
+                    &health,
+                    timeout,
+                )?)
+            } else {
+                None
+            };
             let val = if list {
                 let mut listed = if collect {
                     wait_for_collection(&submission, timeout)?
+                } else if let Some(archive) = ready_archive.clone() {
+                    archive
                 } else {
                     artifacts::files(client, &submission, &health)?
                 };

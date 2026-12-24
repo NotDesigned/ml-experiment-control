@@ -151,9 +151,16 @@ pub fn collector_message(summary: &Value) -> String {
     )
 }
 
+fn archive_is_downloadable(list: &Value) -> bool {
+    list.get("download_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn published_files(client: &Client, action: &str, health: &Value) -> Result<Option<Value>, Error> {
     match files(client, action, health) {
-        Ok(list) => Ok(Some(list)),
+        Ok(list) if archive_is_downloadable(&list) => Ok(Some(list)),
+        Ok(_) => Ok(None),
         Err(e)
             if matches!(
                 e.code().as_str(),
@@ -181,6 +188,41 @@ impl Collection {
             ))),
         }
     }
+}
+
+/// Wait for a verified archive to become downloadable after terminal metrics.
+fn wait_for_archive_poll(
+    seconds: u64,
+    mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<Value, Error> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        if let Some(list) = read_archive()? {
+            return Ok(list);
+        }
+        let remaining = Duration::from_secs(seconds).saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(Error::Submit(
+                "timed out waiting for verified result publication".into(),
+            ));
+        }
+        pause(remaining.min(Duration::from_secs(2)));
+    }
+}
+
+pub fn wait_for_archive(
+    client: &Client,
+    action: &str,
+    health: &Value,
+    seconds: u64,
+) -> Result<Value, Error> {
+    wait_for_archive_poll(
+        seconds,
+        || published_files(client, action, health),
+        std::thread::sleep,
+    )
 }
 
 pub fn collect_files(
@@ -287,6 +329,28 @@ fn timeout_rechecks_publication_even_when_status_is_unreadable() {
             assert!(!message.contains("sensitive"));
         }
     }
+}
+
+#[test]
+fn archive_wait_ignores_unavailable_snapshot_and_times_out() {
+    let reads = std::cell::Cell::new(0);
+    let result = wait_for_archive_poll(
+        1,
+        || {
+            let n = reads.get() + 1;
+            reads.set(n);
+            let archive = json!({"download_available": n >= 2, "files": []});
+            Ok(archive_is_downloadable(&archive).then_some(archive))
+        },
+        |_| {},
+    );
+    assert_eq!(result.unwrap()["download_available"], true);
+    assert_eq!(reads.get(), 2);
+
+    let timeout = wait_for_archive_poll(0, || Ok(None), |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(timeout.contains("timed out waiting"));
 }
 
 #[test]

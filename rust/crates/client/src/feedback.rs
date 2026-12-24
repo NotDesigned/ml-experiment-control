@@ -78,6 +78,10 @@ fn classify(
         )
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
+            Error::Http(f) if f.status == 409 && f.error_code == "ARTIFACTS_NOT_READY" => (
+                "friction",
+                format!("HTTP {} {}", f.status, code(&f.error_code)),
+            ),
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
             Error::Submit(s) => ("friction", validation_label(command, s)),
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
@@ -309,6 +313,24 @@ mod tests {
         assert_eq!(
             classify("submit", None, Some(&sample)).unwrap().1,
             "SUBMIT_RESUME_INVALID"
+        );
+    }
+
+    #[test]
+    fn artifacts_not_ready_is_expected_friction() {
+        let error = Error::Http(Box::new(ml_exp_core::diagnostic::HttpFailure {
+            status: 409,
+            retryable: false,
+            error_code: "ARTIFACTS_NOT_READY".into(),
+            retry_after: None,
+            details: None,
+            response_body: None,
+            body_truncated: false,
+            version_warning: None,
+        }));
+        assert_eq!(
+            classify("results", None, Some(&error)),
+            Some(("friction", "HTTP 409 ARTIFACTS_NOT_READY".into()))
         );
     }
 
