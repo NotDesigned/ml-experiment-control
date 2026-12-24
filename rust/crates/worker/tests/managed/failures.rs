@@ -236,12 +236,6 @@ fn local_sealed_launch_bootstraps_once_and_freezes_only_approved_runtime_environ
     f.document["environment"]["OUTPUT_DIR"] = json!(f.config.output_path());
     f.document["environment"]["EXPECTED_CUDA"] = json!("3,5");
     f.seal();
-    let target = launch::endpoint(&f.config.endpoint).unwrap();
-    f.config.endpoint.clear();
-    f.config.local_binding = Some(launch::Binding {
-        identity: target.identity,
-        sha256: target.sha256,
-    });
     let bytes = serde_json::to_vec(&f.config).unwrap();
     private_file(&f.config_file, &bytes);
     let hash = format!("{:x}", Sha256::digest(&bytes));
@@ -310,24 +304,19 @@ fn staged_config_digest_and_existing_external_outputs_fail_before_payload_execut
 }
 
 #[test]
-fn local_and_endpoint_bindings_are_exclusive_and_unset_fields_stay_out_of_the_configuration_bytes()
-{
+fn a_binding_is_required_and_unset_fields_stay_out_of_the_configuration_bytes() {
     let f = Fixture::new("complete");
-    let old = json!({"manifest_path":f.config.manifest_path,"endpoint":f.config.endpoint,"attempt_root":f.config.attempt_root,
-        "workdir":f.config.workdir,"maximum_timeout_seconds":5,"base_environment":{}});
+    let old = json!({"manifest_path":f.config.manifest_path,"attempt_root":f.config.attempt_root,
+        "workdir":f.config.workdir,"maximum_timeout_seconds":5,"base_environment":{},"local_binding":f.config.local_binding});
     assert_eq!(serde_json::to_value(&f.config).unwrap(), old);
     assert_eq!(
         f.config.digest().unwrap(),
         ml_exp_core::canonical::digest(&old).unwrap()
     );
     let mut config = f.config.clone();
-    let target = launch::endpoint(&config.endpoint).unwrap();
-    config.local_binding = Some(launch::Binding {
-        identity: target.identity,
-        sha256: target.sha256,
-    });
+    config.local_binding.sha256.clear();
     assert!(config.validate().is_err());
-    config.endpoint.clear();
+    config.local_binding = f.config.local_binding.clone();
     assert!(config.validate().is_ok());
     config.runtime_environment = vec!["HOME".into()];
     assert!(config.validate().is_err());

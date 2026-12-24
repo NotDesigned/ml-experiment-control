@@ -181,35 +181,26 @@ fn argv_workdir_and_size_are_bounded() {
 }
 
 #[test]
-fn launch_endpoint_and_frozen_body_are_exact() {
-    let document = json!({"contract":CONTRACT,"identity":{"project":"p","run_id":"r","attempt_id":"attempt-001"},
-        "environment":{"OUTPUT_DIR":"/output"},"argv":["--","python","train.py"],"workdir":"/app","timeout_seconds":300});
-    let bytes = encode(&document).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    let url = format!("https://example.test/ml-expd/api/launch-transfers/p/r/attempt-001/{digest}");
-    let target = endpoint(&url).unwrap();
-    assert_eq!(verify(&bytes, &target).unwrap().encode().unwrap(), bytes);
-    for bad in [
-        url.replace("https:", "http:"),
-        url.replace("example.test", "user:secret@example.test"),
-        url.replace("example.test", "@example.test"),
-        format!("{url}?"),
-        format!("{url}#fragment"),
-        url.replace("/ml-expd/", "/../"),
-        url.replace("/ml-expd/", "/%2e%2e/"),
-        url.replace("/attempt-001/", "/attempt-01/"),
-        url.replace(&digest, "ABCDEF"),
-        format!(" {url}"),
-    ] {
-        assert!(endpoint(&bad).is_err(), "bad endpoint accepted");
-    }
-    let mut foreign = target.clone();
+fn a_frozen_body_matches_exactly_its_binding() {
+    let bytes = encode(&manifest()).unwrap();
+    let binding = Binding {
+        identity: serde_json::from_value(manifest()["identity"].clone()).unwrap(),
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let verified = verify_binding(&bytes, &binding).unwrap();
+    assert_eq!(verified.encode().unwrap(), bytes);
+    let mut foreign = binding.clone();
     foreign.identity.run_id = "other".into();
-    assert!(verify(&bytes, &foreign).is_err());
-    assert!(verify(b"wrong", &target).is_err());
+    assert!(verify_binding(&bytes, &foreign).is_err());
+    assert!(verify_binding(b"wrong", &binding).is_err());
     let mut noncanonical = bytes.clone();
     noncanonical.push(b' ');
-    let mut matching = target;
+    let mut matching = binding.clone();
     matching.sha256 = format!("{:x}", Sha256::digest(&noncanonical));
-    assert!(verify(&noncanonical, &matching).is_err());
+    assert!(verify_binding(&noncanonical, &matching).is_err());
+    for bad in ["", "ABCDEF", &binding.sha256.to_uppercase()] {
+        let mut bad_digest = binding.clone();
+        bad_digest.sha256 = bad.into();
+        assert!(verify_binding(&bytes, &bad_digest).is_err(), "{bad}");
+    }
 }

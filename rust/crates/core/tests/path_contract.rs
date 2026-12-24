@@ -159,7 +159,7 @@ fn slurm_binds_each_source_once_read_only_at_its_own_path() {
 #[test]
 fn admission_refuses_a_datasets_json_that_differs_from_the_receipts() {
     fn reseal(package: &mut slurm_managed::Package) {
-        package.config.local_binding.as_mut().unwrap().sha256 =
+        package.config.local_binding.sha256 =
             helper::sha256_bytes(&package.manifest.encode().unwrap())[7..].into();
     }
     let input = mount("training", "/shared/data", "a");

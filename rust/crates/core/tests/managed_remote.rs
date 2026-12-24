@@ -88,15 +88,14 @@ fn evidence_requires_exact_sealed_identity_and_immutable_terminal_receipt() {
     };
     let config = Config {
         manifest_path: "/shared/manifest.json".into(),
-        endpoint: String::new(),
         attempt_root: "/shared/worker".into(),
         workdir: "/workspace".into(),
         maximum_timeout_seconds: 60,
         base_environment: BTreeMap::new(),
-        local_binding: Some(launch::Binding {
+        local_binding: launch::Binding {
             identity: identity.clone(),
             sha256: "1".repeat(64),
-        }),
+        },
         output_directory: None,
         runtime_environment: Vec::new(),
         checkpoint_restore: None,

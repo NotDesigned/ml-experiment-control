@@ -229,8 +229,6 @@ impl Package {
             || self.config.manifest_path
                 != parent.join(format!("{}.launch.json", identity.attempt_id))
             || !helper::valid_digest(&self.worker_sha256)
-            || self.config.local_binding.is_none()
-            || !self.config.endpoint.is_empty()
             || self.config.output_directory.is_some()
         {
             return Err(Error("cloud worker paths"));
@@ -376,7 +374,6 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
         .map_err(|_| Error("cloud launch manifest"))?;
     let config = managed::Config {
         manifest_path: parent.join(format!("{}.launch.json", input.attempt)),
-        endpoint: String::new(),
         attempt_root,
         workdir: input.workdir.into(),
         maximum_timeout_seconds: input.timeout_seconds,
@@ -384,10 +381,10 @@ pub fn compile(input: Input<'_>) -> Result<Package> {
             "PATH".into(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         )]),
-        local_binding: Some(launch::Binding {
+        local_binding: launch::Binding {
             identity,
             sha256: helper::sha256_bytes(&bytes)[7..].into(),
-        }),
+        },
         output_directory: None,
         runtime_environment: vec![
             "CUDA_VISIBLE_DEVICES".into(),

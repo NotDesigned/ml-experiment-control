@@ -81,8 +81,7 @@ fn managed_launch_is_staged_with_exact_local_binding_and_keeps_control_outputs_f
         &fs::read(attempt(root.path()).join("managed-config.json")).unwrap(),
     )
     .unwrap();
-    assert!(config.endpoint.is_empty());
-    let binding = config.local_binding.as_ref().unwrap();
+    let binding = &config.local_binding;
     assert_eq!(binding.identity.project, "demo");
     assert_eq!(binding.identity.run_id, "train");
     assert_eq!(binding.identity.attempt_id, "attempt-001");

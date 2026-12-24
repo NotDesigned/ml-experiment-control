@@ -1,5 +1,5 @@
 //! Sealed exact-Attempt launch contract. Validation, encoding and verification
-//! are pure; capability loading, HTTPS and process execution belong to shells.
+//! are pure; delivery and process execution belong to shells.
 use crate::{
     canonical,
     identity::{validate_attempt, validate_id},
@@ -33,17 +33,7 @@ pub struct Manifest {
     pub workdir: String,
     pub timeout_seconds: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    pub origin: String,
-    /// Original path, before any URL-library normalization.
-    pub path: String,
-    pub identity: Identity,
-    pub sha256: String,
-}
-
-/// A local sealed manifest has the same identity checks as a downloaded one,
-/// without pretending that an HTTPS endpoint was contacted.
+/// Which sealed manifest an Attempt starts from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -165,76 +155,6 @@ impl Manifest {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         encode(&serde_json::to_value(self).map_err(|_| Error("invalid launch manifest encoding"))?)
     }
-}
-
-/// Refuse userinfo, query, fragment, escaped paths and URL normalization. This
-/// stricter transport policy never changes a frozen manifest's hash inputs.
-pub fn endpoint(value: &str) -> Result<Endpoint, Error> {
-    let invalid = || Error("launch manifest requires an exact HTTPS endpoint");
-    if value.chars().any(|c| c.is_control() || c.is_whitespace())
-        || value.contains(['?', '#', '\\'])
-    {
-        return Err(invalid());
-    }
-    let (_, rest) = value.split_once("://").ok_or_else(invalid)?;
-    let (authority, suffix) = rest.split_once('/').ok_or_else(invalid)?;
-    if authority.contains('@') {
-        return Err(invalid());
-    }
-    let target = url::Url::parse(value).map_err(|_| invalid())?;
-    if target.scheme() != "https"
-        || target.host_str().is_none()
-        || !target.username().is_empty()
-        || target.password().is_some()
-    {
-        return Err(invalid());
-    }
-    let path = format!("/{suffix}");
-    let parts: Vec<_> = suffix.split('/').collect();
-    if parts.len() < 6 {
-        return Err(invalid());
-    }
-    let tail = &parts[parts.len() - 6..];
-    if tail[0] != "api"
-        || tail[1] != "launch-transfers"
-        || parts[..parts.len() - 6]
-            .iter()
-            .any(|p| validate_id(p).is_err())
-    {
-        return Err(invalid());
-    }
-    let identity = Identity {
-        project: tail[2].into(),
-        run_id: tail[3].into(),
-        attempt_id: tail[4].into(),
-    };
-    validate_identity(&identity).map_err(|_| invalid())?;
-    if tail[5].len() != 64
-        || !tail[5]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(invalid());
-    }
-    if target.path() != path {
-        return Err(invalid());
-    }
-    Ok(Endpoint {
-        origin: target.origin().ascii_serialization(),
-        path,
-        identity,
-        sha256: tail[5].into(),
-    })
-}
-
-pub fn verify(body: &[u8], endpoint: &Endpoint) -> Result<Manifest, Error> {
-    verify_binding(
-        body,
-        &Binding {
-            identity: endpoint.identity.clone(),
-            sha256: endpoint.sha256.clone(),
-        },
-    )
 }
 
 pub fn verify_binding(body: &[u8], binding: &Binding) -> Result<Manifest, Error> {

@@ -20,15 +20,12 @@ type Result<T> = std::result::Result<T, Error>;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub manifest_path: PathBuf,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub endpoint: String,
     pub attempt_root: PathBuf,
     pub workdir: PathBuf,
     pub maximum_timeout_seconds: u64,
     #[serde(default)]
     pub base_environment: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_binding: Option<launch::Binding>,
+    pub local_binding: launch::Binding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -157,25 +154,12 @@ impl Config {
     /// Bind this manifest. Call it once every change to the environment is made.
     pub(crate) fn seal(&mut self, manifest: &launch::Manifest) -> Result<()> {
         let bytes = manifest.encode().map_err(|_| Error)?;
-        self.local_binding.as_mut().ok_or(Error)?.sha256 =
-            crate::slurm::helper::sha256_bytes(&bytes)[7..].into();
+        self.local_binding.sha256 = crate::slurm::helper::sha256_bytes(&bytes)[7..].into();
         Ok(())
     }
     pub fn binding(&self) -> Result<launch::Binding> {
-        match (&self.local_binding, self.endpoint.is_empty()) {
-            (Some(binding), true) => {
-                binding.validate().map_err(|_| Error)?;
-                Ok(binding.clone())
-            }
-            (None, false) => {
-                let target = launch::endpoint(&self.endpoint).map_err(|_| Error)?;
-                Ok(launch::Binding {
-                    identity: target.identity,
-                    sha256: target.sha256,
-                })
-            }
-            _ => Err(Error),
-        }
+        self.local_binding.validate().map_err(|_| Error)?;
+        Ok(self.local_binding.clone())
     }
     /// Slurm keeps the worker ledger in an exclusive worker/ child. Its
     /// state/ and outputs/ are siblings. Derive the root from the sealed layout,
@@ -184,8 +168,7 @@ impl Config {
         self.attempt_root
             .parent()
             .filter(|root| {
-                self.local_binding.is_some()
-                    && self.attempt_root == root.join("worker")
+                self.attempt_root == root.join("worker")
                     && self.manifest_path == root.join(crate::slurm::managed::MANIFEST_FILE)
                     && self.output_directory.as_ref() == Some(&root.join("outputs"))
             })

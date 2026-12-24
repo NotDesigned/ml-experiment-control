@@ -274,15 +274,14 @@ fn plan_package(
     let bytes = manifest.encode().map_err(|_| helper::Error::Metadata)?;
     let config = managed::Config {
         manifest_path: PathBuf::from(format!("{root}/{MANIFEST_FILE}")),
-        endpoint: String::new(),
         attempt_root: PathBuf::from(format!("{root}/worker")),
         workdir: PathBuf::from(&spec.execution.workdir),
         maximum_timeout_seconds: timeout,
         base_environment: runtime.base_environment.clone(),
-        local_binding: Some(launch::Binding {
+        local_binding: launch::Binding {
             identity: manifest.identity.clone(),
             sha256: helper::sha256_bytes(&bytes)[7..].into(),
-        }),
+        },
         output_directory: Some(PathBuf::from(output)),
         runtime_environment: runtime
             .runtime_environment

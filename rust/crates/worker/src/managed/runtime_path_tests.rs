@@ -22,6 +22,10 @@ fn shared_code_mounts_are_private_to_each_attempt() {
             "attempt_root": attempt,
             "workdir": source,
             "maximum_timeout_seconds": 60,
+            "local_binding": {
+                "identity": {"project":"demo","run_id":"training","attempt_id":id},
+                "sha256": "a".repeat(64),
+            },
             "code_source_id": format!("source.{}", sha(b"model")),
         }))
         .unwrap();

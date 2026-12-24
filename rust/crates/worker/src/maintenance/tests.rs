@@ -36,15 +36,14 @@ fn config(attempt: &Path) -> Config {
     fs::write(attempt.join("worker/.managed-launch.lock"), b"").unwrap();
     Config {
         manifest_path: attempt.join("launch-manifest.json"),
-        endpoint: String::new(),
         attempt_root: attempt.join("worker"),
         workdir: "/tmp".into(),
         maximum_timeout_seconds: 60,
         base_environment: BTreeMap::new(),
-        local_binding: Some(launch::Binding {
+        local_binding: launch::Binding {
             identity,
             sha256: ml_exp_core::slurm::helper::sha256_bytes(&bytes)[7..].into(),
-        }),
+        },
         output_directory: Some(attempt.join("outputs")),
         runtime_environment: Vec::new(),
         checkpoint_restore: None,
@@ -346,14 +345,21 @@ fn payload_is_unlinked_before_any_ledger_write_so_zero_free_space_cannot_deadloc
     const TEST: &str = "maintenance::tests::payload_is_unlinked_before_any_ledger_write_so_zero_free_space_cannot_deadlock";
     if let Some(attempt_dir) = std::env::var_os(CHILD_ATTEMPT) {
         let attempt = std::path::PathBuf::from(attempt_dir);
-        let mut config = Config {
+        let bytes = fs::read(attempt.join("worker/launch-manifest.json")).unwrap();
+        let config = Config {
             manifest_path: attempt.join("launch-manifest.json"),
-            endpoint: String::new(),
             attempt_root: attempt.join("worker"),
             workdir: "/tmp".into(),
             maximum_timeout_seconds: 60,
             base_environment: BTreeMap::new(),
-            local_binding: None,
+            local_binding: launch::Binding {
+                identity: launch::Identity {
+                    project: "demo".into(),
+                    run_id: "train".into(),
+                    attempt_id: "attempt-001".into(),
+                },
+                sha256: ml_exp_core::slurm::helper::sha256_bytes(&bytes)[7..].into(),
+            },
             output_directory: Some(attempt.join("outputs")),
             runtime_environment: Vec::new(),
             checkpoint_restore: None,
@@ -363,15 +369,6 @@ fn payload_is_unlinked_before_any_ledger_write_so_zero_free_space_cannot_deadloc
             data_preparation: None,
             code_source_id: None,
         };
-        let bytes = fs::read(attempt.join("worker/launch-manifest.json")).unwrap();
-        config.local_binding = Some(launch::Binding {
-            identity: launch::Identity {
-                project: "demo".into(),
-                run_id: "train".into(),
-                attempt_id: "attempt-001".into(),
-            },
-            sha256: ml_exp_core::slurm::helper::sha256_bytes(&bytes)[7..].into(),
-        });
         // Under `ulimit -f 0`, regular-file writes fail with EFBIG while unlink/rmdir
         // succeed: `state` must be deleted before the ledger write fails.
         assert!(run(&plan(&config, Selection::State, 'f')).is_err());

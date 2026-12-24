@@ -95,9 +95,8 @@ fn trusted_image_worker_changes_only_launch_entry_and_keeps_scientific_command_f
     assert!(script.contains("/opt/ml-expd/bin/ml-exp-worker-rs managed-launch --config"));
     assert!(script.contains("--initialize-and-run"));
     assert!(script.contains(&helper::sha256_bytes(&package.config_bytes().unwrap())[7..]));
-    assert!(package.config.endpoint.is_empty());
     assert_eq!(
-        package.config.local_binding.unwrap().identity.attempt_id,
+        package.config.local_binding.identity.attempt_id,
         "attempt-001"
     );
     assert!(!f.root.path().join("sbatch-calls").exists());
@@ -293,10 +292,10 @@ fn backend_checkpoint_registration_and_explicit_new_run_restore_are_scoped_and_i
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    package.config.local_binding = Some(ml_exp_core::launch::Binding {
+    package.config.local_binding = ml_exp_core::launch::Binding {
         identity: package.manifest.identity.clone(),
         sha256: helper::sha256_bytes(&bytes)[7..].into(),
-    });
+    };
     ml_exp_worker::managed::initialize(&package.config).unwrap();
     let finished = ml_exp_worker::managed::run(&package.config, &AtomicBool::new(false)).unwrap();
     assert_eq!(
@@ -315,8 +314,7 @@ fn backend_checkpoint_registration_and_explicit_new_run_restore_are_scoped_and_i
     );
     let bytes = package.manifest.encode().unwrap();
     fs::write(&package.config.manifest_path, &bytes).unwrap();
-    package.config.local_binding.as_mut().unwrap().sha256 =
-        helper::sha256_bytes(&bytes)[7..].into();
+    package.config.local_binding.sha256 = helper::sha256_bytes(&bytes)[7..].into();
     ml_exp_worker::managed::initialize(&package.config).unwrap();
     assert!(matches!(
         ml_exp_worker::managed::run(&package.config, &AtomicBool::new(false)),

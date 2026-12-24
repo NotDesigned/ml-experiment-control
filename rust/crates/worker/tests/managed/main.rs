@@ -45,12 +45,14 @@ impl Fixture {
             "workdir":workdir,"timeout_seconds":if mode=="timeout" {1}else{5}});
         let config = Config {
             manifest_path,
-            endpoint: String::new(),
             attempt_root: attempt,
             workdir,
             maximum_timeout_seconds: 5,
             base_environment: BTreeMap::new(),
-            local_binding: None,
+            local_binding: launch::Binding {
+                identity: serde_json::from_value(document["identity"].clone()).unwrap(),
+                sha256: String::new(),
+            },
             output_directory: None,
             runtime_environment: Vec::new(),
             checkpoint_restore: None,
@@ -71,10 +73,7 @@ impl Fixture {
     }
     fn seal(&mut self) {
         let bytes = launch::encode(&self.document).unwrap();
-        self.config.endpoint = format!(
-            "https://example.test/ml-expd/api/launch-transfers/demo/train/attempt-001/{:x}",
-            Sha256::digest(&bytes)
-        );
+        self.config.local_binding.sha256 = format!("{:x}", Sha256::digest(&bytes));
         private_file(&self.config.manifest_path, &bytes);
         private_file(
             &self.config_file,
