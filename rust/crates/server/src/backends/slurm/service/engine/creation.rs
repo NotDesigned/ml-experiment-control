@@ -47,11 +47,6 @@ impl Service {
         self.run_creation_enabled
             && (!self.creation_roots.is_empty() || self.settings.projects_root.is_some())
     }
-    pub fn supports_script_preparation(&self, executor: &str) -> bool {
-        self.backends
-            .get(executor)
-            .is_some_and(|backend| backend.script_preparation)
-    }
     /// Explicit operator opt-in. Existing read locators do not imply write
     /// permission; only a single canonical discoverable root is accepted.
     pub fn with_run_creation(mut self, enabled: bool) -> Result<Self> {

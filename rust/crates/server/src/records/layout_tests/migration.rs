@@ -99,7 +99,7 @@ pub(super) fn snapshot(store: &Store, scopes: &[String]) -> Vec<(String, String)
             "bounded": bounded,
             "first_id": store.event_id(&guard, scope, 1).unwrap(),
             "last_id": store.event_id(&guard, scope, total).unwrap(),
-            "metrics": store.metric_records(&guard, attempt).unwrap(),
+            "metrics": store.metric_records_bounded(&guard, attempt, usize::MAX, usize::MAX).unwrap(),
             "metrics_bounded": store.metric_records_bounded(&guard, attempt, 1 << 24, 1 << 20).unwrap(),
             "lifecycle": store.latest_lifecycle(&guard, scope).unwrap(),
             "worker": store.latest_worker_lifecycle(&guard, scope).unwrap(),

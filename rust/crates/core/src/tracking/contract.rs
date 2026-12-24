@@ -309,7 +309,6 @@ impl WandbSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoutingSettings {
     pub enabled: bool,
-    pub preparation_enabled: bool,
     pub credentials_configured: bool,
     pub resolved_entity: Option<String>,
     pub project: Option<String>,
@@ -321,7 +320,6 @@ impl Default for RoutingSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            preparation_enabled: false,
             credentials_configured: false,
             resolved_entity: None,
             project: None,
@@ -368,9 +366,6 @@ pub fn mlflow_route_with(
         None
     };
     json!({"enabled":reason.is_none(),"reason":reason,"experiment":experiment})
-}
-pub fn mlflow_route(settings: &MlflowRouting, project: &str) -> Value {
-    mlflow_route_with(None, settings, project)
 }
 pub fn resolve_routes(
     options: Option<&WandbOptions>,
@@ -424,30 +419,6 @@ pub fn resolve_routes(
 pub fn resolve(options: Option<&WandbOptions>, settings: &RoutingSettings, project: &str) -> Value {
     resolve_routes(options, None, settings, project)
 }
-pub fn resolve_preparation(
-    options: Option<&WandbOptions>,
-    settings: &RoutingSettings,
-    project: &str,
-) -> Value {
-    let selected = WandbOptions {
-        enabled: options
-            .and_then(|v| v.preparation_enabled)
-            .unwrap_or(settings.preparation_enabled),
-        preparation_enabled: None,
-        entity: options.and_then(|v| v.entity.clone()),
-        project: options.and_then(|v| v.project.clone()),
-        resume_from: None,
-        mirror: None,
-        fork_new_run: false,
-    };
-    // A preparation Run is build and data progress, never an MLflow run.
-    let mut route = resolve(Some(&selected), settings, project);
-    if let Some(route) = route.as_object_mut() {
-        route.remove("mlflow");
-    }
-    route
-}
-
 pub fn finite_parameters(value: &Value) -> Result<&Value> {
     if !value.is_null() {
         canonical::bytes(value)?;

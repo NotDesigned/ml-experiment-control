@@ -50,26 +50,6 @@ impl RunState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid Attempt transition {from:?} -> {to:?}")]
-pub struct InvalidTransition {
-    pub from: RunState,
-    pub to: RunState,
-}
-
-/// Pure reducer: callers decide how and whether to persist its returned value.
-/// Invalid input leaves the caller's original state untouched; no automatic retry.
-pub fn transition(current: RunState, observed: RunState) -> Result<RunState, InvalidTransition> {
-    if current.allows(observed) {
-        Ok(observed)
-    } else {
-        Err(InvalidTransition {
-            from: current,
-            to: observed,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,37 +69,15 @@ mod tests {
             assert_eq!(serde_json::to_value(from).unwrap(), row.next().unwrap());
             for &to in &states {
                 let expected = match row.next() {
-                    Some("1") => Ok(to),
-                    Some("0") => Err(InvalidTransition { from, to }),
+                    Some("1") => true,
+                    Some("0") => false,
                     _ => panic!("missing or invalid cell for {from:?} -> {to:?}"),
                 };
-                assert_eq!(from.allows(to), expected.is_ok(), "{from:?} -> {to:?}");
-                assert_eq!(transition(from, to), expected, "{from:?} -> {to:?}");
+                assert_eq!(from.allows(to), expected, "{from:?} -> {to:?}");
             }
             assert_eq!(row.next(), None);
         }
         assert_eq!(lines.next(), None);
-    }
-
-    #[test]
-    fn reducer_is_deterministic_and_never_reopens_a_terminal_attempt() {
-        let original = RunState::Succeeded;
-        assert_eq!(
-            transition(original, RunState::Running),
-            Err(InvalidTransition {
-                from: original,
-                to: RunState::Running
-            })
-        );
-        assert_eq!(original, RunState::Succeeded);
-        assert_eq!(
-            transition(RunState::Running, RunState::Queued),
-            Ok(RunState::Queued)
-        );
-        assert_eq!(
-            transition(RunState::Running, RunState::Queued),
-            transition(RunState::Running, RunState::Queued)
-        );
     }
 }
 

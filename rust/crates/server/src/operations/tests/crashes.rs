@@ -171,12 +171,7 @@ fn killed_sqlite_writer_rolls_back_uncommitted_state_without_replaying() {
     assert!(!child.0.wait().unwrap().success());
     let reopened = Store::open(root.path()).unwrap();
     assert_eq!(reopened.snapshot(id, NOW, &uid(2)).unwrap(), before);
-    assert!(
-        reopened
-            .recover_interrupted(NOW, &uid(3))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(recover(&reopened, id, &uid(3)).is_none());
 }
 
 #[cfg(unix)]

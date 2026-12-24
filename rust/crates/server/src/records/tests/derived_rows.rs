@@ -39,7 +39,9 @@ fn derived_batches_stay_apart_from_training_records_and_repeat_as_the_same_batch
             )],
         )
         .unwrap();
-    let training = store.metric_records(&guard, "attempt-001").unwrap();
+    let training = store
+        .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+        .unwrap();
     let latest = store.latest_metric_observation(&guard, &scope).unwrap();
     let lifecycle = store.latest_lifecycle(&guard, &scope).unwrap();
 
@@ -63,7 +65,9 @@ fn derived_batches_stay_apart_from_training_records_and_repeat_as_the_same_batch
 
     // Training-time records, results and the latest observation are unchanged.
     assert_eq!(
-        store.metric_records(&guard, "attempt-001").unwrap(),
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap(),
         training
     );
     assert_eq!(
@@ -280,7 +284,10 @@ fn live_periodic_delivery_interleaves_without_replaying_or_displacing_training()
         1
     );
     assert_eq!(
-        store.metric_records(&guard, "attempt-001").unwrap().len(),
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()
+            .len(),
         2
     );
     let names = [

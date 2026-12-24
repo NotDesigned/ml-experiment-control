@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use super::{MetricError, ObservationInput, finite, observations, observations_typed};
+use super::{MetricError, finite, observations};
 
 const IDENTITY: [&str; 6] = [
     "protocol_id",
@@ -408,21 +408,6 @@ pub fn metric_result(
         } else {
             items.extend(observations(record, schema, protocol_id, source)?);
         }
-    }
-    result_from_observations(items, schema, protocol_id)
-}
-
-pub fn metric_result_typed(
-    records: &[ObservationInput],
-    schema: Option<&Value>,
-    protocol_id: Option<&str>,
-    source: Option<&str>,
-) -> Result<Value, MetricError> {
-    let empty = json!({"definitions":{}});
-    let schema = schema.filter(|schema| truthy(schema)).unwrap_or(&empty);
-    let mut items = Vec::new();
-    for record in records {
-        items.extend(observations_typed(record, schema, protocol_id, source)?);
     }
     result_from_observations(items, schema, protocol_id)
 }

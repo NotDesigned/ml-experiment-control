@@ -130,26 +130,7 @@ impl Store {
         after: i64,
         limit: i64,
     ) -> Result<Vec<EventRow>> {
-        self.require_scope(guard, scope)?;
-        let sql = self.rows_sql();
-        let mut result = self.database.read_only(|connection| -> Result<_> {
-            let keyed = ScopeRow::find(connection, scope)?;
-            let mut statement = connection.prepare(&sql)?;
-            let mut query = statement.query(params![keyed.key, after, limit])?;
-            let mut rows = Vec::new();
-            while let Some(row) = query.next()? {
-                let payload = keyed.text(row.get(3)?, row.get(2)?)?;
-                rows.push(EventRow {
-                    seq: row.get(0)?,
-                    event_id: row.get(1)?,
-                    payload: serde_json::from_str(&payload)?,
-                });
-            }
-            Ok(rows)
-        })?;
-        self.as_published(scope, &mut result)?;
-        self.require_scope(guard, scope)?;
-        Ok(result)
+        self.events_bounded(guard, scope, after, limit, usize::MAX)
     }
 
     /// Like `events`, but stops once `max_bytes` of payload are loaded, always
@@ -250,34 +231,6 @@ impl Store {
         })?;
         self.require_scope(guard, scope)?;
         Ok(value)
-    }
-
-    pub fn metric_records(&self, guard: &RecordGuard<'_>, attempt: &str) -> Result<Vec<Value>> {
-        self.require_guard(guard)?;
-        let scope = Scope::new(&guard.project, &guard.run, attempt).encoded()?;
-        let rows = self.database.read_only(|connection| -> Result<_> {
-            let keyed = ScopeRow::find(connection, &scope)?;
-            let mut statement = connection.prepare(METRIC_ROWS)?;
-            let mut query = statement.query([keyed.key])?;
-            let mut rows = Vec::new();
-            while let Some(row) = query.next()? {
-                rows.push(keyed.text(row.get(1)?, row.get(0)?)?);
-            }
-            Ok(rows)
-        })?;
-        let mut items = Vec::new();
-        for row in rows {
-            let row: Value = serde_json::from_str(&row)?;
-            items.extend(
-                row["observations"]
-                    .as_array()
-                    .ok_or(Error::Invalid("metric observations array"))?
-                    .iter()
-                    .cloned(),
-            );
-        }
-        self.require_guard(guard)?;
-        Ok(items)
     }
 
     /// Read a complete history only if it fits explicit HTTP-boundary budgets.

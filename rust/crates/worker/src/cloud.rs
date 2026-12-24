@@ -109,13 +109,8 @@ fn download_with_retries(
     }
     unreachable!("bounded package download attempts")
 }
-/// Download metadata only through the existing exact Attempt capability.
-/// Redirects are disabled so its token never follows a different origin.
-pub fn download(url: &str, token: &str, expected: &str) -> managed::Result<Package> {
-    let bytes = download_raw(url, token, expected)?;
-    scoped(url, token, &bytes)
-}
-/// The exact bytes of a package this worker may not be new enough to read.
+/// The exact bytes of a package this worker may not be new enough to read. Redirects are
+/// disabled, so the token of the Attempt never follows a different origin.
 pub fn download_raw(url: &str, token: &str, expected: &str) -> managed::Result<Vec<u8>> {
     let uri = reqwest::Url::parse(url).map_err(|_| download_error("url", None))?;
     if uri.scheme() != "https"

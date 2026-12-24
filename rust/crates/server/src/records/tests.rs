@@ -70,7 +70,9 @@ fn frozen_binding_batch_atomicity_and_metric_dedup_preserve_event_identities() {
         "m1"
     );
     assert_eq!(
-        store.metric_records(&guard, "attempt-001").unwrap()[0]["value"],
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()[0]["value"],
         2.5
     );
     assert!(matches!(
@@ -189,7 +191,10 @@ fn a_publication_cursor_stays_in_its_journal_and_never_deletes_canonical_records
     assert_eq!(state["failures"], 1);
     assert_eq!(store.total(&guard, &scope).unwrap(), 3);
     assert_eq!(
-        store.metric_records(&guard, "attempt-001").unwrap().len(),
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()
+            .len(),
         2
     );
 }

@@ -179,10 +179,6 @@ pub(super) fn probe_tpus(
     samples
 }
 
-pub fn probe_gpus(allow_gpus: Option<&BTreeSet<u32>>) -> Vec<GpuSample> {
-    probe_accelerators(allow_gpus, None)
-}
-
 pub fn probe_accelerators(
     allow_gpus: Option<&BTreeSet<u32>>,
     tpu_hint: Option<&str>,

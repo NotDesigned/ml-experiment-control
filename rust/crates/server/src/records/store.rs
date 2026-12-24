@@ -27,7 +27,6 @@ const TRAINING_TOTAL: &str = "(SELECT COALESCE(MAX(seq),0) FROM events WHERE sco
 const PUBLISHED_TOTAL: &str = "MAX((SELECT COALESCE(MAX(seq),0) FROM events WHERE scope_key=KEY),(SELECT COALESCE(MAX(seq),0) FROM derived_events WHERE scope_key=KEY))";
 /// The key of the scope `SCOPE`, inside a total.
 const KEY: &str = "(SELECT scope_key FROM scope_keys WHERE scope=SCOPE)";
-const METRIC_ROWS: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
 const METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='metrics' ORDER BY seq";
 const DERIVED_METRIC_SIZES: &str = "SELECT length(CAST(payload AS BLOB)),payload FROM derived_events WHERE scope_key=? AND json_extract(payload,'$.kind')!='metric_table' ORDER BY seq DESC";
 const LATEST_LIFECYCLE: &str = "SELECT form,payload FROM events WHERE scope_key=? AND json_extract(payload,'$.kind')='lifecycle' ORDER BY seq DESC LIMIT 1";

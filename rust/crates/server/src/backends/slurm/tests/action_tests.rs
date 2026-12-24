@@ -185,7 +185,11 @@ fn restart_before_submit_does_not_treat_prepared_ledger_as_absence() {
         .unwrap();
     let helper = ml_exp_worker::slurm::Helper::open(ledger_config(root.path())).unwrap();
     helper.handle(&prepare, &AtomicBool::new(false)).unwrap();
-    store.recover_interrupted(NOW, &id(4)).unwrap();
+    let claimed = store.observe(action).unwrap();
+    let interrupted = ml_exp_core::operations::interrupted(&claimed["execution"], NOW)
+        .unwrap()
+        .unwrap();
+    store.commit(action, &interrupted, &id(4), NOW).unwrap();
     let runner = Runner {
         actions: &store,
         ssh: &ssh,

@@ -70,7 +70,9 @@ fn archive_import_frames_jsonl_diagnoses_nonfinite_values_and_replays_idempotent
             })
             .collect();
         assert_eq!(
-            store.metric_records(&guard, "attempt-001").unwrap(),
+            store
+                .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+                .unwrap(),
             observations,
             "{label}"
         );
@@ -330,7 +332,9 @@ fn bounded_metric_reads_are_complete_or_fail_without_truncating_science() {
         store
             .metric_records_bounded(&guard, "attempt-001", bytes, 1)
             .unwrap(),
-        store.metric_records(&guard, "attempt-001").unwrap()
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()
     );
     assert!(
         store

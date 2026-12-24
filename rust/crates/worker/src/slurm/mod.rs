@@ -26,31 +26,5 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// Read one exact bounded metadata frame. The caller must provide a transport
-/// reader with its own finite I/O deadline; arbitrary blocking Read cannot be
-/// made deadline-safe by a library wrapper. No payload/archive is spooled here.
-pub fn read_request(reader: &mut impl std::io::Read) -> Result<helper::Request> {
-    let mut header = [0; 4];
-    reader.read_exact(&mut header)?;
-    let size = u32::from_be_bytes(header) as usize;
-    if size == 0 || size > helper::MAX_METADATA_BYTES {
-        return Err(helper::Error::TooLarge.into());
-    }
-    let mut frame = vec![0; size + 4];
-    frame[..4].copy_from_slice(&header);
-    reader.read_exact(&mut frame[4..])?;
-    let mut extra = [0];
-    if reader.read(&mut extra)? != 0 {
-        return Err(helper::Error::Frame.into());
-    }
-    Ok(helper::decode_request(&frame)?)
-}
-/// Writer deadline and connection ownership remain explicit outer-shell policy.
-pub fn write_reply(writer: &mut impl std::io::Write, reply: &helper::Reply) -> Result<()> {
-    writer.write_all(&helper::encode_reply(reply)?)?;
-    writer.flush()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

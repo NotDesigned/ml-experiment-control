@@ -266,10 +266,6 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
 /// Whether a Slurm node's state allows new single-node allocations to start on it.
 /// Excludes `DOWN`, `DRAIN*`, `MAINT`, `FAIL*`, `RESERVED`, `NOT_RESPONDING`,
 /// `POWER_DOWN`, `REBOOT_*`, `FUTURE`, and `UNKNOWN` flags/states.
-pub fn node_is_schedulable(state: &str) -> bool {
-    schedulable(state, false)
-}
-
 fn schedulable(state: &str, partial: bool) -> bool {
     let mut saw_token = false;
     for raw_part in state.split('+') {

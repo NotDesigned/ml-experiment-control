@@ -9,7 +9,7 @@ pub(crate) use observation::float_token;
 pub use observation::{
     MetricValue, ObservationInput, finite, json_text, observations, observations_typed,
 };
-pub use result::{metric_result, metric_result_typed, numeric_compare, numeric_equal};
+pub use result::{metric_result, numeric_compare, numeric_equal};
 pub use schema::{MetricDefinition, MetricSchema, RequiredWhen};
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]

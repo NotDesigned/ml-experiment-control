@@ -245,7 +245,10 @@ pub(super) fn exercise_rebuild(state: &str, remote_state: &str) {
     assert_eq!(total, 12);
     let training = {
         let guard = fixture.store.guard("demo", "train").unwrap();
-        fixture.store.metric_records(&guard, "attempt-001").unwrap()
+        fixture
+            .store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()
     };
 
     let (rebuild, created) = rebuild_with(&fixture, &scope, EXCLUDED, false).unwrap();
@@ -305,7 +308,10 @@ pub(super) fn exercise_rebuild(state: &str, remote_state: &str) {
         assert_eq!(rebuilds[0].document()["status"], "FINISHED");
         // The journal still holds every excluded record.
         assert_eq!(
-            fixture.store.metric_records(&guard, "attempt-001").unwrap(),
+            fixture
+                .store
+                .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+                .unwrap(),
             training
         );
     }

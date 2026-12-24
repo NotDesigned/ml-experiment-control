@@ -92,7 +92,10 @@ fn archive_import_batches_long_histories_and_replay_never_duplicates_records() {
     );
     let guard = store.guard("demo", "run-a").unwrap();
     assert_eq!(
-        store.metric_records(&guard, "attempt-001").unwrap().len(),
+        store
+            .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+            .unwrap()
+            .len(),
         65
     );
 }

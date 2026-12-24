@@ -64,7 +64,6 @@ In an experiment JSON or `POST /api/projects/P/runs` request:
 {
   "wandb": {
     "enabled": true,
-    "preparation_enabled": false,
     "project": "fineweb-lr-search"
   },
   "parameters": {"lr": 0.001, "wd": 0.1, "seed": 42}
@@ -75,13 +74,9 @@ In an experiment JSON or `POST /api/projects/P/runs` request:
 |---|---|
 | Training `enabled:true`, including omitted `wandb` | Request publication; effective enablement still needs server settings/key/entity |
 | `enabled:false` | Disable training publication for this Run |
-| Preparation omitted | Inherit the server default, initially false |
-| `preparation_enabled:true` | Publish a separate preparation W&B run for build/data progress |
+| `preparation_enabled` | Accepted from older requests, without effect. Build and data progress are not published |
 | Project omitted | Use server default project, then ML-Expd project name |
 | Entity omitted | Use configured/resolved default entity |
-
-Training and preparation switches are independent, subject to the same server
-master switch and credentials.
 
 Without credentials, a usable entity, or an enabled server, the effective route
 is disabled with a reason and training continues. With a configured route but no

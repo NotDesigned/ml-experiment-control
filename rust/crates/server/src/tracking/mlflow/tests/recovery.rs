@@ -158,11 +158,6 @@ fn without_an_mlflow_route_there_is_no_mlflow_work() {
         ml_exp_core::tracking::resolve(None, &settings, "other")["mlflow"]["reason"],
         "PROJECT_NOT_SELECTED"
     );
-    assert!(
-        ml_exp_core::tracking::resolve_preparation(None, &settings, "demo")
-            .get("mlflow")
-            .is_none()
-    );
     assert_eq!(
         ml_exp_core::tracking::resolve_routes(
             None,

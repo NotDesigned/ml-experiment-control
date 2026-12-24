@@ -19,8 +19,7 @@ use std::{
 
 mod verify;
 pub use verify::{
-    copy_result_file, estimate, inspect_data_stream, verified_logs, verify, verify_data_stream,
-    verify_stream,
+    copy_result_file, estimate, verified_logs, verify, verify_data_stream, verify_stream,
 };
 
 const MAX_DEPTH: usize = 128;

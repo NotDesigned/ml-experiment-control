@@ -89,10 +89,9 @@ impl DeliveryFailure {
 /// Where a Run keeps what it froze. A Run without it works from its image, as every
 /// Run did before delivery existed.
 pub const KEY: &str = "native_slurm_delivery";
-/// Below a code source's directory: the sealed tree, and the listing that says it is
-/// complete. The same names an Attempt uses for delivered code on a cloud backend.
+/// The sealed tree below a code source's directory. An Attempt on a cloud backend uses the
+/// same name for delivered code.
 pub const CODE: &str = crate::cloud::launch::CODE;
-pub const LISTING: &str = ".code-manifest.json";
 /// The worker subcommand that checks or receives one code source on the gateway.
 pub const RECEIVE: &str = "code-receive";
 

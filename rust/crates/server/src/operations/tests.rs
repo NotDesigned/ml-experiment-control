@@ -10,6 +10,13 @@ mod crashes;
 
 const NOW: &str = "2026-10-27T00:00:00Z";
 
+/// What a daemon does with an Action whose claim was cut off. None when nothing was.
+fn recover(store: &Store, id: &str, transition: &str) -> Option<Value> {
+    let current = store.observe(id).unwrap();
+    let interrupted = operations::interrupted(&current["execution"], NOW).unwrap()?;
+    Some(store.commit(id, &interrupted, transition, NOW).unwrap())
+}
+
 #[test]
 fn observation_never_bootstraps_or_recovers_action_state() {
     let root = tempfile::tempdir().unwrap();
@@ -221,16 +228,10 @@ fn competing_claims_dispatch_exactly_once_and_restart_only_reconciles() {
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     assert_eq!(store.database().journal(id, 100).unwrap().len(), 2);
     let reopened = Store::open(root.path()).unwrap();
-    let recovered = reopened.recover_interrupted(NOW, &uid(6)).unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0]["execution"]["status"], "RECONCILE_REQUIRED");
-    assert_eq!(recovered[0]["execution"]["safe_to_retry"], false);
-    assert!(
-        reopened
-            .recover_interrupted(NOW, &uid(7))
-            .unwrap()
-            .is_empty()
-    );
+    let recovered = recover(&reopened, id, &uid(6)).unwrap();
+    assert_eq!(recovered["execution"]["status"], "RECONCILE_REQUIRED");
+    assert_eq!(recovered["execution"]["safe_to_retry"], false);
+    assert!(recover(&reopened, id, &uid(7)).is_none());
     assert!(matches!(
         reopened.claim(
             id,

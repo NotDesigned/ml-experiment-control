@@ -201,7 +201,9 @@ fn compact_and_full_rows_read_back_exactly_and_keep_their_identities() {
             read["observations"].as_array().unwrap().clone()
         })
         .collect();
-    let history = store.metric_records(&guard, "attempt-001").unwrap();
+    let history = store
+        .metric_records_bounded(&guard, "attempt-001", usize::MAX, usize::MAX)
+        .unwrap();
     assert_eq!(text(&json!(history)), text(&json!(observations)));
     let budget: usize = written
         .iter()

@@ -48,7 +48,7 @@ use inventory::{Free, Registration, check_gpu_model};
 use jobs::{post_exec_state_with_retries, spawn_claimed_job};
 pub use main_loop::run;
 pub use probes::{
-    normalize_tpu_model, parse_nvidia_smi_csv, probe_accelerators, probe_gpus, tpu_pci_device_info,
+    normalize_tpu_model, parse_nvidia_smi_csv, probe_accelerators, tpu_pci_device_info,
 };
 use probes::{probe_disk_bytes, probe_hostname, probe_meminfo_mb, probe_runtime, which_python};
 

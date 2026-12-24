@@ -39,19 +39,6 @@ fn process_crash_after_started_is_durable_and_never_replays() {
 }
 
 #[test]
-fn metadata_stdio_framing_is_exact_bounded_and_cannot_accept_trailing_payload() {
-    let request = request();
-    let frame = helper::encode_request(&request).unwrap();
-    assert!(super::super::read_request(&mut frame.as_slice()).unwrap() == request);
-    assert!(super::super::read_request(&mut [frame.clone(), vec![1]].concat().as_slice()).is_err());
-    assert!(super::super::read_request(&mut [0, 128, 0, 1].as_slice()).is_err());
-    let reply = helper::Reply::for_request(&request, ReplyOutcome::Prepared).unwrap();
-    let mut bytes = Vec::new();
-    super::super::write_reply(&mut bytes, &reply).unwrap();
-    assert_eq!(helper::decode_reply(&bytes, &request).unwrap(), reply);
-}
-
-#[test]
 fn inspect_is_readonly_and_recovers_a_receipt_before_head_replacement() {
     let (root, helper) = fixture("printf '123\\n'");
     let prepare = request();

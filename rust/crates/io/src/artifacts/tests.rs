@@ -33,7 +33,7 @@ fn dataset_trees_stay_all_or_nothing_for_every_path_results_would_skip() {
     assert!(pack_data(&directory, &mut tempfile::tempfile().unwrap()).is_err());
 }
 #[test]
-fn imported_data_discovers_files_and_rejects_wrong_or_truncated_bytes() {
+fn packed_data_verifies_and_wrong_or_truncated_bytes_do_not() {
     let root = tempfile::tempdir().unwrap();
     let directory = Directory::open(root.path(), false).unwrap();
     std::fs::create_dir(root.path().join("nested")).unwrap();
@@ -41,17 +41,22 @@ fn imported_data_discovers_files_and_rejects_wrong_or_truncated_bytes() {
     std::fs::write(root.path().join("empty"), []).unwrap();
     let mut file = tempfile::tempfile().unwrap();
     let (sha, bytes, files) = pack_data(&directory, &mut file).unwrap();
-    file.rewind().unwrap();
-    let definition = inspect_data_stream(&mut file, &sha, bytes).unwrap();
-    assert_eq!(definition.files, files);
-    file.rewind().unwrap();
-    verify_data_stream(&mut file, &definition).unwrap();
-    file.rewind().unwrap();
-    assert!(inspect_data_stream(&mut file, &"0".repeat(64), bytes).is_err());
-    file.rewind().unwrap();
-    assert!(inspect_data_stream(&mut file, &sha, bytes - 1).is_err());
-    file.rewind().unwrap();
-    assert!(inspect_data_stream(&mut file, &sha, bytes + 1).is_err());
+    let mut verify = |sha256: String, archive_bytes| {
+        let files = files.clone();
+        file.rewind().unwrap();
+        verify_data_stream(
+            &mut file,
+            &ml_exp_core::datasets::Definition {
+                sha256,
+                archive_bytes,
+                files,
+            },
+        )
+    };
+    verify(sha.clone(), bytes).unwrap();
+    assert!(verify("0".repeat(64), bytes).is_err());
+    assert!(verify(sha.clone(), bytes - 1).is_err());
+    assert!(verify(sha, bytes + 1).is_err());
 }
 fn receipt(sha256: String, bytes: u64, files: Vec<FileReceipt>) -> artifacts::ArchiveReceipt {
     artifacts::ArchiveReceipt {

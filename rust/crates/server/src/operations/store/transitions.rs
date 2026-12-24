@@ -85,58 +85,6 @@ impl Store {
         })
     }
 
-    pub(super) fn list_unlocked(
-        &self,
-        scope: Option<&Scope>,
-        now: &str,
-        transition_id: &str,
-        lock: &Lock,
-    ) -> Result<Vec<Value>> {
-        let mut ids = Vec::new();
-        for name in self.directory.entry_names()? {
-            let Some(id) = name.to_str() else {
-                continue;
-            };
-            if operations::validate_action_id(id).is_err() {
-                continue;
-            }
-            match self.action_directory(id, false, lock) {
-                Ok(_) => ids.push(id.to_owned()),
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        ids.sort();
-        let expected = scope.map(serde_json::to_value).transpose()?;
-        let mut items = Vec::new();
-        for id in ids {
-            let plan = match self.plan(&id, lock) {
-                Ok(plan) => plan,
-                Err(Error::NotFound) => continue,
-                Err(error) => return Err(error),
-            };
-            if expected
-                .as_ref()
-                .is_some_and(|expected| plan.get("scope") != Some(expected))
-            {
-                continue;
-            }
-            items.push(self.snapshot_unlocked(&id, now, transition_id, lock)?);
-        }
-        Ok(items)
-    }
-
-    pub fn list(
-        &self,
-        scope: Option<&Scope>,
-        now: &str,
-        transition_id: &str,
-    ) -> Result<Vec<Value>> {
-        self.locked(|lock| self.list_unlocked(scope, now, transition_id, lock))
-    }
-
     /// Prove no prior plan/committed execution belongs to this Run. An orphaned
     /// committed row cannot be interpreted as absence merely because cleanup
     /// removed its plan directory. Called only by explicit native admission.
@@ -161,24 +109,6 @@ impl Store {
                 }
             }
             Ok(found)
-        })
-    }
-
-    /// Startup must run before the daemon serves or resumes any queue worker.
-    /// Merely records abandoned claims; it never issues provider submit calls.
-    pub fn recover_interrupted(&self, now: &str, transition_id: &str) -> Result<Vec<Value>> {
-        self.locked(|lock| {
-            let mut recovered = Vec::new();
-            for snapshot in self.list_unlocked(None, now, transition_id, lock)? {
-                if let Some(transition) = operations::interrupted(&snapshot["execution"], now)? {
-                    let id = snapshot["action_id"]
-                        .as_str()
-                        .ok_or(Error::Invalid("action_id"))?;
-                    self.apply(id, &transition, transition_id, lock)?;
-                    recovered.push(self.snapshot_unlocked(id, now, transition_id, lock)?);
-                }
-            }
-            Ok(recovered)
         })
     }
 }
