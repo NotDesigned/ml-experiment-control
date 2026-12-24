@@ -118,7 +118,9 @@ fn classify(
     let Some(err) = err else {
         // A transient server response that was recovered by the request layer is
         // not a command outcome and must not create an automatic feedback report.
-        return event.filter(|s| !s.starts_with("HTTP "));
+        return event
+            .filter(|s| !s.starts_with("HTTP "))
+            .map(|message| ("friction", message));
     };
     let (kind, mut message) = if command == "cancel"
         && err.to_string() == "cancel could not be confirmed on remote backend"
