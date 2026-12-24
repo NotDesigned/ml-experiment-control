@@ -116,15 +116,26 @@ fn submit_validation_names_the_option_and_hides_its_value() {
 }
 
 #[test]
+fn classify_status_503_without_final_error_is_not_recovered() {
+    let event = Some("HTTP 503 API_ERROR".to_owned());
+    assert_eq!(classify("status", event, None), None);
+    assert_eq!(
+        classify("status", Some("BLOCKED QUOTA".into()), None),
+        Some(("friction", "BLOCKED QUOTA".into()))
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
-    assert_eq!(
-        classify("wait", event.clone(), None).unwrap().1,
-        "recovered: HTTP 503 API_ERROR"
-    );
+    assert_eq!(classify("wait", event.clone(), None), None);
     assert_eq!(
         classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
         "WAIT_TIMEOUT after HTTP 503 API_ERROR"
+    );
+    assert_eq!(
+        classify("wait", Some("BLOCKED QUOTA".into()), None),
+        Some(("friction", "BLOCKED QUOTA".into()))
     );
     assert_eq!(
         classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,
