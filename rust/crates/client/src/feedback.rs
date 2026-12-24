@@ -61,7 +61,13 @@ fn classify(
             }
         });
     };
-    let (kind, mut message) = if let Some(exit) = err.downcast_ref::<WaitExit>() {
+    let (kind, mut message) = if command == "cancel"
+        && err.to_string() == "cancel could not be confirmed on remote backend"
+    {
+        ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
+    } else if command == "submit" && err.to_string() == "one or more batch Runs failed to submit" {
+        ("bug", "SUBMIT_BATCH_FAILED".into())
+    } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
         (
             "friction",
             match exit {
@@ -328,5 +334,19 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn classify_reported_submit_and_cancel_outcomes() {
+        let submit = std::io::Error::other("one or more batch Runs failed to submit");
+        assert_eq!(
+            classify("submit", None, Some(&submit)).unwrap(),
+            ("bug", "SUBMIT_BATCH_FAILED".into())
+        );
+        let cancel = std::io::Error::other("cancel could not be confirmed on remote backend");
+        assert_eq!(
+            classify("cancel", None, Some(&cancel)).unwrap(),
+            ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
+        );
     }
 }
