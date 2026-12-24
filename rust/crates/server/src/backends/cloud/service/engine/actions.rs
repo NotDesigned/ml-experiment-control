@@ -215,14 +215,9 @@ impl Service {
         // (e.g. PAI returned Stopping/UNKNOWN right after StopJob).
         if was_verified {
             let needs_sync = self.outbox.optional_status(job)?.is_some_and(|obs| {
-                let state = obs["observation"]["state"].as_str();
-                let terminal = matches!(
-                    state,
-                    Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "PREEMPTED")
-                );
                 let cancel_unverified =
                     obs["cancellation_started"] == true && obs["termination_verified"] != true;
-                !terminal || cancel_unverified
+                !has_ended(&obs) || cancel_unverified
             });
             if needs_sync {
                 drop(lock);

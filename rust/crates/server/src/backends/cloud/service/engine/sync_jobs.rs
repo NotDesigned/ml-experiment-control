@@ -3,6 +3,12 @@
 use super::*;
 use ml_exp_core::cloud::{Job, JobObservation, exchange::ResultJobLimits, pai::Allocation};
 
+/// Whether the last observation of an outbox entry says that its job ended, in any way.
+pub(in super::super) fn has_ended(entry: &Value) -> bool {
+    serde_json::from_value(entry["observation"]["state"].clone())
+        .is_ok_and(ml_exp_core::state::RunState::is_terminal)
+}
+
 /// A fresh read proving that this exact job ended. A failed read leaves a diagnostic
 /// beside the old observation, so that observation proves nothing. An unreadable
 /// observation is an error; anything else that falls short, including an entry not
@@ -55,8 +61,16 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
-    use super::proven_terminal;
+    use super::{has_ended, proven_terminal};
     use serde_json::json;
+
+    #[test]
+    fn a_preempted_job_has_ended_and_one_with_an_unknown_state_has_not() {
+        let seen = |state: &str| has_ended(&json!({"observation": {"state": state}}));
+        assert!(["SUCCEEDED", "FAILED", "CANCELLED", "PREEMPTED"].map(seen) == [true; 4]);
+        assert!(["QUEUED", "RUNNING", "UNKNOWN", "OTHER"].map(seen) == [false; 4]);
+        assert!(!has_ended(&json!({"observation": null})));
+    }
 
     #[test]
     fn an_entry_not_observed_yet_proves_nothing() {

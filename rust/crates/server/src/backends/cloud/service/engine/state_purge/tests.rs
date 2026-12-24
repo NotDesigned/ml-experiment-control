@@ -242,6 +242,18 @@ fn the_delay_starts_when_all_hold_and_restarts_after_a_condition_fails() {
 }
 
 #[test]
+fn a_purge_that_timed_out_on_an_agent_is_a_failed_job_and_is_tried_again() {
+    let seen = |state: &str| ended(records::exec_observation("purge-0", state));
+    assert_eq!(seen("TIMEOUT").unwrap(), Some(RunState::Failed));
+    assert_eq!(seen("SUCCEEDED").unwrap(), Some(RunState::Succeeded));
+    assert_eq!(seen("RUNNING").unwrap(), None);
+    assert_eq!(
+        after_job(seen("TIMEOUT").unwrap(), 0, AUTOMATIC_JOBS),
+        AfterJob::Further
+    );
+}
+
+#[test]
 fn only_a_job_proven_failed_leads_to_one_further_job_and_the_automatic_limit_is_three() {
     for state in [None, Some(RunState::Running), Some(RunState::Succeeded)] {
         assert_eq!(after_job(state, 0, AUTOMATIC_JOBS), AfterJob::Observe);

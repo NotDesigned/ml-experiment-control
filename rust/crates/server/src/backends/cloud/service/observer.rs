@@ -118,15 +118,7 @@ impl Service {
             // hundreds of historical terminal slots are retired immediately without
             // acquiring the global actions lock or reading the actions WAL.
             let state = self.outbox.optional_status(&prepared.execution.job)?;
-            let terminal = state
-                .as_ref()
-                .and_then(|s| s["observation"]["state"].as_str())
-                .is_some_and(|s| {
-                    matches!(
-                        s,
-                        "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
-                    )
-                });
+            let terminal = state.as_ref().is_some_and(super::engine::has_ended);
             let cancel_unverified = state.as_ref().is_some_and(|s| {
                 s["cancellation_started"] == true && s["termination_verified"] != true
             });

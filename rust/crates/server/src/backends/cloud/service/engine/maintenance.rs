@@ -11,12 +11,7 @@ impl Service {
         self.refresh(action, now, &AtomicBool::new(false))?;
         let prepared = self.load(action)?;
         let state = self.outbox.status(&prepared.execution.job)?;
-        if !state["observation"]["state"].as_str().is_some_and(|s| {
-            matches!(
-                s,
-                "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
-            )
-        }) {
+        if !has_ended(&state) {
             return Err(cloud::Error::evidence());
         }
         let package = prepared

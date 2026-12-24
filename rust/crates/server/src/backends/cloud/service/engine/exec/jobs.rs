@@ -54,7 +54,7 @@ impl Service {
         job.validate()
             .map_err(why!(cloud::Error::configuration()))?;
         let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
-        let status = self.submit_once_or_reconcile(
+        let mut status = self.submit_once_or_reconcile(
             adapter,
             &job,
             Allocation::Guaranteed,
@@ -62,32 +62,24 @@ impl Service {
             cancelled,
         )?;
         let job_id = status["handle"]["job_id"].as_str().unwrap_or("").to_owned();
-        let mut state = status["observation"]["state"]
-            .as_str()
-            .unwrap_or("QUEUED")
-            .to_owned();
         let deadline = std::time::Instant::now() + Duration::from_secs(7200);
-        while !matches!(
-            state.as_str(),
-            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT"
-        ) && std::time::Instant::now() < deadline
-        {
+        while !has_ended(&status) && std::time::Instant::now() < deadline {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(cloud::Error::configuration());
             }
             std::thread::sleep(Duration::from_secs(5));
-            let s = self.sync_outbox.reconcile(
+            status = self.sync_outbox.reconcile(
                 adapter,
                 &job,
                 Allocation::Guaranteed,
                 &|| Ok(()),
                 cancelled,
             )?;
-            state = s["observation"]["state"]
-                .as_str()
-                .unwrap_or("QUEUED")
-                .to_owned();
         }
+        let state = status["observation"]["state"]
+            .as_str()
+            .unwrap_or("QUEUED")
+            .to_owned();
         Ok((job_id, state))
     }
 

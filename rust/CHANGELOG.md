@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.33 (2026-12-24)
+
+- A dataset copy whose PAI job was preempted fails at once. It used to wait up to two hours before it said so.
+- `ml-exp exec` reports exit code 1 for a preempted PAI job instead of none.
+- A purge of `state/` that timed out on an agent is tried again, three times at most when it is automatic. It used to stop with an evidence error.
+
 ## 0.45.32 (2026-12-24)
 
 - Automatic reports of `attach-eval` name the cause, such as a missing metric or an unreadable file. Reports of an observation keep the fixed text of the message. FB-db6e614e1c0f507e, FB-2ea4a2ec1cc6a1fd.

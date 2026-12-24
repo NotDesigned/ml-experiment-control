@@ -1,6 +1,26 @@
 //! Saved purge, pin and synchronization records.
 use super::*;
 
+/// An agent's ended exec as an outbox entry. A timeout is a failure, as for every job.
+pub(super) fn exec_observation(exec_id: &str, provider_state: &str) -> Option<Value> {
+    let state = match provider_state {
+        "SUCCEEDED" => RunState::Succeeded,
+        "FAILED" | "TIMEOUT" => RunState::Failed,
+        "CANCELLED" => RunState::Cancelled,
+        _ => return None,
+    };
+    Some(json!({
+        "handle": {"job_id": exec_id},
+        "observation": {
+            "job_id": exec_id,
+            "provider_state": provider_state,
+            "state": state,
+            "queue": Value::Null,
+        },
+        "diagnostic": Value::Null,
+    }))
+}
+
 impl Service {
     pub fn set_keep_state(
         &self,
@@ -178,26 +198,10 @@ impl Service {
         if let Some(backend) = self.try_backend(&prepared.execution.backend_id) {
             if backend.collector.is_none() && backend.adapter.profile.is_agent() {
                 let exec_id = Self::agent_maintenance_exec_id(&saved.plan, saved.job_attempt)?;
-                return Ok(self.agent_broker.get_exec(&exec_id, 100).and_then(|v| {
-                    let st = v["state"].as_str()?;
-                    let mapped = match st {
-                        "SUCCEEDED" => "SUCCEEDED",
-                        "FAILED" => "FAILED",
-                        "CANCELLED" => "CANCELLED",
-                        "TIMEOUT" => "TIMEOUT",
-                        _ => return None,
-                    };
-                    Some(json!({
-                        "handle": {"job_id": exec_id},
-                        "observation": {
-                            "job_id": exec_id,
-                            "provider_state": st,
-                            "state": mapped,
-                            "queue": Value::Null,
-                        },
-                        "diagnostic": Value::Null,
-                    }))
-                }));
+                return Ok(self
+                    .agent_broker
+                    .get_exec(&exec_id, 100)
+                    .and_then(|exec| exec_observation(&exec_id, exec["state"].as_str()?)));
             }
         }
         self.sync_outbox.optional_status(&self.maintenance_job(

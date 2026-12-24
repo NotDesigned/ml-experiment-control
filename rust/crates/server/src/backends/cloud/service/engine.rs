@@ -255,3 +255,4 @@ mod preparations;
 pub use preparations::{Continue, ExternalExecutors};
 mod renewal;
 mod sync_jobs;
+pub(super) use sync_jobs::has_ended;

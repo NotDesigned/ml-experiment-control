@@ -331,7 +331,7 @@ impl Service {
         if exit_code.is_none() {
             exit_code = match state.as_str() {
                 "SUCCEEDED" => Some(0),
-                "FAILED" | "TIMEOUT" | "CANCELLED" => Some(1),
+                "FAILED" | "CANCELLED" | "PREEMPTED" => Some(1),
                 _ => None,
             };
         }
