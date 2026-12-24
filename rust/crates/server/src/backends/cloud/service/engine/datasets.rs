@@ -48,6 +48,23 @@ fn refused(code: &str) -> cloud::Error {
         uncertain: false,
     }
 }
+fn configured_import_summary(
+    definition: &datasets::Definition,
+) -> cloud::Result<datasets::Summary> {
+    let part_count = definition
+        .part_count()
+        .map_err(why!(cloud::Error::evidence()))?;
+    let summary = datasets::Summary {
+        asset_id: definition.asset_id(),
+        archive_bytes: definition.archive_bytes,
+        file_count: definition.files.len(),
+        part_count,
+        received_parts: part_count,
+        status: "ARCHIVED".into(),
+    };
+    summary.validate().map_err(why!(cloud::Error::evidence()))?;
+    Ok(summary)
+}
 impl Service {
     /// A real socket for tests of the object store requests. Configuration cannot reach this.
     #[doc(hidden)]
@@ -89,6 +106,20 @@ impl Service {
                 datasets::Summary::from_state(&saved.state, saved.archive_verified)
                     .map_err(why!(cloud::Error::evidence()))?,
             );
+        }
+        let backend = self.backend(executor)?;
+        let mut known = rows
+            .iter()
+            .map(|row| row.asset_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for import in &backend.definition.imports {
+            let asset = import.definition.asset_id();
+            if import.project == project
+                && import.target.backend_id == executor
+                && known.insert(asset)
+            {
+                rows.push(configured_import_summary(&import.definition)?);
+            }
         }
         rows.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
         Ok(json!({"project":project,"executor":executor,"datasets":rows}))
@@ -298,5 +329,26 @@ impl Service {
             ticket["crc64"] = json!(crc);
         }
         Ok(ticket)
+    }
+}
+#[cfg(test)]
+mod configured_import_tests {
+    use super::*;
+
+    #[test]
+    fn configured_import_is_listed_as_archived_summary() {
+        let definition = datasets::Definition {
+            sha256: "a".repeat(64),
+            archive_bytes: 4096,
+            files: vec![ml_exp_core::artifacts::FileReceipt {
+                path: "train.bin".into(),
+                bytes: 5,
+                sha256: "b".repeat(64),
+            }],
+        };
+        let summary = configured_import_summary(&definition).unwrap();
+        assert_eq!(summary.asset_id, definition.asset_id());
+        assert_eq!(summary.status, "ARCHIVED");
+        assert_eq!(summary.received_parts, summary.part_count);
     }
 }
