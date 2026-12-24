@@ -129,16 +129,11 @@ async fn main() -> std::process::ExitCode {
             } else {
                 Migration::Audit
             };
-            return match Store::migrate_sources(&registry, mode) {
-                Ok(report) => {
-                    println!("{}", serde_json::json!(report));
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("Source migration failed: {e:?}");
-                    std::process::ExitCode::FAILURE
-                }
-            };
+            return commands::report(
+                Store::migrate_sources(&registry, mode)
+                    .map(|report| serde_json::json!(report).to_string())
+                    .map_err(|e| format!("Source migration failed: {e:?}")),
+            );
         }
         None => {}
     }
@@ -174,16 +169,11 @@ async fn main() -> std::process::ExitCode {
             .unwrap_or(Err(ml_exp_server::deployment::Error {
                 stage: "configuration_worker",
             }));
-            return match result {
-                Ok(value) => {
-                    println!("{value}");
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::ExitCode::FAILURE
-                }
-            };
+            return commands::report(
+                result
+                    .map(|value| value.to_string())
+                    .map_err(|error| error.to_string()),
+            );
         }
         let settings =
             match tokio::task::spawn_blocking(move || settings.check().map(|_| settings)).await {

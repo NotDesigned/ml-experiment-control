@@ -329,12 +329,6 @@ fn drained_on_metric_journals_close_without_opening_and_keep_late_first_metrics(
 fn idle_only_skips_an_unchanged_journal_with_no_provider_transition() {
     struct Provider(Option<&'static str>);
     impl Source for Provider {
-        fn publisher_leader(&self) -> Result<ml_exp_io::directory::FileLock> {
-            unreachable!()
-        }
-        fn publisher_store(&self) -> Result<Store> {
-            unreachable!()
-        }
         fn tracking_journal(&self, _: &str, _: &str) -> Result<Store> {
             unreachable!()
         }

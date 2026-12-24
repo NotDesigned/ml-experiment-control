@@ -177,7 +177,17 @@ impl Api {
         self.local_store(project, run, &manifest, &sha, true)
             .map(Some)
     }
-    pub fn local_publisher_leader(&self) -> Result<FileLock, crate::tracking::Error> {
+    /// The lock of the one daemon that publishes for this registry. An upgrade takes the
+    /// first two by name.
+    pub(crate) fn publisher_leader(&self) -> Result<FileLock, crate::tracking::Error> {
+        if let Some(service) = self.submissions() {
+            return service
+                .publisher_leader()
+                .map_err(why!(crate::tracking::Error::Storage));
+        }
+        if let Some(service) = self.cloud() {
+            return service.publisher_leader();
+        }
         self.registry
             .lock(
                 OsStr::new(".local-publisher.lock"),
@@ -188,7 +198,7 @@ impl Api {
             )
             .map_err(why_lock!(crate::tracking::Error::Storage))
     }
-    pub fn local_publisher_store(&self) -> Result<crate::records::Store, crate::tracking::Error> {
+    pub(crate) fn publisher_store(&self) -> Result<crate::records::Store, crate::tracking::Error> {
         crate::records::Store::open(&self.registry_root, &self.workspace_id)
             .map_err(why!(crate::tracking::Error::Storage))
     }

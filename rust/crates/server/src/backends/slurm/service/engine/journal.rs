@@ -117,10 +117,6 @@ impl Service {
             json!({"project":project,"run_id":run,"wandb":frozen,"scopes":scopes,"source":"local-canonical-journal","cloud_query_performed":false}),
         )
     }
-    pub fn publisher_store(&self) -> Result<crate::records::Store> {
-        crate::records::Store::open(&self.settings.registry_root, &self.workspace)
-            .map_err(why!(Error::ObservationConflict))
-    }
     pub fn tracking_journal(&self, project: &str, run: &str) -> Result<crate::records::Store> {
         self.validate_workspace(project, run)?;
         self.journal(&self.saved(project, run)?.ok_or(Error::Missing)?)

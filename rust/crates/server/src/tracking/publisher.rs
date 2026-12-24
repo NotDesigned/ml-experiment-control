@@ -70,12 +70,7 @@ pub struct Publisher {
 /// Publication depends on frozen Run authority and a local journal, never on
 /// a particular scheduler or a worker's ability to reach W&B directly.
 pub trait Source: Send + Sync {
-    fn publisher_leader(&self) -> Result<ml_exp_io::directory::FileLock>;
-    fn publisher_store(&self) -> Result<Store>;
     fn tracking_journal(&self, project: &str, run: &str) -> Result<Store>;
-    fn publication_scopes(&self, store: &Store) -> Result<BTreeSet<String>> {
-        candidate_scopes(store)
-    }
     /// The terminal state the provider has proven for this Attempt, so its worker
     /// can no longer write. None while it may still run, or with no provider.
     fn provider_terminal(
@@ -87,44 +82,14 @@ pub trait Source: Send + Sync {
         Ok(None)
     }
 }
-impl Source for crate::backends::slurm::service::Service {
-    fn publisher_leader(&self) -> Result<ml_exp_io::directory::FileLock> {
-        self.publisher_leader().map_err(why!(Error::Storage))
-    }
-    fn publisher_store(&self) -> Result<Store> {
-        self.publisher_store().map_err(why!(Error::Storage))
-    }
-    fn tracking_journal(&self, project: &str, run: &str) -> Result<Store> {
-        self.tracking_journal(project, run)
-            .map_err(why!(Error::Identity))
-    }
-}
 impl Source for crate::api::Api {
-    fn publisher_leader(&self) -> Result<ml_exp_io::directory::FileLock> {
-        if let Some(service) = self.submissions() {
-            Source::publisher_leader(&*service)
-        } else if let Some(service) = self.cloud() {
-            Source::publisher_leader(&*service)
-        } else {
-            self.local_publisher_leader()
-        }
-    }
-    fn publisher_store(&self) -> Result<Store> {
-        if let Some(service) = self.submissions() {
-            Source::publisher_store(&*service)
-        } else if let Some(service) = self.cloud() {
-            Source::publisher_store(&*service)
-        } else {
-            self.local_publisher_store()
-        }
-    }
     fn tracking_journal(&self, project: &str, run: &str) -> Result<Store> {
         if self.run_kind(project, run).map_err(why!(Error::Identity))? == RunKind::Cloud {
             let service = self.cloud().ok_or(Error::Configuration)?;
             service
                 .validate_run(project, run)
                 .map_err(why!(Error::Identity))?;
-            return Source::tracking_journal(&*service, project, run);
+            return service.tracking_journal(project, run);
         }
         if let Some(store) = self
             .local_journal(project, run)
@@ -134,23 +99,27 @@ impl Source for crate::api::Api {
         }
         self.submissions()
             .ok_or(Error::Configuration)
-            .and_then(|s| Source::tracking_journal(&*s, project, run))
+            .and_then(|service| {
+                service
+                    .tracking_journal(project, run)
+                    .map_err(why!(Error::Identity))
+            })
     }
     fn provider_terminal(&self, project: &str, run: &str, attempt: &str) -> Result<Option<String>> {
         if self.run_kind(project, run).map_err(why!(Error::Identity))? != RunKind::Cloud {
             return Ok(None);
         }
         let service = self.cloud().ok_or(Error::Configuration)?;
-        Source::provider_terminal(&*service, project, run, attempt)
+        service.provider_terminal(project, run, attempt)
     }
 }
 impl Publisher {
-    pub fn start(service: Arc<dyn Source>, runtime: Runtime) -> Result<Self> {
+    pub fn start(service: Arc<crate::api::Api>, runtime: Runtime) -> Result<Self> {
         if !runtime.config.enabled {
             return Err(Error::Configuration);
         }
-        let leader = service.publisher_leader().map_err(why!(Error::Storage))?;
-        let store = service.publisher_store().map_err(why!(Error::Storage))?;
+        let leader = service.publisher_leader()?;
+        let store = service.publisher_store()?;
         let views = super::workspace::start(&store, runtime.clone())
             .map_err(|_| eprintln!("W&B workspace worker unavailable"))
             .ok();
@@ -164,7 +133,7 @@ impl Publisher {
             let mut session = Session::default();
             while !stop.requested() {
                 let Some(scope) = queue.next(&store, &clock, || {
-                    let scopes = service.publication_scopes(&store).ok()?;
+                    let scopes = candidate_scopes(&store).ok()?;
                     session.retain(&scopes);
                     Some(scopes)
                 }) else {

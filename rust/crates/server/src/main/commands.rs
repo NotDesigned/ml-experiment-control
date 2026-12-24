@@ -1,108 +1,60 @@
 //! Offline migrations and initialization, and opening the configured API.
 use super::*;
 
+/// Print how a command ended, and turn it into the exit code.
+pub(super) fn report(result: Result<String, String>) -> std::process::ExitCode {
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(text) => {
+            eprintln!("{text}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// Run the one requested initialization, if any.
 pub(super) fn initialize(args: &Args) -> Option<std::process::ExitCode> {
-    if let Some(path) = &args.initialize_registry {
-        return Some(match ml_exp_server::read_config::initialize(path) {
-            Ok(workspace) => {
-                println!("{workspace}");
-                std::process::ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::ExitCode::FAILURE
-            }
-        });
-    }
-    if args.initialize_administration {
-        let result =
-            ml_exp_server::read_config::load(args.read_config.as_deref().expect("required config"))
-                .map_err(|_| "invalid read configuration".to_string())
-                .and_then(|settings| {
-                    ml_exp_server::administration::Service::initialize(&settings)
-                        .map_err(|e| e.to_string())
-                });
-        return Some(match result {
-            Ok(()) => {
-                println!("administration namespace initialized; no payload removed");
-                std::process::ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::ExitCode::FAILURE
-            }
-        });
-    }
-    if args.initialize_project_lifecycle {
-        return Some(
-            match initialize_lifecycle(args.read_config.as_deref().expect("required config")) {
-                Ok(()) => {
-                    println!("project lifecycle initialized; research files and jobs unchanged");
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::ExitCode::FAILURE
-                }
-            },
-        );
-    }
-    if args.initialize_source_archives {
-        return Some(
-            match initialize_sources(args.read_config.as_deref().expect("required config")) {
-                Ok(()) => {
-                    println!("source archive storage initialized; no repository code executed");
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::ExitCode::FAILURE
-                }
-            },
-        );
-    }
-    if args.initialize_submissions {
-        return Some(
-            match ml_exp_server::read_config::load(
-                args.read_config.as_deref().expect("required config"),
-            )
-            .map_err(|_| "invalid read configuration")
-            .and_then(|settings| {
-                ml_exp_server::backends::slurm::service::Service::initialize(&settings)
-                    .map_err(|_| "cannot initialize fresh submission namespace")
-            }) {
-                Ok(()) => {
-                    println!("native submission storage initialized; no scheduler job submitted");
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::ExitCode::FAILURE
-                }
-            },
-        );
-    }
-    if args.initialize_cloud_submissions {
-        let result =
-            ml_exp_server::read_config::load(args.read_config.as_deref().expect("required config"))
-                .map_err(|_| "invalid read configuration")
-                .and_then(|settings| {
-                    ml_exp_server::backends::cloud::service::Service::initialize(&settings)
-                        .map_err(|_| "cannot initialize fresh cloud namespace")
-                });
-        return Some(match result {
-            Ok(()) => {
-                println!("cloud submission storage initialized; no provider job submitted");
-                std::process::ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::ExitCode::FAILURE
-            }
-        });
-    }
-    None
+    use ml_exp_server::{administration, backends, read_config};
+    let config = || args.read_config.as_deref().expect("required config");
+    let settings =
+        || read_config::load(config()).map_err(|_| "invalid read configuration".to_owned());
+    let result = if let Some(path) = &args.initialize_registry {
+        read_config::initialize(path)
+            .map(|workspace| workspace.to_string())
+            .map_err(|e| e.to_string())
+    } else if args.initialize_administration {
+        settings()
+            .and_then(|s| administration::Service::initialize(&s).map_err(|e| e.to_string()))
+            .map(|()| "administration namespace initialized; no payload removed".into())
+    } else if args.initialize_project_lifecycle {
+        initialize_lifecycle(config())
+            .map(|()| "project lifecycle initialized; research files and jobs unchanged".into())
+            .map_err(|e| e.to_string())
+    } else if args.initialize_source_archives {
+        initialize_sources(config())
+            .map(|()| "source archive storage initialized; no repository code executed".into())
+            .map_err(|e| e.to_string())
+    } else if args.initialize_submissions {
+        settings()
+            .and_then(|s| {
+                backends::slurm::service::Service::initialize(&s)
+                    .map_err(|_| "cannot initialize fresh submission namespace".into())
+            })
+            .map(|()| "native submission storage initialized; no scheduler job submitted".into())
+    } else if args.initialize_cloud_submissions {
+        settings()
+            .and_then(|s| {
+                backends::cloud::service::Service::initialize(&s)
+                    .map_err(|_| "cannot initialize fresh cloud namespace".into())
+            })
+            .map(|()| "cloud submission storage initialized; no provider job submitted".into())
+    } else {
+        return None;
+    };
+    Some(report(result))
 }
 
 /// Whether the read configuration's journal must be migrated before a start.

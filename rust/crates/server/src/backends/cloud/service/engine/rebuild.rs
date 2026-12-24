@@ -35,11 +35,11 @@ impl Service {
             .ok_or_else(missing)?;
         self.require_live(project, run)?;
         // A Run the provider stopped never writes its own end into the journal.
-        let provider_ended =
-            crate::tracking::Source::provider_terminal(self, project, run, attempt)
-                .ok()
-                .flatten()
-                .is_some();
+        let provider_ended = self
+            .provider_terminal(project, run, attempt)
+            .ok()
+            .flatten()
+            .is_some();
         let records = self.exchange_records(&prepared)?;
         let guard = records
             .guard(project, run)

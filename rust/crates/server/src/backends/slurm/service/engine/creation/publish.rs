@@ -122,19 +122,23 @@ impl Service {
         let existing = discovery
             .runs
             .iter()
-            .find(|run| run.reference.run_id == request.run_id);
+            .find(|run| run.reference.run_id == request.run_id)
+            .map(|existing| {
+                if existing.reference.root_index != 0
+                    || existing.reference.relative_components != [request.run_id.clone()]
+                {
+                    return Err(Error::Conflict);
+                }
+                let published = root
+                    .child(OsStr::new(&request.run_id), false)
+                    .map_err(why!(Error::Authority))?;
+                let manifest = read_json(&published, "manifest.json")?;
+                Ok((published, manifest))
+            })
+            .transpose()?;
         // A repeat keeps what the Run froze, even after an upgrade changed the worker.
-        let (route, offer, project_cache, retention) = if let Some(existing) = existing {
-            if existing.reference.root_index != 0
-                || existing.reference.relative_components != [request.run_id.clone()]
-            {
-                return Err(Error::Conflict);
-            }
-            let published = root
-                .child(OsStr::new(&request.run_id), false)
-                .map_err(why!(Error::Authority))?;
-            let manifest = read_json(&published, "manifest.json")?;
-            let frozen = ml_exp_core::slurm::delivery::Frozen::from_document(&manifest)
+        let (route, offer, project_cache, retention) = if let Some((_, manifest)) = &existing {
+            let frozen = ml_exp_core::slurm::delivery::Frozen::from_document(manifest)
                 .map_err(why!(Error::Authority))?;
             (
                 manifest.get("tracking_route").cloned(),
@@ -224,15 +228,10 @@ impl Service {
             documents.attempt["native_creation"]["project_cache"] = pc;
         }
         if !request.shared_data.is_empty() {
-            let resolved_shared: BTreeMap<String, String> = if existing.is_some() {
-                let published = root
-                    .child(OsStr::new(&request.run_id), false)
-                    .map_err(why!(Error::Authority))?;
-                let saved_manifest = read_json(&published, "manifest.json")?;
-                let map: BTreeMap<String, String> = serde_json::from_value(
-                    saved_manifest["native_creation"]["shared_datasets"].clone(),
-                )
-                .map_err(why!(Error::Authority))?;
+            let resolved_shared: BTreeMap<String, String> = if let Some((_, manifest)) = &existing {
+                let map: BTreeMap<String, String> =
+                    serde_json::from_value(manifest["native_creation"]["shared_datasets"].clone())
+                        .map_err(why!(Error::Authority))?;
                 if map.len() != request.shared_data.len()
                     || request.shared_data.iter().any(|k| !map.contains_key(k))
                 {
@@ -257,15 +256,7 @@ impl Service {
             documents.run["native_creation"]["shared_datasets"] = json!(resolved_shared);
             documents.attempt["native_creation"]["shared_datasets"] = json!(resolved_shared);
         }
-        if let Some(existing) = existing {
-            if existing.reference.root_index != 0
-                || existing.reference.relative_components != [request.run_id.clone()]
-            {
-                return Err(Error::Conflict);
-            }
-            let published = root
-                .child(OsStr::new(&request.run_id), false)
-                .map_err(why!(Error::Authority))?;
+        if let Some((published, _)) = existing {
             return creation_receipt(project, &request, &published, &documents, true);
         }
         if root

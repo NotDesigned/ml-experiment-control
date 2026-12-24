@@ -129,9 +129,7 @@ impl Store {
         &self,
         project: &str,
     ) -> std::result::Result<super::scanner::Discovery, super::scanner::DiscoveryError> {
-        let anchor = self
-            .discovery_anchor(project)?
-            .ok_or(super::scanner::DiscoveryError::UnknownProject)?;
+        let anchor = self.discovery_anchor(project)?;
         super::scanner::scan(
             project,
             &anchor.parent,
@@ -148,48 +146,20 @@ impl Store {
         project: &str,
         run: &str,
     ) -> std::result::Result<Option<RunRef>, super::scanner::DiscoveryError> {
-        let anchor = self
-            .discovery_anchor(project)?
-            .ok_or(super::scanner::DiscoveryError::UnknownProject)?;
+        let anchor = self.discovery_anchor(project)?;
         super::scanner::locate_direct(project, run, &anchor.roots)
     }
 
     fn discovery_anchor(
         &self,
         project: &str,
-    ) -> std::result::Result<Option<ProjectAnchor>, super::scanner::DiscoveryError> {
-        if identity::validate_id(project).is_err() {
-            return Ok(None);
-        }
-        if let Some(anchor) = self.projects.get(project) {
-            return Ok(Some(anchor.clone()));
-        }
-        let Some(root) = &self.projects_root else {
-            return Ok(None);
-        };
-        if !root
-            .entry_exists(OsStr::new(project))
-            .map_err(|_| super::scanner::DiscoveryError::UnsafeEntry)?
-        {
-            return Ok(None);
-        }
-        let parent = root
-            .child(OsStr::new(project), false)
-            .map_err(|_| super::scanner::DiscoveryError::UnsafeEntry)?;
-        if !parent
-            .entry_exists(OsStr::new("runs"))
-            .map_err(|_| super::scanner::DiscoveryError::UnsafeEntry)?
-        {
-            return Ok(None);
-        }
-        let runs = parent
-            .child(OsStr::new("runs"), false)
-            .map_err(|_| super::scanner::DiscoveryError::UnsafeEntry)?;
-        Ok(Some(ProjectAnchor {
-            parent,
-            filename: OsString::from("project.json"),
-            roots: vec![runs],
-        }))
+    ) -> std::result::Result<ProjectAnchor, super::scanner::DiscoveryError> {
+        self.project_anchor(project).map_err(|error| match error {
+            Error::UnknownProject | Error::Binding => {
+                super::scanner::DiscoveryError::UnknownProject
+            }
+            _ => super::scanner::DiscoveryError::UnsafeEntry,
+        })
     }
 
     /// No directory, lock, manifest, SQLite file or recovery artifact is created.

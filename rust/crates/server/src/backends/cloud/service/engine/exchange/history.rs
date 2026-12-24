@@ -140,8 +140,8 @@ impl Service {
     }
 }
 
-impl crate::tracking::Source for Service {
-    fn publisher_leader(&self) -> Result<FileLock, crate::tracking::Error> {
+impl Service {
+    pub(crate) fn publisher_leader(&self) -> Result<FileLock, crate::tracking::Error> {
         self.directory
             .lock(
                 OsStr::new(".publisher.lock"),
@@ -152,11 +152,7 @@ impl crate::tracking::Source for Service {
             )
             .map_err(why_lock!(crate::tracking::Error::Storage))
     }
-    fn publisher_store(&self) -> Result<crate::records::Store, crate::tracking::Error> {
-        crate::records::Store::open(&self.settings.registry_root, &self.workspace)
-            .map_err(why!(crate::tracking::Error::Storage))
-    }
-    fn tracking_journal(
+    pub(crate) fn tracking_journal(
         &self,
         project: &str,
         run: &str,
@@ -171,7 +167,7 @@ impl crate::tracking::Source for Service {
     /// The scheduler outbox's last provider observation, only where it proves the job
     /// is over.
     /// Nothing is fetched: the observer and client refreshes keep it current.
-    fn provider_terminal(
+    pub(crate) fn provider_terminal(
         &self,
         project: &str,
         run: &str,

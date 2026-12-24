@@ -337,7 +337,7 @@ pub struct Publisher {
 impl Publisher {
     /// One thread of its own, so a slow or failing MLflow server never delays
     /// W&B publication, and a W&B failure never delays MLflow.
-    pub fn start(service: Arc<dyn Source>, runtime: Runtime) -> Result<Self> {
+    pub fn start(service: Arc<crate::api::Api>, runtime: Runtime) -> Result<Self> {
         if !runtime.enabled() {
             return Err(Error::Configuration);
         }
