@@ -274,10 +274,15 @@ impl Api {
         if let Some(service) = &self.lifecycle {
             let active = service.active_projects()?;
             if !active.contains(project) {
+                let projects = service.snapshot()?.projects;
                 return Err(error(
                     404,
                     "PROJECT_INACTIVE",
-                    "Project is not actively tracked in this workspace",
+                    if projects.iter().any(|known| known.project == project) {
+                        "this Project is paused or archived; `ml-exp project list` shows its state"
+                    } else {
+                        "no Project has that exact name, and upper and lower case differ; `ml-exp project list` shows the names"
+                    },
                 ));
             }
         }

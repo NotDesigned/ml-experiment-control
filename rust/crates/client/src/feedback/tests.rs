@@ -9,6 +9,11 @@ fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
             .1,
         "EXEC_ERROR after HTTP 503 API_ERROR"
     );
+    let failed = Error::Submit("ephemeral exec secret exited with code 2 (FAILED)".into());
+    assert_eq!(
+        classify("exec", None, Some(&failed)).unwrap().1,
+        "EXEC_COMMAND_FAILED"
+    );
     let specific = Error::Submit("invalid or reserved environment".into());
     assert_eq!(
         classify("exec", None, Some(&specific)).unwrap().1,

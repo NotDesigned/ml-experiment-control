@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.36 (2026-12-24)
+
+- `PROJECT_INACTIVE` tells a paused or archived Project from a name that does not exist. A name with the wrong case, such as `R-GDN` for `r-gdn`, used to read as an inactive Project. FB-51cf61dd11d70ba8, FB-195c2387a0451458, FB-92de005a7116d200, FB-a49e79ea2ff9252b.
+- Automatic feedback reports a command that failed inside `ml-exp exec` as `EXEC_COMMAND_FAILED`, apart from failures of `exec` itself. FB-c59cb901116a9e4a.
+
 ## 0.45.35 (2026-12-24)
 
 - `ml-exp wait` on a queued Slurm job asks the scheduler for its state. It used to ask for a worker that did not exist yet, so each poll failed with `WORKER_OBSERVATION_UNAVAILABLE`. FB-c9e6009cf2050052, FB-39ab626775c01d1a.
