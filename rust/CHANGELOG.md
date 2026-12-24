@@ -3,6 +3,17 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.30 (2026-12-24)
+
+- A Run whose job the service cancelled to change its GPUs or allocation (`--min-gpus`, `--target-gpus`, `--auto-upscale`, `--allocation auto`) is now continued after a server restart. Before, a restart between the two steps left the Run cancelled.
+- A job that a user cancels stays cancelled, also when an earlier automatic step to fewer or more GPUs had failed.
+- `ml-exp exec` on PAI uses the image of the Run it mounts, as `--image` documents. It used the image prepared last on the executor.
+- `ml-exp --json exec` and `ml-exp --json attach-eval` read the project, executor and excludes of `ml-exp.toml`, as they do without `--json`.
+- `ml-exp submit --batch FILE -- --flag value` adds arguments that start with a dash to the command of `ml-exp.toml`, as a single submit does.
+- The help of `retry`, `resume` and `rescale` describes their shared options in the same words and order.
+- The client no longer lists active Runs project by project for servers before 0.21, and no longer looks for agents before 0.29. The server gives training jobs only to agents from 0.39.
+- `preparation_enabled` in W&B options is documented as having no effect. It never published anything.
+
 ## 0.45.29 (2026-12-24)
 
 - Fix read-side behavior and input checks in capacity with regression coverage. FB-df0055cfa309715a.
