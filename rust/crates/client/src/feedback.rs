@@ -106,8 +106,8 @@ fn classify(
                 (
                     "friction",
                     attach_eval_label
-                        .unwrap_or_else(|| validation_label(command, s))
-                        .into(),
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| validation_label(command, s)),
                 )
             }
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
