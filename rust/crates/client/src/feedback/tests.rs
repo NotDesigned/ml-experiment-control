@@ -152,6 +152,7 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
     for (code, kind) in [
         ("ARTIFACTS_NOT_READY", "friction"),
         ("ARTIFACT_NOT_PUBLISHED", "friction"),
+        ("CLOUD_EVIDENCE_UNAVAILABLE", "friction"),
         ("SUBMISSION_CONFLICT", "bug"),
     ] {
         let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
@@ -167,6 +168,35 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
             Some((kind, format!("HTTP 409 {code}")))
         );
     }
+}
+
+#[test]
+fn cloud_evidence_unavailable_is_only_friction_for_a_conflict() {
+    let conflict = ml_exp_core::diagnostic::HttpFailure::from_response(
+        409,
+        Some("CLOUD_EVIDENCE_UNAVAILABLE"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("env", None, Some(&Error::Http(Box::new(conflict)))),
+        Some(("friction", "HTTP 409 CLOUD_EVIDENCE_UNAVAILABLE".into(),))
+    );
+
+    let server_failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("CLOUD_EVIDENCE_UNAVAILABLE"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("env", None, Some(&Error::Http(Box::new(server_failure)))),
+        Some(("bug", "HTTP 503 CLOUD_EVIDENCE_UNAVAILABLE".into()))
+    );
 }
 
 #[test]

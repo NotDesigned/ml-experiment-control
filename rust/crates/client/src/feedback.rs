@@ -142,8 +142,12 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => {
-                // A result that is not published yet is an ordinary wait.
-                let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
+                // These fixed 409 codes describe expected guards or pending evidence.
+                let waits = [
+                    "ARTIFACTS_NOT_READY",
+                    "ARTIFACT_NOT_PUBLISHED",
+                    "CLOUD_EVIDENCE_UNAVAILABLE",
+                ];
                 let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
                 (
                     if waits { "friction" } else { "bug" },
