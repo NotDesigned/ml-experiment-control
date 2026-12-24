@@ -78,6 +78,11 @@ fn classify(
         )
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
+            Error::Http(f)
+                if command == "cancel" && f.status == 503 && f.error_code == "SUBMISSION_BUSY" =>
+            {
+                ("friction", "CANCEL_BUSY_RETRY".into())
+            }
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
             Error::Submit(s) => ("friction", validation_label(command, s)),
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
@@ -334,6 +339,40 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn cancel_busy_is_reported_as_retryable_friction() {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            503,
+            Some("SUBMISSION_BUSY"),
+            None,
+            b"{}",
+            "synthetic-token",
+            0,
+        );
+        let error = Error::Http(Box::new(failure));
+        assert_eq!(
+            classify("cancel", None, Some(&error)),
+            Some(("friction", "CANCEL_BUSY_RETRY".into()))
+        );
+    }
+
+    #[test]
+    fn submission_busy_is_generic_for_non_cancel_commands() {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            503,
+            Some("SUBMISSION_BUSY"),
+            None,
+            b"{}",
+            "synthetic-token",
+            0,
+        );
+        let error = Error::Http(Box::new(failure));
+        assert_eq!(
+            classify("wait", None, Some(&error)),
+            Some(("bug", "HTTP 503 SUBMISSION_BUSY".into()))
+        );
     }
 
     #[test]

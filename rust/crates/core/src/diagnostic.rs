@@ -184,6 +184,13 @@ impl std::fmt::Display for HttpFailure {
                 self.status, self.error_code
             );
         }
+        if self.status == 503 && self.error_code == "SUBMISSION_BUSY" {
+            return write!(
+                f,
+                "HTTP {} {}: submission is temporarily busy; retry the same request shortly",
+                self.status, self.error_code
+            );
+        }
         if let Some(detail) = self.details.as_ref().and_then(Value::as_str) {
             return write!(
                 f,
@@ -196,5 +203,42 @@ impl std::fmt::Display for HttpFailure {
             "HTTP {} {}; inspect saved identities before retrying",
             self.status, self.error_code
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HttpFailure;
+
+    #[test]
+    fn submission_busy_explains_retry() {
+        let failure = HttpFailure::from_response(
+            503,
+            Some("SUBMISSION_BUSY"),
+            None,
+            b"{}",
+            "synthetic-token",
+            0,
+        );
+        assert_eq!(
+            failure.to_string(),
+            "HTTP 503 SUBMISSION_BUSY: submission is temporarily busy; retry the same request shortly"
+        );
+    }
+
+    #[test]
+    fn submission_busy_diagnostic_has_no_cancel_specific_instruction() {
+        let failure = HttpFailure::from_response(
+            503,
+            Some("SUBMISSION_BUSY"),
+            None,
+            b"{}",
+            "synthetic-token",
+            0,
+        );
+        let message = failure.to_string();
+        assert!(!message.contains("cancel"));
+        assert!(!message.contains("cancellation"));
+        assert!(message.contains("retry the same request shortly"));
     }
 }
