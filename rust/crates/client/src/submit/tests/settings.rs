@@ -179,6 +179,71 @@ fn host_torchrun_checks_the_executable_and_reserved_environment_before_upload() 
 }
 
 #[test]
+fn feedback_groups_have_named_preflight_guards_before_submission() {
+    let mut reserved = spec();
+    reserved
+        .env
+        .insert("DATASETS_JSON".into(), "synthetic-secret".into());
+    let reserved_error = validate_executor_inputs(
+        &reserved,
+        "polaris-slurm-h200",
+        &json!({"kind":"slurm","capabilities":{"launcher":"sbatch"}}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(reserved_error.contains("DATASETS_JSON"));
+    assert!(!reserved_error.contains("synthetic-secret"));
+
+    let mut shared = spec();
+    shared.shared_datasets.push("fineweb_edu".into());
+    let sbatch = json!({
+        "kind": "slurm",
+        "capabilities": {
+            "launcher": "sbatch",
+            "shared_datasets": [{"name":"fineweb_edu"}]
+        }
+    });
+    let shared_error = validate_executor_inputs(&shared, "polaris-slurm-h200", &sbatch)
+        .unwrap_err()
+        .to_string();
+    assert!(shared_error.contains("polaris-slurm-h200"));
+    assert!(shared_error.contains("--shared-data"));
+    assert!(shared_error.contains("read-only"));
+
+    let apptainer = json!({
+        "kind": "slurm",
+        "capabilities": {
+            "launcher": "apptainer",
+            "shared_datasets": [{"name":"fineweb_edu"}]
+        }
+    });
+    validate_executor_inputs(&shared, "polaris-slurm-h200", &apptainer).unwrap();
+}
+
+#[test]
+fn saved_executor_inputs_recheck_current_capabilities() {
+    let mut s = spec();
+    s.shared_datasets.push("synthetic-data".into());
+    let rows = [json!({
+        "executor_id": "synthetic-slurm",
+        "kind": "slurm",
+        "capabilities": {
+            "launcher": "sbatch",
+            "shared_datasets": [{"name": "synthetic-data"}]
+        }
+    })];
+    let err = validate_saved_executor_inputs(&s, "synthetic-slurm", Some(&rows))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--shared-data") && err.contains("read-only"));
+
+    let mut apptainer = rows[0].clone();
+    apptainer["capabilities"]["launcher"] = json!("apptainer");
+    let rows = [apptainer];
+    validate_saved_executor_inputs(&s, "synthetic-slurm", Some(&rows)).unwrap();
+}
+
+#[test]
 fn checkpoint_glob_requires_scanning_even_without_shared_datasets() {
     let mut s = spec();
     let slurm = row("compute", "slurm");
@@ -263,6 +328,26 @@ fn preflight_and_submit_input_guards() {
     s.shared_datasets.push("ds".into());
     ex["capabilities"]["launcher"] = json!("apptainer");
     validate_executor_inputs(&s, "a", &ex).unwrap();
+
+    let slurm = json!({
+        "kind": "slurm",
+        "capabilities": {
+            "launcher": "sbatch",
+            "shared_datasets": [{"name": "ds"}]
+        }
+    });
+    let err = validate_executor_inputs(&s, "slurm-test", &slurm)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--shared-data") && err.contains("read-only"));
+    let apptainer = json!({
+        "kind": "slurm",
+        "capabilities": {
+            "launcher": "apptainer",
+            "shared_datasets": [{"name": "ds"}]
+        }
+    });
+    validate_executor_inputs(&s, "slurm-test", &apptainer).unwrap();
 }
 
 #[test]

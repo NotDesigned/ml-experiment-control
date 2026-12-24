@@ -206,6 +206,23 @@ pub(super) fn validate_glob_executor(
 
 // Only consult the already fetched catalog for a frozen, unsent preparation.
 // A family prefix may now resolve to a different executor.
+pub(super) fn validate_saved_executor_inputs<'a>(
+    spec: &Spec,
+    id: &str,
+    catalog: Option<&'a [Value]>,
+) -> Result<&'a Value, Error> {
+    let executor = catalog
+        .and_then(|rows| rows.iter().find(|row| row["executor_id"] == id))
+        .filter(|row| row["kind"].as_str().is_some_and(|kind| !kind.is_empty()))
+        .ok_or_else(|| {
+            Error::Submit(format!(
+                "cannot verify saved executor inputs for {id}; nothing was sent"
+            ))
+        })?;
+    validate_executor_inputs(spec, id, executor)?;
+    Ok(executor)
+}
+
 pub(super) fn validate_saved_glob(
     spec: &Spec,
     id: &str,
@@ -257,6 +274,16 @@ pub(super) fn validate_executor_inputs(
     {
         return Err(Error::Submit(format!(
             "{executor_id} uses ht-run, which cannot bind --shared-data read-only. Use --data on an executor with managed dataset support"
+        )));
+    }
+    let slurm_non_apptainer = executor["kind"] == "slurm"
+        && executor
+            .pointer("/capabilities/launcher")
+            .and_then(Value::as_str)
+            != Some("apptainer");
+    if slurm_non_apptainer && !spec.shared_datasets.is_empty() {
+        return Err(Error::Submit(format!(
+            "{executor_id} Slurm launcher cannot enforce --shared-data read-only mounts; use an Apptainer executor"
         )));
     }
     validate_glob_executor(spec, executor_id, executor)?;

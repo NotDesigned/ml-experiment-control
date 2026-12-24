@@ -34,7 +34,7 @@ use archived::run_with_archive;
 use capacity::{
     evaluate_preflight_resume, pre_029_agent_session_version, preflight_capacity_warnings,
     run_executor_from_doc, shared_storage_warnings, validate_environment, validate_executor_inputs,
-    validate_saved_glob,
+    validate_saved_executor_inputs, validate_saved_glob,
 };
 pub use continuing::{continue_with_overrides, pause, rescale, resume_with_overrides};
 #[cfg(test)]
