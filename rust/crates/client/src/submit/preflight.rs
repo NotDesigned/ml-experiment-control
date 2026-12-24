@@ -163,7 +163,6 @@ pub fn preflight_with_seeds(
         .collect();
     let status_label = if warnings.iter().any(|w| {
         w.contains("exceeds your personal guaranteed cap")
-            || w.contains("shared dataset")
             || w.contains("cross-executor")
             || w.contains("RUN_ALREADY_EXISTS")
     }) {

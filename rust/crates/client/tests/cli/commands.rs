@@ -225,3 +225,66 @@ fn results_ready_pins_the_first_attempt_and_only_reads_after_training() {
     assert_eq!(result["runs"][0]["attempt_id"], "attempt-001");
     assert_eq!(result["runs"][0]["publication"]["download_available"], true);
 }
+
+/// `--json` changes the output only. The executor of ml-exp.toml must not depend on it.
+#[test]
+fn exec_takes_its_executor_from_the_repository_with_and_without_json() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    for json in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("ml-exp.toml"),
+            "project = \"demo\"\nexecutor = \"from-the-repository\"\n",
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            loop {
+                let mut socket = BufReader::new(listener.accept().unwrap().0);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(socket.read_line(&mut head).unwrap() > 0);
+                }
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                let started = head.starts_with("POST /ml-expd/api/exec ");
+                let reply = if started {
+                    r#"{"exec_id":"x","state":"SUCCEEDED","logs":[],"exit_code":0}"#
+                } else {
+                    r#"{"ok":true,"capabilities":[]}"#
+                };
+                write!(
+                    socket.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                if started {
+                    return serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                }
+            }
+        });
+        let mut cmd = command(temp.path());
+        cmd.current_dir(temp.path())
+            .env("ML_EXPD_API_TOKEN", "exec-secret")
+            .args(["--url", &base]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.args(["exec", "--detach", "--", "true"]);
+        cmd.output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["executor"], "from-the-repository");
+        assert_eq!(request["project"], "demo");
+    }
+}

@@ -94,6 +94,8 @@ fn run(mut args: Args, reporting: &mut Option<Client>) -> Result<(), Box<dyn std
             | Command::Environment { .. }
             | Command::Data { .. }
             | Command::Backend(_)
+            | Command::Exec(_)
+            | Command::AttachEval(_)
     ) || is_human_layer1
     {
         let config_file = config_path(args.config.clone());
