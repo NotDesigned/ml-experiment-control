@@ -12,6 +12,7 @@ use ml_exp_client::{
 use std::path::{Path, PathBuf};
 
 mod batch;
+mod resolving;
 mod single;
 mod views;
 use views::Views;
@@ -98,7 +99,7 @@ pub(crate) fn handle(
     };
     match args.batch.take() {
         Some(path) => batch::handle(&args, &inputs, &path),
-        None => single::handle(args, inputs),
+        None => single::handle(&args, &inputs),
     }
 }
 
