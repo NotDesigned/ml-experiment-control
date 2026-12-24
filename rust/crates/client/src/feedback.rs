@@ -61,31 +61,39 @@ fn classify(
             }
         });
     };
-    let (kind, mut message) = if command == "cancel"
-        && err.to_string() == "cancel could not be confirmed on remote backend"
-    {
-        ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
-    } else if command == "submit" && err.to_string() == "one or more batch Runs failed to submit" {
-        ("bug", "SUBMIT_BATCH_FAILED".into())
-    } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
-        (
-            "friction",
-            match exit {
-                WaitExit::Timeout => "WAIT_TIMEOUT",
-                WaitExit::Failed => "WAIT_RUN_FAILED",
-            }
-            .to_owned(),
-        )
-    } else if let Some(error) = err.downcast_ref::<Error>() {
-        match error {
-            Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
-            Error::Submit(s) => ("friction", validation_label(command, s)),
-            Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
-            _ => ("bug", code(&error.code()).to_owned()),
+    let diagnostic = |label: &str, detail: &str| {
+        let detail = ml_exp_core::diagnostic::text(detail, "");
+        if detail.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label}: {detail}")
         }
-    } else {
-        ("bug", "COMMAND_FAILED".into())
     };
+    let detail = err.to_string();
+    let (kind, mut message) =
+        if command == "cancel" && detail == "cancel could not be confirmed on remote backend" {
+            ("bug", diagnostic("CANCEL_DELIVERY_UNCERTAIN", &detail))
+        } else if command == "submit" && detail == "one or more batch Runs failed to submit" {
+            ("bug", diagnostic("SUBMIT_BATCH_FAILED", &detail))
+        } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
+            (
+                "friction",
+                match exit {
+                    WaitExit::Timeout => "WAIT_TIMEOUT",
+                    WaitExit::Failed => "WAIT_RUN_FAILED",
+                }
+                .to_owned(),
+            )
+        } else if let Some(error) = err.downcast_ref::<Error>() {
+            match error {
+                Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
+                Error::Submit(s) => ("friction", validation_label(command, s)),
+                Error::Observation(detail) => ("bug", diagnostic("OBSERVATION_ERROR", detail)),
+                _ => ("bug", code(&error.code()).to_owned()),
+            }
+        } else {
+            ("bug", diagnostic("COMMAND_FAILED", &detail))
+        };
     if let Some(previous) = event.filter(|s| s != &message) {
         message.push_str(" after ");
         message.push_str(&previous);
@@ -338,15 +346,64 @@ mod tests {
 
     #[test]
     fn classify_reported_submit_and_cancel_outcomes() {
+        let observation =
+            Error::Observation("this Run is still being prepared, so it has no results yet");
+        assert_eq!(
+            classify("results", None, Some(&observation)).unwrap(),
+            (
+                "bug",
+                "OBSERVATION_ERROR: this Run is still being prepared, so it has no results yet"
+                    .into(),
+            )
+        );
+        let generic = std::io::Error::other("synthetic worker failure");
+        assert_eq!(
+            classify("cancel", None, Some(&generic)).unwrap(),
+            ("bug", "COMMAND_FAILED: synthetic worker failure".into())
+        );
         let submit = std::io::Error::other("one or more batch Runs failed to submit");
         assert_eq!(
             classify("submit", None, Some(&submit)).unwrap(),
-            ("bug", "SUBMIT_BATCH_FAILED".into())
+            (
+                "bug",
+                "SUBMIT_BATCH_FAILED: one or more batch Runs failed to submit".into(),
+            )
         );
         let cancel = std::io::Error::other("cancel could not be confirmed on remote backend");
         assert_eq!(
             classify("cancel", None, Some(&cancel)).unwrap(),
-            ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
+            (
+                "bug",
+                "CANCEL_DELIVERY_UNCERTAIN: cancel could not be confirmed on remote backend".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn classify_feedback_groups_keep_diagnostic_causes_with_prior_events() {
+        let cancel = std::io::Error::other("synthetic worker exited with status 17");
+        assert_eq!(
+            classify("cancel", Some("HTTP 503 API_ERROR".into()), Some(&cancel)).unwrap(),
+            (
+                "bug",
+                "COMMAND_FAILED: synthetic worker exited with status 17 after HTTP 503 API_ERROR"
+                    .into(),
+            )
+        );
+
+        let results = Error::Observation("synthetic results backend rejected the request");
+        assert_eq!(
+            classify(
+                "results",
+                Some("BLOCKED QUOTA".into()),
+                Some(&results)
+            )
+            .unwrap(),
+            (
+                "bug",
+                "OBSERVATION_ERROR: synthetic results backend rejected the request after BLOCKED QUOTA"
+                    .into(),
+            )
         );
     }
 }
