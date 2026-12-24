@@ -332,9 +332,7 @@ pub fn spec(
     if let Some(stall) =
         resolved_stall_timeout(resolved_gpus, options.stall_timeout_seconds, &extra)
     {
-        extra
-            .entry("stall_timeout_seconds".into())
-            .or_insert(json!(stall));
+        extra.entry("stall_timeout_seconds").or_insert(json!(stall));
     }
     if let Some(min_g) = options.min_gpus {
         if min_g == 0 || min_g >= resolved_gpus {
@@ -434,5 +432,55 @@ mod tests {
         file_extra.insert("stall_timeout_seconds".into(), serde_json::json!(3600));
         assert_eq!(resolved_stall_timeout(2, None, &file_extra), None);
         assert_eq!(resolved_stall_timeout(2, Some(900), &Map::new()), Some(900));
+    }
+
+    fn complete_options(gpus: u32) -> Options {
+        Options {
+            project: Some("synthetic-project".into()),
+            executor: Some("synthetic-executor".into()),
+            command: vec!["synthetic-command".into()],
+            gpus: Some(gpus),
+            walltime_seconds: Some(60),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn spec_injects_stall_timeout_with_expected_precedence() {
+        let multi_gpu = spec(complete_options(2), None, None, None).unwrap();
+        assert_eq!(
+            multi_gpu.extra["stall_timeout_seconds"],
+            serde_json::json!(DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS)
+        );
+
+        let single_gpu = spec(complete_options(1), None, None, None).unwrap();
+        assert!(!single_gpu.extra.contains_key("stall_timeout_seconds"));
+
+        let from_file = spec(
+            complete_options(2),
+            Some(br#"{"run":{"stall_timeout_seconds":3600}}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            from_file.extra["stall_timeout_seconds"],
+            serde_json::json!(3600)
+        );
+
+        let from_cli = spec(
+            Options {
+                stall_timeout_seconds: Some(900),
+                ..complete_options(2)
+            },
+            Some(br#"{"run":{"stall_timeout_seconds":3600}}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            from_cli.extra["stall_timeout_seconds"],
+            serde_json::json!(900)
+        );
     }
 }
