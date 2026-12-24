@@ -413,7 +413,8 @@ pub fn spec(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS, resolved_stall_timeout};
+    use super::{DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS, resolved_stall_timeout, spec};
+    use crate::submit::Options;
     use serde_json::Map;
 
     #[test]
