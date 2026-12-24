@@ -145,8 +145,9 @@ fn classify(
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
                 let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                let missing = f.status == 404 && f.error_code == "EXPERIMENT_NOT_FOUND";
                 (
-                    if waits { "friction" } else { "bug" },
+                    if waits || missing { "friction" } else { "bug" },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }

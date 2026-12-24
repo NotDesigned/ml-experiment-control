@@ -170,6 +170,22 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
 }
 
 #[test]
+fn missing_experiment_is_user_friction() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        404,
+        Some("EXPERIMENT_NOT_FOUND"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("run", None, Some(&Error::Http(Box::new(failure)))),
+        Some(("friction", "HTTP 404 EXPERIMENT_NOT_FOUND".into()))
+    );
+}
+
+#[test]
 fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
     for (detail, label) in [
         (
