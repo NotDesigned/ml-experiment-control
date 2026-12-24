@@ -156,7 +156,12 @@ fn classify(
             _ => ("bug", code(&error.code()).to_owned()),
         }
     } else {
-        ("bug", "COMMAND_FAILED".into())
+        let label = if command == "submit" {
+            "SUBMIT_ERROR".into()
+        } else {
+            validation_label(command, "")
+        };
+        ("bug", label)
     };
     if let Some(previous) = event.filter(|s| s != &message) {
         message.push_str(" after ");

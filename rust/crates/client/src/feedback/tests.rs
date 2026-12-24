@@ -59,6 +59,27 @@ fn non_submit_validation_keeps_the_originating_command() {
 
 #[test]
 fn classify_results_errors_by_command() {
+    let ordinary = std::io::Error::other("provider detail stays local");
+    assert_eq!(
+        classify("results", None, Some(&ordinary)),
+        Some(("bug", "RESULTS_ERROR".into()))
+    );
+    assert_eq!(
+        classify("submit", None, Some(&ordinary)),
+        Some(("bug", "SUBMIT_ERROR".into()))
+    );
+
+    let provider_failure = std::io::Error::other("provider secret /private/run-id");
+    let event = Some("HTTP 503 API_ERROR".to_owned());
+    assert_eq!(
+        classify("results", event.clone(), Some(&provider_failure)),
+        Some(("bug", "RESULTS_ERROR after HTTP 503 API_ERROR".into()))
+    );
+    assert_eq!(
+        classify("submit", event, Some(&provider_failure)),
+        Some(("bug", "SUBMIT_ERROR after HTTP 503 API_ERROR".into()))
+    );
+
     let sample = Error::Submit("sample".into());
     assert_eq!(
         classify("results", None, Some(&sample)),
@@ -78,6 +99,19 @@ fn classify_results_errors_by_command() {
         classify("submit", None, Some(&sample)).unwrap().1,
         "SUBMIT_RESUME_INVALID"
     );
+}
+
+#[test]
+fn generic_command_failures_redact_provider_details() {
+    for command in ["results", "submit"] {
+        let detail = "provider secret /synthetic/run-id";
+        let error = std::io::Error::other(detail);
+        let (kind, message) = classify(command, None, Some(&error)).unwrap();
+        assert_eq!(kind, "bug");
+        assert_eq!(message, format!("{command}_ERROR").to_ascii_uppercase());
+        assert!(!message.contains(detail));
+        assert!(!message.contains("synthetic"));
+    }
 }
 
 #[test]
