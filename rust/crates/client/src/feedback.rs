@@ -144,7 +144,9 @@ fn classify(
             Error::Http(f) => {
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
-                let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                let transient_read = f.status == 504 && f.error_code == "READ_TIMEOUT";
+                let waits =
+                    (f.status == 409 && waits.contains(&f.error_code.as_str())) || transient_read;
                 (
                     if waits { "friction" } else { "bug" },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
