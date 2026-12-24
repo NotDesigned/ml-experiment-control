@@ -174,18 +174,7 @@ impl Helper {
         snapshot: &Snapshot,
         _lock: &Lock,
     ) -> Result<ReplyOutcome> {
-        let Some(receipt) = &snapshot.receipt else {
-            return Ok(ReplyOutcome::Unknown {
-                reason: UnknownReason::SubmitStarted,
-            });
-        };
-        if request.requested_job_id() != Some(receipt.job_id.as_str()) {
-            return Ok(ReplyOutcome::Rejected {
-                code: Rejection::IdentityConflict,
-            });
-        }
-        self.verify_issued(request.intent())?;
-        let read = || -> Result<Page> {
+        self.read_attempt(request, snapshot, |_| {
             let (plan, directories) =
                 self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let package = &plan.managed;
@@ -216,7 +205,9 @@ impl Helper {
                     missing_after_finish: true,
                 };
                 page.validate(None)?;
-                return Ok(page);
+                return Ok(ReplyOutcome::MetricHistory {
+                    page: Box::new(page),
+                });
             }
             let mut file = outputs.open_regular_read(OsStr::new("metrics.jsonl"))?;
             let before = file.metadata()?;
@@ -233,18 +224,10 @@ impl Helper {
             let after_worker =
                 crate::managed::sample(&package.config).map_err(|_| Error::Metadata)?;
             stable_worker(&worker, &after_worker)?;
-            Ok(page)
-        };
-        let result = match read() {
-            Ok(page) => ReplyOutcome::MetricHistory {
+            Ok(ReplyOutcome::MetricHistory {
                 page: Box::new(page),
-            },
-            Err(_) => ReplyOutcome::Unknown {
-                reason: UnknownReason::StorageUnavailable,
-            },
-        };
-        self.verify_issued(request.intent())?;
-        Ok(result)
+            })
+        })
     }
 }
 

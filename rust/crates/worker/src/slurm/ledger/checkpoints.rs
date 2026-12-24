@@ -10,18 +10,7 @@ impl Helper {
         snapshot: &Snapshot,
         _lock: &Lock,
     ) -> Result<ReplyOutcome> {
-        let Some(receipt) = &snapshot.receipt else {
-            return Ok(ReplyOutcome::Unknown {
-                reason: UnknownReason::SubmitStarted,
-            });
-        };
-        if request.requested_job_id() != Some(receipt.job_id.as_str()) {
-            return Ok(ReplyOutcome::Rejected {
-                code: Rejection::IdentityConflict,
-            });
-        }
-        self.verify_issued(request.intent())?;
-        let read = || -> Result<serde_json::Value> {
+        self.read_attempt(request, snapshot, |_| {
             let (plan, directories) =
                 self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let package = &plan.managed;
@@ -51,17 +40,10 @@ impl Helper {
                 .read_regular(OsStr::new(MANIFEST), helper::MAX_METADATA_BYTES as u64)?;
             let context =
                 ml_exp_core::slurm::staging::checkpoint_context(request.intent(), &attempt)?;
-            checkpoints::document(&context, &ready).map_err(|_| Error::Metadata)
-        };
-        let outcome = match read() {
-            Ok(document) => ReplyOutcome::CheckpointObserved {
+            let document = checkpoints::document(&context, &ready).map_err(|_| Error::Metadata)?;
+            Ok(ReplyOutcome::CheckpointObserved {
                 document: Box::new(document),
-            },
-            Err(_) => ReplyOutcome::Unknown {
-                reason: UnknownReason::StorageUnavailable,
-            },
-        };
-        self.verify_issued(request.intent())?;
-        Ok(outcome)
+            })
+        })
     }
 }

@@ -1,67 +1,17 @@
 //! Fixed-name bounded shared-storage observations. This operation cannot invoke
 //! a scheduler tool, initialize a worker, select a checkpoint or start a process.
 use super::*;
-use ml_exp_core::managed::remote::{Evidence, OBSERVATION_CONTRACT, Problem, WINDOW_BYTES, Window};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use ml_exp_core::managed::remote::{Evidence, OBSERVATION_CONTRACT, Problem, Window};
+use ml_exp_io::observations::window;
 
-fn window(directory: &Directory, name: &str) -> Window {
-    let read = || -> Result<Window> {
-        if !directory.entry_exists(OsStr::new(name))? {
-            return Ok(Window::unavailable(Problem::Missing));
-        }
-        let mut file = directory.open_regular_read(OsStr::new(name))?;
-        let before = file.metadata()?;
-        let mut offset = before.len().saturating_sub(WINDOW_BYTES as u64);
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take((WINDOW_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        let after = file.metadata()?;
-        if bytes.len() as u64 != before.len() - offset
-            || before.len() != after.len()
-            || before.mtime() != after.mtime()
-            || before.mtime_nsec() != after.mtime_nsec()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
-            return Ok(Window::unavailable(Problem::Changed));
-        }
-        // A bounded tail may begin inside one otherwise valid UTF-8 character.
-        // Skip only its leading continuation bytes; interior corruption remains
-        // an explicit diagnostic, never lossy scientific JSON.
-        if offset > 0 {
-            let mut trim = 0;
-            while trim < bytes.len().min(3) && bytes[trim] & 0xc0 == 0x80 {
-                trim += 1;
-            }
-            bytes.drain(..trim);
-            offset += trim as u64;
-        }
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => return Ok(Window::unavailable(Problem::InvalidUtf8)),
-        };
-        Ok(Window {
-            text,
-            offset_bytes: offset,
-            total_bytes: before.len(),
-            problem: if offset > 0 {
-                Some(Problem::Truncated)
-            } else {
-                None
-            },
-        })
-    };
-    read().unwrap_or_else(|_| Window::unavailable(Problem::Unavailable))
-}
 impl Helper {
-    pub(super) fn worker_observation(
+    /// One read of the Attempt that this receipt names. It must belong to the job asked for,
+    /// and its issue record is checked before and after. A failed read proves nothing.
+    pub(super) fn read_attempt(
         &self,
         request: &Request,
         snapshot: &Snapshot,
-        _lock: &Lock,
+        read: impl FnOnce(&Receipt) -> Result<ReplyOutcome>,
     ) -> Result<ReplyOutcome> {
         let Some(receipt) = &snapshot.receipt else {
             return Ok(ReplyOutcome::Unknown {
@@ -74,7 +24,20 @@ impl Helper {
             });
         }
         self.verify_issued(request.intent())?;
-        let read = || -> Result<ReplyOutcome> {
+        let outcome = read(receipt).unwrap_or(ReplyOutcome::Unknown {
+            reason: UnknownReason::StorageUnavailable,
+        });
+        self.verify_issued(request.intent())?;
+        Ok(outcome)
+    }
+
+    pub(super) fn worker_observation(
+        &self,
+        request: &Request,
+        snapshot: &Snapshot,
+        _lock: &Lock,
+    ) -> Result<ReplyOutcome> {
+        self.read_attempt(request, snapshot, |receipt| {
             let (plan, directories) =
                 self.observe_shared(request.intent(), &snapshot.directory, false)?;
             let package = &plan.managed;
@@ -136,21 +99,14 @@ impl Helper {
                 });
             }
             Ok(ReplyOutcome::WorkerObserved { evidence })
-        };
-        let outcome = match read() {
-            Ok(observed) => observed,
-            Err(_) => ReplyOutcome::Unknown {
-                reason: UnknownReason::StorageUnavailable,
-            },
-        };
-        self.verify_issued(request.intent())?;
-        Ok(outcome)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_exp_core::managed::remote::WINDOW_BYTES;
     #[test]
     fn bounded_unicode_tail_keeps_valid_text_and_diagnoses_interior_corruption() {
         let root = tempfile::tempdir().unwrap();

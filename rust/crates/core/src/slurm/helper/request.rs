@@ -2,53 +2,35 @@
 use super::*;
 
 impl Request {
-    pub fn prepare(intent: FrozenIntent, manifest: String, script: String) -> Result<Self> {
+    fn new(intent: FrozenIntent, operation: Operation) -> Result<Self> {
         let request = Self {
             version: PROTOCOL_VERSION,
             intent,
-            operation: Operation::PrepareSubmission { manifest, script },
+            operation,
         };
         request.validate()?;
         Ok(request)
+    }
+    pub fn prepare(intent: FrozenIntent, manifest: String, script: String) -> Result<Self> {
+        Self::new(intent, Operation::PrepareSubmission { manifest, script })
     }
     pub fn submit(intent: FrozenIntent) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::Submit,
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::Submit)
     }
     pub fn inspect(intent: FrozenIntent) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::InspectSubmission,
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::InspectSubmission)
     }
     pub fn observe_job(intent: FrozenIntent, job_id: String) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::ObserveJob { job_id },
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::ObserveJob { job_id })
     }
     pub fn observe_worker(intent: FrozenIntent, job_id: String) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
+        Self::new(
             intent,
-            operation: Operation::ObserveWorker {
+            Operation::ObserveWorker {
                 job_id,
                 include_inodes: false,
             },
-        };
-        request.validate()?;
-        Ok(request)
+        )
     }
     pub fn with_inodes(mut self) -> Self {
         if let Operation::ObserveWorker { include_inodes, .. } = &mut self.operation {
@@ -70,13 +52,7 @@ impl Request {
         job_id: String,
         cursor: Option<crate::managed::history::Cursor>,
     ) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::ReadMetricHistory { job_id, cursor },
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::ReadMetricHistory { job_id, cursor })
     }
     pub fn history_cursor(&self) -> Option<&crate::managed::history::Cursor> {
         match &self.operation {
@@ -85,26 +61,14 @@ impl Request {
         }
     }
     pub fn observe_checkpoint(intent: FrozenIntent, job_id: String) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::ObserveCheckpoint { job_id },
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::ObserveCheckpoint { job_id })
     }
     pub fn artifacts(
         intent: FrozenIntent,
         job_id: String,
         command: crate::artifacts::publication::Command,
     ) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::Artifacts { job_id, command },
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::Artifacts { job_id, command })
     }
     pub fn artifact_command(&self) -> Option<&crate::artifacts::publication::Command> {
         match &self.operation {
@@ -113,13 +77,7 @@ impl Request {
         }
     }
     pub fn cancel_job(intent: FrozenIntent, job_id: String) -> Result<Self> {
-        let request = Self {
-            version: PROTOCOL_VERSION,
-            intent,
-            operation: Operation::CancelJob { job_id },
-        };
-        request.validate()?;
-        Ok(request)
+        Self::new(intent, Operation::CancelJob { job_id })
     }
     pub fn requested_job_id(&self) -> Option<&str> {
         match &self.operation {
