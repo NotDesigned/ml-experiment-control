@@ -62,13 +62,10 @@ fn classify(
         });
     };
     let (kind, mut message) = if command == "cancel"
-        && err.is_some_and(|error| {
-            error.to_string() == "cancel could not be confirmed on remote backend"
-        }) {
-        ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
-    } else if command == "submit"
-        && err.is_some_and(|error| error.to_string() == "one or more batch Runs failed to submit")
+        && err.to_string() == "cancel could not be confirmed on remote backend"
     {
+        ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
+    } else if command == "submit" && err.to_string() == "one or more batch Runs failed to submit" {
         ("bug", "SUBMIT_BATCH_FAILED".into())
     } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
         (
