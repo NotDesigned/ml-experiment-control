@@ -17,6 +17,25 @@ pub enum WaitExit {
     Failed,
 }
 
+/// How each message of attach-eval begins, and its category.
+const ATTACH_EVAL: [(&str, &str); 6] = [
+    (
+        "evaluation finished with exit code 0, but no numeric metrics",
+        "ATTACH_EVAL_NO_METRICS",
+    ),
+    ("evaluation produced ", "ATTACH_EVAL_METRIC_LIMIT"),
+    (
+        "derived evaluation batch exceeds",
+        "ATTACH_EVAL_BATCH_TOO_LARGE",
+    ),
+    ("invalid JSON on line ", "ATTACH_EVAL_METRICS_FILE_INVALID"),
+    ("--metrics-file ", "ATTACH_EVAL_METRICS_FILE_EMPTY"),
+    (
+        "cannot read --metrics-file ",
+        "ATTACH_EVAL_METRICS_FILE_READ",
+    ),
+];
+
 // Error::Submit is shared by many CLI commands. Derive the category from
 // Clap's subcommand name, never from user-supplied paths or error details.
 fn validation_label(command: &str, detail: &str) -> String {
@@ -35,6 +54,14 @@ fn validation_label(command: &str, detail: &str) -> String {
             "SUBMIT_VALIDATION"
         }
         .into();
+    }
+    if command == "attach-eval" {
+        if let Some((_, label)) = ATTACH_EVAL
+            .iter()
+            .find(|(start, _)| detail.starts_with(start))
+        {
+            return (*label).into();
+        }
     }
     if command.is_empty()
         || command.len() > 48
@@ -78,9 +105,18 @@ fn classify(
         )
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
-            Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
+            Error::Http(f) => {
+                // A result that is not published yet is an ordinary wait.
+                let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
+                let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                (
+                    if waits { "friction" } else { "bug" },
+                    format!("HTTP {} {}", f.status, code(&f.error_code)),
+                )
+            }
             Error::Submit(s) => ("friction", validation_label(command, s)),
-            Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
+            // The text is fixed in the program, so it holds nothing a user typed.
+            Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),
         }
     } else {
@@ -334,6 +370,71 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
+        let error = Error::Observation("this Run has no results yet");
+        assert_eq!(
+            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&error)),
+            Some((
+                "bug",
+                "OBSERVATION_ERROR: this Run has no results yet after HTTP 503 API_ERROR".into()
+            ))
+        );
+        for (code, kind) in [
+            ("ARTIFACTS_NOT_READY", "friction"),
+            ("ARTIFACT_NOT_PUBLISHED", "friction"),
+            ("SUBMISSION_CONFLICT", "bug"),
+        ] {
+            let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+                409,
+                Some(code),
+                None,
+                b"{}",
+                "",
+                0,
+            );
+            assert_eq!(
+                classify("results", None, Some(&Error::Http(Box::new(failure)))),
+                Some((kind, format!("HTTP 409 {code}")))
+            );
+        }
+    }
+
+    #[test]
+    fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
+        for (detail, label) in [
+            (
+                "evaluation finished with exit code 0, but no numeric metrics were found in /home/me",
+                "ATTACH_EVAL_NO_METRICS",
+            ),
+            (
+                "evaluation produced 129 metric records (limit 128)",
+                "ATTACH_EVAL_METRIC_LIMIT",
+            ),
+            (
+                "derived evaluation batch exceeds 2 MiB limit",
+                "ATTACH_EVAL_BATCH_TOO_LARGE",
+            ),
+            (
+                "invalid JSON on line 3 of /home/me/results.json: expected value",
+                "ATTACH_EVAL_METRICS_FILE_INVALID",
+            ),
+            (
+                "--metrics-file /home/me/results.json is empty",
+                "ATTACH_EVAL_METRICS_FILE_EMPTY",
+            ),
+            (
+                "cannot read --metrics-file /home/me/results.json: denied",
+                "ATTACH_EVAL_METRICS_FILE_READ",
+            ),
+            ("anything else about /home/me", "ATTACH_EVAL_ERROR"),
+        ] {
+            let error = Error::Submit(detail.into());
+            let (kind, message) = classify("attach-eval", None, Some(&error)).unwrap();
+            assert_eq!((kind, message.as_str()), ("friction", label));
+        }
     }
 
     #[test]
