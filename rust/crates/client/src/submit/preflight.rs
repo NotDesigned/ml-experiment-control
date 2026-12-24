@@ -114,6 +114,9 @@ pub fn preflight_with_seeds(
     if let Ok(preflight_archive) =
         sources::pack_directory_with_excludes(&spec.directory, &spec.exclude)
     {
+        if let Some(warn) = preflight_archive.nested_exclude_warning() {
+            warnings.push(warn);
+        }
         if let Some(warn) = preflight_archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES)
         {
             warnings.push(warn);
