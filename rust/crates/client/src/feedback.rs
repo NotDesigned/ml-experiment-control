@@ -87,7 +87,7 @@ fn classify(
         ("bug", "COMMAND_FAILED".into())
     };
     let timeout_after_worker_observation = err
-        .and_then(|value| value.downcast_ref::<WaitExit>())
+        .downcast_ref::<WaitExit>()
         .is_some_and(|exit| matches!(exit, WaitExit::Timeout))
         && event.as_deref() == Some("HTTP 503 WORKER_OBSERVATION_UNAVAILABLE");
     if !timeout_after_worker_observation {
