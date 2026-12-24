@@ -1,6 +1,20 @@
 //! Combine command line, file and project settings into one Spec.
 use super::*;
 
+/// The watchdog default for multi-GPU submissions.
+const DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS: u64 = 20 * 60;
+
+fn resolved_stall_timeout(
+    gpus: u32,
+    explicit: Option<u64>,
+    file_extra: &serde_json::Map<String, Value>,
+) -> Option<u64> {
+    explicit.or_else(|| {
+        (gpus > 1 && !file_extra.contains_key("stall_timeout_seconds"))
+            .then_some(DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS)
+    })
+}
+
 /// Merge the command line, an optional experiment file and the saved settings.
 pub fn spec(
     options: Options,
@@ -315,6 +329,13 @@ pub fn spec(
         .gpus
         .or(file.run.resources.gpus)
         .ok_or_else(|| needed("how many GPUs: pass --gpus"))?;
+    if let Some(stall) =
+        resolved_stall_timeout(resolved_gpus, options.stall_timeout_seconds, &extra)
+    {
+        extra
+            .entry("stall_timeout_seconds".into())
+            .or_insert(json!(stall));
+    }
     if let Some(min_g) = options.min_gpus {
         if min_g == 0 || min_g >= resolved_gpus {
             return Err(Error::Submit(format!(
@@ -390,4 +411,28 @@ pub fn spec(
         reason: file.approval.reason,
         allocation_from_config: options.allocation_from_config && !file_has_scheduling,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS, resolved_stall_timeout};
+    use serde_json::Map;
+
+    #[test]
+    fn multi_gpu_submission_gets_bounded_stall_watchdog_default() {
+        let file_extra = Map::new();
+        assert_eq!(
+            resolved_stall_timeout(2, None, &file_extra),
+            Some(DEFAULT_MULTI_GPU_STALL_TIMEOUT_SECONDS)
+        );
+        assert_eq!(resolved_stall_timeout(1, None, &file_extra), None);
+    }
+
+    #[test]
+    fn explicit_or_file_stall_timeout_wins_over_default() {
+        let mut file_extra = Map::new();
+        file_extra.insert("stall_timeout_seconds".into(), serde_json::json!(3600));
+        assert_eq!(resolved_stall_timeout(2, None, &file_extra), None);
+        assert_eq!(resolved_stall_timeout(2, Some(900), &Map::new()), Some(900));
+    }
 }

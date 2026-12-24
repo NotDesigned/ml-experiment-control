@@ -25,11 +25,6 @@ pub(super) fn run_with_archive(
             "WARNING: a login shell (`-l`) reads /etc/profile, which can replace the PATH from `path_prepend` or `--env PATH`. Use `bash -c` to keep it.",
         );
     }
-    if spec.gpus > 1 && !spec.extra.contains_key("stall_timeout_seconds") {
-        (hooks.progress)(
-            "Tip: consider --stall-timeout for multi-GPU training if one rank stops making progress.",
-        );
-    }
     // Pre-submit storage & gateway health check (fast cached capacity read; 0 provider calls).
     let has_capacity = health["capabilities"]
         .as_array()
