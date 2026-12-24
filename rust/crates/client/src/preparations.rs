@@ -41,7 +41,12 @@ fn is_transient_busy(err: &Error) -> bool {
     )
 }
 
-fn post_with_busy_retry(client: &Client, path: &str, body: &Value) -> Result<Value, Error> {
+/// The server answers busy before it acts, so the same request may be sent again.
+pub(crate) fn post_with_busy_retry(
+    client: &Client,
+    path: &str,
+    body: &Value,
+) -> Result<Value, Error> {
     let mut attempt = 0u32;
     loop {
         match client.post(path, body) {
@@ -136,4 +141,74 @@ pub fn advance(
         return Err(Error::Response);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    fn accepted(listener: &TcpListener) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        for _ in 0..1000 {
+            if let Ok((socket, _)) = listener.accept() {
+                socket.set_nonblocking(false).unwrap();
+                return Some(socket);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    /// Answers one request with each status and code, and returns the request bodies.
+    fn exchange(replies: &'static [(u16, &'static str)]) -> (Result<Value, Error>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for (status, code) in replies {
+                let Some(mut socket) = accepted(&listener) else {
+                    break;
+                };
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                bodies.push(request.split("\r\n\r\n").nth(1).unwrap().to_owned());
+                let reply = format!(r#"{{"status":"{code}"}}"#);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\nX-ML-Expd-Error-Code: {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        let client = Client::new(&format!("http://{address}"), "synthetic-token".into()).unwrap();
+        let result =
+            post_with_busy_retry(&client, "/api/cancel", &json!({"confirmation":"CANCEL x"}));
+        (result, server.join().unwrap())
+    }
+
+    #[test]
+    fn a_busy_server_gets_the_same_request_again() {
+        let (result, bodies) = exchange(&[(503, "CLOUD_RUN_BUSY"), (200, "CANCELLED")]);
+        assert_eq!(result.unwrap()["status"], "CANCELLED");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
+    #[test]
+    fn an_unclear_failure_is_not_sent_again() {
+        let (result, bodies) = exchange(&[(503, "API_ERROR")]);
+        assert!(result.is_err());
+        assert_eq!(bodies.len(), 1);
+    }
 }

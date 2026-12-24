@@ -281,7 +281,8 @@ pub fn cancel_named(
     ))? {
         return Err(Error::Observation("not cancelled; nothing was sent"));
     }
-    let value = client.post(
+    let value = crate::preparations::post_with_busy_retry(
+        client,
         &format!(
             "/api/projects/{}/experiment-preparations/{id}/cancel",
             observation::segment(&project)?
