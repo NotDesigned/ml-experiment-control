@@ -35,6 +35,29 @@ fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
 }
 
 #[test]
+fn a_plain_exclude_name_reports_the_nested_paths_it_also_removes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["data", "src/data", "src/nested/only"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), b"x").unwrap();
+    }
+    let pack = |name: &str| pack_directory_with_excludes(root, &[name.to_owned()]).unwrap();
+
+    let plain = pack("data");
+    assert_eq!(plain.paths, ["src/nested/only/file"]);
+    let warning = plain.nested_exclude_warning().unwrap();
+    assert!(warning.contains("src/data") && warning.contains("`/data`"));
+
+    let anchored = pack("/data");
+    assert!(anchored.paths.contains(&"src/data/file".to_owned()));
+    assert!(!anchored.paths.contains(&"data/file".to_owned()));
+    assert!(anchored.nested_exclude_warning().is_none());
+    // Nothing at the top level has this name, so the nested one was meant.
+    assert!(pack("only").nested_exclude_warning().is_none());
+}
+
+#[test]
 fn ensure_published_directory_parses_top_level_source_id_on_upload_and_reuse() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

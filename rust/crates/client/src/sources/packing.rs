@@ -144,6 +144,7 @@ pub fn pack_directory_with_excludes(
     let root = Directory::open(&normalized, false).map_err(|_| packing())?;
     let limits = policy();
     let exclude_matcher = ExcludeMatcher::from_root_and_extra(&normalized, extra_excludes);
+    let nested = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let selection = git_selection(&normalized)?;
     if selection.as_ref().is_some_and(|s| s.files.is_empty()) {
         return Err(Error::Submit(format!(
@@ -184,7 +185,18 @@ pub fn pack_directory_with_excludes(
                 };
                 let rel = member(relative, name_str);
                 let is_dir = dir.child(name, false).is_ok();
-                !exclude_matcher.is_excluded(&rel, is_dir)
+                let excluded = exclude_matcher.is_excluded(&rel, is_dir);
+                // The same name exists at the top level, so only that one may have been meant.
+                if excluded
+                    && rel != name_str
+                    && extra_excludes
+                        .iter()
+                        .any(|pattern| pattern.trim_end_matches('/') == name_str)
+                    && normalized.join(name_str).exists()
+                {
+                    nested.borrow_mut().insert(rel);
+                }
+                !excluded
             })
             .collect()
     };
@@ -361,5 +373,6 @@ pub fn pack_directory_with_excludes(
     prepared.content_sha256 = format!("{:x}", content.finalize());
     prepared.expanded_bytes = expanded;
     prepared.top_dirs = top_dirs;
+    prepared.nested_excludes = nested.take().into_iter().take(3).collect();
     Ok(prepared)
 }

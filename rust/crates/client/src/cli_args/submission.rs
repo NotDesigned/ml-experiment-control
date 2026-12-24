@@ -251,7 +251,7 @@ pub(crate) struct SubmitArgs {
     /// Object-store checkpoint upload policy (`all`, `final`, or `off`; set `off` or `final` on local agents to save uplink bandwidth).
     #[arg(long, value_parser = parse_checkpoint_archive_mode)]
     pub(crate) checkpoint_archive: Option<String>,
-    /// Extra path/glob pattern(s) excluded when packing the local code archive (repeatable; also reads `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
+    /// Extra path/glob pattern(s) excluded when packing the local code archive. A name matches at every depth; `/data` matches only the top level (repeatable; also reads `.mlexpignore` and `exclude = [...]` in `ml-exp.toml`).
     #[arg(long = "exclude")]
     pub(crate) exclude: Vec<String>,
     /// Declare that this Run writes no checkpoints (e.g. eval/benchmark/diagnostic jobs) when server enforces checkpoint management.

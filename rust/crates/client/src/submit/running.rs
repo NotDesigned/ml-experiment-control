@@ -305,6 +305,9 @@ pub fn run(
         Some(read_dockerfile(&resolved.directory, &resolved.dockerfile)?)
     };
     let archive = sources::pack_directory_with_excludes(&resolved.directory, &resolved.exclude)?;
+    if let Some(warn) = archive.nested_exclude_warning() {
+        (hooks.progress)(&format!("WARNING: {warn}"));
+    }
     if let Some(warn) = archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES) {
         (hooks.progress)(&format!("WARNING: {warn}"));
     }

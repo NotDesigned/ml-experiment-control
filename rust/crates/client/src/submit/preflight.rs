@@ -293,6 +293,9 @@ pub fn run_seeds(
     };
     let first_archive =
         sources::pack_directory_with_excludes(&resolved_base.directory, &resolved_base.exclude)?;
+    if let Some(warn) = first_archive.nested_exclude_warning() {
+        (hooks.progress)(&format!("WARNING: {warn}"));
+    }
     if let Some(warn) = first_archive.large_bundle_warning(sources::LARGE_BUNDLE_WARN_BYTES) {
         (hooks.progress)(&format!("WARNING: {warn}"));
     }

@@ -37,6 +37,8 @@ pub struct PreparedArchive {
     pub expanded_bytes: u64,
     /// Top directories by unpacked byte size `(dir_label, bytes)` for bundle size hints.
     pub top_dirs: Vec<(String, u64)>,
+    /// Paths below the top level that a plain `--exclude` name also left out.
+    pub nested_excludes: Vec<String>,
 }
 pub const LARGE_BUNDLE_WARN_BYTES: u64 = 5 * 1024 * 1024;
 impl PreparedArchive {
@@ -51,7 +53,18 @@ impl PreparedArchive {
             content_sha256: self.content_sha256.clone(),
             expanded_bytes: self.expanded_bytes,
             top_dirs: self.top_dirs.clone(),
+            nested_excludes: self.nested_excludes.clone(),
         })
+    }
+
+    /// A name such as `data` matches at every depth, which may take source code with it.
+    pub fn nested_exclude_warning(&self) -> Option<String> {
+        let first = self.nested_excludes.first()?;
+        let name = first.rsplit('/').next().unwrap_or(first);
+        Some(format!(
+            "exclude `{name}` also left out {}; write `/{name}` to exclude only the top-level one",
+            self.nested_excludes.join(", ")
+        ))
     }
 
     /// Human warning when the unpacked source bundle exceeds `threshold_bytes` (e.g. 5 MiB),
@@ -334,6 +347,7 @@ pub fn inspect_archive(mut file: File) -> Result<PreparedArchive, Error> {
         paths: Vec::new(),
         expanded_bytes: 0,
         top_dirs: Vec::new(),
+        nested_excludes: Vec::new(),
     })
 }
 fn same_metadata(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
