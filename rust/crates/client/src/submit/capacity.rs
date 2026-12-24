@@ -352,6 +352,21 @@ pub(super) fn evaluate_preflight_resume(
                 "--resume-from checkpoint `{checkpoint_id}` was not found in `{project}/{src_run}/{resolved_attempt}`"
             ))
         })?;
+    let ownership_matches = ["project", "run_id", "attempt_id"].iter().all(|field| {
+        let expected = match *field {
+            "project" => project,
+            "run_id" => src_run,
+            "attempt_id" => resolved_attempt,
+            _ => unreachable!(),
+        };
+        ckpt_entry[*field].as_str() == Some(expected)
+    });
+    if !ownership_matches {
+        return Err(Error::Submit(format!(
+            "--resume-from checkpoint {} has inconsistent source ownership for {}/{}/{}",
+            checkpoint_id, project, src_run, resolved_attempt
+        )));
+    }
     let step = ckpt_entry["step"].as_u64();
     let oss_archived = attempt_ckpts_doc
         .get("archives")

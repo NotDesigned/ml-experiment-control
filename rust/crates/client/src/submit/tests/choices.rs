@@ -231,12 +231,24 @@ fn preflight_resume_validates_cross_executor_oss_archive_requirements() {
         "capabilities": {"result_objects": false}
     });
     let archived_ckpts = json!({
-        "checkpoints": [{"checkpoint_id": cid, "step": 9537}],
+        "checkpoints": [{
+            "checkpoint_id": cid,
+            "step": 9537,
+            "project": "demo",
+            "run_id": "src-run",
+            "attempt_id": "attempt-001"
+        }],
         "archives": {cid.clone(): {"bytes": 1024}},
         "state_purge": {"status": "LIVE"}
     });
     let unarchived_ckpts = json!({
-        "checkpoints": [{"checkpoint_id": cid, "step": 9537}],
+        "checkpoints": [{
+            "checkpoint_id": cid,
+            "step": 9537,
+            "project": "demo",
+            "run_id": "src-run",
+            "attempt_id": "attempt-001"
+        }],
         "archives": {},
         "state_purge": {"status": "LIVE"}
     });
@@ -335,4 +347,35 @@ fn preflight_resume_validates_cross_executor_oss_archive_requirements() {
             assert_eq!(result.unwrap()["delivery"], "oss_archive");
         }
     }
+}
+
+#[test]
+fn preflight_resume_rejects_checkpoint_from_another_attempt() {
+    let cid = format!("checkpoint.{}", "b".repeat(64));
+    let checkpoints = json!({
+        "checkpoints": [{
+            "checkpoint_id": cid,
+            "step": 7,
+            "project": "demo",
+            "run_id": "src-run",
+            "attempt_id": "attempt-002"
+        }],
+        "archives": {},
+        "state_purge": {"status": "LIVE"}
+    });
+    let mut warnings = Vec::new();
+    let error = evaluate_preflight_resume(
+        "demo",
+        "src-run",
+        "attempt-001",
+        &cid,
+        Some("pai-h200"),
+        "pai-h200",
+        &json!({"kind": "cloud", "capabilities": {"result_objects": true}}),
+        &checkpoints,
+        &mut warnings,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("inconsistent source ownership"), "{error}");
 }
