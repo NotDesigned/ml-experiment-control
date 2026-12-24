@@ -380,3 +380,6 @@ pub(super) fn spawn_claimed_exec(
         let _ = fs::remove_dir_all(&exec_container);
     });
 }
+
+#[cfg(test)]
+mod tests;
