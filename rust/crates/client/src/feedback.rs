@@ -78,6 +78,9 @@ fn classify(
         )
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
+            Error::Http(f) if f.status == 409 && f.error_code == "ARTIFACT_NOT_PUBLISHED" => {
+                ("friction", code(&f.error_code).to_owned())
+            }
             Error::Http(f) => ("bug", format!("HTTP {} {}", f.status, code(&f.error_code))),
             Error::Submit(s) => ("friction", validation_label(command, s)),
             Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
@@ -334,6 +337,23 @@ mod tests {
             "SUBMIT_VALIDATION"
         );
         assert_eq!(classify("wait", None, None), None);
+    }
+
+    #[test]
+    fn unpublished_artifacts_are_expected_friction() {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            409,
+            Some("ARTIFACT_NOT_PUBLISHED"),
+            None,
+            b"{}",
+            "",
+            0,
+        );
+        let error = Error::Http(Box::new(failure));
+        assert_eq!(
+            classify("cat", None, Some(&error)),
+            Some(("friction", "ARTIFACT_NOT_PUBLISHED".into()))
+        );
     }
 
     #[test]
