@@ -39,22 +39,13 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentTokenCmd) -> CommandResult
                 note,
             };
             let value = client.post("/api/agents/tokens", &serde_json::to_value(&body)?)?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(ml_exp_client::agent::format_token_created(
-                    &value,
-                    client.base_url(),
-                ))
-            }
+            ctx.show(value, |value| {
+                ml_exp_client::agent::format_token_created(value, client.base_url())
+            })
         }
         AgentTokenCmd::Ls => {
             let value = client.get("/api/agents/tokens")?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(ml_exp_client::agent::format_token_list(&value))
-            }
+            ctx.show(value, ml_exp_client::agent::format_token_list)
         }
         AgentTokenCmd::Revoke { token_id } => {
             let value = client.delete(&format!("/api/agents/tokens/{token_id}"))?;

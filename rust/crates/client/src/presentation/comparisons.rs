@@ -318,13 +318,8 @@ pub(super) fn nearest_step_entry(
     }
 }
 
-/// Structured JSON matrix for `ml-exp compare --at-steps 500,1000,2000 --json`.
-pub fn metrics_compare_at_steps_json(
-    runs: &[(String, Value)],
-    requested_keys: &[String],
-    exact_steps: &[i64],
-) -> Value {
-    let keys = resolve_compare_keys(runs, requested_keys);
+/// Every point of the wanted keys, by Run and key, then by step.
+pub(super) fn series_grid(runs: &[(String, Value)], keys: &[String]) -> SeriesGrid {
     let mut per_series: SeriesGrid = SeriesGrid::new();
     for (r_idx, (_, payload)) in runs.iter().enumerate() {
         let Some(records) = get(payload, "records").as_array() else {
@@ -350,6 +345,17 @@ pub fn metrics_compare_at_steps_json(
                 .insert(step, (num, val_str));
         }
     }
+    per_series
+}
+
+/// Structured JSON matrix for `ml-exp compare --at-steps 500,1000,2000 --json`.
+pub fn metrics_compare_at_steps_json(
+    runs: &[(String, Value)],
+    requested_keys: &[String],
+    exact_steps: &[i64],
+) -> Value {
+    let keys = resolve_compare_keys(runs, requested_keys);
+    let per_series = series_grid(runs, &keys);
 
     let run_names: Vec<String> = runs.iter().map(|(r, _)| r.clone()).collect();
     let mut rows_out = Vec::with_capacity(exact_steps.len());

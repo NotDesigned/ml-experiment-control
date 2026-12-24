@@ -14,11 +14,7 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentRunpodCmd) -> CommandResul
         AgentRunpodCmd::Ls { api_key } => {
             let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
             let value = ml_exp_client::runpod::list_pods_view(client, &key)?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(ml_exp_client::runpod::format_pods_view(&value))
-            }
+            ctx.show(value, ml_exp_client::runpod::format_pods_view)
         }
         AgentRunpodCmd::Up {
             gpu,

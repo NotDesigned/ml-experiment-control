@@ -53,11 +53,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ListArgs) -> CommandResult {
             effective_group.as_deref(),
             executor.as_deref(),
         )?;
-        if ctx.json {
-            Output::Json(value)
-        } else {
-            Output::Text(presentation::active_runs_with_options(&value, wide))
-        }
+        ctx.show(value, |value| {
+            presentation::active_runs_with_options(value, wide)
+        })
     } else {
         let project = project
                             .or(repo_cfg.project)

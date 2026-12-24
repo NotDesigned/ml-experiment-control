@@ -10,78 +10,8 @@ pub(crate) struct ResumeArgs {
     pub(crate) run: Option<String>,
     #[arg(long)]
     pub(crate) project: Option<String>,
-    /// Explicit checkpoint ID to resume from (`ml-exp status <RUN> --checkpoints`).
-    #[arg(long)]
-    pub(crate) checkpoint: Option<String>,
-    /// Optional target executor for cross-executor checkpoint resume (e.g. `pai-h200` -> `runpod-h100` or `local-5090`).
-    #[arg(long)]
-    pub(crate) executor: Option<String>,
-    /// Optional target runtime ID or prebuilt alias when switching executors.
-    #[arg(long)]
-    pub(crate) runtime: Option<String>,
-    /// Optional new GPU/TPU/NPU count (live-rescales if `<RUN>` is currently active).
-    #[arg(long, visible_aliases = ["npus", "tpus"])]
-    pub(crate) gpus: Option<u32>,
-    /// Optional new CPU count when continuing with new resources.
-    #[arg(long)]
-    pub(crate) cpus: Option<u32>,
-    /// Optional new memory in GB when continuing with new resources.
-    #[arg(long)]
-    pub(crate) memory: Option<u32>,
-    /// Optional new walltime (e.g. `12h`, `24h`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
-    pub(crate) time: Option<u64>,
-    /// Optional new scheduling tier (`auto`, `dedicated`/`guaranteed`, `spot`/`preemptible`/`allow_idle`, `spot-only`/`idle_only`).
-    #[arg(long, value_parser = parse_allocation_tier)]
-    pub(crate) allocation: Option<String>,
-    /// Optional queue priority (`1..=9`, default `5`; higher jumps ahead in queue).
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
-    pub(crate) priority: Option<u8>,
-    /// Optional minimum GPU floor for elastic step-down.
-    #[arg(long)]
-    pub(crate) min_gpus: Option<u32>,
-    /// Optional queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
-    pub(crate) queue_timeout: Option<u64>,
-    /// Optional automatic preemption retry count (`0..=20`).
-    #[arg(long)]
-    pub(crate) retry_on_preempt: Option<u32>,
-    /// Optional automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
-    #[arg(long)]
-    pub(crate) max_continuations: Option<u32>,
-    /// Optional pre-expiry `SIGUSR1` drain lead time (e.g. `4m`, `10s..=1h`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
-    pub(crate) drain_grace: Option<u64>,
-    /// Optional training stall watchdog timeout (e.g. `20m`, `1m..=24h`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
-    pub(crate) stall_timeout: Option<u64>,
-    /// Upload a fresh local code snapshot instead of freezing the parent Run's exact code.
-    #[arg(long, visible_alias = "update-code")]
-    pub(crate) reupload_code: bool,
-    /// Local directory to pack when `--update-code` / `--reupload-code` is set (default `.`).
-    #[arg(long, requires = "reupload_code")]
-    pub(crate) dir: Option<PathBuf>,
-    /// Extra path/glob exclusions when packing `--update-code` / `--reupload-code`.
-    #[arg(long = "exclude")]
-    pub(crate) exclude: Vec<String>,
-    /// Override or append `KEY=VALUE` training hyperparameters in the frozen command (repeatable, e.g. `-o train.micro_batch_size=16`).
-    #[arg(long = "override", short = 'o', visible_alias = "param")]
-    pub(crate) overrides: Vec<String>,
-    /// Override or add environment variables (`KEY=VALUE`, repeatable).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
-    pub(crate) env: Vec<(String, String)>,
-    /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
-    #[arg(long)]
-    pub(crate) target_gpus: Option<u32>,
-    /// Auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
-    #[arg(long)]
-    pub(crate) auto_upscale: bool,
-    /// Explicitly fork a new W&B Run instead of continuing the parent Run's W&B curve.
-    #[arg(long)]
-    pub(crate) new_wandb_run: bool,
-    /// Explicit Run name when overriding shape/priority/code.
-    #[arg(long)]
-    pub(crate) new_run: Option<String>,
+    #[command(flatten)]
+    pub(crate) changes: ContinuationArgs,
     /// Explicitly cancel an active `<RUN>`, wait for stop, and dispatch continuation with overrides.
     #[arg(long, conflicts_with = "reconcile")]
     pub(crate) rescale: bool,
@@ -101,9 +31,6 @@ pub(crate) struct ResumeArgs {
     pub(crate) yes: bool,
     #[arg(long, hide = true)]
     pub(crate) detach: bool,
-    /// Optional complete command replacement after `--`.
-    #[arg(last = true)]
-    pub(crate) command: Vec<String>,
 }
 
 #[derive(clap::Args)]

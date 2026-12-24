@@ -2,48 +2,37 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: ReconcileArgs) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
-    let ReconcileArgs {
-        run_pos,
-        run,
-        project,
-    } = command;
-
-    if run_pos.is_some() && run.is_some() {
-        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
-    }
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
-    let state_dir = submissions_directory(config);
-    let health = client.health()?;
-    let raw_target = run_pos
-        .or(run)
-        .ok_or("specify which Run to reconcile: `ml-exp reconcile <RUN>`")?;
-    let chosen_dir = ml_exp_client::submit::sync_run_directory(
-        client,
-        &state_dir,
-        project.as_deref(),
-        default_proj,
-        &raw_target,
+    let run = one_run(
+        command.run_pos,
+        command.run,
+        "specify which Run to reconcile: `ml-exp reconcile <RUN>`",
     )?;
-    let latest = ml_exp_client::submit::latest(&chosen_dir)?;
+    let health = ctx.client.health()?;
+    settle(
+        ctx,
+        &ctx.run_directory(command.project.as_deref(), &run)?,
+        &health,
+    )
+}
+
+/// Ask the scheduler what became of the last submission in `directory`.
+pub(crate) fn settle(
+    ctx: &Context<'_>,
+    directory: &Path,
+    health: &serde_json::Value,
+) -> CommandResult {
+    let latest = ml_exp_client::submit::latest(directory)?;
     let submission = latest
         .submission_id
         .ok_or(ml_exp_client::Error::Observation(
             "this Run has no submission to reconcile yet",
         ))?;
     let val = submissions::reconcile_run(
-        client,
+        ctx.client,
         &submission,
         &latest.project,
         &latest.run_id,
-        &health,
+        health,
     )?;
     Ok(if ctx.json {
         Output::Json(val)

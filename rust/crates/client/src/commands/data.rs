@@ -1,6 +1,20 @@
 //! Manage datasets.
 use super::*;
 
+/// Name a new asset, and say so in the reply.
+fn with_alias(
+    client: &Client,
+    project: &str,
+    alias: Option<&str>,
+    mut value: serde_json::Value,
+) -> Result<serde_json::Value, ml_exp_client::Error> {
+    if let (Some(alias), Some(asset)) = (alias, value["asset_id"].as_str().map(str::to_owned)) {
+        datasets::set_alias(client, project, alias, Some(&asset))?;
+        value["alias"] = serde_json::json!(alias);
+    }
+    Ok(value)
+}
+
 pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
     let Context {
         client, settings, ..
@@ -40,26 +54,14 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                         Data::ImportOss { project, executor, object_key, sha256, archive_bytes, alias } => {
                             let project = match project { Some(p) => p, None => default_p()? };
                             let executor = match executor { Some(e) => e, None => default_e()? };
-                            let mut value = datasets::import_oss(
+                            let value = with_alias(client, &project, alias.as_deref(), datasets::import_oss(
                                 client,
                                 &project,
                                 &executor,
                                 ml_exp_core::datasets::oss::Import { object_key, sha256, archive_bytes },
                                 &health,
-                            )?;
-                            if let Some(alias_name) = alias.as_deref() {
-                                if let Some(asset_id) = value["asset_id"].as_str().map(str::to_owned) {
-                                    datasets::set_alias(client, &project, alias_name, Some(&asset_id))?;
-                                    if let Some(obj) = value.as_object_mut() {
-                                        obj.insert("alias".into(), serde_json::json!(alias_name));
-                                    }
-                                }
-                            }
-                            if ctx.json {
-                                Output::Json(value)
-                            } else {
-                                Output::Text(presentation::dataset_upload(&value))
-                            }
+                            )?)?;
+                            ctx.show(value, presentation::dataset_upload)
                         }
                         Data::List { project, executor, shared } => {
                             if shared {
@@ -109,11 +111,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                                         obj.insert("aliases".into(), aliases_doc["aliases"].clone());
                                     }
                                 }
-                                if ctx.json {
-                                    Output::Json(list_val)
-                                } else {
-                                    Output::Text(presentation::dataset_list(&list_val))
-                                }
+                                ctx.show(list_val, presentation::dataset_list)
                             }
                         }
                         Data::Alias {
@@ -139,11 +137,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                         Data::Aliases { project } => {
                             let project = match project { Some(p) => p, None => default_p()? };
                             let value = datasets::aliases(client, &project)?;
-                            if ctx.json {
-                                Output::Json(value)
-                            } else {
-                                Output::Text(presentation::dataset_aliases(&value))
-                            }
+                            ctx.show(value, presentation::dataset_aliases)
                         }
                         Data::Sync {
                             name,
@@ -236,11 +230,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                             let project = match project { Some(p) => p, None => default_p()? };
                             let executor = match executor { Some(e) => e, None => default_e()? };
                             let value = datasets::download(client, &project, &executor, &asset, &output, &health)?;
-                            if ctx.json {
-                                Output::Json(value)
-                            } else {
-                                Output::Text(format!("Downloaded {asset} to {}.", output.display()))
-                            }
+                            ctx.show(value, |_| format!("Downloaded {asset} to {}.", output.display()))
                         }
                         Data::Publish{project,executor,asset,request_id,confirmation,runtime}=>Output::Json(client.post(&format!("/api/projects/{project}/datasets/{executor}/{asset}/publish"),&serde_json::json!({"request_id":request_id,"confirmation":confirmation,"runtime_id":runtime}))?),
                         Data::Upload {
@@ -261,27 +251,15 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                             }) {
                                 return Err(format!("{executor} does not support dataset upload. Check --executor before packing this directory").into());
                             }
-                            let mut value = datasets::upload(
+                            let value = with_alias(client, &project, alias.as_deref(), datasets::upload(
                                 client,
                                 &project,
                                 &executor,
                                 &directory,
                                 &health,
                                 via_server,
-                            )?;
-                            if let Some(alias_name) = alias.as_deref() {
-                                if let Some(asset_id) = value["asset_id"].as_str().map(str::to_owned) {
-                                    datasets::set_alias(client, &project, alias_name, Some(&asset_id))?;
-                                    if let Some(obj) = value.as_object_mut() {
-                                        obj.insert("alias".into(), serde_json::json!(alias_name));
-                                    }
-                                }
-                            }
-                            if ctx.json {
-                                Output::Json(value)
-                            } else {
-                                Output::Text(presentation::dataset_upload(&value))
-                            }
+                            )?)?;
+                            ctx.show(value, presentation::dataset_upload)
                         }
                         Data::Show {
                             asset_pos,

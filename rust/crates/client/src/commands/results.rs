@@ -2,12 +2,7 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
+    let Context { client, config, .. } = *ctx;
     let ResultsArgs {
         runs_pos,
         run,
@@ -55,9 +50,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
                                 .into(),
                         );
     }
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+    let default_proj = ctx.project();
     let state_dir = submissions_directory(config);
     let health = client.health()?;
     let wait_for_collection = |submission: &str, timeout_secs: u64| {
@@ -76,7 +69,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             client,
             &state_dir,
             project.as_deref(),
-            default_proj,
+            default_proj.as_deref(),
             &targets[0],
             attempt.as_deref(),
         )?;
@@ -93,16 +86,14 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
         }
         if let Some(dest) = output {
             let val = artifacts::download_file(client, &submission, &rel_path, &dest, &health)?;
-            if ctx.json {
-                Output::Json(val)
-            } else {
-                Output::Text(format!(
+            ctx.show(val, |_| {
+                format!(
                     "Pulled {}/{} -> {}",
                     latest.run_id,
                     rel_path,
                     dest.display()
-                ))
-            }
+                )
+            })
         } else {
             let effective_limit = if no_limit { 0 } else { max_bytes };
             let val =
@@ -129,7 +120,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
                 client,
                 &state_dir,
                 project.as_deref(),
-                default_proj,
+                default_proj.as_deref(),
                 raw_target,
                 attempt.as_deref(),
             )?;

@@ -2,9 +2,7 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: WaitArgs) -> CommandResult {
-    let Context {
-        client, settings, ..
-    } = *ctx;
+    let Context { client, .. } = *ctx;
     let WaitArgs {
         runs,
         project,
@@ -16,9 +14,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: WaitArgs) -> CommandResult {
     } = command;
 
     let cond = ml_exp_client::wait::WaitUntil::parse(&until)?;
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+    let default_proj = ctx.project();
     let health = client.health()?;
     let mut targets = Vec::with_capacity(runs.len());
     for raw in runs {
@@ -26,7 +22,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: WaitArgs) -> CommandResult {
             ml_exp_client::submit::split_project_run(project.as_deref(), &raw)?;
         let proj = inline_proj
             .or(project.as_deref())
-            .or(default_proj)
+            .or(default_proj.as_deref())
             .ok_or("specify --project (or set project in ml-exp.toml / ml-exp config)")?
             .to_owned();
         ml_exp_core::identity::validate_id(&proj)?;

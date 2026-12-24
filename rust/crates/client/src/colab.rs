@@ -5,7 +5,10 @@
 //! using the user's own OAuth2/ADC session — zero credential scraping or ToS bypasses —
 //! and pairs it with the `ml-exp` Reverse-Pull Agent protocol for full GPU (`T4`, `L4`,
 //! `G4`, `A100`, `H100`) and TPU (`v5e1`, `v6e1`) experiment lifecycle management.
-use crate::Client;
+use crate::{
+    Client,
+    agent_token::{self, ScopedToken},
+};
 use ml_exp_core::cloud::agent::ProvisionerHeartbeatRequest;
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +28,7 @@ mod autoscale;
 mod guards;
 pub use autoscale::autoscale;
 pub use guards::{ColabAutoscaleOptions, ColabUpOptions, up};
-use guards::{resolve_or_mint_token, run_one_colab_vm};
+use guards::{run_one_colab_vm, scoped_token};
 
 pub const DEFAULT_COLAB_WORK_ROOT: &str = "/content/ml-exp";
 pub const COLAB_INSTALL_HINT: &str = "Google's official `colab` CLI was not found on PATH.\nInstall it via:\n  uv tool install google-colab-cli\n  # or: pip install google-colab-cli\nThen run `colab usage` once to complete OAuth2 / ADC sign-in.";

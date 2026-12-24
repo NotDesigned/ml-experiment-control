@@ -1,6 +1,30 @@
 //! Commands that finish without a server connection.
 use super::*;
 
+fn write_value(
+    json: bool,
+    value: &serde_json::Value,
+    text: impl FnOnce(&serde_json::Value) -> String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(write_stdout_line(&if json {
+        serde_json::to_string_pretty(value)?
+    } else {
+        text(value)
+    })?)
+}
+
+fn stopped(names: &serde_json::Value, none: &str, some: &str) -> String {
+    let names: Vec<&str> = names
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        none.to_owned()
+    } else {
+        format!("{some}: {}", names.join(", "))
+    }
+}
+
 /// Whether the command was one of these.
 pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
     if let Command::Agent {
@@ -47,11 +71,7 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
         match command {
             AgentColabCmd::Usage { colab_bin } => {
                 let value = ml_exp_client::colab::usage_view(colab_bin)?;
-                if args.json {
-                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-                } else {
-                    write_stdout_line(&ml_exp_client::colab::format_usage(&value))?;
-                }
+                write_value(args.json, &value, ml_exp_client::colab::format_usage)?;
                 return Ok(true);
             }
             AgentColabCmd::Down {
@@ -63,22 +83,13 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
                     return Err("specify session name(s) or pass `--all`".into());
                 }
                 let value = ml_exp_client::colab::stop_sessions(colab_bin, sessions, *all)?;
-                if args.json {
-                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-                } else {
-                    let stopped: Vec<&str> = value["stopped"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                        .unwrap_or_default();
-                    if stopped.is_empty() {
-                        write_stdout_line("No matching Colab sessions stopped.")?;
-                    } else {
-                        write_stdout_line(&format!(
-                            "Stopped Colab session(s): {}",
-                            stopped.join(", ")
-                        ))?;
-                    }
-                }
+                write_value(args.json, &value, |value| {
+                    stopped(
+                        &value["stopped"],
+                        "No matching Colab sessions stopped.",
+                        "Stopped Colab session(s)",
+                    )
+                })?;
                 return Ok(true);
             }
             _ => {}
@@ -99,21 +110,13 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
                 let cloud_kind = ml_exp_client::runpod::RunPodCloudKind::parse(cloud)?;
                 let value =
                     ml_exp_client::runpod::quote_view(&key, gpu.as_deref(), *gpus, cloud_kind)?;
-                if args.json {
-                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-                } else {
-                    write_stdout_line(&ml_exp_client::runpod::format_quotes(&value))?;
-                }
+                write_value(args.json, &value, ml_exp_client::runpod::format_quotes)?;
                 return Ok(true);
             }
             AgentRunpodCmd::Usage { api_key } => {
                 let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
                 let value = ml_exp_client::runpod::usage_view(&key)?;
-                if args.json {
-                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-                } else {
-                    write_stdout_line(&ml_exp_client::runpod::format_usage(&value))?;
-                }
+                write_value(args.json, &value, ml_exp_client::runpod::format_usage)?;
                 return Ok(true);
             }
             AgentRunpodCmd::Down { pods, all, api_key } => {
@@ -122,22 +125,13 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
                 }
                 let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
                 let value = ml_exp_client::runpod::stop_pods(&key, pods, *all)?;
-                if args.json {
-                    write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-                } else {
-                    let stopped: Vec<&str> = value["terminated"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                        .unwrap_or_default();
-                    if stopped.is_empty() {
-                        write_stdout_line("No matching RunPod instances terminated.")?;
-                    } else {
-                        write_stdout_line(&format!(
-                            "Terminated RunPod instance(s): {}",
-                            stopped.join(", ")
-                        ))?;
-                    }
-                }
+                write_value(args.json, &value, |value| {
+                    stopped(
+                        &value["terminated"],
+                        "No matching RunPod instances terminated.",
+                        "Terminated RunPod instance(s)",
+                    )
+                })?;
                 return Ok(true);
             }
             _ => {}
@@ -159,22 +153,13 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
             return Err("specify Modal App ID(s) or pass `--all`".into());
         }
         let value = ml_exp_client::modal::stop_apps(modal_bin, apps, *all)?;
-        if args.json {
-            write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
-        } else {
-            let stopped: Vec<&str> = value["stopped"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-            if stopped.is_empty() {
-                write_stdout_line("No matching Modal serverless apps stopped.")?;
-            } else {
-                write_stdout_line(&format!(
-                    "Stopped Modal serverless app(s): {}",
-                    stopped.join(", ")
-                ))?;
-            }
-        }
+        write_value(args.json, &value, |value| {
+            stopped(
+                &value["stopped"],
+                "No matching Modal serverless apps stopped.",
+                "Stopped Modal serverless app(s)",
+            )
+        })?;
         return Ok(true);
     }
     if let Command::Init(InitArgs { dir, .. }) = &args.command {

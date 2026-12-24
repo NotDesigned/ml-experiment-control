@@ -27,11 +27,11 @@ pub use compact_status::{
     compact_status_json, compact_status_table, compact_status_table_with_options, glob_match,
 };
 use compact_status::{fmt_human_walltime, shell_quote_arg};
-use comparisons::{SeriesGrid, nearest_step_entry, resolve_compare_keys};
 pub use comparisons::{
     active_runs, active_runs_with_options, metrics_compare, metrics_compare_at_steps_json,
     run_list_with_options,
 };
+use comparisons::{nearest_step_entry, resolve_compare_keys, series_grid};
 pub use concise_status::concise_status_for;
 pub use health_text::{backend_summary, metrics_overview};
 use health_text::{

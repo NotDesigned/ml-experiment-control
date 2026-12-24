@@ -176,46 +176,10 @@ pub fn identify_prebuilt(
     image: &str,
     directory_name: &str,
 ) -> Result<Identity, Error> {
-    let mut fields = vec![
-        json!("ml-exp-submit-prebuilt.v1"),
-        json!(spec.project),
-        json!(spec.executor),
-        json!(directory_name),
-        json!(content_sha256),
-        json!(runtime_id),
-        json!(image),
-        json!(spec.command),
-        json!(spec.gpus),
-        json!(spec.cpus),
-        json!(spec.memory_gb),
-        json!(spec.walltime_seconds),
-        json!(spec.seed),
-        json!(spec.run_id),
-        json!(spec.data),
-        json!(spec.env),
-        json!(spec.extra),
-        json!(spec.max_gpu_hours.map(|hours| hours.to_string())),
-        json!(spec.reason),
-    ];
-    if !spec.shared_datasets.is_empty() {
-        fields.push(json!(spec.shared_datasets));
-    }
-    let identity = canonical::digest(&Value::Array(fields)).map_err(|_| Error::Response)?;
-    let request_id = identity[..32].to_owned();
-    let run_id = match &spec.run_id {
-        Some(run) => run.clone(),
-        None => format!("{}-{}", slug(directory_name), &identity[..8]),
-    };
-    identity::validate_id(&run_id)
-        .map_err(|_| Error::Submit(format!("{run_id} is not a valid Run name")))?;
-    let preparation_id = preparation::id(&spec.project, &request_id).map_err(Error::Observation)?;
-    Ok(Identity {
-        request_id,
-        preparation_id,
-        run_id,
-        base_image: image.to_owned(),
-        prebuilt_runtime_id: Some(runtime_id.to_owned()),
-    })
+    let environment = ("ml-exp-submit-prebuilt.v1", runtime_id, image);
+    let mut identity = identity(spec, content_sha256, environment, directory_name)?;
+    identity.prebuilt_runtime_id = Some(runtime_id.to_owned());
+    Ok(identity)
 }
 
 pub fn identify(
@@ -225,17 +189,31 @@ pub fn identify(
     directory_name: &str,
 ) -> Result<Identity, Error> {
     let base_image = base_image(dockerfile)?;
-    // What was asked for, not what today's limits and shapes resolve it to, so that a
-    // repeat finds the same job even if the operator has changed them since. The server
-    // is left out: preparations are already per server, and it can have many spellings.
-    // The content, not the archive, so that a change of compression changes nothing.
+    let environment = (
+        "ml-exp-submit.v2",
+        spec.dockerfile.as_str(),
+        base_image.as_str(),
+    );
+    identity(spec, content_sha256, environment, directory_name)
+}
+
+/// What was asked for, not what today's limits and shapes resolve it to, so that a
+/// repeat finds the same job even if the operator has changed them since. The server
+/// is left out: preparations are already per server, and it can have many spellings.
+/// The content, not the archive, so that a change of compression changes nothing.
+fn identity(
+    spec: &Spec,
+    content_sha256: &str,
+    (contract, environment, base_image): (&str, &str, &str),
+    directory_name: &str,
+) -> Result<Identity, Error> {
     let mut fields = vec![
-        json!("ml-exp-submit.v2"),
+        json!(contract),
         json!(spec.project),
         json!(spec.executor),
         json!(directory_name),
         json!(content_sha256),
-        json!(spec.dockerfile),
+        json!(environment),
         json!(base_image),
         json!(spec.command),
         json!(spec.gpus),
@@ -253,11 +231,11 @@ pub fn identify(
     if !spec.shared_datasets.is_empty() {
         fields.push(json!(spec.shared_datasets));
     }
-    let identity = canonical::digest(&Value::Array(fields)).map_err(|_| Error::Response)?;
-    let request_id = identity[..32].to_owned();
+    let digest = canonical::digest(&Value::Array(fields)).map_err(|_| Error::Response)?;
+    let request_id = digest[..32].to_owned();
     let run_id = match &spec.run_id {
         Some(run) => run.clone(),
-        None => format!("{}-{}", slug(directory_name), &identity[..8]),
+        None => format!("{}-{}", slug(directory_name), &digest[..8]),
     };
     identity::validate_id(&run_id)
         .map_err(|_| Error::Submit(format!("{run_id} is not a valid Run name")))?;
@@ -266,7 +244,7 @@ pub fn identify(
         request_id,
         preparation_id,
         run_id,
-        base_image,
+        base_image: base_image.to_owned(),
         prebuilt_runtime_id: None,
     })
 }

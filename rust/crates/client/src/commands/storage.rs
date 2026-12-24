@@ -24,9 +24,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StorageArgs) -> CommandResult {
             .or_else(|| settings.project.clone())
     };
     let doc = ml_exp_client::purge_state::storage(client, target_project.as_deref(), !all)?;
-    Ok(if ctx.json {
-        Output::Json(doc)
-    } else {
-        Output::Text(ml_exp_client::purge_state::render_storage(&doc, all))
-    })
+    Ok(ctx.show(doc, |doc| {
+        ml_exp_client::purge_state::render_storage(doc, all)
+    }))
 }

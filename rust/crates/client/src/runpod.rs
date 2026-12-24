@@ -6,8 +6,8 @@
 //! and Spot / Interruptible (`--spot`) multi-GPU Pods (`H100`, `H200`, `B200`, `A100`,
 //! `L40S`, `L4`, `RTX 5090`, `RTX 4090`, etc.) paired with the `ml-exp` Reverse-Pull Agent
 //! protocol and automatic `podTerminate` teardown on completion so zero idle cents leak.
-use crate::Client;
 use crate::presentation::fmt_table;
+use crate::{Client, agent_token};
 use ml_exp_core::cloud::agent::{ProvisionerHeartbeatRequest, gpu_model_slug};
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +25,7 @@ use std::{
 mod account;
 mod autoscale;
 mod pods;
-use account::{PodGuard, resolve_or_mint_runpod_token};
+use account::PodGuard;
 pub use account::{
     RunPodAccountSnapshot, fetch_account, format_pods_view, format_quotes, format_usage,
     list_pods_view, quote_view, render_pod_bootstrap_shell, stop_pods, terminate_pod, usage_view,

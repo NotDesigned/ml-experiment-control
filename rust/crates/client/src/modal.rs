@@ -5,8 +5,8 @@
 //! --executor modal-h100 --gpus 2 -- torchrun ...`) onto Modal's sub-5-second cold-start,
 //! per-second-billed Serverless GPUs (`T4`, `L4`, `A10G`, `L40S`, `A100`, `A100-80GB`,
 //! `H100`, `H200`, `B200`) with zero `@app.function` decorators in user training code.
-use crate::Client;
 use crate::presentation::fmt_table;
+use crate::{Client, agent_token};
 use ml_exp_core::cloud::agent::ProvisionerHeartbeatRequest;
 use serde_json::{Value, json};
 use std::{
@@ -327,19 +327,6 @@ struct TempScript(PathBuf);
 impl Drop for TempScript {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
-    }
-}
-
-struct EphemeralTokenGuard<'a> {
-    client: &'a Client,
-    token_id: Option<String>,
-}
-
-impl Drop for EphemeralTokenGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tid) = self.token_id.take() {
-            let _ = self.client.delete(&format!("/api/agents/tokens/{tid}"));
-        }
     }
 }
 

@@ -20,7 +20,7 @@ pub(crate) use project_admin::{
     AgentModalCmd, AgentTokenCmd, Config, Project, Target, parse_attempt_arg,
 };
 pub(crate) use recovering::{
-    AttachEvalArgs, PauseArgs, ReconcileArgs, RescaleArgs, RetryArgs, StorageArgs,
+    AttachEvalArgs, ContinuationArgs, PauseArgs, ReconcileArgs, RescaleArgs, RetryArgs, StorageArgs,
 };
 pub(crate) use resources::{
     BackendArgs, ChangelogArgs, Data, ResumeArgs, Source, StateCmd, UpdateArgs,

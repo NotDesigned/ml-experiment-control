@@ -22,32 +22,13 @@ pub fn metrics_compare_at_steps(
 
     // step -> (run_idx, key_idx) -> formatted value
     let mut by_step: BTreeMap<i64, BTreeMap<(usize, usize), String>> = BTreeMap::new();
-    let mut per_series: SeriesGrid = SeriesGrid::new();
-    for (r_idx, (_, payload)) in runs.iter().enumerate() {
-        let Some(records) = get(payload, "records").as_array() else {
-            continue;
-        };
-        for (seq, rec) in records.iter().enumerate() {
-            let Some(name) = rec.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(k_idx) = keys.iter().position(|k| k == name) else {
-                continue;
-            };
-            let step = rec
-                .get("step")
-                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-                .unwrap_or(seq as i64);
-            let raw_val = rec.get("value").unwrap_or(&Value::Null);
-            let val_str = fmt_metric_number(raw_val);
+    let per_series = series_grid(runs, &keys);
+    for (cell, series) in &per_series {
+        for (step, (_, text)) in series {
             by_step
-                .entry(step)
+                .entry(*step)
                 .or_default()
-                .insert((r_idx, k_idx), val_str.clone());
-            per_series
-                .entry((r_idx, k_idx))
-                .or_default()
-                .insert(step, (raw_val.as_f64(), val_str));
+                .insert(*cell, text.clone());
         }
     }
 

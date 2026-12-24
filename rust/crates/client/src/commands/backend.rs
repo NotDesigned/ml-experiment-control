@@ -108,11 +108,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
         } else {
             get_path(client, &path)?
         };
-        if ctx.json {
-            Output::Json(value)
-        } else {
-            Output::Text(presentation::backend_summary(&value))
-        }
+        ctx.show(value, presentation::backend_summary)
     } else {
         let multi_timeout = req_timeout;
         let results: Vec<serde_json::Value> = std::thread::scope(|scope| {

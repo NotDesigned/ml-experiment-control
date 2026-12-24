@@ -24,87 +24,31 @@ impl Drop for TempScript {
     }
 }
 
-pub(super) struct EphemeralTokenGuard<'a> {
-    pub(super) client: &'a Client,
-    pub(super) token_id: Option<String>,
-}
-
-impl Drop for EphemeralTokenGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tid) = self.token_id.take() {
-            let _ = self.client.delete(&format!("/api/agents/tokens/{tid}"));
-        }
-    }
-}
-
-pub(super) fn resolve_or_mint_token<'a>(
+/// Colab machines are small, and a user should know that a token exists for them.
+pub(super) fn scoped_token<'a>(
     client: &'a Client,
-    token_file: Option<&PathBuf>,
-    token_env: &str,
+    file: Option<&PathBuf>,
+    env: &str,
     work_root: &str,
     max_sessions: u32,
     note: &str,
-) -> Result<(String, EphemeralTokenGuard<'a>), String> {
-    if let Some(path) = token_file {
-        let tok = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?
-            .trim()
-            .to_owned();
-        if tok.is_empty() {
-            return Err(format!("token file {} is empty", path.display()));
-        }
-        return Ok((
-            tok,
-            EphemeralTokenGuard {
-                client,
-                token_id: None,
-            },
-        ));
+) -> Result<(String, ScopedToken<'a>), String> {
+    let limits = json!({"work_root":work_root,"max_gpus":1,"max_cpus":16,"max_memory_gb":128,
+        "max_sessions":max_sessions.max(4),"note":note});
+    let (token, guard) = agent_token::resolve(
+        client,
+        file.map(PathBuf::as_path),
+        env,
+        "colab",
+        limits,
+        false,
+    )?;
+    if let Some(id) = &guard.minted {
+        eprintln!(
+            "[ml-exp colab] minted ephemeral scoped `colab-*` token {id} (auto-revoked on exit)"
+        );
     }
-    if let Ok(tok) = std::env::var(token_env) {
-        let trimmed = tok.trim().to_owned();
-        if !trimmed.is_empty() {
-            return Ok((
-                trimmed,
-                EphemeralTokenGuard {
-                    client,
-                    token_id: None,
-                },
-            ));
-        }
-    }
-    // Auto-mint a short-lived scoped `colab-*` token and revoke it automatically on exit.
-    let resp = client
-        .post(
-            "/api/agents/tokens",
-            &json!({
-                "executor_prefix": "colab-",
-                "work_root": work_root,
-                "max_gpus": 1,
-                "max_cpus": 16,
-                "max_memory_gb": 128,
-                "max_sessions": max_sessions.max(4),
-                "ephemeral": true,
-                "note": note,
-            }),
-        )
-        .map_err(|e| format!("failed to auto-mint scoped colab-* agent token: {e}"))?;
-    let tok = resp["token"]
-        .as_str()
-        .ok_or_else(|| "server response missing agent token".to_owned())?
-        .to_owned();
-    let tid = resp["token_id"].as_str().map(str::to_owned);
-    eprintln!(
-        "[ml-exp colab] minted ephemeral scoped `colab-*` token {} (auto-revoked on exit)",
-        tid.as_deref().unwrap_or("?")
-    );
-    Ok((
-        tok,
-        EphemeralTokenGuard {
-            client,
-            token_id: tid,
-        },
-    ))
+    Ok((token, guard))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,7 +152,7 @@ pub struct ColabUpOptions {
 
 pub fn up(client: &Client, opts: ColabUpOptions) -> Result<Value, String> {
     let count = opts.count.clamp(1, 8);
-    let (token, _tok_guard) = resolve_or_mint_token(
+    let (token, _tok_guard) = scoped_token(
         client,
         opts.token_file.as_ref(),
         &opts.token_env,

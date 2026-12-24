@@ -87,16 +87,12 @@ pub(super) fn handle(
             metrics_val.as_ref(),
             &ctx.repo.metrics,
         );
-        if ctx.json {
-            Output::Json(structured)
-        } else {
-            Output::Text(
-                structured["summary"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            )
-        }
+        ctx.show(structured, |structured| {
+            structured["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
     } else {
         if !(1..=10000).contains(&lines) {
             return Err(ml_exp_client::Error::Observation(

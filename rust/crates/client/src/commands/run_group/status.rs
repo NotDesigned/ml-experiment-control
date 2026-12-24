@@ -30,11 +30,7 @@ pub(super) fn handle(
             serde_json::json!({})
         };
         let structured = presentation::run_spec_structured(&status_val, &run_doc);
-        if ctx.json {
-            Output::Json(structured)
-        } else {
-            Output::Text(presentation::format_run_spec(&structured))
-        }
+        ctx.show(structured, presentation::format_run_spec)
     } else {
         let named = target.attempt.is_some();
         let render = |val: &serde_json::Value| {

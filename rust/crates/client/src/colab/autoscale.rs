@@ -23,7 +23,7 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
         opts.executors.join(", ")
     );
 
-    let (token, _tok_guard) = resolve_or_mint_token(
+    let (token, _tok_guard) = scoped_token(
         client,
         opts.token_file.as_ref(),
         &opts.token_env,

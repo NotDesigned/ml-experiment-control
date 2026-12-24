@@ -2,12 +2,7 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: CatArgs) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
+    let client = ctx.client;
     let CatArgs {
         run,
         path,
@@ -18,18 +13,8 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CatArgs) -> CommandResult {
         all,
     } = command;
 
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
-    let state_dir = submissions_directory(config);
     let health = client.health()?;
-    let chosen_dir = ml_exp_client::submit::sync_run_directory(
-        client,
-        &state_dir,
-        project.as_deref(),
-        default_proj,
-        &run,
-    )?;
+    let chosen_dir = ctx.run_directory(project.as_deref(), &run)?;
     let latest = ml_exp_client::submit::latest(&chosen_dir)?;
     let submission = latest
         .submission_id
@@ -44,30 +29,21 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CatArgs) -> CommandResult {
                 );
             }
             let listed = artifacts::files(client, &submission, &health)?;
-            if ctx.json {
-                Output::Json(listed)
-            } else {
-                Output::Text(presentation::archive_file_list(
-                    &latest.project,
-                    &latest.run_id,
-                    &listed,
-                    all,
-                ))
-            }
+            ctx.show(listed, |listed| {
+                presentation::archive_file_list(&latest.project, &latest.run_id, listed, all)
+            })
         }
         Some(rel_path) => {
             if let Some(dest) = output {
                 let val = artifacts::download_file(client, &submission, &rel_path, &dest, &health)?;
-                if ctx.json {
-                    Output::Json(val)
-                } else {
-                    Output::Text(format!(
+                ctx.show(val, |_| {
+                    format!(
                         "Pulled {}/{} -> {}",
                         latest.run_id,
                         rel_path,
                         dest.display()
-                    ))
-                }
+                    )
+                })
             } else {
                 let effective_limit = if no_limit { 0 } else { max_bytes };
                 let val =

@@ -2,17 +2,7 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
-
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
-    let state_dir = submissions_directory(config);
+    let client = ctx.client;
     let health = client.health()?;
 
     Ok(match command {
@@ -24,13 +14,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
             timeout,
             all,
         } => {
-            let chosen_dir = ml_exp_client::submit::sync_run_directory(
-                client,
-                &state_dir,
-                project.as_deref(),
-                default_proj,
-                &run,
-            )?;
+            let chosen_dir = ctx.run_directory(project.as_deref(), &run)?;
             let latest = ml_exp_client::submit::latest(&chosen_dir)?;
             let submission = latest
                 .submission_id
@@ -45,18 +29,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
                 (!no_wait).then_some(timeout),
                 ctx.json,
             )? {
-                artifacts::Collection::Published(listed) => {
-                    if ctx.json {
-                        Output::Json(listed)
-                    } else {
-                        Output::Text(presentation::archive_file_list(
-                            &latest.project,
-                            &latest.run_id,
-                            &listed,
-                            all,
-                        ))
-                    }
-                }
+                artifacts::Collection::Published(listed) => ctx.show(listed, |listed| {
+                    presentation::archive_file_list(&latest.project, &latest.run_id, listed, all)
+                }),
                 artifacts::Collection::Pending(summary) => {
                     let pending = serde_json::json!({
                         "project": latest.project,
@@ -66,17 +41,15 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
                         "timed_out": !no_wait,
                         "collector": summary,
                     });
-                    if ctx.json {
-                        Output::Json(pending)
-                    } else {
-                        Output::Text(format!(
+                    ctx.show(pending, |_| {
+                        format!(
                             "{}/{}: archive unpublished ({}). {}",
                             latest.project,
                             latest.run_id,
                             if no_wait { "no wait" } else { "wait timed out" },
                             artifacts::collector_message(&summary)
-                        ))
-                    }
+                        )
+                    })
                 }
             }
         }
@@ -89,13 +62,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
             collect,
             timeout,
         } => {
-            let chosen_dir = ml_exp_client::submit::sync_run_directory(
-                client,
-                &state_dir,
-                project.as_deref(),
-                default_proj,
-                &run,
-            )?;
+            let chosen_dir = ctx.run_directory(project.as_deref(), &run)?;
             let latest = ml_exp_client::submit::latest(&chosen_dir)?;
             let submission = latest
                 .submission_id
@@ -115,16 +82,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
             }
             if let Some(dest) = output {
                 let val = artifacts::download_file(client, &submission, &path, &dest, &health)?;
-                if ctx.json {
-                    Output::Json(val)
-                } else {
-                    Output::Text(format!(
-                        "Pulled {}/{} -> {}",
-                        latest.run_id,
-                        path,
-                        dest.display()
-                    ))
-                }
+                ctx.show(val, |_| {
+                    format!("Pulled {}/{} -> {}", latest.run_id, path, dest.display())
+                })
             } else {
                 let val = artifacts::cat_file(client, &submission, &path, max_bytes, &health)?;
                 if ctx.json {

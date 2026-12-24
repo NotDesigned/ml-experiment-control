@@ -2,12 +2,7 @@
 use super::*;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: CancelArgs) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
+    let Context { client, config, .. } = *ctx;
     let CancelArgs {
         runs_pos,
         run,
@@ -24,56 +19,26 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CancelArgs) -> CommandResult {
     if targets.is_empty() {
         return Err("specify which Run(s) to cancel: `ml-exp cancel <RUN> [<RUN2>...]`".into());
     }
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+    let default_proj = ctx.project();
     let state_dir = submissions_directory(config);
     let auto_yes = !ask_confirm;
     Ok(if pause {
-        let mut paused_vals = Vec::with_capacity(targets.len());
-        for raw in &targets {
-            let chosen_dir = ml_exp_client::submit::sync_run_directory(
-                client,
-                &state_dir,
-                project.as_deref(),
-                default_proj,
-                raw,
-            )?;
-            let value = ml_exp_client::submit::pause(
-                client,
-                &chosen_dir,
-                std::time::Duration::from_secs(timeout),
-                hooks(
-                    &mut |summary| confirm(summary, auto_yes),
-                    &mut printed,
-                    false,
-                ),
-            )?;
-            paused_vals.push(value);
-        }
-        if ctx.json {
-            if paused_vals.len() == 1 {
-                Output::Json(paused_vals.remove(0))
-            } else {
-                Output::Json(serde_json::json!({ "paused": paused_vals }))
-            }
+        let mut values = targets
+            .iter()
+            .map(|run| pause::pause(ctx, project.as_deref(), run, timeout, auto_yes))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !ctx.json {
+            Output::Text(
+                values
+                    .iter()
+                    .map(pause::paused)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else if values.len() == 1 {
+            Output::Json(values.remove(0))
         } else {
-            let lines: Vec<String> = paused_vals
-                                .iter()
-                                .map(|value| {
-                                    let proj = value["project"].as_str().unwrap_or("-");
-                                    let run_name = value["run_id"].as_str().unwrap_or("-");
-                                    let pinned = if value["keep_state_pinned"] == true {
-                                        "state/ pinned"
-                                    } else {
-                                        "state/ retained"
-                                    };
-                                    format!(
-                                        "Paused {proj}/{run_name} ({pinned}; resume anytime with `ml-exp resume {run_name}`)."
-                                    )
-                                })
-                                .collect();
-            Output::Text(lines.join("\n"))
+            Output::Json(serde_json::json!({ "paused": values }))
         }
     } else {
         let mut cancelled_vals = Vec::with_capacity(targets.len());
@@ -83,7 +48,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CancelArgs) -> CommandResult {
                 client,
                 &state_dir,
                 project.as_deref(),
-                default_proj,
+                default_proj.as_deref(),
                 raw,
                 hooks(
                     &mut |summary| confirm(summary, auto_yes),

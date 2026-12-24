@@ -135,7 +135,7 @@ fn consolidated_and_legacy_commands_parse_cleanly() {
             assert!(matches!(
                 res_scale.command,
                 Command::Resume(ResumeArgs {
-                    gpus: Some(4),
+                    changes: ContinuationArgs { gpus: Some(4), .. },
                     rescale: true,
                     ..
                 })
@@ -203,14 +203,17 @@ fn consolidated_and_legacy_commands_parse_cleanly() {
             assert!(matches!(
                 res_hot.command,
                 Command::Resume(ResumeArgs {
-                    gpus: Some(4),
-                    target_gpus: Some(8),
-                    auto_upscale: true,
-                    reupload_code: true,
-                    new_wandb_run: true,
-                    overrides,
-                    env,
-                    command,
+                    changes: ContinuationArgs {
+                        gpus: Some(4),
+                        target_gpus: Some(8),
+                        auto_upscale: true,
+                        reupload_code: true,
+                        new_wandb_run: true,
+                        overrides,
+                        env,
+                        command,
+                        ..
+                    },
                     ..
                 }) if overrides == vec!["train.micro_batch_size=16"]
                     && env.len() == 1
@@ -229,8 +232,11 @@ fn consolidated_and_legacy_commands_parse_cleanly() {
             assert!(matches!(
                 resc_hot.command,
                 Command::Rescale(RescaleArgs {
-                    reupload_code: true,
-                    overrides,
+                    changes: ContinuationArgs {
+                        reupload_code: true,
+                        overrides,
+                        ..
+                    },
                     ..
                 }) if overrides == vec!["train.micro_batch_size=16"]
             ));

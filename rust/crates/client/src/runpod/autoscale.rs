@@ -9,15 +9,14 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
         ml_exp_core::identity::validate_id(ex)
             .map_err(|_| format!("invalid executor ID '{ex}'"))?;
     }
-    let (agent_token, _tok_guard) = resolve_or_mint_runpod_token(
+    let (agent_token, _tok_guard) = agent_token::resolve(
         client,
-        opts.token_file.as_ref(),
+        opts.token_file.as_deref(),
         &opts.token_env,
-        &opts.work_root,
-        8,
-        opts.max_pods.max(4),
+        "runpod",
+        json!({"work_root":opts.work_root,"max_gpus":8,"max_cpus":128,"max_memory_gb":1024,
+            "max_sessions":opts.max_pods.max(4),"note":"ml-exp agent runpod autoscale"}),
         false,
-        "ml-exp agent runpod autoscale",
     )?;
 
     let stop = Arc::new(AtomicBool::new(false));

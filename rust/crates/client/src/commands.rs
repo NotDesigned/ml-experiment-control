@@ -59,6 +59,54 @@ pub(crate) struct Context<'a> {
     pub(crate) json: bool,
 }
 
+impl Context<'_> {
+    /// The project of `ml-exp.toml`, or the saved one where that names none.
+    pub(crate) fn project(&self) -> Option<String> {
+        ml_exp_client::repo_config::RepoConfig::discover(Path::new("."))
+            .unwrap_or_default()
+            .project
+            .or_else(|| self.settings.project.clone())
+    }
+    /// Where this machine keeps the record of a Run, fetched first if it has none.
+    pub(crate) fn run_directory(
+        &self,
+        project: Option<&str>,
+        run: &str,
+    ) -> Result<PathBuf, ml_exp_client::Error> {
+        ml_exp_client::submit::sync_run_directory(
+            self.client,
+            &submissions_directory(self.config),
+            project,
+            self.project().as_deref(),
+            run,
+        )
+    }
+    /// The value itself with `--json`, otherwise its text.
+    pub(crate) fn show(
+        &self,
+        value: serde_json::Value,
+        text: impl FnOnce(&serde_json::Value) -> String,
+    ) -> Output {
+        if self.json {
+            Output::Json(value)
+        } else {
+            Output::Text(text(&value))
+        }
+    }
+}
+
+/// The one Run that a command names, positionally or with `--run`.
+pub(crate) fn one_run(
+    positional: Option<String>,
+    flag: Option<String>,
+    missing: &'static str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if positional.is_some() && flag.is_some() {
+        return Err("pass `<RUN>` positionally or `--run <RUN>`, not both".into());
+    }
+    Ok(positional.or(flag).ok_or(missing)?)
+}
+
 /// Files and plans that a `run` command validated before the connection.
 pub(crate) struct RunInputs {
     pub(crate) batch: Option<ml_exp_core::preparation::Batch>,

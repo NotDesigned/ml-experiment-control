@@ -2,78 +2,6 @@
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_or_mint_modal_token<'a>(
-    client: &'a Client,
-    token_file: Option<&PathBuf>,
-    token_env: &str,
-    work_root: &str,
-    max_gpus: u32,
-    max_sessions: u32,
-    keep_token: bool,
-    note: &str,
-) -> Result<(String, EphemeralTokenGuard<'a>), String> {
-    if let Some(path) = token_file {
-        let tok = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read token file {}: {e}", path.display()))?
-            .trim()
-            .to_owned();
-        if tok.is_empty() {
-            return Err(format!("token file {} is empty", path.display()));
-        }
-        return Ok((
-            tok,
-            EphemeralTokenGuard {
-                client,
-                token_id: None,
-            },
-        ));
-    }
-    if let Ok(tok) = std::env::var(token_env) {
-        let trimmed = tok.trim().to_owned();
-        if !trimmed.is_empty() {
-            return Ok((
-                trimmed,
-                EphemeralTokenGuard {
-                    client,
-                    token_id: None,
-                },
-            ));
-        }
-    }
-    let resp = client
-        .post(
-            "/api/agents/tokens",
-            &json!({
-                "executor_prefix": "modal-",
-                "work_root": work_root,
-                "max_gpus": max_gpus.clamp(1, 8),
-                "max_cpus": 128,
-                "max_memory_gb": 1024,
-                "max_sessions": max_sessions.max(8),
-                "ephemeral": true,
-                "note": note,
-            }),
-        )
-        .map_err(|e| format!("failed to auto-mint scoped modal-* agent token: {e}"))?;
-    let tok = resp["token"]
-        .as_str()
-        .ok_or_else(|| "server response missing agent token".to_owned())?
-        .to_owned();
-    let tid = if keep_token {
-        None
-    } else {
-        resp["token_id"].as_str().map(str::to_owned)
-    };
-    Ok((
-        tok,
-        EphemeralTokenGuard {
-            client,
-            token_id: tid,
-        },
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_one_modal_container(
     modal_bin: &str,
     server_url: &str,
@@ -179,15 +107,14 @@ pub fn up(client: &Client, opts: ModalUpOptions) -> Result<Value, String> {
     } else {
         opts.executor.clone()
     };
-    let (agent_token, _tok_guard) = resolve_or_mint_modal_token(
+    let (agent_token, _tok_guard) = agent_token::resolve(
         client,
-        opts.token_file.as_ref(),
+        opts.token_file.as_deref(),
         &opts.token_env,
-        &opts.work_root,
-        opts.gpus,
-        8,
+        "modal",
+        json!({"work_root":opts.work_root,"max_gpus":opts.gpus.clamp(1, 8),"max_cpus":128,"max_memory_gb":1024,
+            "max_sessions":8,"note":format!("ml-exp agent modal up ({resolved_executor})")}),
         opts.detach,
-        &format!("ml-exp agent modal up ({resolved_executor})"),
     )?;
     let app_name = run_one_modal_container(
         &opts.modal_bin,
@@ -246,15 +173,14 @@ pub fn autoscale(client: &Client, opts: ModalAutoscaleOptions) -> Result<(), Str
     // Verify `modal` binary is installed upfront.
     let _ = run_modal_capture(&opts.modal_bin, &["--version".into()])?;
 
-    let (agent_token, _tok_guard) = resolve_or_mint_modal_token(
+    let (agent_token, _tok_guard) = agent_token::resolve(
         client,
-        opts.token_file.as_ref(),
+        opts.token_file.as_deref(),
         &opts.token_env,
-        &opts.work_root,
-        8,
-        opts.max_containers.max(8),
+        "modal",
+        json!({"work_root":opts.work_root,"max_gpus":8,"max_cpus":128,"max_memory_gb":1024,
+            "max_sessions":opts.max_containers.max(8),"note":"ml-exp agent modal autoscale"}),
         false,
-        "ml-exp agent modal autoscale",
     )?;
 
     let active_containers = Arc::new(AtomicU32::new(0));

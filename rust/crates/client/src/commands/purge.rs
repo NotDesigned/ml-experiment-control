@@ -4,12 +4,7 @@ use super::*;
 const FORCE_HINT: &str = "hint: use --discard (alias --force) for checkpoint_archive=off or other unsynced/unarchived state/; this immediately reclaims CPFS quota";
 
 pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
-    let Context {
-        client,
-        config,
-        settings,
-        ..
-    } = *ctx;
+    let Context { client, config, .. } = *ctx;
     let PurgeArgs {
         runs,
         project,
@@ -28,9 +23,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
         force,
     } = command;
 
-    let repo_cfg = ml_exp_client::repo_config::RepoConfig::discover(std::path::Path::new("."))
-        .unwrap_or_default();
-    let default_proj = repo_cfg.project.as_deref().or(settings.project.as_deref());
+    let default_proj = ctx.project();
     let state_dir = submissions_directory(config);
     client.health()?;
     let batch_filter = failed || cancelled || terminal || (unpin && runs.is_empty());
@@ -38,21 +31,20 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
         let target_project = if all_projects {
             None
         } else {
-            project
-                .or_else(|| repo_cfg.project.clone())
-                .or_else(|| settings.project.clone())
+            project.or_else(|| default_proj.clone())
         };
         let doc = ml_exp_client::purge_state::storage(client, target_project.as_deref(), !all)?;
-        if ctx.json {
-            Output::Json(doc)
-        } else {
-            Output::Text(ml_exp_client::purge_state::render_storage(&doc, all))
-        }
+        ctx.show(doc, |doc| {
+            ml_exp_client::purge_state::render_storage(doc, all)
+        })
     } else if batch_filter {
         let scope_project = if all_projects {
             None
         } else {
-            project.as_deref().or(default_proj).map(str::to_owned)
+            project
+                .as_deref()
+                .or(default_proj.as_deref())
+                .map(str::to_owned)
         };
         let inv = ml_exp_client::purge_state::storage(client, scope_project.as_deref(), true)?;
         let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -281,7 +273,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
             let (inline_p, r_name) =
                 ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
             let proj = inline_p
-                .or(default_proj)
+                .or(default_proj.as_deref())
                 .map(str::to_owned)
                 .or_else(|| {
                     ml_exp_client::submit::latest(&state_dir)
@@ -332,7 +324,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
             let (inline_p, r_name) =
                 ml_exp_client::submit::split_project_run(project.as_deref(), raw)?;
             let proj = inline_p
-                .or(default_proj)
+                .or(default_proj.as_deref())
                 .map(str::to_owned)
                 .or_else(|| {
                     ml_exp_client::submit::latest(&state_dir)

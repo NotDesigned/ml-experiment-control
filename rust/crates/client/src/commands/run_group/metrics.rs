@@ -50,10 +50,6 @@ pub(super) fn handle(
                 view[key] = v.clone();
             }
         }
-        if ctx.json {
-            Output::Json(view)
-        } else {
-            Output::Text(presentation::metrics_overview(&view))
-        }
+        ctx.show(view, presentation::metrics_overview)
     })
 }

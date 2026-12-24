@@ -11,11 +11,7 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentModalCmd) -> CommandResult
         }
         AgentModalCmd::Ls { modal_bin } => {
             let value = ml_exp_client::modal::list_apps_view(client, &modal_bin)?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(ml_exp_client::modal::format_apps_view(&value))
-            }
+            ctx.show(value, ml_exp_client::modal::format_apps_view)
         }
         AgentModalCmd::Up {
             gpu,
@@ -59,15 +55,13 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentModalCmd) -> CommandResult
                     detach,
                 },
             )?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(format!(
+            ctx.show(value, |value| {
+                format!(
                     "Modal serverless container '{}' finished ({}).",
                     value["app_name"].as_str().unwrap_or("-"),
                     value["executor"].as_str().unwrap_or("-"),
-                ))
-            }
+                )
+            })
         }
         AgentModalCmd::Autoscale {
             executors,

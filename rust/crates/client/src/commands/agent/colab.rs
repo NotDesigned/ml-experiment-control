@@ -11,11 +11,7 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentColabCmd) -> CommandResult
         }
         AgentColabCmd::Ls { colab_bin } => {
             let value = ml_exp_client::colab::list_sessions_view(client, &colab_bin)?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(ml_exp_client::colab::format_sessions_view(&value))
-            }
+            ctx.show(value, ml_exp_client::colab::format_sessions_view)
         }
         AgentColabCmd::Up {
             gpu,
@@ -56,14 +52,12 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentColabCmd) -> CommandResult
                     keep,
                 },
             )?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(format!(
+            ctx.show(value, |value| {
+                format!(
                     "Colab session(s) finished cleanly ({}).",
                     value["hardware"].as_str().unwrap_or("-")
-                ))
-            }
+                )
+            })
         }
         AgentColabCmd::Autoscale {
             executors,

@@ -28,9 +28,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PsArgs) -> CommandResult {
         group.as_deref(),
         executor.as_deref(),
     )?;
-    Ok(if ctx.json {
-        Output::Json(value)
-    } else {
-        Output::Text(presentation::active_runs_with_options(&value, wide))
-    })
+    Ok(ctx.show(value, |value| {
+        presentation::active_runs_with_options(value, wide)
+    }))
 }

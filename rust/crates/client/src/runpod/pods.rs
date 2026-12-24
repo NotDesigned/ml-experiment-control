@@ -202,15 +202,14 @@ pub fn up(client: &Client, opts: RunPodUpOptions) -> Result<Value, String> {
         opts.executor.clone()
     };
     let keep_pod = opts.keep || opts.detach;
-    let (agent_token, _tok_guard) = resolve_or_mint_runpod_token(
+    let (agent_token, _tok_guard) = agent_token::resolve(
         client,
-        opts.token_file.as_ref(),
+        opts.token_file.as_deref(),
         &opts.token_env,
-        &opts.work_root,
-        opts.gpus,
-        4,
+        "runpod",
+        json!({"work_root":opts.work_root,"max_gpus":opts.gpus.clamp(1, 8),"max_cpus":128,"max_memory_gb":1024,
+            "max_sessions":4,"note":format!("ml-exp agent runpod up ({resolved_executor})")}),
         opts.detach,
-        &format!("ml-exp agent runpod up ({resolved_executor})"),
     )?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)

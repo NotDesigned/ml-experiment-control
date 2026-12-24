@@ -185,11 +185,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Run, inputs: RunInputs) -> Comm
         Run::Diagnose { target, lines, .. } => {
             let value =
                 read::provider_diagnostics(client, saved.as_ref(), target.selection(), lines)?;
-            if ctx.json {
-                Output::Json(value)
-            } else {
-                Output::Text(presentation::provider_diagnostics(&value))
-            }
+            ctx.show(value, presentation::provider_diagnostics)
         }
         Run::Metrics(args) => metrics::handle(ctx, saved.as_ref(), args)?,
     })

@@ -56,9 +56,5 @@ pub(crate) fn handle(
     } else {
         ml_exp_client::runtime::execute(client, plan.ok_or("runtime plan unavailable")?, &health)?
     };
-    Ok(if ctx.json {
-        Output::Json(value)
-    } else {
-        Output::Text(presentation::runtime_view(&value))
-    })
+    Ok(ctx.show(value, presentation::runtime_view))
 }
