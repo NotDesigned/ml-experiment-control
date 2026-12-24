@@ -63,10 +63,7 @@ impl Service {
         // The same lock as a worker packet, so a report never lands after one.
         let _lock = self.lock("startup_failure.receive_startup_failure")?;
         // Authentication precedes every read of what the report says.
-        self.worker_authorized(project, run, attempt, token)?;
-        let prepared = self
-            .saved_attempt(project, run, attempt)?
-            .ok_or_else(cloud::Error::evidence)?;
+        let prepared = self.worker_attempt(project, run, attempt, token)?;
         // The token itself is not a pattern redaction knows.
         let message = clean(&report.message.replace(token, "<redacted>"));
         if message.is_empty() {

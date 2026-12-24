@@ -102,9 +102,7 @@ impl Service {
             if let Some(existing) = self.agent_broker.get_exec(&exec_id, 100) {
                 return Ok(existing);
             }
-            let (any_online, any_exec) =
-                self.agent_broker.exec_online_status(&execution.backend_id);
-            if !any_online || !any_exec {
+            if self.agent_broker.online_version(&execution.backend_id) < Some(agent::EXEC) {
                 return Err(cloud::Error {
                     code: "AGENT_OFFLINE".into(),
                     http_status: Some(503),

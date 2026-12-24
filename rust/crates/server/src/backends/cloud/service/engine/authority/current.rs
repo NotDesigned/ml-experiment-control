@@ -1,14 +1,17 @@
 //! The current execution of a Run.
 use super::*;
+use ml_exp_core::cloud::pai::Allocation;
 
 impl Service {
-    pub(super) fn current_execution_inner(
+    /// What this Attempt would run now. `frozen` is the allocation of an Attempt that was
+    /// prepared already. None asks for a new one, which also needs free storage.
+    pub(in super::super) fn current_execution(
         &self,
         project: &str,
         run_id: &str,
         attempt_id: &str,
         token: &str,
-        enforce_storage_gate: bool,
+        frozen: Option<Allocation>,
     ) -> cloud::Result<Execution> {
         let root = self.authority(project, run_id)?;
         let directory = root.child(OsStr::new(run_id), false).map_err(io)?;
@@ -40,7 +43,7 @@ impl Service {
         let backend = self.backend(&request.executor)?;
         // Pre-prepare storage health check: fail fast before consuming a launch
         // if a recent (< 30m) worker statvfs reports critically low free space.
-        if enforce_storage_gate && !backend.adapter.profile.is_agent() {
+        if frozen.is_none() && !backend.adapter.profile.is_agent() {
             if let Some(storage) = self.latest_executor_fs_capacity(&request.executor) {
                 const MIN_PREPARE_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
                 if let Some(avail) = storage["fs_avail_bytes"].as_u64() {
@@ -102,44 +105,35 @@ impl Service {
             channel,
         )
         .map_err(launch_error)?;
-        let raw_alloc = execution.allocation;
         // Explicit fallback allocation from a retry receipt (e.g. --allocation auto
         // stepping down from guaranteed to allow_idle after CheckSelfQuotaFailed).
-        let has_pinned_fallback_alloc = attempt
-            .get("native_cloud_retry")
-            .and_then(|r| r.get("fallback_allocation"))
-            .is_some();
         if let Some(fallback_alloc) = attempt
             .get("native_cloud_retry")
             .and_then(|r| r.get("fallback_allocation"))
-            .and_then(|v| {
-                serde_json::from_value::<ml_exp_core::cloud::pai::Allocation>(v.clone()).ok()
-            })
+            .and_then(|v| serde_json::from_value::<Allocation>(v.clone()).ok())
         {
             execution.allocation = fallback_alloc;
-        } else if !backend.adapter.profile.is_agent()
-            && raw_alloc == ml_exp_core::cloud::pai::Allocation::Auto
-        {
+        } else if !backend.adapter.profile.is_agent() && execution.allocation == Allocation::Auto {
             // Upfront resolution using cached self-quota + idle-pool evidence when available:
             // if self guaranteed cap is already exhausted (or < requested GPUs) AND either
             // the cluster has idle GPUs or guaranteed can never satisfy the request, start
             // directly as allow_idle; otherwise start as guaranteed (observer falls back
             // automatically if PAI reports CheckSelfQuotaFailed / GuaranteedCheckSelfFail).
             let cap_file = format!("capacity-{}.json", request.executor);
-            let use_idle_upfront = self
-                .slots
-                .entry_exists(OsStr::new(&cap_file))
-                .ok()
-                .filter(|&ok| ok)
-                .and_then(|_| read(&self.slots, &cap_file).ok())
-                .map(|doc| {
-                    super::super::retry::should_use_allow_idle_upfront(&doc, execution.job.gpus)
-                })
-                .unwrap_or(false);
-            execution.allocation = if use_idle_upfront {
-                ml_exp_core::cloud::pai::Allocation::AllowIdle
-            } else {
-                ml_exp_core::cloud::pai::Allocation::Guaranteed
+            let gpus = execution.job.gpus;
+            let use_idle_upfront = || {
+                self.slots
+                    .entry_exists(OsStr::new(&cap_file))
+                    .is_ok_and(|exists| exists)
+                    && read(&self.slots, &cap_file).is_ok_and(|doc| {
+                        super::super::retry::should_use_allow_idle_upfront(&doc, gpus)
+                    })
+            };
+            // A quota that changed after preparation must not invalidate the saved choice.
+            execution.allocation = match frozen {
+                Some(saved @ (Allocation::Guaranteed | Allocation::AllowIdle)) => saved,
+                _ if use_idle_upfront() => Allocation::AllowIdle,
+                _ => Allocation::Guaranteed,
             };
         }
         let mut package = execution
@@ -195,7 +189,6 @@ impl Service {
                 });
             }
         }
-        let _ = has_pinned_fallback_alloc;
         execution.job.command = package
             .download_command(&runtime.worker_path)
             .map_err(launch_error)?;
@@ -209,59 +202,18 @@ impl Service {
     /// next. A running Attempt stays readable and cancellable after an edit; a drifted
     /// one that has not started stays unspendable, and the remedy is a new Run.
     pub(in super::super) fn check(&self, prepared: &Prepared) -> cloud::Result<()> {
-        let mut current = self.current_execution_inner(
+        let mut current = self.current_execution(
             &prepared.execution.job.project,
             &prepared.execution.job.run_id,
             &prepared.execution.job.attempt_id,
             &prepared.execution.job.submission_token,
-            false,
+            Some(prepared.execution.allocation),
         )?;
         // The submitted command belongs to the saved Action. A change to the
         // service's public URL only affects future submissions; it cannot change
         // whether the original job's evidence is readable.
         current.job.command = prepared.execution.job.command.clone();
         current.launch_package = prepared.execution.launch_package.clone();
-        // When the frozen Run/backend requested dynamic `Allocation::Auto` (with no pinned
-        // `fallback_allocation` on the Attempt), `current_execution_inner` resolves `Auto`
-        // against live `capacity-<executor>.json` into either `Guaranteed` or `AllowIdle`.
-        // Quota fluctuations after preparation must never invalidate `check` with 409.
-        if current.allocation != prepared.execution.allocation
-            && matches!(
-                prepared.execution.allocation,
-                ml_exp_core::cloud::pai::Allocation::Guaranteed
-                    | ml_exp_core::cloud::pai::Allocation::AllowIdle
-            )
-            && matches!(
-                current.allocation,
-                ml_exp_core::cloud::pai::Allocation::Guaranteed
-                    | ml_exp_core::cloud::pai::Allocation::AllowIdle
-            )
-        {
-            let b = &prepared.execution.binding;
-            let root = self.authority(&b.project, &b.run_id)?;
-            let dir = root.child(OsStr::new(&b.run_id), false).map_err(io)?;
-            let run_doc = read(&dir, "manifest.json")?;
-            let att_doc = read(
-                &dir.child(OsStr::new("attempts"), false)
-                    .map_err(io)?
-                    .child(OsStr::new(&b.attempt_id), false)
-                    .map_err(io)?,
-                "attempt.json",
-            )?;
-            let pinned_fb = att_doc
-                .get("native_cloud_retry")
-                .and_then(|r| r.get("fallback_allocation"))
-                .is_some();
-            let run_alloc = run_doc["native_cloud"]["scheduling"]["allocation"].as_str();
-            let backend_auto = self
-                .try_backend(&prepared.execution.backend_id)
-                .is_some_and(|bk| {
-                    bk.definition.allocation == ml_exp_core::cloud::pai::Allocation::Auto
-                });
-            if !pinned_fb && (run_alloc == Some("auto") || (run_alloc.is_none() && backend_auto)) {
-                current.allocation = prepared.execution.allocation;
-            }
-        }
         if current != prepared.execution {
             return Err(cloud::Error::evidence());
         }

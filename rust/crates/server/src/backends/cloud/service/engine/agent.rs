@@ -59,28 +59,20 @@ const MAX_RETAINED_AGENT_EXECS: usize = 200;
 const MAX_EXEC_LOG_LINES: usize = 4000;
 const MAX_EXEC_LOG_BYTES: usize = 512 * 1024;
 
-pub(crate) fn version_at_least(ver: &str, min_major: u32, min_minor: u32) -> bool {
-    let mut parts = ver.trim().split('.');
-    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-    match (major, minor) {
-        (Some(maj), Some(min)) => (maj, min) >= (min_major, min_minor),
-        _ => false,
+/// The first worker versions that run training jobs, `exec`, and `exec` with code or a
+/// remote upgrade.
+const TRAINING: (u32, u32) = (0, 39);
+pub(super) const EXEC: (u32, u32) = (0, 27);
+pub(super) const EXEC_WITH_CODE: (u32, u32) = (0, 31);
+const REMOTE_UPGRADE: (u32, u32) = (0, 31);
+
+/// Major and minor. A version that cannot be read is older than every other.
+fn version(raw: &str) -> (u32, u32) {
+    let mut parts = raw.trim().split('.').map(str::parse);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
+        _ => (0, 0),
     }
-}
-
-const MIN_CLAIM_VERSION: (u32, u32) = (0, 39);
-
-fn supports_training_claim(ver: &str) -> bool {
-    version_at_least(ver, MIN_CLAIM_VERSION.0, MIN_CLAIM_VERSION.1)
-}
-
-fn version_supports_exec(ver: &str) -> bool {
-    version_at_least(ver, 0, 27)
-}
-
-fn version_supports_remote_upgrade(ver: &str) -> bool {
-    version_at_least(ver, 0, 31)
 }
 
 fn now_utc() -> (i64, String) {
@@ -205,6 +197,17 @@ pub struct SavedAgentExecutor {
     pub known_shared_datasets: Vec<SharedDataset>,
     pub created_at: String,
 }
+impl SavedAgentExecutor {
+    fn new(profile: agent::Profile, created_at: String) -> Self {
+        Self {
+            profile,
+            draining: false,
+            known_runtime_names: vec!["host".into()],
+            known_shared_datasets: Vec::new(),
+            created_at,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,12 +314,8 @@ pub struct LiveSession {
     pub draining: bool,
     #[serde(default)]
     pub uptime_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seconds_until_deadline: Option<u64>,
     #[serde(default)]
     pub force_disconnect: bool,
-    #[serde(default)]
-    pub supports_exec: bool,
     #[serde(default)]
     pub upgrade_requested: bool,
 }

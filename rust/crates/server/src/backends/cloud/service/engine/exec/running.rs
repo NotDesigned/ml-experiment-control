@@ -96,20 +96,19 @@ impl Service {
         };
 
         if backend.adapter.profile.is_agent() {
-            let (any_online, any_exec) = self.agent_broker.exec_online_status(&req.executor);
-            if !any_online {
+            let Some(version) = self.agent_broker.online_version(&req.executor) else {
                 return Err(cloud::Error {
                     code: "AGENT_OFFLINE".into(),
                     http_status: Some(503),
                     uncertain: false,
                 });
-            }
-            if !any_exec
-                || (code_grant.is_some()
-                    && !self
-                        .agent_broker
-                        .exec_with_code_online_status(&req.executor))
-            {
+            };
+            let needed = if code_grant.is_some() {
+                agent::EXEC_WITH_CODE
+            } else {
+                agent::EXEC
+            };
+            if version < needed {
                 return Err(cloud::Error {
                     code: "AGENT_UPGRADE_REQUIRED".into(),
                     http_status: Some(409),

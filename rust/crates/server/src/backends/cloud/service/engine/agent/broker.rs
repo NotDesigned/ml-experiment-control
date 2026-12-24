@@ -36,7 +36,7 @@ impl BrokerState {
         let mut compatible = false;
         for session in sessions {
             all_draining &= session.draining;
-            if supports_training_claim(&session.agent_version) {
+            if version(&session.agent_version) >= TRAINING {
                 compatible = true;
                 if !executor_draining && !session.draining {
                     return None;
@@ -50,7 +50,7 @@ impl BrokerState {
         } else {
             None
         };
-        let (major, minor) = MIN_CLAIM_VERSION;
+        let (major, minor) = TRAINING;
         let requirement = format!("training claims require ml-exp-worker-rs >= {major}.{minor}.0");
         if let Some(reason) = drain {
             return Some((
@@ -210,13 +210,7 @@ impl AgentBroker {
             let (_, now) = now_utc();
             guard.executors.insert(
                 profile.executor.clone(),
-                SavedAgentExecutor {
-                    profile: profile.clone(),
-                    draining: false,
-                    known_runtime_names: vec!["host".into()],
-                    known_shared_datasets: Vec::new(),
-                    created_at: now,
-                },
+                SavedAgentExecutor::new(profile.clone(), now.clone()),
             );
             self.save_executors_locked(&guard)?;
         }
@@ -286,6 +280,31 @@ impl AgentBroker {
             .map_err(io)?;
         state.sessions_saved_unix = now_unix;
         Ok(())
+    }
+
+    /// End a job whose agent is gone: as its finished worker reported, else as preempted for
+    /// `otherwise`. With neither, the job stays as it is. Returns whether it changed.
+    pub(super) fn end_lost_job(
+        &self,
+        job: &mut AgentJobRecord,
+        otherwise: Option<String>,
+        now: &str,
+        now_unix: i64,
+    ) -> bool {
+        if let Some((state, exit_code, reason)) = self.worker_terminal_receipt(job) {
+            job.provider_state = state.into();
+            job.exit_code = exit_code;
+            job.reason = reason;
+            job.worker_receipt_delivered = true;
+        } else if otherwise.is_some() {
+            job.provider_state = "Preempted".into();
+            job.reason = otherwise;
+        } else {
+            return false;
+        }
+        job.updated_at = now.into();
+        job.updated_unix = now_unix;
+        true
     }
 
     /// Inspect an Attempt's sealed worker-exchange receipt on disk, if any, so an expired

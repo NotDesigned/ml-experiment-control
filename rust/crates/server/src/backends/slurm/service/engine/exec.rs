@@ -34,10 +34,6 @@ fn sanitize_env_alias(alias: &str) -> String {
 }
 
 impl Service {
-    pub fn has_executor(&self, executor: &str) -> bool {
-        self.backends.contains_key(executor)
-    }
-
     pub(crate) fn is_baremetal(&self, executor: &str) -> bool {
         self.backends
             .get(executor)

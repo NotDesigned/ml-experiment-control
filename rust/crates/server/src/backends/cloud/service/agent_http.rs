@@ -112,7 +112,7 @@ async fn register(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
         Err(e) => return http_effect::failure(e),
     };
     match tokio::task::spawn_blocking(move || {
-        let auth = cloud.agent_authenticate(&token)?;
+        let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_register(&auth, req)
     })
     .await
@@ -143,7 +143,7 @@ async fn heartbeat(
         Err(e) => return http_effect::failure(e),
     };
     match tokio::task::spawn_blocking(move || {
-        let auth = cloud.agent_authenticate(&token)?;
+        let auth = cloud.agent_broker().authenticate_token(&token)?;
         cloud.agent_heartbeat(&auth, req)
     })
     .await
@@ -177,7 +177,7 @@ async fn claim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
 
     let auth = match tokio::task::spawn_blocking({
         let cloud = cloud.clone();
-        move || cloud.agent_authenticate(&token)
+        move || cloud.agent_broker().authenticate_token(&token)
     })
     .await
     {
@@ -271,8 +271,8 @@ async fn job_state(
         Err(e) => return http_effect::failure(e),
     };
     match tokio::task::spawn_blocking(move || {
-        let auth = cloud.agent_authenticate(&token)?;
-        cloud.agent_report_state(&auth, &job_id, req)
+        let auth = cloud.agent_broker().authenticate_token(&token)?;
+        cloud.agent_broker().report_job_state(&auth, &job_id, req)
     })
     .await
     {
@@ -301,8 +301,8 @@ async fn exec_state(
         Err(e) => return http_effect::failure(e),
     };
     match tokio::task::spawn_blocking(move || {
-        let auth = cloud.agent_authenticate(&token)?;
-        cloud.agent_report_exec_state(&auth, &exec_id, req)
+        let auth = cloud.agent_broker().authenticate_token(&token)?;
+        cloud.agent_broker().report_exec_state(&auth, &exec_id, req)
     })
     .await
     {

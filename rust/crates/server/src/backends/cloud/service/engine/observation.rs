@@ -129,10 +129,8 @@ impl Service {
         }
         Ok(Some(value))
     }
-    /// The current Attempt's Submission, as a listing for clients without saved state.
-    pub fn run_submissions(&self, project: &str, run: &str) -> cloud::Result<Vec<Value>> {
-        self.submissions_for_attempt(project, run, None)
-    }
+    /// The Submission of this Attempt, or of the current one, as a listing for clients
+    /// without saved state.
     pub fn submissions_for_attempt(
         &self,
         project: &str,
@@ -234,17 +232,7 @@ impl Service {
         self.run_list_meta_inner(project, run, attempt, true, None)
     }
 
-    /// Lightweight variant that skips SQLite `actions.observe` (useful when scanning
-    /// hundreds of terminal runs to filter by state).
-    pub fn run_list_meta_fast(
-        &self,
-        project: &str,
-        run: &str,
-        attempt: Option<&str>,
-    ) -> cloud::Result<Option<Value>> {
-        self.run_list_meta_filtered(project, run, attempt, None)
-    }
-
+    /// Without the Action's status, which is slow to read for hundreds of Runs.
     pub fn run_list_meta_filtered(
         &self,
         project: &str,

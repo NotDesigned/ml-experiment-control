@@ -8,8 +8,10 @@ impl Service {
         &self.agent_broker
     }
 
-    pub fn reap_agent_leases(&self) {
-        self.agent_broker.reap_expired();
+    /// Whether the executor exists and is not an agent.
+    fn other_backend(&self, executor: &str) -> bool {
+        self.try_backend(executor)
+            .is_some_and(|b| !b.adapter.profile.is_agent())
     }
 
     pub(in super::super) fn register_dynamic_agent_backend(
@@ -34,31 +36,13 @@ impl Service {
     }
 
     pub fn agent_create_token(&self, req: CreateAgentTokenRequest) -> cloud::Result<Value> {
-        let (view, maybe_profile) = self.agent_broker.create_token(req, |ex| {
-            self.backend(ex)
-                .ok()
-                .is_some_and(|b| !b.adapter.profile.is_agent())
-        })?;
+        let (view, maybe_profile) = self
+            .agent_broker
+            .create_token(req, |ex| self.other_backend(ex))?;
         if let Some(profile) = maybe_profile {
             self.register_dynamic_agent_backend(&profile)?;
         }
         Ok(view)
-    }
-
-    pub fn agent_list_tokens(&self) -> cloud::Result<Value> {
-        self.agent_broker.list_tokens()
-    }
-
-    pub fn agent_revoke_token(&self, token_id: &str) -> cloud::Result<Value> {
-        self.agent_broker.revoke_token(token_id)
-    }
-
-    pub fn agent_list(&self) -> Value {
-        self.agent_broker.list_agents_view()
-    }
-
-    pub fn agent_set_draining(&self, executor: &str, draining: bool) -> cloud::Result<Value> {
-        self.agent_broker.set_executor_draining(executor, draining)
     }
 
     pub fn agent_request_upgrade(&self, executor: &str) -> cloud::Result<Value> {
@@ -71,19 +55,13 @@ impl Service {
         &self,
         req: ProvisionerHeartbeatRequest,
     ) -> cloud::Result<ProvisionerHeartbeatResponse> {
-        let (resp, new_profiles) = self.agent_broker.provisioner_heartbeat(req, |ex| {
-            self.backend(ex)
-                .ok()
-                .is_some_and(|b| !b.adapter.profile.is_agent())
-        })?;
+        let (resp, new_profiles) = self
+            .agent_broker
+            .provisioner_heartbeat(req, |ex| self.other_backend(ex))?;
         for profile in &new_profiles {
             self.register_dynamic_agent_backend(profile)?;
         }
         Ok(resp)
-    }
-
-    pub fn agent_authenticate(&self, bearer: &str) -> cloud::Result<AuthorizedToken> {
-        self.agent_broker.authenticate_token(bearer)
     }
 
     pub fn agent_register(
@@ -94,11 +72,7 @@ impl Service {
         let expected_worker = self.builds.as_ref().map(|b| b.worker_sha256.clone());
         let (resp, maybe_profile) =
             self.agent_broker
-                .register(auth, req, expected_worker, |ex| {
-                    self.backend(ex)
-                        .ok()
-                        .is_some_and(|b| !b.adapter.profile.is_agent())
-                })?;
+                .register(auth, req, expected_worker, |ex| self.other_backend(ex))?;
         if let Some(profile) = maybe_profile {
             self.register_dynamic_agent_backend(&profile)?;
         }
@@ -169,24 +143,6 @@ impl Service {
         }
         let job = self.agent_claim_once(auth, req)?;
         Ok(ClaimResponse { job, exec: None })
-    }
-
-    pub fn agent_report_exec_state(
-        &self,
-        auth: &AuthorizedToken,
-        exec_id: &str,
-        req: ExecStateReport,
-    ) -> cloud::Result<ExecStateResponse> {
-        self.agent_broker.report_exec_state(auth, exec_id, req)
-    }
-
-    pub fn agent_report_state(
-        &self,
-        auth: &AuthorizedToken,
-        job_id: &str,
-        req: JobStateReport,
-    ) -> cloud::Result<JobStateResponse> {
-        self.agent_broker.report_job_state(auth, job_id, req)
     }
 
     pub fn agent_worker_binary(&self) -> cloud::Result<(String, exchange::WorkerContent)> {

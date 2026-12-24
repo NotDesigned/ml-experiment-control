@@ -97,7 +97,6 @@ impl AgentBroker {
         sess.last_heartbeat_unix = now_unix;
         sess.last_heartbeat_at = now_rfc;
         sess.disk_avail_bytes = req.disk_avail_bytes;
-        sess.supports_exec = true;
         if sess.draining {
             return Ok(None);
         }

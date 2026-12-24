@@ -34,9 +34,6 @@ impl Service {
             .saved_attempt(project, run, attempt)?
             .ok_or_else(missing)?;
         self.require_live(project, run)?;
-        if prepared.execution.job.attempt_id != attempt {
-            return Err(missing());
-        }
         // A Run the provider stopped never writes its own end into the journal.
         let provider_ended =
             crate::tracking::Source::provider_terminal(self, project, run, attempt)

@@ -2,14 +2,14 @@
 use super::*;
 
 impl Service {
-    /// The frozen package of exactly the Attempt this token was issued for.
-    pub(in super::super) fn worker_authorized(
+    /// Exactly the Attempt this token was issued for, while its Run exists.
+    pub(in super::super) fn worker_attempt(
         &self,
         project: &str,
         run: &str,
         attempt: &str,
         token: &str,
-    ) -> cloud::Result<ml_exp_core::cloud::launch::Package> {
+    ) -> cloud::Result<Prepared> {
         let denied = || cloud::Error {
             code: "WORKER_AUTH_REQUIRED".into(),
             http_status: Some(401),
@@ -27,7 +27,18 @@ impl Service {
             return Err(denied());
         }
         self.require_live(project, run)?;
-        prepared
+        Ok(prepared)
+    }
+
+    /// The frozen package of that Attempt.
+    pub(in super::super) fn worker_authorized(
+        &self,
+        project: &str,
+        run: &str,
+        attempt: &str,
+        token: &str,
+    ) -> cloud::Result<ml_exp_core::cloud::launch::Package> {
+        self.worker_attempt(project, run, attempt, token)?
             .execution
             .package()
             .map_err(why!(cloud::Error::evidence()))

@@ -378,10 +378,6 @@ pub(crate) fn extract_exec_logs_and_exit(diag: &Value) -> (Vec<String>, Option<i
 }
 
 impl Service {
-    pub fn has_executor(&self, executor: &str) -> bool {
-        self.try_backend(executor).is_some()
-    }
-
     pub fn default_executor_id(&self) -> Option<String> {
         self.all_backends().into_iter().next().map(|(k, _)| k)
     }

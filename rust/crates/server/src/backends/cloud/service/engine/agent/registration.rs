@@ -54,13 +54,7 @@ impl AgentBroker {
             let profile = auth.template.to_profile(&resolved_executor)?;
             guard.executors.insert(
                 resolved_executor.clone(),
-                SavedAgentExecutor {
-                    profile: profile.clone(),
-                    draining: false,
-                    known_runtime_names: vec!["host".into()],
-                    known_shared_datasets: Vec::new(),
-                    created_at: now_rfc.clone(),
-                },
+                SavedAgentExecutor::new(profile.clone(), now_rfc.clone()),
             );
             self.save_executors_locked(&guard)?;
             newly_created = Some(profile);
@@ -156,17 +150,7 @@ impl AgentBroker {
             guard.sessions.remove(&old_sid);
             for job in guard.jobs.values_mut() {
                 if !job.is_terminal() && job.session_id.as_deref() == Some(old_sid.as_str()) {
-                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
-                        job.provider_state = prov_state.into();
-                        job.exit_code = code;
-                        job.reason = reason;
-                        job.worker_receipt_delivered = true;
-                    } else {
-                        job.provider_state = "Preempted".into();
-                        job.reason = Some(AGENT_RESTARTED_REASON.into());
-                    }
-                    job.updated_at = now_rfc.clone();
-                    job.updated_unix = now_unix;
+                    self.end_lost_job(job, Some(AGENT_RESTARTED_REASON.into()), &now_rfc, now_unix);
                     jobs_dirty = true;
                 }
             }
@@ -224,10 +208,6 @@ impl AgentBroker {
                 leased_by_job_id: None,
             })
             .collect();
-        let secs_until = req
-            .session_deadline_unix
-            .map(|d| d.saturating_sub(now_unix).max(0) as u64);
-        let supports_exec = version_supports_exec(&req.agent_version);
         guard.sessions.insert(
             session_id.clone(),
             LiveSession {
@@ -255,9 +235,7 @@ impl AgentBroker {
                 last_heartbeat_unix: now_unix,
                 draining: false,
                 uptime_secs: 0,
-                seconds_until_deadline: secs_until,
                 force_disconnect: false,
-                supports_exec,
                 upgrade_requested: false,
             },
         );

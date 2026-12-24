@@ -336,9 +336,6 @@ impl Service {
             }
             return Ok((document, Some((context.storage_scope, context.state_root))));
         };
-        if prepared.execution.job.attempt_id != reference.attempt_id {
-            return Err(cloud::Error::evidence());
-        }
         let cross_executor = prepared.execution.backend_id != executor;
         let b = &prepared.execution.binding;
         let root = self

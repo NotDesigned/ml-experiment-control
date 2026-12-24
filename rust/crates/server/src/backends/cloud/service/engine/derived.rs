@@ -26,9 +26,6 @@ impl Service {
             .fence
             .existing_observation_guard(project, run)
             .map_err(why!(cloud::Error::evidence()))?;
-        if prepared.execution.job.attempt_id != attempt {
-            return Err(missing());
-        }
         let records = self.exchange_records(&prepared)?;
         self.still_live(&fence, project, run)?;
         Ok((fence, records))

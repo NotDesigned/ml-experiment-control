@@ -118,7 +118,7 @@ impl AgentBroker {
                 "session_id": s.session_id,
                 "hostname": s.hostname,
                 "agent_version": s.agent_version,
-                "sdk_ready": !s.draining && !s.force_disconnect && supports_training_claim(&s.agent_version),
+                "sdk_ready": !s.draining && !s.force_disconnect && version(&s.agent_version) >= TRAINING,
                 "worker_sha256": s.worker_sha256,
                 "work_root": s.work_root,
                 "ephemeral": s.ephemeral,

@@ -2,35 +2,25 @@
 use super::*;
 
 impl Service {
-    pub(super) fn debug_effect(
+    /// Create the machine once. None when it was asked for before.
+    fn create_machine(
         &self,
         saved: &mut Saved,
-        label: &str,
         client: &Client,
         request: ml_exp_core::cloud::Request,
     ) -> cloud::Result<Option<Value>> {
-        if saved.claims.contains(label) {
+        if saved.claims.contains("create") {
             return Ok(None);
         }
-        saved.claims.insert(label.into());
+        saved.claims.insert("create".into());
         self.debug_save(saved)?;
         let result = self.debug_call(saved, client, &request);
-        if label == "create"
-            && matches!(
-                request.endpoint,
-                ml_exp_core::cloud::Endpoint::Pai {
-                    product: ml_exp_core::cloud::Product::PaiDsw,
-                    ..
-                }
-            )
-        {
-            if let Err(error) = &result {
-                if let Some(rejection) = CreateRejection::from_error(error) {
-                    saved.create_rejection = Some(rejection);
-                    saved.terminal = true;
-                    saved.network_clean = true;
-                    self.debug_save(saved)?;
-                }
+        if let Err(error) = &result {
+            if let Some(rejection) = CreateRejection::from_error(error) {
+                saved.create_rejection = Some(rejection);
+                saved.terminal = true;
+                saved.network_clean = true;
+                self.debug_save(saved)?;
             }
         }
         result.map(Some)
@@ -89,7 +79,7 @@ impl Service {
                 let create = profile
                     .create(&saved.recipe)
                     .map_err(why!(cloud::Error::configuration()))?;
-                let response = self.debug_effect(&mut saved, "create", client, create)?;
+                let response = self.create_machine(&mut saved, client, create)?;
                 if let Some(id) = response.as_ref().and_then(|v| v["InstanceId"].as_str()) {
                     ml_exp_core::identity::validate_id(id)
                         .map_err(why!(cloud::Error::evidence()))?;

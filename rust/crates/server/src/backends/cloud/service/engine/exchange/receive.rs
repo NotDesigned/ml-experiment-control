@@ -11,40 +11,9 @@ impl Service {
         packet: &Packet,
         now: &str,
     ) -> cloud::Result<Ack> {
-        let denied = || cloud::Error {
-            code: "WORKER_AUTH_REQUIRED".into(),
-            http_status: Some(401),
-            uncertain: false,
-        };
         // Authentication precedes journal creation, packet processing and any write.
         let _lock = self.lock("exchange.receive")?;
-        let prepared = self
-            .saved_attempt(project, run, attempt)?
-            .ok_or_else(denied)?;
-        if attempt != prepared.execution.job.attempt_id {
-            return Err(denied());
-        }
-        let expected = self
-            .exchange
-            .as_ref()
-            .ok_or_else(denied)?
-            .channel(&self.workspace, &prepared.execution)?;
-        if !bool::from(expected.token.as_bytes().ct_eq(token.as_bytes())) {
-            return Err(denied());
-        }
-        self.require_live(project, run)?;
-        if self
-            .actions
-            .observe(
-                prepared.plan["action_id"]
-                    .as_str()
-                    .ok_or_else(cloud::Error::evidence)?,
-            )
-            .map_err(op)?["execution"]["status"]
-            != "VERIFIED"
-        {
-            return Err(cloud::Error::evidence());
-        }
+        let prepared = self.worker_authority(project, run, attempt, token)?;
         let guard = self
             .fence
             .existing_observation_guard(project, run)
@@ -239,9 +208,6 @@ impl Service {
             .saved_attempt(project, run, attempt)?
             .ok_or_else(missing)?;
         self.require_live(project, run)?;
-        if prepared.execution.job.attempt_id != attempt {
-            return Err(missing());
-        }
         let context = self.checkpoint_context(&prepared)?;
         let store = crate::checkpoints::Store::open_existing(&self.settings.registry_root)
             .map_err(why!(cloud::Error::evidence()))?;

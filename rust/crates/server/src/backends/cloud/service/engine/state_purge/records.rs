@@ -213,7 +213,7 @@ impl Service {
         };
         match backend.adapter.profile {
             crate::backends::cloud::adapter::Profile::Agent(ref p) if p.ephemeral => {
-                !self.agent_broker.exec_online_status(backend_id).0
+                self.agent_broker.online_version(backend_id).is_none()
             }
             _ => false,
         }
@@ -228,8 +228,7 @@ impl Service {
         }
         match backend.adapter.profile {
             crate::backends::cloud::adapter::Profile::Agent(ref p) if !p.ephemeral => {
-                let (any_online, any_exec) = self.agent_broker.exec_online_status(backend_id);
-                !any_online || !any_exec
+                self.agent_broker.online_version(backend_id) < Some(agent::EXEC)
             }
             _ => false,
         }

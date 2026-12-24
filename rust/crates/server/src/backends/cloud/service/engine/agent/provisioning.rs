@@ -61,13 +61,7 @@ impl AgentBroker {
                 let profile = matched_tpl.to_profile(ex)?;
                 guard.executors.insert(
                     ex.to_owned(),
-                    SavedAgentExecutor {
-                        profile: profile.clone(),
-                        draining: false,
-                        known_runtime_names: vec!["host".into()],
-                        known_shared_datasets: Vec::new(),
-                        created_at: now_rfc.clone(),
-                    },
+                    SavedAgentExecutor::new(profile.clone(), now_rfc.clone()),
                 );
                 created_profiles.push(profile);
                 executors_dirty = true;

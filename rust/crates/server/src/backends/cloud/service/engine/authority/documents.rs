@@ -291,14 +291,4 @@ impl Service {
             .map_err(why!(cloud::Error::evidence()))?
             .is_some_and(|package| package.checkpoint_archive))
     }
-
-    pub(in super::super) fn current_execution(
-        &self,
-        project: &str,
-        run_id: &str,
-        attempt_id: &str,
-        token: &str,
-    ) -> cloud::Result<Execution> {
-        self.current_execution_inner(project, run_id, attempt_id, token, true)
-    }
 }

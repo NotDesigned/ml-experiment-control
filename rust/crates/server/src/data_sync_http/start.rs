@@ -30,16 +30,16 @@ pub(super) async fn start_sync(
 
             let from_is_cloud = cloud
                 .as_ref()
-                .is_some_and(|c| c.has_executor(&req.from_executor));
+                .is_some_and(|c| c.accepts(&req.from_executor));
             let from_is_slurm = slurm
                 .as_ref()
-                .is_some_and(|s| s.has_executor(&req.from_executor));
+                .is_some_and(|s| s.accepts(&req.from_executor));
             let to_is_cloud = cloud
                 .as_ref()
-                .is_some_and(|c| c.has_executor(&req.to_executor));
+                .is_some_and(|c| c.accepts(&req.to_executor));
             let to_is_slurm = slurm
                 .as_ref()
-                .is_some_and(|s| s.has_executor(&req.to_executor));
+                .is_some_and(|s| s.accepts(&req.to_executor));
 
             if !from_is_cloud && !from_is_slurm {
                 return Err(error(

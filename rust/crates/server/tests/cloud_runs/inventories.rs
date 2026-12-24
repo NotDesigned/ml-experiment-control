@@ -396,7 +396,9 @@ pub(super) fn a_full_inventory_reaches_the_package(
     assert_eq!(progress["attempt_id"], "attempt-001");
     assert_eq!(progress["availability"], "NOT_REPORTED");
     assert!(progress.get("input_delivery").is_none());
-    let listed = service.run_submissions("demo", "full-inventory").unwrap();
+    let listed = service
+        .submissions_for_attempt("demo", "full-inventory", None)
+        .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["submission_id"], action);
     assert_eq!(

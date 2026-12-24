@@ -40,6 +40,7 @@ impl Service {
                 run,
                 &attempt_id,
                 &format!("{:032x}", u128::from_be_bytes(token)),
+                None,
             )?;
             if attempt_id != "attempt-001" {
                 let run_dir = root.child(OsStr::new(run), false).map_err(io)?;

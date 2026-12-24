@@ -26,7 +26,7 @@ pub(super) async fn worker_binary(
     };
     let fetched: Result<(String, WorkerContent), Error> =
         match tokio::task::spawn_blocking(move || {
-            let _auth = cloud.agent_authenticate(&token)?;
+            let _auth = cloud.agent_broker().authenticate_token(&token)?;
             cloud.agent_worker_binary()
         })
         .await
@@ -74,7 +74,7 @@ pub(super) async fn worker_binary(
 pub(super) async fn list_agents(State(state): State<Arc<AppState>>) -> Response {
     http_effect::execute(state, OnTimeout::NoEffect, |api, _| {
         let cloud = api.cloud_only()?;
-        let mut value = cloud.agent_list();
+        let mut value = cloud.agent_broker().list_agents_view();
         if let Some(rows) = value["agents"].as_array_mut() {
             crate::capacity_http::apply_listing_preferences(rows);
         }
@@ -98,7 +98,7 @@ pub(super) async fn create_token(State(state): State<Arc<AppState>>, body: Bytes
 pub(super) async fn list_tokens(State(state): State<Arc<AppState>>) -> Response {
     http_effect::execute(state, OnTimeout::NoEffect, |api, _| {
         let cloud = api.cloud_only()?;
-        cloud.agent_list_tokens().map_err(Into::into)
+        cloud.agent_broker().list_tokens().map_err(Into::into)
     })
     .await
 }
@@ -109,7 +109,10 @@ pub(super) async fn revoke_token(
 ) -> Response {
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let cloud = api.cloud_only()?;
-        cloud.agent_revoke_token(&token_id).map_err(Into::into)
+        cloud
+            .agent_broker()
+            .revoke_token(&token_id)
+            .map_err(Into::into)
     })
     .await
 }
@@ -136,7 +139,8 @@ pub(super) async fn drain_executor(
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let cloud = api.cloud_only()?;
         cloud
-            .agent_set_draining(&executor, req.draining)
+            .agent_broker()
+            .set_executor_draining(&executor, req.draining)
             .map_err(Into::into)
     })
     .await

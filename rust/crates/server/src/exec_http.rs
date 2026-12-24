@@ -279,7 +279,7 @@ async fn start_exec(
             return Err(invalid("specify `--executor <name>`"));
         };
         let cancelled = AtomicBool::new(false);
-        if let Some(cloud) = api_svc.cloud().filter(|c| c.has_executor(&executor)) {
+        if let Some(cloud) = api_svc.cloud().filter(|c| c.accepts(&executor)) {
             let now = time::OffsetDateTime::from_unix_timestamp(now_f as i64)
                 .map_err(|_| error(500, "CLOCK_ERROR", "invalid clock timestamp"))?
                 .format(&time::format_description::well_known::Rfc3339)
@@ -303,7 +303,7 @@ async fn start_exec(
                 .start_ephemeral_exec(creq, &now, &cancelled)
                 .map_err(Error::from);
         }
-        if let Some(slurm) = api_svc.submissions().filter(|s| s.has_executor(&executor)) {
+        if let Some(slurm) = api_svc.submissions().filter(|s| s.accepts(&executor)) {
             // This path runs over SSH on the login node, outside any allocation.
             if req.gpus > 0 && !slurm.is_baremetal(&executor) {
                 return Err(error(

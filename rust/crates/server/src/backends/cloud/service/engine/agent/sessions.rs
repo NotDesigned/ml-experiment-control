@@ -37,17 +37,12 @@ impl AgentBroker {
             sessions_dirty = true;
             for job in state.jobs.values_mut() {
                 if !job.is_terminal() && job.session_id.as_deref() == Some(sid.as_str()) {
-                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
-                        job.provider_state = prov_state.into();
-                        job.exit_code = code;
-                        job.reason = reason;
-                        job.worker_receipt_delivered = true;
-                    } else {
-                        job.provider_state = "Preempted".into();
-                        job.reason = Some(format!("agent heartbeat expired ({ttl}s TTL)"));
-                    }
-                    job.updated_at = now_rfc.to_owned();
-                    job.updated_unix = now_unix;
+                    self.end_lost_job(
+                        job,
+                        Some(format!("agent heartbeat expired ({ttl}s TTL)")),
+                        now_rfc,
+                        now_unix,
+                    );
                     jobs_dirty = true;
                 }
             }
@@ -86,17 +81,12 @@ impl AgentBroker {
             if now_unix.saturating_sub(job.updated_unix) <= ttl as i64 {
                 continue;
             }
-            if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
-                job.provider_state = prov_state.into();
-                job.exit_code = code;
-                job.reason = reason;
-                job.worker_receipt_delivered = true;
-            } else {
-                job.provider_state = "Preempted".into();
-                job.reason = Some(format!("orphaned agent session expired ({ttl}s TTL)"));
-            }
-            job.updated_at = now_rfc.to_owned();
-            job.updated_unix = now_unix;
+            self.end_lost_job(
+                job,
+                Some(format!("orphaned agent session expired ({ttl}s TTL)")),
+                now_rfc,
+                now_unix,
+            );
             jobs_dirty = true;
         }
 
@@ -201,13 +191,7 @@ impl AgentBroker {
             } else {
                 guard.executors.insert(
                     ex.clone(),
-                    SavedAgentExecutor {
-                        profile: sample_profile.clone(),
-                        draining: false,
-                        known_runtime_names: vec!["host".into()],
-                        known_shared_datasets: Vec::new(),
-                        created_at: now_rfc.clone(),
-                    },
+                    SavedAgentExecutor::new(sample_profile.clone(), now_rfc.clone()),
                 );
                 self.save_executors_locked(&guard)?;
                 created_profile = Some(sample_profile);
@@ -332,7 +316,7 @@ impl AgentBroker {
                 already_current_sessions.push(sess.session_id.clone());
                 continue;
             }
-            if version_supports_remote_upgrade(&sess.agent_version) {
+            if version(&sess.agent_version) >= REMOTE_UPGRADE {
                 sess.upgrade_requested = true;
                 upgrading_sessions.push(sess.session_id.clone());
             } else {

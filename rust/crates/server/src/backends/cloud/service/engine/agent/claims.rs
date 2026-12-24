@@ -46,17 +46,12 @@ impl AgentBroker {
         sess.last_heartbeat_at = now_rfc.clone();
         sess.draining = req.draining || sess.upgrade_requested;
         sess.uptime_secs = req.uptime_secs;
-        sess.seconds_until_deadline = req.seconds_until_deadline.or_else(|| {
-            sess.session_deadline_unix
-                .map(|d| d.saturating_sub(now_unix).max(0) as u64)
-        });
         if !req.gpus.is_empty() {
             sess.gpu_heartbeats = req.gpus;
         }
         sess.disk_avail_bytes = req.disk_avail_bytes;
         let executor_id = sess.executor_id.clone();
-        let emit_upgrade =
-            sess.upgrade_requested && version_supports_remote_upgrade(&sess.agent_version);
+        let emit_upgrade = sess.upgrade_requested && version(&sess.agent_version) >= REMOTE_UPGRADE;
 
         let executor_draining = guard
             .executors
@@ -115,16 +110,9 @@ impl AgentBroker {
                 } else if job.provider_state != "Claimed"
                     && !active_job_ids.contains(job.job_id.as_str())
                     && now_unix.saturating_sub(job.updated_unix) > 15
+                    && self.end_lost_job(job, None, &now_rfc, now_unix)
                 {
-                    if let Some((prov_state, code, reason)) = self.worker_terminal_receipt(job) {
-                        job.provider_state = prov_state.into();
-                        job.exit_code = code;
-                        job.reason = reason;
-                        job.worker_receipt_delivered = true;
-                        job.updated_at = now_rfc.clone();
-                        job.updated_unix = now_unix;
-                        jobs_dirty = true;
-                    }
+                    jobs_dirty = true;
                 }
             }
         }
@@ -193,10 +181,7 @@ impl AgentBroker {
         sess.last_heartbeat_unix = now_unix;
         sess.last_heartbeat_at = now_rfc.clone();
         sess.disk_avail_bytes = req.disk_avail_bytes;
-        if req.supports_exec {
-            sess.supports_exec = true;
-        }
-        if sess.draining || !supports_training_claim(&sess.agent_version) {
+        if sess.draining || version(&sess.agent_version) < TRAINING {
             return Ok(None);
         }
         let executor_id = sess.executor_id.clone();
@@ -315,39 +300,17 @@ impl AgentBroker {
         Ok(None)
     }
 
-    /// Check whether `executor` has any online session and whether at least one
-    /// supports ephemeral `ml-exp exec` (`v0.27.0+`).
-    pub fn exec_online_status(&self, executor: &str) -> (bool, bool) {
+    /// The newest worker version among the online agents of an executor.
+    pub fn online_version(&self, executor: &str) -> Option<(u32, u32)> {
         let (now_unix, now_rfc) = now_utc();
-        let Ok(mut guard) = self.state.lock() else {
-            return (false, false);
-        };
+        let mut guard = self.state.lock().ok()?;
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
-        let mut any_online = false;
-        let mut any_exec = false;
-        for s in guard.sessions.values() {
-            if s.executor_id == executor && !s.force_disconnect && !s.draining {
-                any_online = true;
-                if s.supports_exec || version_supports_exec(&s.agent_version) {
-                    any_exec = true;
-                }
-            }
-        }
-        (any_online, any_exec)
-    }
-
-    pub fn exec_with_code_online_status(&self, executor: &str) -> bool {
-        let (now_unix, now_rfc) = now_utc();
-        let Ok(mut guard) = self.state.lock() else {
-            return false;
-        };
-        self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
-        guard.sessions.values().any(|s| {
-            s.executor_id == executor
-                && !s.force_disconnect
-                && !s.draining
-                && version_at_least(&s.agent_version, 0, 31)
-        })
+        guard
+            .sessions
+            .values()
+            .filter(|s| s.executor_id == executor && !s.force_disconnect && !s.draining)
+            .map(|s| version(&s.agent_version))
+            .max()
     }
 
     pub fn exec_code_source(&self, exec_id: &str) -> Option<String> {

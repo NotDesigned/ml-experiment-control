@@ -8,7 +8,6 @@ use ml_exp_core::{
     },
     cloud::exchange::{ArtifactOperation, ArtifactRequest},
 };
-use subtle::ConstantTimeEq;
 
 // Mirror publish_for_sync without creating or modifying a training receipt.
 fn publication_allowed(
@@ -155,6 +154,7 @@ impl Service {
                 uncertain: true,
             }))
     }
+    /// The Attempt whose worker holds this token, when its submission is verified.
     pub(super) fn worker_authority(
         &self,
         project: &str,
@@ -162,33 +162,11 @@ impl Service {
         attempt: &str,
         token: &str,
     ) -> cloud::Result<Prepared> {
-        let denied = || cloud::Error {
-            code: "WORKER_AUTH_REQUIRED".into(),
-            http_status: Some(401),
-            uncertain: false,
-        };
-        let prepared = self
-            .saved_attempt(project, run, attempt)?
-            .ok_or_else(denied)?;
-        let channel = self
-            .exchange
-            .as_ref()
-            .ok_or_else(denied)?
-            .channel(&self.workspace, &prepared.execution)?;
-        if !bool::from(channel.token.as_bytes().ct_eq(token.as_bytes())) {
-            return Err(denied());
-        }
-        self.require_live(project, run)?;
-        if self
-            .actions
-            .observe(
-                prepared.plan["action_id"]
-                    .as_str()
-                    .ok_or_else(cloud::Error::evidence)?,
-            )
-            .map_err(op)?["execution"]["status"]
-            != "VERIFIED"
-        {
+        let prepared = self.worker_attempt(project, run, attempt, token)?;
+        let action = prepared.plan["action_id"]
+            .as_str()
+            .ok_or_else(cloud::Error::evidence)?;
+        if self.actions.observe(action).map_err(op)?["execution"]["status"] != "VERIFIED" {
             return Err(cloud::Error::evidence());
         }
         Ok(prepared)
