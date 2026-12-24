@@ -137,30 +137,7 @@ pub fn documents(
         // Two different evaluators must never silently share a scientific protocol.
         protocol["periodic_eval"] = json!({"label":plan.label,"command":plan.command,"executor":plan.executor,"runtime_id":plan.runtime_id});
     }
-    if !request.data.is_empty() {
-        protocol["data"] = json!(request.data);
-    }
-    if !request.env.is_empty() {
-        protocol["env"] = json!(request.env);
-    }
-    if let Some(preparation) = &request.data_preparation {
-        protocol["data_preparation"] = json!(preparation);
-    }
-    if let Some(reference) = &request.resume_from {
-        protocol["resume_from"] = json!(reference);
-    }
-    if let Some(code) = &request.code_source_id {
-        protocol["code_source_id"] = json!(code);
-    }
-    if !request.mount_runs.is_empty() {
-        protocol["mount_runs"] = json!(request.mount_runs);
-    }
-    if !request.shared_data.is_empty() {
-        protocol["shared_data"] = json!(request.shared_data);
-    }
-    if request.torchrun {
-        protocol["torchrun"] = json!(true);
-    }
+    request.record_protocol(&mut protocol);
     let protocol_id = digest(&protocol)?;
     // Validate arbitrary project schemas without inventing scientific metrics.
     crate::metrics::MetricSchema::from_value(&request.metrics_schema.to_value())
@@ -177,39 +154,12 @@ pub fn documents(
         "native_creation":{"format":"native-cloud-run.v1","request_sha256":request.identity(project).map_err(|_|Error("Run request hash"))?,
             "project_sha256":authority.project_sha256,"source_receipt_sha256":authority.source_receipt_sha256,"backend_config_sha256":authority.profile_sha256,
             "runtime_sha256":digest(&json!(runtime))?}});
-    if let Some(view) = &request.workspace {
-        run["workspace"] = json!(view);
-    }
-    if !request.display.is_empty() {
-        run["display"] = json!(request.display);
-    }
-    if let Some(group) = &request.group {
-        run["group"] = json!(group);
-    }
-    if !datasets.is_empty() {
-        run["native_datasets"] = json!(datasets);
-    }
-    if let Some(checkpoint) = authority.checkpoint {
-        run["resume_from"] = json!(request.resume_from);
-        run["native_checkpoint"] = checkpoint.clone();
-    }
-    run["native_cloud"]["data_root"] = json!(authority.data_root);
-    run["native_cloud"]["target"] = json!(authority.target);
-    if let Some(wandb) = &request.wandb {
-        run["wandb"] = wandb.to_value();
-    }
-    if let Some(mlflow) = &request.mlflow {
-        run["mlflow"] = mlflow.to_value();
-    }
-    if let Some(policy) = &request.artifacts {
-        run["artifacts"] = json!(policy);
-    }
+    request.record_description(&mut run, &datasets, authority.checkpoint);
     if !request.env.is_empty() {
         run["env"] = json!(request.env);
     }
-    if let Some(preparation) = &request.data_preparation {
-        run["data_preparation"] = json!(preparation);
-    }
+    run["native_cloud"]["data_root"] = json!(authority.data_root);
+    run["native_cloud"]["target"] = json!(authority.target);
     if let Some(policy) = &request.scheduling {
         run["native_cloud"]["scheduling"] = json!(policy);
     }
@@ -234,30 +184,7 @@ pub fn documents(
     if request.max_continuations > 0 {
         run["native_cloud"]["max_continuations"] = json!(request.max_continuations);
     }
-    if let Some(drain) = request.drain_grace_seconds {
-        run["native_cloud"]["drain_grace_seconds"] = json!(drain);
-    }
-    if let Some(stall) = request.stall_timeout_seconds {
-        run["native_cloud"]["stall_timeout_seconds"] = json!(stall);
-    }
-    if let Some(src) = &request.resume_state_from {
-        run["native_cloud"]["resume_state_from"] = json!(src);
-    }
-    if !request.mount_runs.is_empty() {
-        run["native_cloud"]["mount_runs"] = json!(request.mount_runs);
-    }
-    if request.torchrun {
-        run["native_cloud"]["torchrun"] = json!(true);
-    }
-    if let Some(min_g) = request.min_gpus {
-        run["native_cloud"]["min_gpus"] = json!(min_g);
-    }
-    if let Some(ft) = request.fallback_timeout_seconds {
-        run["native_cloud"]["fallback_timeout_seconds"] = json!(ft);
-    }
-    if let Some(tg) = request.target_gpus {
-        run["native_cloud"]["target_gpus"] = json!(tg);
-    }
+    request.record_options(&mut run["native_cloud"]);
     // An Attempt is a copy of this document, so a retry or a resume keeps this code.
     if let Some(code) = &request.code_source_id {
         run["code_source_id"] = json!(code);

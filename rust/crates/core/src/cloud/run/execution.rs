@@ -98,13 +98,6 @@ pub fn execution(
     let user_env =
         crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?;
     package.manifest.environment.extend(user_env);
-    if run["native_cloud"].get("torchrun") == Some(&json!(true)) {
-        package
-            .manifest
-            .environment
-            .entry("PYTHONUNBUFFERED".into())
-            .or_insert_with(|| "1".into());
-    }
     if run["native_cloud"].get("project_cache") == Some(&json!(true)) {
         let root_path = std::path::Path::new(root);
         let cache_parent = root_path
@@ -115,27 +108,6 @@ pub fn execution(
             "PROJECT_CACHE_DIR".into(),
             format!("{}/project-cache/{project}", cache_parent.display()),
         );
-    }
-    if let Some(mounts_val) = run["native_cloud"].get("mount_runs") {
-        let mounts: Vec<crate::first_submission::native::creation::MountedRun> =
-            serde_json::from_value(mounts_val.clone()).map_err(|_| Error("frozen mount_runs"))?;
-        if !mounts.is_empty() {
-            let mut map = BTreeMap::new();
-            for m in mounts {
-                identity::validate_id(&m.name).map_err(|_| Error("frozen mount_runs"))?;
-                if let Some(ref p) = m.project {
-                    identity::validate_id(p).map_err(|_| Error("frozen mount_runs"))?;
-                }
-                identity::validate_id(&m.run_id).map_err(|_| Error("frozen mount_runs"))?;
-                identity::validate_attempt(&m.attempt_id)
-                    .map_err(|_| Error("frozen mount_runs"))?;
-                let src_proj = m.project.as_deref().unwrap_or(project.as_str());
-                let state_path = format!("{root}/{src_proj}/{}/{}/state", m.run_id, m.attempt_id);
-                map.insert(m.name, state_path);
-            }
-            crate::environment::inject_mount_env(&mut package.manifest.environment, &map)
-                .map_err(|_| Error("frozen mount_runs"))?;
-        }
     }
     if let Some(code) = code {
         package.code_source_id = Some(code.into());
@@ -193,53 +165,17 @@ pub fn execution(
         None => Vec::new(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error("frozen cloud datasets"))?,
     };
-    if let Some(drain) = run["native_cloud"]
-        .get("drain_grace_seconds")
-        .and_then(Value::as_u64)
-    {
-        package
-            .manifest
-            .environment
-            .insert("ML_EXP_DRAIN_GRACE_SECONDS".into(), drain.to_string());
-        package.manifest.environment.insert(
-            "ML_EXP_WALLTIME_SECONDS".into(),
-            request.walltime_seconds.to_string(),
-        );
-    }
-    if let Some(stall) = run["native_cloud"]
-        .get("stall_timeout_seconds")
-        .and_then(Value::as_u64)
-    {
-        package
-            .manifest
-            .environment
-            .insert("ML_EXP_STALL_TIMEOUT_SECONDS".into(), stall.to_string());
-        package.manifest.environment.insert(
-            "ML_EXP_HEARTBEAT_PATH".into(),
-            format!("{root}/{project}/{run_id}/{attempt_id}/state/.heartbeat"),
-        );
-    }
-    let resolve_source_state = |src: &Value| -> Result<String> {
-        let src_proj = src
-            .get("project")
-            .and_then(Value::as_str)
-            .unwrap_or(project.as_str());
-        let src_run = src["run_id"]
-            .as_str()
-            .ok_or(Error("frozen resume_state_from"))?;
-        let src_att = src["attempt_id"]
-            .as_str()
-            .ok_or(Error("frozen resume_state_from"))?;
-        identity::validate_id(src_proj).map_err(|_| Error("frozen resume_state_from"))?;
-        identity::validate_id(src_run).map_err(|_| Error("frozen resume_state_from"))?;
-        identity::validate_attempt(src_att).map_err(|_| Error("frozen resume_state_from"))?;
-        Ok(format!("{root}/{src_proj}/{src_run}/{src_att}/state"))
+    let state = |source: Option<&str>, run: &str, attempt: &str| {
+        let source = source.unwrap_or(project);
+        Some(format!("{root}/{source}/{run}/{attempt}/state"))
     };
+    let source_state =
+        |source: &Value| crate::managed::options::source_state(source, &state).map_err(Error);
     let resume_state_dir =
         if let Some(provenance) = attempt["native_cloud_retry"].get("resume_state_from") {
             // Provenance-aware ancestor selected at retry creation time (skips empty/unstarted
             // intermediate Attempts and cross-Run rescale placeholders).
-            Some(resolve_source_state(provenance)?)
+            source_state(provenance)?
         } else if attempt_id != "attempt-001"
             && (run["native_cloud"].get("retry_on_preempt").is_some()
                 || run["native_cloud"].get("max_continuations").is_some())
@@ -247,9 +183,9 @@ pub fn execution(
             // Legacy same-Run retry without provenance field: inherit parent Attempt's state/.
             attempt["native_cloud_retry"]["parent_binding"]["attempt_id"]
                 .as_str()
-                .map(|parent_att| format!("{root}/{project}/{run_id}/{parent_att}/state"))
+                .and_then(|parent| state(None, run_id, parent))
         } else if let Some(src) = run["native_cloud"].get("resume_state_from") {
-            Some(resolve_source_state(src)?)
+            source_state(src)?
         } else {
             None
         };
@@ -270,13 +206,14 @@ pub fn execution(
             .filter(|value| !value.is_null())
             .cloned(),
     )?;
-    if let Some(shared_val) = run["native_cloud"].get("shared_datasets") {
-        let shared: BTreeMap<String, String> = serde_json::from_value(shared_val.clone())
-            .map_err(|_| Error("frozen shared_datasets"))?;
-        if !shared.is_empty() {
-            package.attach_shared_datasets(shared)?;
-        }
-    }
+    crate::managed::options::apply(
+        &mut package.config,
+        &mut package.manifest,
+        &run["native_cloud"],
+        &state,
+    )
+    .map_err(Error)?;
+    package.seal()?;
     if runtime.prebuilt {
         package.enable_host_runtime_env()?;
     }

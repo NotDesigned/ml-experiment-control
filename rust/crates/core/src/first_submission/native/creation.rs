@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod planning;
+mod recording;
 mod validation;
 pub use planning::{plan_with_archive, receipt, same_creation};
 pub use validation::{Authority, Delivery, Documents, plan};

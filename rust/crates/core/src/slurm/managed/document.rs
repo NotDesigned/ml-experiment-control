@@ -48,14 +48,6 @@ pub fn plan_for_document(
             ("SOURCE_DIR".to_owned(), workdir),
             ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
         ]);
-        package
-            .config
-            .local_binding
-            .as_mut()
-            .ok_or(helper::Error::Metadata)?
-            .sha256 = helper::sha256_bytes(&package.manifest_bytes()?)[7..].into();
-        managed::execution_environment(&package.config, &package.manifest)
-            .map_err(|_| helper::Error::Metadata)?;
     }
     if document["native_creation"].get("project_cache") == Some(&serde_json::json!(true)) {
         package.manifest.environment.insert(
@@ -65,157 +57,42 @@ pub fn plan_for_document(
                 spec.backend.mount_root, scope.project
             ),
         );
-        package
-            .config
-            .local_binding
-            .as_mut()
-            .ok_or(helper::Error::Metadata)?
-            .sha256 = helper::sha256_bytes(&package.manifest_bytes()?)[7..].into();
-        managed::execution_environment(&package.config, &package.manifest)
-            .map_err(|_| helper::Error::Metadata)?;
-    }
-    if document["native_creation"].get("torchrun") == Some(&serde_json::json!(true)) {
-        package
-            .manifest
-            .environment
-            .entry("PYTHONUNBUFFERED".into())
-            .or_insert_with(|| "1".into());
-        package
-            .config
-            .local_binding
-            .as_mut()
-            .ok_or(helper::Error::Metadata)?
-            .sha256 = helper::sha256_bytes(&package.manifest_bytes()?)[7..].into();
-        managed::execution_environment(&package.config, &package.manifest)
-            .map_err(|_| helper::Error::Metadata)?;
     }
     let project_runs_root = spec
         .storage
         .run_dir
         .rsplit_once('/')
         .map(|(parent, _)| parent);
-    let resolve_slurm_state =
-        |src_proj: Option<&str>, src_run: &str, src_att: &str| -> Option<String> {
-            let proj_root = project_runs_root?;
-            if let Some(p) = src_proj.filter(|p| *p != scope.project) {
-                let base = proj_root
-                    .strip_suffix(&format!("/{}", scope.project))
-                    .or_else(|| proj_root.rsplit_once('/').map(|(b, _)| b))?;
-                Some(format!("{base}/{p}/{src_run}/attempts/{src_att}/state"))
-            } else {
-                Some(format!("{proj_root}/{src_run}/attempts/{src_att}/state"))
-            }
-        };
-    let mut env_mutated = false;
-    if let Some(src) = document["native_creation"].get("resume_state_from") {
-        let src_proj = src.get("project").and_then(serde_json::Value::as_str);
-        if let Some(p) = src_proj {
-            crate::identity::validate_id(p).map_err(|_| helper::Error::Metadata)?;
+    let state = |src_proj: Option<&str>, src_run: &str, src_att: &str| -> Option<String> {
+        let proj_root = project_runs_root?;
+        if let Some(p) = src_proj.filter(|p| *p != scope.project) {
+            let base = proj_root
+                .strip_suffix(&format!("/{}", scope.project))
+                .or_else(|| proj_root.rsplit_once('/').map(|(b, _)| b))?;
+            Some(format!("{base}/{p}/{src_run}/attempts/{src_att}/state"))
+        } else {
+            Some(format!("{proj_root}/{src_run}/attempts/{src_att}/state"))
         }
-        let src_run = src["run_id"].as_str().ok_or(helper::Error::Metadata)?;
-        let src_att = src["attempt_id"].as_str().ok_or(helper::Error::Metadata)?;
-        crate::identity::validate_id(src_run).map_err(|_| helper::Error::Metadata)?;
-        crate::identity::validate_attempt(src_att).map_err(|_| helper::Error::Metadata)?;
-        if let Some(state_path) = resolve_slurm_state(src_proj, src_run, src_att) {
+    };
+    let options = &document["native_creation"];
+    if let Some(source) = options.get("resume_state_from") {
+        if let Some(path) =
+            managed::options::source_state(source, &state).map_err(|_| helper::Error::Metadata)?
+        {
             package
                 .manifest
                 .environment
-                .insert("RESUME_STATE_DIR".into(), state_path);
-            env_mutated = true;
+                .insert("RESUME_STATE_DIR".into(), path);
         }
     }
-    if let Some(drain) = document["native_creation"]
-        .get("drain_grace_seconds")
-        .and_then(serde_json::Value::as_u64)
-    {
-        package
-            .manifest
-            .environment
-            .insert("ML_EXP_DRAIN_GRACE_SECONDS".into(), drain.to_string());
-        package.manifest.environment.insert(
-            "ML_EXP_WALLTIME_SECONDS".into(),
-            package.manifest.timeout_seconds.to_string(),
-        );
-        env_mutated = true;
-    }
-    if let Some(stall) = document["native_creation"]
-        .get("stall_timeout_seconds")
-        .and_then(serde_json::Value::as_u64)
-    {
-        package
-            .manifest
-            .environment
-            .insert("ML_EXP_STALL_TIMEOUT_SECONDS".into(), stall.to_string());
-        if let Some(state_dir) = package.manifest.environment.get("STATE_DIR").cloned() {
-            package.manifest.environment.insert(
-                "ML_EXP_HEARTBEAT_PATH".into(),
-                format!("{state_dir}/.heartbeat"),
-            );
-        }
-        env_mutated = true;
-    }
-    if let Some(mounts_val) = document["native_creation"].get("mount_runs") {
-        let mounts: Vec<crate::first_submission::native::creation::MountedRun> =
-            serde_json::from_value(mounts_val.clone()).map_err(|_| helper::Error::Metadata)?;
-        if !mounts.is_empty() {
-            let mut map = BTreeMap::new();
-            for m in mounts {
-                crate::identity::validate_id(&m.name).map_err(|_| helper::Error::Metadata)?;
-                if let Some(ref p) = m.project {
-                    crate::identity::validate_id(p).map_err(|_| helper::Error::Metadata)?;
-                }
-                crate::identity::validate_id(&m.run_id).map_err(|_| helper::Error::Metadata)?;
-                crate::identity::validate_attempt(&m.attempt_id)
-                    .map_err(|_| helper::Error::Metadata)?;
-                if let Some(state_path) =
-                    resolve_slurm_state(m.project.as_deref(), &m.run_id, &m.attempt_id)
-                {
-                    map.insert(m.name, state_path);
-                }
-            }
-            if crate::environment::inject_mount_env(&mut package.manifest.environment, &map)
-                .map_err(|_| helper::Error::Metadata)?
-            {
-                env_mutated = true;
-            }
-        }
-    }
-    if let Some(shared_val) = document["native_creation"].get("shared_datasets") {
-        let shared: BTreeMap<String, String> =
-            serde_json::from_value(shared_val.clone()).map_err(|_| helper::Error::Metadata)?;
-        if !shared.is_empty() {
-            let mut normalized = BTreeMap::new();
-            for (name, raw_path) in shared {
-                crate::identity::validate_id(&name).map_err(|_| helper::Error::Metadata)?;
-                let path = crate::datasets::normalize_shared_path(&raw_path)
-                    .map_err(|_| helper::Error::Metadata)?;
-                normalized.insert(name, path);
-            }
-            let merged = crate::datasets::merged_paths_json(&package.config.datasets, &normalized)
-                .map_err(|_| helper::Error::Metadata)?;
-            package
-                .manifest
-                .environment
-                .insert("DATASETS_JSON".into(), merged);
-            crate::environment::inject_shared_dataset_env(
-                &mut package.manifest.environment,
-                &normalized,
-            )
-            .map_err(|_| helper::Error::Metadata)?;
-            package.config.shared_datasets = normalized;
-            env_mutated = true;
-        }
-    }
-    if env_mutated {
-        package
-            .config
-            .local_binding
-            .as_mut()
-            .ok_or(helper::Error::Metadata)?
-            .sha256 = helper::sha256_bytes(&package.manifest_bytes()?)[7..].into();
-        managed::execution_environment(&package.config, &package.manifest)
-            .map_err(|_| helper::Error::Metadata)?;
-    }
+    managed::options::apply(&mut package.config, &mut package.manifest, options, &state)
+        .map_err(|_| helper::Error::Metadata)?;
+    package
+        .config
+        .seal(&package.manifest)
+        .map_err(|_| helper::Error::Metadata)?;
+    managed::execution_environment(&package.config, &package.manifest)
+        .map_err(|_| helper::Error::Metadata)?;
     Ok(package)
 }
 

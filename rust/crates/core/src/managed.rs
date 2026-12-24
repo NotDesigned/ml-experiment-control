@@ -2,6 +2,7 @@
 //! Paths are values here; opening files and taking runtime snapshots are effects.
 pub mod evidence;
 pub mod history;
+pub(crate) mod options;
 pub mod remote;
 use crate::{canonical, launch};
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,13 @@ pub fn environment_policy(base: &BTreeMap<String, String>, runtime: &[String]) -
             == runtime.len()
 }
 impl Config {
+    /// Bind this manifest. Call it once every change to the environment is made.
+    pub(crate) fn seal(&mut self, manifest: &launch::Manifest) -> Result<()> {
+        let bytes = manifest.encode().map_err(|_| Error)?;
+        self.local_binding.as_mut().ok_or(Error)?.sha256 =
+            crate::slurm::helper::sha256_bytes(&bytes)[7..].into();
+        Ok(())
+    }
     pub fn binding(&self) -> Result<launch::Binding> {
         match (&self.local_binding, self.endpoint.is_empty()) {
             (Some(binding), true) => {
@@ -268,8 +276,7 @@ pub fn attach_preparation(
         .environment
         .insert("DATA_DIR".into(), plan.tree().map_err(|_| Error)?);
     config.data_preparation = Some(plan);
-    config.local_binding.as_mut().ok_or(Error)?.sha256 =
-        crate::slurm::helper::sha256_bytes(&manifest.encode().map_err(|_| Error)?)[7..].into();
+    config.seal(manifest)?;
     config.validate()
 }
 

@@ -126,29 +126,9 @@ pub fn plan_with_archive(
     let mut protocol = json!({"source_id":effective_source_id,"image":runtime.oci_image,"runtime_id":runtime.runtime_id,
         "command":request.command,"parameters":request.parameters,"seed":request.seed,
         "evaluation":request.evaluation,"metrics_schema":request.metrics_schema});
-    if !request.data.is_empty() {
-        protocol["data"] = json!(request.data);
-    }
-    if !request.env.is_empty() {
-        protocol["env"] = json!(request.env);
-    }
-    if let Some(preparation) = &request.data_preparation {
-        protocol["data_preparation"] = json!(preparation);
-    }
-    if let Some(code) = &request.code_source_id {
-        protocol["code_source_id"] = json!(code);
-    }
-    if request.torchrun {
-        protocol["torchrun"] = json!(true);
-    }
+    request.record_protocol(&mut protocol);
     if let Some(ref src) = request.resume_state_from {
         protocol["resume_state_from"] = json!(src);
-    }
-    if !request.mount_runs.is_empty() {
-        protocol["mount_runs"] = json!(request.mount_runs);
-    }
-    if !request.shared_data.is_empty() {
-        protocol["shared_data"] = json!(request.shared_data);
     }
     match (&request.resume_from, authority.checkpoint) {
         (Some(reference), Some(value)) => {
@@ -161,7 +141,6 @@ pub fn plan_with_archive(
                 archive.as_ref(),
             )
             .map_err(|_| Error("checkpoint scope or identity"))?;
-            protocol["resume_from"] = json!(reference);
         }
         (None, None) => {}
         _ => return Err(Error("checkpoint evidence")),
@@ -189,36 +168,9 @@ pub fn plan_with_archive(
             run["native_creation"]["periodic_eval"] = json!(true);
         }
     }
-    if let Some(view) = &request.workspace {
-        run["workspace"] = json!(view);
-    }
-    if !request.display.is_empty() {
-        run["display"] = json!(request.display);
-    }
-    if let Some(group) = &request.group {
-        run["group"] = json!(group);
-    }
-    if let Some(checkpoint) = authority.checkpoint {
-        run["resume_from"] = json!(request.resume_from);
-        run["native_checkpoint"] = checkpoint.clone();
-        if let Some(receipt) = archive {
-            run[slurm::staging::ARCHIVE] = receipt;
-        }
-    }
-    if let Some(policy) = &request.artifacts {
-        run["artifacts"] = json!(policy);
-    }
-    if let Some(preparation) = &request.data_preparation {
-        run["data_preparation"] = json!(preparation);
-    }
-    if !datasets.is_empty() {
-        run["native_datasets"] = json!(datasets);
-    }
-    if let Some(options) = &request.wandb {
-        run["wandb"] = options.to_value();
-    }
-    if let Some(options) = &request.mlflow {
-        run["mlflow"] = options.to_value();
+    request.record_description(&mut run, &datasets, authority.checkpoint);
+    if let (Some(_), Some(receipt)) = (authority.checkpoint, archive) {
+        run[slurm::staging::ARCHIVE] = receipt;
     }
     if let Some(route) = authority.tracking_route {
         run["tracking_route"] = route.clone();
@@ -233,30 +185,7 @@ pub fn plan_with_archive(
     run["native_creation"]["runtime_sha256"] = json!(
         canonical::protocol_identity(&json!(runtime)).map_err(|_| Error("runtime identity"))?
     );
-    if request.torchrun {
-        run["native_creation"]["torchrun"] = json!(true);
-    }
-    if let Some(ref src) = request.resume_state_from {
-        run["native_creation"]["resume_state_from"] = json!(src);
-    }
-    if let Some(drain) = request.drain_grace_seconds {
-        run["native_creation"]["drain_grace_seconds"] = json!(drain);
-    }
-    if let Some(stall) = request.stall_timeout_seconds {
-        run["native_creation"]["stall_timeout_seconds"] = json!(stall);
-    }
-    if !request.mount_runs.is_empty() {
-        run["native_creation"]["mount_runs"] = json!(request.mount_runs);
-    }
-    if let Some(min_g) = request.min_gpus {
-        run["native_creation"]["min_gpus"] = json!(min_g);
-        if let Some(ft) = request.fallback_timeout_seconds {
-            run["native_creation"]["fallback_timeout_seconds"] = json!(ft);
-        }
-    }
-    if let Some(tg) = request.target_gpus {
-        run["native_creation"]["target_gpus"] = json!(tg);
-    }
+    request.record_options(&mut run["native_creation"]);
     let mut attempt = run.clone();
     attempt["attempt_id"] = json!("attempt-001");
     let binding = Binding {
