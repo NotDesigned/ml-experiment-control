@@ -2,7 +2,7 @@
 //! after a crash emits the same event IDs and cannot lose an accepted prefix.
 //! GET remains local-only. Cloud publication is a separate effect boundary.
 use super::*;
-use crate::backends::slurm::{CallOutcome, call};
+use crate::backends::slurm::call;
 use ml_exp_core::{
     managed::history::{Cursor, Page},
     records::{ImportCounts, JsonlImporter},
@@ -165,9 +165,7 @@ impl Service {
             .ok_or(Error::Authority)?;
         let outcome = call(&Self::observation_ssh(backend, limit), &request, cancelled)
             .map_err(why!(Error::ObservationUnavailable))?;
-        let CallOutcome::Receipt { reply, .. } = outcome else {
-            return Err(Error::ObservationUnavailable);
-        };
+        let reply = outcome.reply().ok_or(Error::ObservationUnavailable)?;
         let helper::ReplyOutcome::MetricHistory { page } = reply.outcome else {
             return Err(Error::ObservationUnavailable);
         };

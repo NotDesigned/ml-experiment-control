@@ -1,6 +1,6 @@
 //! Exact scheduler reads have a cache separate from the immutable Action commit.
 use super::*;
-use crate::backends::slurm::{CallOutcome, call};
+use crate::backends::slurm::call;
 use ml_exp_core::slurm::{JobStatus, StatusObservation};
 use serde::{Deserialize, Serialize};
 
@@ -103,9 +103,7 @@ impl Service {
             .ok_or(Error::Authority)?;
         let outcome = call(&Self::observation_ssh(backend, limit), &request, cancelled)
             .map_err(why!(Error::ObservationUnavailable))?;
-        let CallOutcome::Receipt { reply, .. } = outcome else {
-            return Err(Error::ObservationUnavailable);
-        };
+        let reply = outcome.reply().ok_or(Error::ObservationUnavailable)?;
         if reply.identity != request.identity().map_err(why!(Error::Authority))? {
             return Err(Error::Authority);
         }

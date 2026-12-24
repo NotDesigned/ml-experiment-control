@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.35 (2026-12-24)
+
+- `ml-exp wait` on a queued Slurm job asks the scheduler for its state. It used to ask for a worker that did not exist yet, so each poll failed with `WORKER_OBSERVATION_UNAVAILABLE`. FB-c9e6009cf2050052, FB-39ab626775c01d1a.
+- The server log names the cause of a failed read from a Slurm cluster.
+- Automatic feedback on a rejected `ml-exp submit` names the option, never its value. `ml-exp results` reports a timeout and a missing confirmation under their own names. FB-2b9d78d88ac09f0e, FB-b01fc15b8d6a3134.
+
 ## 0.45.34 (2026-12-24)
 
 - W&B no longer shows a running Run as `finished` after a server restart or while more than 16 Runs publish at once. Only the end of the Attempt sets the final state. FB-c3441e93d956c54c.

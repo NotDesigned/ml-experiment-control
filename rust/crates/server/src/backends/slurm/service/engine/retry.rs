@@ -3,7 +3,7 @@
 //! Attempt. It never prepares or submits that Attempt implicitly.
 use super::creation::{clean_files, publish_json, read_json};
 use super::*;
-use crate::backends::slurm::{CallOutcome, call};
+use crate::backends::slurm::call;
 use ml_exp_core::first_submission::native::retry;
 
 impl Service {
@@ -109,9 +109,7 @@ impl Service {
                 .ok_or(Error::Authority)?;
             let outcome = call(&backend.ssh, &observation, cancelled)
                 .map_err(why!(Error::ObservationUnavailable))?;
-            let CallOutcome::Receipt { reply, .. } = outcome else {
-                return Err(Error::ObservationUnavailable);
-            };
+            let reply = outcome.reply().ok_or(Error::ObservationUnavailable)?;
             if reply.identity != observation.identity().map_err(why!(Error::Authority))? {
                 return Err(Error::Authority);
             }

@@ -1,7 +1,7 @@
 //! Result effects with immutable bundle metadata and durable ACK intent. Payload
 //! stays on the backend; download uses a separate bounded SSH byte stream.
 use super::*;
-use crate::backends::slurm::{CallOutcome, call};
+use crate::backends::slurm::call;
 use ml_exp_core::artifacts::{
     self,
     publication::{Command, State},
@@ -227,9 +227,7 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
-        let CallOutcome::Receipt { reply, .. } = outcome else {
-            return Err(Error::ArtifactsUnavailable);
-        };
+        let reply = outcome.reply().ok_or(Error::ArtifactsUnavailable)?;
         let helper::ReplyOutcome::Artifacts { publication: state } = reply.outcome else {
             return Err(Error::ArtifactsUnavailable);
         };

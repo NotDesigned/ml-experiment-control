@@ -144,6 +144,43 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
     );
 }
 
+/// `ml-exp wait` refreshes every Run it watches, and most of them start in the queue.
+#[test]
+fn refreshing_a_queued_job_answers_from_the_scheduler_until_it_starts() {
+    let f = managed_fixture("true");
+    let service = f.service("ledger", true);
+    let first = service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let id = first["submission_id"].as_str().unwrap();
+    f.tools(&f.prepared());
+    let file = f.root.path().join("evidence");
+    let running = fs::read_to_string(&file).unwrap();
+    fs::write(&file, running.replace("|RUNNING|0:01|", "|PENDING|0:00|")).unwrap();
+    let flag = AtomicBool::new(false);
+    service
+        .execute(id, &format!("EXECUTE {id}"), "", context(3), &flag)
+        .unwrap();
+    let state = |view: &serde_json::Value| {
+        view["execution"]["result"]["observation"]["status"]["state"].clone()
+    };
+    let queued = service.refresh(id, NOW, &flag).unwrap();
+    assert_eq!(queued["submission_id"], id);
+    assert_eq!(state(&queued), "QUEUED");
+    assert!(queued["worker_observation"].is_null());
+    // The job has started, but its worker has written nothing yet.
+    fs::write(&file, &running).unwrap();
+    assert!(matches!(
+        service.refresh(id, NOW, &flag),
+        Err(ServiceError::ObservationUnavailable)
+    ));
+    assert_eq!(state(&service.get(id, NOW).unwrap()), "RUNNING");
+    assert_eq!(
+        fs::read_to_string(f.root.path().join("sbatch-calls")).unwrap(),
+        "call\n"
+    );
+}
+
 #[test]
 fn expired_unsubmitted_gate_renewal_preserves_identity_and_survives_response_loss() {
     let f = Fixture::new();

@@ -137,6 +137,11 @@ pub struct JobStatus {
     pub queue: Option<QueueDetail>,
 }
 impl JobStatus {
+    /// Slurm still holds the job in its queue. A requeued job also counts as queued, so
+    /// this alone does not say that nothing has run.
+    pub fn is_pending(&self) -> bool {
+        self.state == RunState::Queued && self.raw_state == "PENDING"
+    }
     /// Validate an IPC observation independently of serde's field types.
     pub fn validate(&self) -> Result<(), Error> {
         let source = self

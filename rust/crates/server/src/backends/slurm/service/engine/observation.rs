@@ -214,7 +214,17 @@ impl Service {
     }
     /// Refresh the already-owned exact job. No prepare, submit, cancel, claim,
     /// Action recovery or reconciliation is reachable from this operation.
+    ///
+    /// A job that waits in the queue has no worker to read. The scheduler answers for it.
     pub fn refresh(&self, action: &str, now: &str, cancelled: &AtomicBool) -> Result<Value> {
+        let prepared = self.load(action)?;
+        if self.observation(&prepared)?.is_none() {
+            self.refresh_scheduler(action, now, cancelled)?;
+            let scheduled = self.scheduler_observation(&prepared)?;
+            if scheduled.is_some_and(|saved| saved.observation.status.is_pending()) {
+                return self.get(action, now);
+            }
+        }
         self.refresh_with_limit(action, now, cancelled, None)
     }
     pub(super) fn refresh_with_limit(
@@ -283,9 +293,7 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
-        let CallOutcome::Receipt { reply, .. } = outcome else {
-            return Err(Error::ObservationUnavailable);
-        };
+        let reply = outcome.reply().ok_or(Error::ObservationUnavailable)?;
         let (mut evidence, inodes) = match reply.outcome {
             helper::ReplyOutcome::WorkerObserved { evidence } => (evidence, None),
             helper::ReplyOutcome::WorkerObservedWithStorage {

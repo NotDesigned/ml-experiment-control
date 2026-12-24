@@ -17,24 +17,59 @@ pub enum WaitExit {
     Failed,
 }
 
-/// How each message of attach-eval begins, and its category.
-const ATTACH_EVAL: [(&str, &str); 6] = [
+/// A command, how one of its messages begins, and the category of that message.
+const CAUSES: [(&str, &str, &str); 8] = [
     (
+        "attach-eval",
         "evaluation finished with exit code 0, but no numeric metrics",
         "ATTACH_EVAL_NO_METRICS",
     ),
-    ("evaluation produced ", "ATTACH_EVAL_METRIC_LIMIT"),
     (
+        "attach-eval",
+        "evaluation produced ",
+        "ATTACH_EVAL_METRIC_LIMIT",
+    ),
+    (
+        "attach-eval",
         "derived evaluation batch exceeds",
         "ATTACH_EVAL_BATCH_TOO_LARGE",
     ),
-    ("invalid JSON on line ", "ATTACH_EVAL_METRICS_FILE_INVALID"),
-    ("--metrics-file ", "ATTACH_EVAL_METRICS_FILE_EMPTY"),
     (
+        "attach-eval",
+        "invalid JSON on line ",
+        "ATTACH_EVAL_METRICS_FILE_INVALID",
+    ),
+    (
+        "attach-eval",
+        "--metrics-file ",
+        "ATTACH_EVAL_METRICS_FILE_EMPTY",
+    ),
+    (
+        "attach-eval",
         "cannot read --metrics-file ",
         "ATTACH_EVAL_METRICS_FILE_READ",
     ),
+    (
+        "results",
+        "timed out waiting for verified result publication",
+        "RESULTS_WAIT_TIMEOUT",
+    ),
+    (
+        "results",
+        "confirm with --confirmation",
+        "RESULTS_CONFIRMATION_REQUIRED",
+    ),
 ];
+
+/// The option that a message begins with. That part is always the program's own text.
+fn leading_option(detail: &str) -> Option<&str> {
+    let start = detail.strip_prefix("invalid ").unwrap_or(detail);
+    let name = start.strip_prefix("--")?;
+    let end = name
+        .find(|c: char| c != '-' && !c.is_ascii_lowercase())
+        .unwrap_or(name.len());
+    (end > 0).then(|| &start[..end + 2])
+}
 
 // Error::Submit is shared by many CLI commands. Derive the category from
 // Clap's subcommand name, never from user-supplied paths or error details.
@@ -50,18 +85,18 @@ fn validation_label(command: &str, detail: &str) -> String {
             "SUBMIT_RESUME_INVALID"
         } else if detail.contains("metrics SDK support") {
             "SUBMIT_AGENT_OUTDATED"
+        } else if let Some(option) = leading_option(detail) {
+            return format!("SUBMIT_VALIDATION: {option}");
         } else {
             "SUBMIT_VALIDATION"
         }
         .into();
     }
-    if command == "attach-eval" {
-        if let Some((_, label)) = ATTACH_EVAL
-            .iter()
-            .find(|(start, _)| detail.starts_with(start))
-        {
-            return (*label).into();
-        }
+    if let Some((_, _, label)) = CAUSES
+        .iter()
+        .find(|(owner, start, _)| command == *owner && detail.starts_with(start))
+    {
+        return (*label).into();
     }
     if command.is_empty()
         || command.len() > 48
@@ -271,183 +306,4 @@ impl Client {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
-        let generic = Error::Submit("sample".into());
-        assert_eq!(
-            classify("exec", Some("HTTP 503 API_ERROR".into()), Some(&generic))
-                .unwrap()
-                .1,
-            "EXEC_ERROR after HTTP 503 API_ERROR"
-        );
-        let specific = Error::Submit("invalid or reserved environment".into());
-        assert_eq!(
-            classify("exec", None, Some(&specific)).unwrap().1,
-            "SUBMIT_ENV_INVALID"
-        );
-    }
-
-    #[test]
-    fn cat_errors_hide_paths_and_preserve_prior_events() {
-        let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
-        assert_eq!(
-            classify("cat", None, Some(&invalid)),
-            Some(("friction", "CAT_ERROR".into()))
-        );
-
-        let missing = Error::Submit(
-            "file '--resume-from' not found in verified archive. Available: sample.txt".into(),
-        );
-        assert_eq!(
-            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
-            Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
-        );
-    }
-
-    #[test]
-    fn non_submit_validation_keeps_the_originating_command() {
-        assert_eq!(
-            validation_label("not/a/canonical/name", "secret"),
-            "CLIENT_VALIDATION"
-        );
-        for (command, label) in [
-            ("reconcile", "RECONCILE_ERROR"),
-            ("attach-eval", "ATTACH_EVAL_ERROR"),
-            ("data", "DATA_ERROR"),
-        ] {
-            let err = Error::Submit("private path /tmp/data/--resume-from".into());
-            assert_eq!(
-                classify(command, None, Some(&err)),
-                Some(("friction", label.into()))
-            );
-        }
-    }
-
-    #[test]
-    fn classify_results_errors_by_command() {
-        let sample = Error::Submit("sample".into());
-        assert_eq!(
-            classify("results", None, Some(&sample)),
-            Some(("friction", "RESULTS_ERROR".into()))
-        );
-        assert_eq!(
-            classify("submit", None, Some(&sample)).unwrap().1,
-            "SUBMIT_VALIDATION"
-        );
-        let sample = Error::Submit("sample --resume-from".into());
-        let event = Some("HTTP 503 API_ERROR".to_owned());
-        assert_eq!(
-            classify("results", event, Some(&sample)).unwrap().1,
-            "RESULTS_ERROR after HTTP 503 API_ERROR"
-        );
-        assert_eq!(
-            classify("submit", None, Some(&sample)).unwrap().1,
-            "SUBMIT_RESUME_INVALID"
-        );
-    }
-
-    #[test]
-    fn classify_final_outcome_without_forwarding_details() {
-        let event = Some("HTTP 503 API_ERROR".to_owned());
-        assert_eq!(
-            classify("wait", event.clone(), None).unwrap().1,
-            "recovered: HTTP 503 API_ERROR"
-        );
-        assert_eq!(
-            classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
-            "WAIT_TIMEOUT after HTTP 503 API_ERROR"
-        );
-        assert_eq!(
-            classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,
-            "WAIT_RUN_FAILED"
-        );
-        assert_eq!(
-            classify("submit", None, Some(&Error::Submit("secret".into())))
-                .unwrap()
-                .1,
-            "SUBMIT_VALIDATION"
-        );
-        assert_eq!(classify("wait", None, None), None);
-    }
-
-    #[test]
-    fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
-        let error = Error::Observation("this Run has no results yet");
-        assert_eq!(
-            classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&error)),
-            Some((
-                "bug",
-                "OBSERVATION_ERROR: this Run has no results yet after HTTP 503 API_ERROR".into()
-            ))
-        );
-        for (code, kind) in [
-            ("ARTIFACTS_NOT_READY", "friction"),
-            ("ARTIFACT_NOT_PUBLISHED", "friction"),
-            ("SUBMISSION_CONFLICT", "bug"),
-        ] {
-            let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
-                409,
-                Some(code),
-                None,
-                b"{}",
-                "",
-                0,
-            );
-            assert_eq!(
-                classify("results", None, Some(&Error::Http(Box::new(failure)))),
-                Some((kind, format!("HTTP 409 {code}")))
-            );
-        }
-    }
-
-    #[test]
-    fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
-        for (detail, label) in [
-            (
-                "evaluation finished with exit code 0, but no numeric metrics were found in /home/me",
-                "ATTACH_EVAL_NO_METRICS",
-            ),
-            (
-                "evaluation produced 129 metric records (limit 128)",
-                "ATTACH_EVAL_METRIC_LIMIT",
-            ),
-            (
-                "derived evaluation batch exceeds 2 MiB limit",
-                "ATTACH_EVAL_BATCH_TOO_LARGE",
-            ),
-            (
-                "invalid JSON on line 3 of /home/me/results.json: expected value",
-                "ATTACH_EVAL_METRICS_FILE_INVALID",
-            ),
-            (
-                "--metrics-file /home/me/results.json is empty",
-                "ATTACH_EVAL_METRICS_FILE_EMPTY",
-            ),
-            (
-                "cannot read --metrics-file /home/me/results.json: denied",
-                "ATTACH_EVAL_METRICS_FILE_READ",
-            ),
-            ("anything else about /home/me", "ATTACH_EVAL_ERROR"),
-        ] {
-            let error = Error::Submit(detail.into());
-            let (kind, message) = classify("attach-eval", None, Some(&error)).unwrap();
-            assert_eq!((kind, message.as_str()), ("friction", label));
-        }
-    }
-
-    #[test]
-    fn classify_reported_submit_and_cancel_outcomes() {
-        let submit = std::io::Error::other("one or more batch Runs failed to submit");
-        assert_eq!(
-            classify("submit", None, Some(&submit)).unwrap(),
-            ("bug", "SUBMIT_BATCH_FAILED".into())
-        );
-        let cancel = std::io::Error::other("cancel could not be confirmed on remote backend");
-        assert_eq!(
-            classify("cancel", None, Some(&cancel)).unwrap(),
-            ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
-        );
-    }
-}
+mod tests;

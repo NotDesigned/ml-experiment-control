@@ -1,7 +1,7 @@
 //! Exact remote verification and metadata-only registration. Checkpoint payloads
 //! stay on the backend. Local GET never hashes or downloads remote files.
 use super::*;
-use crate::backends::slurm::{CallOutcome, call};
+use crate::backends::slurm::call;
 use ml_exp_core::checkpoints::{self, Context};
 
 impl crate::checkpoints::RegistrationSource for Service {
@@ -152,9 +152,7 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
-        let CallOutcome::Receipt { reply, .. } = outcome else {
-            return Err(Error::CheckpointUnavailable);
-        };
+        let reply = outcome.reply().ok_or(Error::CheckpointUnavailable)?;
         let helper::ReplyOutcome::CheckpointObserved { document } = reply.outcome else {
             return Err(Error::CheckpointUnavailable);
         };

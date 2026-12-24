@@ -111,6 +111,18 @@ pub enum CallOutcome {
     },
 }
 impl CallOutcome {
+    /// What the helper answered. Any other outcome proves nothing, and the log says why.
+    #[track_caller]
+    pub(crate) fn reply(self) -> Option<Reply> {
+        match self {
+            Self::Receipt { reply, .. } => Some(reply),
+            Self::Uncertain { reason, .. } => {
+                let site = std::panic::Location::caller();
+                crate::why::record(site.file(), site.line(), &format!("{reason:?}"));
+                None
+            }
+        }
+    }
     /// Even PREPARED cannot close/fence a delayed Submit request. This boundary
     /// offers no positive absence or automatic retry decision.
     pub fn safe_to_retry(&self) -> bool {

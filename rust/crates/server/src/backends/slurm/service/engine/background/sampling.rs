@@ -139,9 +139,7 @@ impl Service {
             return Ok(Work::Probe);
         };
         let status = saved.observation.status;
-        let worker = if (confirmed_pending
-            && status.state == RunState::Queued
-            && status.raw_state == "PENDING")
+        let worker = if (confirmed_pending && status.is_pending())
             || (phase == Phase::History && status.state.is_terminal())
         {
             self.observation(&prepared)?
