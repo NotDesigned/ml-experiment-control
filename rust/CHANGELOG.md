@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.28 (2026-12-24)
+
+- Cancelling a Run that is still preparing tries again when the server answers `CLOUD_RUN_BUSY`, up to four times. FB-0f8a8d047e163d97.
+
 ## 0.45.27 (2026-12-24)
 
 - `ml-exp submit --preflight` shows the same warning as a submission when `--exclude` leaves out a nested directory. FB-ce44e652454801fc.

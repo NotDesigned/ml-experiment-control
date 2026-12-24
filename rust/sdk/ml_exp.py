@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 import time
 
-__version__ = "0.45.27"
+__version__ = "0.45.28"
 _HISTORY_LOCK_SECONDS = 5
 _active = None
 _lock = threading.RLock()
