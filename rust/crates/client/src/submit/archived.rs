@@ -13,6 +13,7 @@ pub(super) fn run_with_archive(
     state_directory: &Path,
     mut hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
+    validate_environment(spec)?;
     if prebuilt.is_none() && !archive.paths.iter().any(|path| *path == spec.dockerfile) {
         return Err(Error::Submit(format!(
             "{} is not among the files to upload; it must be inside the directory, \
@@ -186,6 +187,21 @@ pub(super) fn run_with_archive(
         Some(view) => {
             let plan = frozen(identity, view)?;
             validate_saved_glob(spec, &plan.executor, catalog)?;
+            let has_resume = spec.extra.contains_key("resume_from")
+                || spec.extra.contains_key("resume_state_from");
+            if !spec.shared_datasets.is_empty() || has_resume {
+                let executor = validate_saved_executor_inputs(spec, &plan.executor, catalog)?;
+                if has_resume {
+                    preflight_resume_check(
+                        client,
+                        spec,
+                        &plan.executor,
+                        executor,
+                        catalog.unwrap_or(&[]),
+                        &mut Vec::new(),
+                    )?;
+                }
+            }
             (
                 plan,
                 Delivery {
