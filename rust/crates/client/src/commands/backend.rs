@@ -1,6 +1,37 @@
 //! Show backend capacity.
 use super::*;
 
+fn retryable_refresh_error(err: &ml_exp_client::Error) -> bool {
+    matches!(
+        err,
+        ml_exp_client::Error::Http(failure)
+            if failure.status == 503
+                && matches!(
+                    failure.error_code.as_str(),
+                    "API_ERROR" | "SERVICE_UNAVAILABLE" | "GATEWAY_UNAVAILABLE" | ""
+                )
+    )
+}
+
+fn refresh_with_retry<T>(
+    mut refresh: impl FnMut() -> Result<T, ml_exp_client::Error>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<T, ml_exp_client::Error> {
+    for attempt in 0..=2 {
+        match refresh() {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < 2 && retryable_refresh_error(&err) => {
+                sleep(match attempt {
+                    0 => std::time::Duration::from_millis(250),
+                    _ => std::time::Duration::from_millis(750),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("refresh retry loop returns on every attempt")
+}
+
 pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
     let Context {
         client, settings, ..
@@ -70,7 +101,10 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
         let executor = &targets[0];
         let path = format!("/api/backends/{executor}/capacity");
         let value = if refresh {
-            post_path(client, &format!("{path}/refresh"), &serde_json::json!({}))?
+            refresh_with_retry(
+                || post_path(client, &format!("{path}/refresh"), &serde_json::json!({})),
+                std::thread::sleep,
+            )?
         } else {
             get_path(client, &path)?
         };
@@ -90,10 +124,15 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
                     scope.spawn(move || {
                         let path = format!("/api/backends/{ex_name}/capacity");
                         let res = if refresh {
-                            cli.post_timeout(
-                                &format!("{path}/refresh"),
-                                &serde_json::json!({}),
-                                multi_timeout,
+                            refresh_with_retry(
+                                || {
+                                    cli.post_timeout(
+                                        &format!("{path}/refresh"),
+                                        &serde_json::json!({}),
+                                        multi_timeout,
+                                    )
+                                },
+                                std::thread::sleep,
                             )
                         } else {
                             cli.get_timeout(&path, multi_timeout)
@@ -124,4 +163,73 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
             Output::Text(presentation::backend_multi_table(&results))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unavailable() -> ml_exp_client::Error {
+        ml_exp_client::Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                503,
+                Some("API_ERROR"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    #[test]
+    fn capacity_refresh_retries_a_transient_outage_once_then_returns_data() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let value = refresh_with_retry(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(unavailable())
+                } else {
+                    Ok(serde_json::json!({"status":"READY"}))
+                }
+            },
+            |delay| delays.push(delay),
+        )
+        .unwrap();
+        assert_eq!(value["status"], "READY");
+        assert_eq!(attempts, 2);
+        assert_eq!(delays, [std::time::Duration::from_millis(250)]);
+    }
+
+    #[test]
+    fn capacity_refresh_preserves_the_last_transient_error_at_the_bound() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = refresh_with_retry(
+            || {
+                attempts += 1;
+                Err::<serde_json::Value, _>(unavailable())
+            },
+            |delay| delays.push(delay),
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 3);
+        assert_eq!(delays.len(), 2);
+    }
+
+    #[test]
+    fn capacity_refresh_does_not_retry_definitive_failures() {
+        let mut attempts = 0;
+        let result = refresh_with_retry(
+            || {
+                attempts += 1;
+                Err::<serde_json::Value, _>(ml_exp_client::Error::Response)
+            },
+            |_| panic!("unexpected retry"),
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 }
