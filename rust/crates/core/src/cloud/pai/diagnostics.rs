@@ -67,7 +67,9 @@ pub(in super::super) fn text(v: &Value) -> Result<String> {
 
 pub fn normalize(value: &str) -> RunState {
     match value {
-        "Creating" | "Queuing" | "Bidding" | "Pending" => RunState::Queued,
+        "Creating" | "Enqueued" | "Enqueuing" | "Queuing" | "Bidding" | "Pending" => {
+            RunState::Queued
+        }
         "Dequeued" | "WaitingConfig" | "EnvPreparing" | "SanityChecking" => RunState::Starting,
         "Running" | "Restarting" | "Stopping" | "Terminating" | "Cancelling" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
@@ -76,6 +78,18 @@ pub fn normalize(value: &str) -> RunState {
         "Stopped" | "StoppedReserving" | "Terminated" | "Canceled" | "Cancelled"
         | "UserStopped" | "Killed" | "Deleted" => RunState::Cancelled,
         _ => RunState::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pai_enqueue_statuses_remain_queued() {
+        for status in ["Enqueued", "Enqueuing"] {
+            assert_eq!(normalize(status), RunState::Queued, "{status}");
+        }
     }
 }
 
