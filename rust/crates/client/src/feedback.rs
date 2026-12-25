@@ -152,7 +152,24 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
-            Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Submit(s) => {
+                let label = if command == "data" {
+                    if s.contains(" was not found; available:") {
+                        "DATA_NOT_FOUND".to_owned()
+                    } else if s.contains(" is ")
+                        && s.contains(", but submit requires a usable archive; available:")
+                    {
+                        "DATA_NOT_READY".to_owned()
+                    } else if s.starts_with("--oss names another bucket; this server lists ") {
+                        "DATA_BUCKET_MISMATCH".to_owned()
+                    } else {
+                        "DATA_VALIDATION".to_owned()
+                    }
+                } else {
+                    validation_label(command, s)
+                };
+                ("friction", label)
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),
