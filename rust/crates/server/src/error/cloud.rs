@@ -149,7 +149,7 @@ impl From<crate::backends::cloud::Error> for Error {
                 ("ARTIFACT_NOT_PUBLISHED", _) => (
                     409,
                     "ARTIFACT_NOT_PUBLISHED",
-                    "the submission exists but its result archive has not been published",
+                    "the submission exists but its result archive has not been published. Once the job has ended, `ml-exp results RUN --collect` publishes them",
                 ),
                 ("SYNC_RETRY_NOT_ELIGIBLE", _) => (
                     409,

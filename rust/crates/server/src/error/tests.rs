@@ -65,6 +65,15 @@ fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
         assert_eq!(public.code, code);
         assert_eq!(public.status, status);
     }
+    let unpublished = Error::from(cloud::Error {
+        code: "ARTIFACT_NOT_PUBLISHED".into(),
+        http_status: None,
+        uncertain: false,
+    });
+    assert_eq!(unpublished.status, 409);
+    assert_eq!(unpublished.code, "ARTIFACT_NOT_PUBLISHED");
+    assert!(unpublished.detail.contains("ml-exp results RUN --collect"));
+
     let public = Error::from(cloud::Error {
         code: "untrusted-secret-provider-error".into(),
         http_status: Some(422),
@@ -80,4 +89,15 @@ fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
     });
     assert_eq!(public.status, 500);
     assert_eq!(public.code, "CLOUD_OPERATION_UNCERTAIN");
+}
+
+#[test]
+fn artifact_not_ready_errors_explain_collection_command() {
+    let pending = Error::from(crate::backends::slurm::service::Error::ArtifactsPending);
+    assert_eq!(pending.status, 409);
+    assert_eq!(pending.code, "ARTIFACTS_NOT_READY");
+    assert_eq!(
+        pending.detail,
+        "the results have not been published. Once the job has ended, `ml-exp results RUN --collect` publishes them"
+    );
 }

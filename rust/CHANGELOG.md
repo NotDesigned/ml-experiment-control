@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.46 (2026-12-25)
+
+- Clarify error and help text. FB-028b669ed62f2ced.
+
 ## 0.45.45 (2026-12-25)
 
 Submissions that wait on the server:
