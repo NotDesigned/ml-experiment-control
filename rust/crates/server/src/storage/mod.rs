@@ -20,6 +20,10 @@ use std::{
     time::Duration,
 };
 
+/// Nothing keeps a connection open, so each new one reads the whole `-wal` before its
+/// first query. Listing opens one per Run. A few commits fit below this size.
+const WAL_BYTES: u64 = 256 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("SQLite storage I/O failed")]
@@ -288,15 +292,13 @@ impl SqliteDatabase {
                 return Err(E::from(Error::EffectUncertain));
             }
             if self.wal {
-                // Keep `-wal` bounded on disk so `?mode=ro&readonly_shm=1`
-                // readers never scan a multi-dozen-MiB WAL. Because
-                // `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` stays enabled, TRUNCATE
+                // Because `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` stays enabled, TRUNCATE
                 // shrinks `-wal` to 0 bytes while keeping `-wal` and `-shm`
                 // intact on disk for concurrent read-only observers.
                 let mut wal_path = self.path.as_os_str().to_os_string();
                 wal_path.push("-wal");
                 if std::fs::metadata(&wal_path)
-                    .map(|m| m.len() >= 4 * 1024 * 1024)
+                    .map(|m| m.len() >= WAL_BYTES)
                     .unwrap_or(false)
                 {
                     let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");

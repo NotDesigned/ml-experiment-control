@@ -167,7 +167,7 @@ fn large_wal_auto_truncates_while_preserving_readonly_wal_and_shm() {
     let temp = tempfile::tempdir().unwrap();
     let db = SqliteDatabase::new(temp.path().join("bounded.sqlite")).with_wal();
     initialize(&db);
-    // Write > 4 MiB of payload across commits to exceed the 4 MiB WAL truncate threshold.
+    // Far more than the size at which the log is emptied.
     let big = "x".repeat(512 * 1024);
     for i in 0..10 {
         db.transaction(
@@ -204,4 +204,26 @@ fn large_wal_auto_truncates_while_preserving_readonly_wal_and_shm() {
         })
         .unwrap();
     assert!(observed.starts_with("9:"));
+}
+
+#[test]
+fn many_small_commits_leave_a_short_wal_for_the_next_reader() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::new(temp.path().join("small.sqlite")).with_wal();
+    initialize(&db);
+    for i in 0..200 {
+        db.transaction(
+            || Ok::<_, Error>(()),
+            |tx| {
+                let value = format!("{i}:{}", "x".repeat(6000));
+                tx.execute("UPDATE values_ SET value = ?1", [value])?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let length = fs::metadata(temp.path().join("small.sqlite-wal"))
+            .unwrap()
+            .len();
+        assert!(length < 300 * 1024, "{length} bytes after commit {i}");
+    }
 }

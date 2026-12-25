@@ -79,6 +79,8 @@ pub struct Service {
     /// Slot filenames already confirmed terminal in the outbox; skipped on
     /// subsequent observer discovery passes without touching SQLite or disk.
     pub(super) settled_slots: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Slot filenames whose metric gap waits, and the files that said so.
+    waiting_gaps: std::sync::Mutex<std::collections::HashMap<String, metric_gap::GapInputs>>,
     /// Preparation `.setup.json` IDs already submitted (and auto-submit settled);
     /// skipped on subsequent `pending_preparations` and auto-submit scans without touching disk.
     pub(super) settled_setups: std::sync::Mutex<std::collections::HashSet<String>>,

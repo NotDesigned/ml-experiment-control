@@ -249,6 +249,29 @@ fn stat_enumeration_and_mutable_metadata_use_the_retained_directory() {
 }
 
 #[test]
+fn a_settled_version_lasts_until_the_file_is_written_or_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = Directory::open(temp.path(), false).unwrap();
+    let name = OsStr::new("record.json");
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let version = directory.regular_version(name).unwrap().unwrap();
+        assert!(version.is_settled());
+        version
+    };
+    assert_eq!(directory.regular_version(name).unwrap(), None);
+    directory.publish_new(name, b"one").unwrap();
+    let first = settled();
+    assert_eq!(settled(), first);
+    // The same length and the same inode.
+    fs::write(temp.path().join(name), b"two").unwrap();
+    let second = settled();
+    assert_ne!(second, first);
+    directory.replace_regular(name, b"two").unwrap();
+    assert_ne!(settled(), second);
+}
+
+#[test]
 fn capabilities_publish_once_and_never_follow_intermediate_or_leaf_links() {
     let temp = tempfile::tempdir().unwrap();
     let root = Directory::open(&temp.path().join("a/b"), true).unwrap();

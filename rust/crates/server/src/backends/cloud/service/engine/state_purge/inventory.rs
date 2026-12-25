@@ -265,6 +265,12 @@ impl Service {
             let mut leader = None;
             let mut done = std::collections::BTreeSet::new();
             while !stop.requested() {
+                // Also before the first pass: right after a start, readers come first.
+                for _ in 0..PASS_SECONDS {
+                    if !stop.pause() {
+                        return;
+                    }
+                }
                 if leader.is_none() {
                     leader = self
                         .directory
@@ -280,11 +286,6 @@ impl Service {
                 if leader.is_some() {
                     if let Ok((now, _)) = crate::projects::transition_context() {
                         self.purge_pass(&now, &mut done);
-                    }
-                }
-                for _ in 0..PASS_SECONDS {
-                    if !stop.pause() {
-                        return;
                     }
                 }
             }

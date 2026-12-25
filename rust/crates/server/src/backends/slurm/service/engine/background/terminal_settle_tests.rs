@@ -226,3 +226,34 @@ fn reads_that_fail_while_a_job_runs_leave_every_try_for_after_its_end() {
     assert_eq!(read["metrics_file"], "NOT_PRODUCED");
     assert!(service.journal_terminal_recorded(&attempt.prepared));
 }
+
+#[test]
+fn a_settled_run_is_read_again_only_when_it_gets_another_attempt() {
+    let attempt = ModelAttempt::new("exit 7");
+    let service = attempt.reopen();
+    attempt.end_job(&service, "FAILED");
+    attempt.receive(&service);
+    for (phase, tries) in [("Collection", COLLECT_TRIES), ("History", 8)] {
+        for _ in 0..tries {
+            let failed = Err(&Error::ObservationUnavailable);
+            service
+                .background_report(Some(attempt.action()), Some(phase), failed)
+                .unwrap();
+        }
+    }
+    let watched = |service: &Service| service.background_candidates().map(|found| found.len());
+    assert_eq!(watched(&service).unwrap(), 0);
+
+    // One unreadable record refuses the pass that reads it.
+    let attempts = service.settings.projects[0].run_roots[0].join("train/attempts");
+    let record = attempts.join("attempt-001/attempt.json");
+    let saved = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"unreadable").unwrap();
+    assert_eq!(watched(&service).unwrap(), 0);
+    assert!(watched(&attempt.reopen()).is_err());
+    std::fs::write(&record, saved).unwrap();
+
+    // The first trace of a retry, still without its record.
+    std::fs::create_dir(attempts.join("attempt-002")).unwrap();
+    assert!(watched(&service).is_err());
+}

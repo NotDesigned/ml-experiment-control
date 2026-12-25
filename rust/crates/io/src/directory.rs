@@ -20,6 +20,7 @@ use std::{
     },
     path::{Component, Path},
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::file_lock::acquire;
@@ -42,12 +43,22 @@ pub struct Directory {
 /// A pathname observation, never a claim about an independently opened handle.
 /// SQLite owners use stat rather than extra database FDs: closing any such FD
 /// can release POSIX locks belonging to another SQLite connection in-process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegularIdentity {
     pub device: u64,
     pub inode: u64,
     pub mode: u32,
     pub owner: u32,
+}
+
+/// A regular file as it was at one moment, seen without opening it. While it stays equal,
+/// what was read from the file earlier still holds. Keep only one that `is_settled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegularVersion {
+    pub identity: RegularIdentity,
+    bytes: i64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
 /// What a directory entry is, read without following a link or opening it.
@@ -97,6 +108,17 @@ impl RegularIdentity {
     /// CPFS client can briefly report a stale value.
     pub fn is_private_for(self, effective: u32) -> bool {
         self.mode & 0o022 == 0 && trusted_storage_owner(self.owner, effective)
+    }
+}
+impl RegularVersion {
+    /// File times move in steps of a few milliseconds, so a second write within one step
+    /// can leave them as they are. False while such a write could still come.
+    pub fn is_settled(&self) -> bool {
+        let (seconds, nanoseconds) = self.changed;
+        let changed = i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds);
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.as_nanos() as i128 - changed > 100_000_000)
     }
 }
 #[derive(Debug)]
@@ -256,16 +278,26 @@ impl Directory {
 
     /// Inspect a leaf through the directory FD without opening/closing it.
     /// Absence is distinct from a symlink, FIFO, device or directory.
-    #[allow(clippy::unnecessary_cast)] // Stat field widths differ across Unix.
     pub fn regular_identity(&self, name: &OsStr) -> io::Result<Option<RegularIdentity>> {
+        Ok(self.regular_version(name)?.map(|version| version.identity))
+    }
+
+    /// The same look at a leaf, for a caller that keeps what it reads from the file.
+    #[allow(clippy::unnecessary_cast)] // Stat field widths differ across Unix.
+    pub fn regular_version(&self, name: &OsStr) -> io::Result<Option<RegularVersion>> {
         leaf(name)?;
         match rfs::statat(&self.inner.file, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                Ok(Some(RegularIdentity {
-                    device: stat.st_dev as u64,
-                    inode: stat.st_ino as u64,
-                    mode: stat.st_mode as u32,
-                    owner: stat.st_uid,
+                Ok(Some(RegularVersion {
+                    identity: RegularIdentity {
+                        device: stat.st_dev as u64,
+                        inode: stat.st_ino as u64,
+                        mode: stat.st_mode as u32,
+                        owner: stat.st_uid,
+                    },
+                    bytes: stat.st_size as i64,
+                    modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+                    changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
                 }))
             }
             Ok(_) => Err(invalid("regular storage entry required")),

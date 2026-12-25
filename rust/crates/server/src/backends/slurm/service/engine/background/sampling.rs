@@ -1,5 +1,6 @@
 //! Choose and sample one Attempt.
 use super::*;
+use ml_exp_core::records::RunKind;
 
 /// How long the server itself looks for a submission whose answer it never got.
 const LOOK_WITHIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
@@ -58,12 +59,31 @@ impl Service {
                 continue;
             };
             for run in discovery.runs {
+                // Only a Run this service created can have a preparation here.
+                if run.kind != RunKind::Slurm {
+                    continue;
+                }
+                // Taken before the read, so a change during it shows on the next pass.
+                let stamp = self
+                    .evidence
+                    .run_list_fingerprint(&run.reference)
+                    .map(|(stamp, _)| stamp);
+                let run_key = (project.project.clone(), run.reference.run_id.clone());
+                if stamp.is_some()
+                    && self
+                        .settled_runs
+                        .lock()
+                        .is_ok_and(|guard| guard.get(&run_key).copied() == stamp)
+                {
+                    continue;
+                }
                 let of = format!("{}/{}", project.project, run.reference.run_id);
                 let snapshot = self.evidence.snapshot_metadata(&run.reference);
                 let snapshot = snapshot.map_err(why!(Error::Authority));
                 let Some(snapshot) = readable(snapshot, &of) else {
                     continue;
                 };
+                let mut settled = true;
                 for attempt in snapshot.attempts {
                     let key = (
                         project.project.clone(),
@@ -71,8 +91,18 @@ impl Service {
                         attempt.attempt_id,
                     );
                     let of = format!("{of}/{}", key.2);
-                    let action = readable(self.background_candidate(key), &of);
+                    let action = readable(self.background_candidate(key.clone()), &of);
                     actions.extend(action.flatten());
+                    // One that failed to read, or whose preparation may still come, is not in it.
+                    settled &= self
+                        .settled_attempts
+                        .lock()
+                        .is_ok_and(|guard| guard.contains(&key));
+                }
+                if let (true, Some(stamp), Ok(mut guard)) =
+                    (settled, stamp, self.settled_runs.lock())
+                {
+                    guard.insert(run_key, stamp);
                 }
             }
         }

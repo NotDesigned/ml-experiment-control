@@ -81,6 +81,57 @@ fn list_sort_time_uses_the_authoritative_manifest() {
     );
 }
 
+/// How many bytes this thread reads from files meanwhile.
+fn bytes_read(work: impl FnOnce()) -> u64 {
+    let count = || {
+        let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+        let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        line.unwrap().parse::<u64>().unwrap()
+    };
+    let before = count();
+    work();
+    count() - before
+}
+
+#[test]
+fn a_manifest_is_read_again_only_after_it_changed() {
+    let f = Fixture::new();
+    let manifest = |created: &str| {
+        let mut doc: serde_json::Value = serde_json::from_slice(&native("first")).unwrap();
+        doc["created_at"] = json!(created);
+        doc["parameters"] = json!("x".repeat(100_000));
+        serde_json::to_vec(&doc).unwrap()
+    };
+    let first = f.runs().join("first/manifest.json");
+    write(&first, &manifest("2026-12-17T00:00:00Z"));
+    f.add("second", "second");
+    f.add("third", "third");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(bytes_read(|| drop(f.discover().unwrap())) > 100_000);
+    assert!(bytes_read(|| drop(f.discover().unwrap())) < 10_000);
+
+    // Whatever another process does meanwhile shows in the next scan.
+    fs::write(&first, manifest("2026-12-18T00:00:00Z")).unwrap();
+    fs::create_dir(f.runs().join("moved")).unwrap();
+    fs::rename(f.runs().join("second"), f.runs().join("moved/second")).unwrap();
+    f.fence
+        .mark("demo", "third", &Map::new(), "2026-12-18T00:00:00Z")
+        .unwrap();
+    f.add("fourth", "fourth");
+    let found = f.discover().unwrap();
+    let names: Vec<_> = found
+        .runs
+        .iter()
+        .map(|run| run.reference.relative_components.join("/"))
+        .collect();
+    assert_eq!(names, ["first", "fourth", "moved/second"]);
+    assert_eq!(
+        found.runs[0].created_at.as_deref(),
+        Some("2026-12-18T00:00:00Z")
+    );
+    assert_eq!(found.deleted[0].reference.run_id, "third");
+}
+
 #[test]
 fn canonical_and_instance_scoped_runs_are_unique_and_payloads_are_not_scanned() {
     let fixture = Fixture::new();

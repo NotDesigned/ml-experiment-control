@@ -3,9 +3,9 @@
 use super::{Document, DocumentError, ManifestSource, RunRef, domain};
 use crate::deletion::RunFence;
 use ml_exp_core::identity;
-use ml_exp_io::directory::{Directory, effective_uid};
+use ml_exp_io::directory::{Directory, RegularVersion, effective_uid};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     io::{self, Read},
 };
@@ -53,28 +53,57 @@ pub struct Discovery {
     pub deleted: Vec<LocatedRun>,
 }
 
-fn read_manifest(directory: &Directory) -> Result<Option<Document>, DiscoveryError> {
-    let source = ManifestSource::RunJson;
-    let name = OsStr::new(source.filename());
-    if !directory.entry_exists(name)? {
-        return Ok(None);
-    }
+/// The Runs an earlier scan located, by the manifest it read each from. A scan still walks
+/// every directory and looks at every manifest; it reads only those that changed.
+pub(super) type Known = HashMap<RegularVersion, LocatedRun>;
+
+fn manifest_version(directory: &Directory) -> Result<Option<RegularVersion>, DiscoveryError> {
+    let version = directory.regular_version(OsStr::new(ManifestSource::RunJson.filename()))?;
     // Discovery reads trees this service did not create, so a manifest that
     // another group or user could rewrite is refused.
-    if !directory
-        .regular_identity(name)?
-        .is_some_and(|file| file.is_private_for(effective_uid()))
-    {
+    if version.is_some_and(|file| !file.identity.is_private_for(effective_uid())) {
         return Err(DiscoveryError::UnsafeEntry);
     }
-    let mut file = directory.open_regular_read(name)?;
+    Ok(version)
+}
+fn read_manifest(directory: &Directory) -> Result<Document, DiscoveryError> {
+    let source = ManifestSource::RunJson;
+    let mut file = directory.open_regular_read(OsStr::new(source.filename()))?;
     let length = file.metadata()?.len();
     let mut bytes = Vec::new();
     (&mut file).take(length + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != length {
         return Err(DiscoveryError::Changed);
     }
-    Ok(Some(Document::decode(&bytes, source)?))
+    Ok(Document::decode(&bytes, source)?)
+}
+fn located(
+    project: &str,
+    root_index: usize,
+    components: Vec<String>,
+    manifest: &Document,
+) -> Result<LocatedRun, DiscoveryError> {
+    let run_id = manifest
+        .metadata
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(DocumentError::Identity)?;
+    domain::validate_run(&manifest.metadata, project, run_id)?;
+    Ok(LocatedRun {
+        reference: RunRef {
+            project: project.into(),
+            run_id: run_id.into(),
+            root_index,
+            relative_components: components,
+        },
+        raw_sha256: manifest.raw_sha256.clone(),
+        kind: ml_exp_core::records::RunKind::of(&manifest.metadata),
+        created_at: manifest
+            .metadata
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
 }
 
 /// The Run in the directory named `run` directly below one root, read without
@@ -106,9 +135,10 @@ pub(super) fn locate_direct(
             }
             Err(error) => return Err(error.into()),
         };
-        let Some(manifest) = read_manifest(&directory)? else {
+        if manifest_version(&directory)?.is_none() {
             continue;
-        };
+        }
+        let manifest = read_manifest(&directory)?;
         if manifest
             .metadata
             .get("run_id")
@@ -137,7 +167,8 @@ pub(super) fn scan(
     project_filename: &OsStr,
     roots: &[Directory],
     fence: &RunFence,
-) -> Result<Discovery, DiscoveryError> {
+    known: &Known,
+) -> Result<(Discovery, Known), DiscoveryError> {
     identity::validate_id(project).map_err(why!(DiscoveryError::UnsafeEntry))?;
     let guard = fence.shared_existing()?;
     let project_bytes = parent.read_whole(project_filename)?;
@@ -153,6 +184,7 @@ pub(super) fn scan(
     let mut seen = BTreeSet::new();
     let mut runs = Vec::new();
     let mut deleted = Vec::new();
+    let mut read = Known::with_capacity(known.len());
     let mut pending: Vec<_> = roots
         .iter()
         .enumerate()
@@ -160,31 +192,24 @@ pub(super) fn scan(
         .map(|(index, root)| (index, root.clone(), Vec::<String>::new()))
         .collect();
     while let Some((root_index, directory, components)) = pending.pop() {
-        if let Some(manifest) = read_manifest(&directory)? {
-            let run_id = manifest
-                .metadata
-                .get("run_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(DocumentError::Identity)?;
-            domain::validate_run(&manifest.metadata, project, run_id)?;
-            if !seen.insert(run_id.to_owned()) {
+        if let Some(version) = manifest_version(&directory)? {
+            // Asked before the read: a later answer would cover a change during it.
+            let is_settled = version.is_settled();
+            let unchanged = known.get(&version).filter(|run| {
+                run.reference.root_index == root_index
+                    && run.reference.relative_components == components
+            });
+            let located = match unchanged {
+                Some(run) => run.clone(),
+                None => located(project, root_index, components, &read_manifest(&directory)?)?,
+            };
+            let run_id = &located.reference.run_id;
+            if !seen.insert(run_id.clone()) {
                 return Err(DiscoveryError::DuplicateRun);
             }
-            let located = LocatedRun {
-                reference: RunRef {
-                    project: project.into(),
-                    run_id: run_id.into(),
-                    root_index,
-                    relative_components: components,
-                },
-                raw_sha256: manifest.raw_sha256.clone(),
-                kind: ml_exp_core::records::RunKind::of(&manifest.metadata),
-                created_at: manifest
-                    .metadata
-                    .get("created_at")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            };
+            if is_settled {
+                read.insert(version, located.clone());
+            }
             if guard.is_deleted(project, run_id)? {
                 deleted.push(located);
             } else {
@@ -221,7 +246,7 @@ pub(super) fn scan(
     // IDs are unique; order is only stable output, never current selection.
     runs.sort_by(|left, right| left.reference.run_id.cmp(&right.reference.run_id));
     deleted.sort_by(|left, right| left.reference.run_id.cmp(&right.reference.run_id));
-    Ok(Discovery { runs, deleted })
+    Ok((Discovery { runs, deleted }, read))
 }
 
 #[cfg(test)]

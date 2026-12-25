@@ -147,6 +147,9 @@ pub struct Service {
     /// Settled `(project, run_id, attempt_id)` keys skipped in O(1) on subsequent
     /// Slurm background discovery passes.
     settled_attempts: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// The `run_list_fingerprint` of each `(project, run_id)` whose Attempts are all settled.
+    /// A retry changes it, so only an unchanged Run is skipped without being read.
+    settled_runs: std::sync::Mutex<std::collections::HashMap<(String, String), u128>>,
     exec_readers: retention::ExecReaders,
     /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
     /// per cluster without holding the global `.submissions.lock` across slow transfers.

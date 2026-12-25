@@ -173,6 +173,36 @@ fn a_published_archive_fills_the_metric_history_the_stream_left_short() {
     assert_eq!(g.f.provider.creates(), 1);
 }
 
+/// How many bytes this thread reads from files meanwhile.
+fn bytes_read(work: impl FnOnce()) -> u64 {
+    let count = || {
+        let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+        let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        line.unwrap().parse::<u64>().unwrap()
+    };
+    let before = count();
+    work();
+    count() - before
+}
+
+/// Hundreds of ended Attempts never publish an archive. Each pass looks at their files
+/// and reads only the ones that changed, so an archive that does come is still imported.
+#[test]
+fn a_waiting_attempt_is_read_again_only_when_its_files_changed() {
+    let g = MetricGap::new();
+    g.stream();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let mut done = std::collections::BTreeSet::new();
+    let mut pass = || bytes_read(|| g.service.metric_gap_pass(T_RECONCILE, &mut done));
+    let first = pass();
+    assert!(first > 100_000, "{first}");
+    let second = pass();
+    assert!(second < 1_000, "{second}");
+    g.publish(&g.metrics);
+    pass();
+    assert_eq!(g.metric_counts(), g.written());
+}
+
 /// A crash after the import, before its record was written: the repeat imports from
 /// the same cursor, adds nothing to the journal and writes the record once.
 #[test]

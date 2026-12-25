@@ -10,6 +10,7 @@ use ml_exp_core::{
     artifacts::{ArchiveReceipt, FileReceipt},
     records::{Event, ImportCounts, JsonlImporter},
 };
+use ml_exp_io::directory::RegularVersion;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
 
@@ -25,6 +26,9 @@ const PASS_SECONDS: u64 = 30;
 const SLICE_BYTES: u64 = 1024 * 1024;
 /// Journal rows written per transaction while filling.
 const EVENTS_PER_TRANSACTION: usize = 2000;
+
+/// The files behind one look at an Attempt, as they were before it.
+pub(super) type GapInputs = [Option<RegularVersion>; 3];
 
 /// What the fill of one Attempt did. Written once, when it has an answer; a transient
 /// failure writes nothing and the next pass tries again.
@@ -379,9 +383,25 @@ impl Service {
             }
         })
     }
+    /// What decides whether a waiting Attempt can be filled: its slot, its saved stream and
+    /// its published archive. None while one of them may still change unseen.
+    fn gap_inputs(&self, name: &str) -> Option<GapInputs> {
+        let mut inputs = GapInputs::default();
+        for (input, suffix) in inputs
+            .iter_mut()
+            .zip(["", ".exchange.json", ".artifacts.json"])
+        {
+            let file = format!("{name}{suffix}");
+            *input = self.slots.regular_version(OsStr::new(&file)).ok()?;
+            if input.is_some_and(|version| !version.is_settled()) {
+                return None;
+            }
+        }
+        Some(inputs)
+    }
     /// Every Attempt looked at once. One Attempt's error never stops the others, and
     /// writes nothing, so the next pass tries again. `done` keeps the slots that need no
-    /// further look.
+    /// further look. One that waits is read again only when its files changed.
     pub fn metric_gap_pass(&self, now: &str, done: &mut std::collections::BTreeSet<String>) {
         if !self.has_artifacts() {
             return;
@@ -394,6 +414,16 @@ impl Service {
                 continue;
             };
             if done.contains(name) || !super::super::observer::preparation_slot(name) {
+                continue;
+            }
+            // Taken before the read, so a change during it shows on the next pass.
+            let inputs = self.gap_inputs(name);
+            if inputs.is_some()
+                && self
+                    .waiting_gaps
+                    .lock()
+                    .is_ok_and(|waiting| waiting.get(name) == inputs.as_ref())
+            {
                 continue;
             }
             let Ok(prepared) = read(&self.slots, name)
@@ -414,7 +444,11 @@ impl Service {
                 continue;
             }
             match self.fill_metric_gap(&prepared, now) {
-                Ok(Gap::Waiting) => {}
+                Ok(Gap::Waiting) => {
+                    if let (Some(inputs), Ok(mut waiting)) = (inputs, self.waiting_gaps.lock()) {
+                        waiting.insert(name.to_owned(), inputs);
+                    }
+                }
                 Ok(Gap::Absent | Gap::Done(_)) => {
                     done.insert(name.to_owned());
                 }
@@ -435,6 +469,12 @@ impl Service {
             let mut leader = None;
             let mut done = std::collections::BTreeSet::new();
             while !stop.requested() {
+                // Also before the first pass: right after a start, readers come first.
+                for _ in 0..PASS_SECONDS {
+                    if !stop.pause() {
+                        return;
+                    }
+                }
                 if leader.is_none() {
                     leader = self
                         .directory
@@ -450,11 +490,6 @@ impl Service {
                 if leader.is_some() {
                     if let Ok((now, _)) = crate::projects::transition_context() {
                         self.metric_gap_pass(&now, &mut done);
-                    }
-                }
-                for _ in 0..PASS_SECONDS {
-                    if !stop.pause() {
-                        return;
                     }
                 }
             }

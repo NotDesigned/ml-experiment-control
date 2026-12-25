@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +68,8 @@ pub struct Store {
     fence: RunFence,
     projects: BTreeMap<String, ProjectAnchor>,
     projects_root: Option<Directory>,
+    /// What the last scan of each Project read, so the next one reads only what changed.
+    scanned: Mutex<BTreeMap<String, Arc<super::scanner::Known>>>,
 }
 
 fn check_sha(document: &Document, expected: Option<&str>) -> Result<()> {
@@ -130,13 +133,24 @@ impl Store {
         project: &str,
     ) -> std::result::Result<super::scanner::Discovery, super::scanner::DiscoveryError> {
         let anchor = self.discovery_anchor(project)?;
-        super::scanner::scan(
+        let known = self
+            .scanned
+            .lock()
+            .ok()
+            .and_then(|scans| scans.get(project).cloned())
+            .unwrap_or_default();
+        let (discovery, read) = super::scanner::scan(
             project,
             &anchor.parent,
             &anchor.filename,
             &anchor.roots,
             &self.fence,
-        )
+            &known,
+        )?;
+        if let Ok(mut scans) = self.scanned.lock() {
+            scans.insert(project.to_owned(), Arc::new(read));
+        }
+        Ok(discovery)
     }
 
     /// One Run directly below a root, without scanning the Project. A `None` says only
@@ -217,6 +231,7 @@ impl Store {
             fence,
             projects,
             projects_root,
+            scanned: Mutex::default(),
         })
     }
     fn project_anchor(&self, project: &str) -> Result<ProjectAnchor> {

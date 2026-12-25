@@ -137,6 +137,7 @@ impl Service {
             polling: config.polling,
             archive: config.checkpoint_archive,
             settled_slots: Default::default(),
+            waiting_gaps: Default::default(),
             settled_setups: Default::default(),
             storage_slot_cache: Default::default(),
             public_directories: Default::default(),
