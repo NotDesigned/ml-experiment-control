@@ -315,6 +315,11 @@ mod retention;
 mod retry;
 mod scheduler;
 
+#[cfg(test)]
+pub(crate) fn set_delivery_limit_for_test(limit: Option<std::time::Duration>) {
+    delivery::set_delivery_limit_for_test(limit);
+}
+
 impl Service {
     pub fn enabled(&self) -> bool {
         self.enabled

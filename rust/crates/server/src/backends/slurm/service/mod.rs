@@ -7,7 +7,7 @@ pub use engine::{Backend, Context, Error, RuntimeBuilder, Service, SlurmExecRequ
 
 #[cfg(test)]
 pub(crate) fn set_delivery_limit_for_test(limit: Option<std::time::Duration>) {
-    engine::delivery::set_delivery_limit_for_test(limit);
+    engine::set_delivery_limit_for_test(limit);
 }
 
 pub(crate) mod artifact_http;
