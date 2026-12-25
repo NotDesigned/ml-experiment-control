@@ -61,6 +61,21 @@ fn model_completion_decisions() {
 }
 
 #[test]
+fn terminal_scheduler_failure_is_public_even_without_worker_receipt() {
+    use ml_exp_core::state::RunState;
+    assert_eq!(scheduler_terminal_state(RunState::Failed), Some("FAILED"));
+    assert_eq!(
+        scheduler_terminal_state(RunState::Preempted),
+        Some("PREEMPTED")
+    );
+    assert_eq!(
+        scheduler_terminal_state(RunState::Cancelled),
+        Some("CANCELLED")
+    );
+    assert_eq!(scheduler_terminal_state(RunState::Running), None);
+}
+
+#[test]
 fn scheduler_success_requires_verified_training_and_preserves_failures() {
     assert_eq!(completion(false, None, false, false), "FINALIZING");
     assert_eq!(completion(false, None, false, true), "UNVERIFIED");

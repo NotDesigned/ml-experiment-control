@@ -55,6 +55,18 @@ fn receipt_completion(finished: bool, receipt: Option<&Receipt>, exhausted: bool
     )
 }
 
+pub(super) fn scheduler_terminal_state(
+    state: ml_exp_core::state::RunState,
+) -> Option<&'static str> {
+    match state {
+        ml_exp_core::state::RunState::Succeeded => Some("SUCCEEDED"),
+        ml_exp_core::state::RunState::Failed => Some("FAILED"),
+        ml_exp_core::state::RunState::Preempted => Some("PREEMPTED"),
+        ml_exp_core::state::RunState::Cancelled => Some("CANCELLED"),
+        _ => None,
+    }
+}
+
 fn listed_state(
     state: Option<&str>,
     worker: impl FnOnce() -> Result<&'static str>,
