@@ -242,6 +242,35 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
 }
 
 #[test]
+fn read_timeout_is_friction_even_when_retry_budget_is_exhausted() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        504,
+        Some("READ_TIMEOUT"),
+        None,
+        b"{}",
+        "synthetic-feedback-token",
+        0,
+    );
+    assert_eq!(
+        classify("status", None, Some(&Error::Http(Box::new(failure)))),
+        Some(("friction", "HTTP 504 READ_TIMEOUT".into()))
+    );
+
+    let unrelated = ml_exp_core::diagnostic::HttpFailure::from_response(
+        504,
+        Some("API_ERROR"),
+        None,
+        b"{}",
+        "synthetic-feedback-token",
+        0,
+    );
+    assert_eq!(
+        classify("status", None, Some(&Error::Http(Box::new(unrelated)))),
+        Some(("bug", "HTTP 504 API_ERROR".into()))
+    );
+}
+
+#[test]
 fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
     for (detail, label) in [
         (

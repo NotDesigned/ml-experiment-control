@@ -227,7 +227,8 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => {
-                let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
+                let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()))
+                    || (f.status == 504 && f.error_code == "READ_TIMEOUT");
                 (
                     if expected { "friction" } else { "bug" },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
