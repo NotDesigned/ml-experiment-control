@@ -221,3 +221,27 @@ fn classify_reported_submit_and_cancel_outcomes() {
         ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
     );
 }
+
+#[test]
+fn cancel_submission_busy_keeps_cancellation_uncertain() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("SUBMISSION_BUSY"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    let error = Error::Http(Box::new(failure));
+    assert_eq!(
+        classify(
+            "cancel",
+            Some("HTTP 503 SUBMISSION_BUSY".into()),
+            Some(&error),
+        ),
+        Some((
+            "bug",
+            "CANCEL_DELIVERY_UNCERTAIN after HTTP 503 SUBMISSION_BUSY".into()
+        ))
+    );
+}

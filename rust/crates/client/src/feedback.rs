@@ -143,6 +143,12 @@ fn classify(
         )
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
+            Error::Http(f)
+                if command == "cancel" && f.status == 503 && f.error_code == "SUBMISSION_BUSY" =>
+            {
+                // Busy submission does not prove whether cancellation took effect.
+                ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
+            }
             Error::Http(f) => {
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
