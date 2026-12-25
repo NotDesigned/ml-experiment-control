@@ -16,6 +16,17 @@ Submissions that wait on the server:
 - `ml-exp cancel RUN` works again when an earlier attempt with the same Run name failed or was cancelled. It also stops a job that was prepared but never sent.
 - `ml-exp ps` and `ml-exp list --active` show Runs that wait for the server to submit them (`AWAITING_SUBMISSION`).
 
+Commands that run or read something:
+
+- `exec` and `attach-eval` show each line of a long output once and say where lines may be missing. After 4000 lines they used to show nothing more, and an evaluation lost all its scores. `--time` counts from the moment the job runs, and a job that outlasts it is named and not stopped.
+- A NaN, an infinite value or an invalid byte in an evaluation no longer costs the other scores. `attach-eval --checkpoint NAME` stops when nothing in `state/` has that name. It used to evaluate the latest checkpoint without saying so.
+- `attach-eval RUN --attempt ATTEMPT` on PAI and agents evaluates the Attempt that gets the scores. It used to evaluate the current one.
+- With `--json`, `exec`, `data sync` and `cancel` exit with a nonzero status when they fail, and `wait` prints one document. They used to exit with 0.
+- `cancel A B C` tries every Run and names each one that failed. It used to stop at the first error. `status --watch` ends as soon as a Run has failed or was stopped.
+- `results --collect` stops once the Run and its collector job have both ended without publishing, says where the files are, and prints the command for the one retry that is left. It used to wait for its whole timeout.
+- A command on a Slurm executor sends the end of a long output, and is stopped at its time limit with everything it left in the background. Twelve long commands or downloads at once no longer block submissions, cancels and status reads.
+- A client newer than the server can submit. `submit --confirm` shows the GPU hours that the job can really use.
+
 Reported by users:
 
 - When a Slurm job fails or is cancelled, its exit receipt and last log lines follow within seconds. They used to come 30 to 40 seconds later, and until then `ml-exp status` said that there was no exit receipt and `ml-exp logs` was empty. FB-3915ce0a4decdf09, FB-68797a1813bd77a3.
@@ -25,6 +36,12 @@ Reported by users:
 - `ml-exp logs` with too many lines says that `--lines` and `--head` take 1 to 10000 and that `--all` reads the whole log. FB-28e5563484472457.
 - Automatic feedback names the cause of a rejected `submit`, `cat`, `results`, `state` or `data`, or else its option, and never a value. FB-2b9d78d88ac09f0e, FB-78929a5814869c9f, FB-b14984b12511ca13.
 - A Run name that does not exist or is already taken, an unknown shared dataset, and a resume that needs an archived checkpoint are no longer reported as bugs of the program. FB-f8fb3b058d5e8f29, FB-c22b4ba50751ad50, FB-3ef6598e77fb2470.
+
+Operators:
+
+- `deploy_native.py --rollback` works when the installed server crashes at every start. It first checks that the old release accepts the present configuration, keeps the changes made to `cloud.json` since the deploy, and refuses while an image build runs unless `--interrupt-builds` is given.
+- When an automatic upgrade fails, the server has enough time to bring the old release back, and the failed release is not installed again. A refused upgrade leaves the retained release alone. A server installed with `--first-install` gets automatic upgrades.
+- `deploy_native.py` refuses at once when the `client_config` file or its token file is missing, and `ml-expd-rs --check` names a store that was never initialized. The guides explain how to add a backend to an installed service.
 
 ## 0.45.44 (2026-12-25)
 

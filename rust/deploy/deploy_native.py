@@ -71,7 +71,7 @@ def active_builds(state):
 def refuse_active_builds(settings):
     active = active_builds(settings["builder_state"])
     if active:
-        raise Refused(f"builds are active: {', '.join(active)}")
+        raise Refused(f"builds are active: {', '.join(active)}; a rollback ends them with --interrupt-builds")
 
 
 def connection(settings):
