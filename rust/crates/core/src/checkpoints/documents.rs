@@ -165,3 +165,34 @@ pub fn ensure_generation_compatible(existing: &[Value], candidate: &Value) -> Re
     }
     Ok(())
 }
+
+/// Sorts checkpoint documents of one Attempt from the earliest step to the latest.
+pub fn order(document: &Value) -> (u64, Option<OffsetDateTime>) {
+    let registered = document["registered_at"].as_str();
+    (
+        document["step"].as_u64().unwrap_or(0),
+        registered.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok()),
+    )
+}
+
+/// The checkpoint to continue from, out of a checkpoint listing: the latest step that is
+/// sure to restore. A verified copy is. So are the originals on the same storage, unless
+/// a text file beside the weights may have changed since. Without a sure one it is the
+/// latest step.
+pub fn latest(listing: &Value, same_storage: bool) -> Option<&Value> {
+    let rows = listing["checkpoints"].as_array()?;
+    let unchanging = |row: &Value| {
+        row["files"].as_array().is_some_and(|files| {
+            let mut paths = files.iter().map(|file| file["path"].as_str().unwrap_or(""));
+            paths.clone().all(|path| path.starts_with("checkpoints/")) || !paths.any(is_companion)
+        })
+    };
+    let sure = |row: &&Value| {
+        let id = row["checkpoint_id"].as_str().unwrap_or("");
+        listing["archives"].get(id).is_some() || (same_storage && unchanging(row))
+    };
+    rows.iter()
+        .filter(sure)
+        .max_by_key(|row| order(row))
+        .or_else(|| rows.iter().max_by_key(|row| order(row)))
+}

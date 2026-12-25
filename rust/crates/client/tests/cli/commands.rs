@@ -288,3 +288,43 @@ fn exec_takes_its_executor_from_the_repository_with_and_without_json() {
         assert_eq!(request["project"], "demo");
     }
 }
+
+#[test]
+fn a_batch_purge_needs_a_scope_and_never_takes_a_run_name_beside_a_filter() {
+    let temp = tempfile::tempdir().unwrap();
+    for extra in ["--failed", "--cancelled", "--terminal", "--older-than=30d"] {
+        let output = command(temp.path())
+            .args(["purge", "my-run", extra, "--discard"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("cannot be used with"), "{text}");
+    }
+    for (file, expected) in [
+        (None, "-A for every Project"),
+        (Some("project ="), "repo config line 1"),
+    ] {
+        if let Some(text) = file {
+            std::fs::write(temp.path().join("ml-exp.toml"), text).unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+        let health = serde_json::json!({"ok":true,"capabilities":[]});
+        let server = serve_responses(
+            listener.try_clone().unwrap(),
+            vec![("/api/health".into(), health)],
+            "purge-secret",
+        );
+        let output = command(temp.path())
+            .current_dir(temp.path())
+            .env("ML_EXPD_API_TOKEN", "purge-secret")
+            .args(["--url", &base, "purge", "--failed", "--discard"])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains(expected), "{text}");
+    }
+}

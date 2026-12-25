@@ -213,7 +213,7 @@ pub(crate) enum Data {
         /// Optional custom source path on `from_executor` (defaults to registered shared dataset path).
         #[arg(long)]
         src_path: Option<String>,
-        /// Optional custom destination path on `to_executor`.
+        /// Optional custom destination path on `to_executor`: the dataset directory itself, new or empty.
         #[arg(long)]
         dst_path: Option<String>,
         /// Optional description stored with the registered shared dataset.

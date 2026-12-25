@@ -170,7 +170,8 @@ ml-exp retry "$run" --gpus 4 --time 6h
 
 To free remote state early, verify the archive and the target Attempt before
 using `ml-exp purge "$run"`. This deletes state. For a batch preview use
-`ml-exp purge --failed --dry-run` without explicit Run names.
+`ml-exp purge --failed --dry-run` without explicit Run names. A batch covers one Project,
+or every Project with `-A`.
 
 The same steps one at a time, with the original native Submission (`ACTION`):
 

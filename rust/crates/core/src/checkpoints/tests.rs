@@ -233,3 +233,50 @@ fn flexible_state_dir_paths_and_glob_validation() {
         assert!(validate_glob(bad_glob).is_err(), "{bad_glob}");
     }
 }
+
+#[test]
+fn a_continuation_takes_the_latest_step_that_is_sure_to_restore() {
+    let row = |step: u64, paths: &[&str]| {
+        let files: Vec<_> = paths.iter().map(|path| json!({"path":path})).collect();
+        json!({"checkpoint_id":format!("c{step}"),"step":step,"files":files})
+    };
+    let weights = ["work/a.pt"];
+    let mixed = ["work/a.pt", "work/metrics.jsonl"];
+    let sealed = ["checkpoints/step-3/a.pt", "checkpoints/step-3/state.json"];
+    for (rows, archives, same_storage, expected) in [
+        // The hash decides the order of the files, never the choice.
+        (
+            vec![row(1000, &weights), row(9537, &weights), row(20, &weights)],
+            json!({}),
+            true,
+            9537,
+        ),
+        // Its metrics file may have grown since, and no copy exists yet.
+        (
+            vec![row(2, &mixed), row(3, &mixed)],
+            json!({"c2":{}}),
+            true,
+            2,
+        ),
+        (
+            vec![row(2, &mixed), row(3, &sealed)],
+            json!({"c2":{}}),
+            true,
+            3,
+        ),
+        // Another executor cannot read the originals.
+        (
+            vec![row(2, &weights), row(3, &weights)],
+            json!({"c2":{}}),
+            false,
+            2,
+        ),
+        // Nothing is sure, so the job tries the latest and reports why it fails.
+        (vec![row(3, &mixed), row(2, &mixed)], json!({}), true, 3),
+    ] {
+        let listing = json!({"checkpoints":rows,"archives":archives});
+        assert_eq!(latest(&listing, same_storage).unwrap()["step"], expected);
+    }
+    assert!(latest(&json!({"checkpoints":[]}), true).is_none());
+    assert!(latest(&json!({}), true).is_none());
+}

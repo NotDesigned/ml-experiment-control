@@ -295,3 +295,33 @@ fn submit_creates_a_new_managed_project_only_after_confirmation() {
     assert!(progress.iter().any(|l| l == "creating project r-gdn"));
     assert_eq!(fake.count("POST", "/api/projects"), 1);
 }
+
+#[test]
+fn a_batch_with_confirm_sends_no_run_without_an_answer() {
+    let files = Files::new();
+    let fake = Fake::start(World::new());
+    let home = files.root.path();
+    let batch = home.join("runs.json");
+    let runs = json!({"runs":[{"name":"one","command":["python","train.py"]},
+        {"name":"two","command":["python","train.py"]}]});
+    std::fs::write(&batch, runs.to_string()).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ml-exp"));
+    command.env_clear().env("HOME", home);
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let output = command
+        .current_dir(home.join("source"))
+        .env("ML_EXPD_API_TOKEN", "synthetic-token")
+        .args(["--url", fake.client().base_url(), "submit", "--confirm"])
+        .args(["--project", "demo", "--executor", "pai", "--time", "10m"])
+        .args(["--gpus", "1", "--no-wandb", "--batch"])
+        .arg(&batch)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.matches("pass --yes").count(), 2, "{text}");
+    assert_eq!(fake.count("POST", "/execute"), 0);
+    assert_eq!(fake.count("POST", "/experiment-preparations"), 0);
+}

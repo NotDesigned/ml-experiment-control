@@ -223,6 +223,11 @@ latest checkpoint automatically. The parent can have completed successfully;
 its checkpoint must match the same source, image and storage scope. Changed
 scientific configuration requires a new Run. See [recovery](recovery.md).
 
+Without `--checkpoint`, `ml-exp resume`, `ml-exp submit --resume-from RUN` and the automatic
+continuations of a PAI or agent Run take the latest step that is sure to restore. That is
+a step with a verified copy in object storage, or one whose weights lie alone on the same
+storage. When no step is sure, they take the latest one.
+
 ## Object-store copies on PAI DLC
 
 CPFS is a working area, not where checkpoints are kept. A new PAI Run freezes

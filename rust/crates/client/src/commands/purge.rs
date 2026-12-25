@@ -41,11 +41,19 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
         let scope_project = if all_projects {
             None
         } else {
-            project
-                .as_deref()
-                .or(default_proj.as_deref())
-                .map(str::to_owned)
+            // A broken ml-exp.toml must not widen the scope, so read it strictly here.
+            let repo = ml_exp_client::repo_config::RepoConfig::discover(Path::new("."))?;
+            Some(
+                project
+                    .or(repo.project)
+                    .or(default_proj)
+                    .ok_or("specify --project (or set project in ml-exp.toml / ml-exp config), or -A for every Project")?,
+            )
         };
+        let scope = scope_project.as_deref().map_or_else(
+            || "all Projects".to_owned(),
+            |project| format!("Project {project}"),
+        );
         let inv = ml_exp_client::purge_state::storage(client, scope_project.as_deref(), true)?;
         let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
         let min_age = older_than.unwrap_or(0) as i64;
@@ -136,7 +144,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
             } else {
                 let action_word = if unpin_only { "unpin" } else { "purge" };
                 let mut out = vec![format!(
-                    "Dry-run: {} run(s) eligible for {action_word} (~{total_gib:.2} GiB); skipped {} keep_state, {} active-mounted, {} newer than --older-than",
+                    "Dry-run in {scope}: {} run(s) eligible for {action_word} (~{total_gib:.2} GiB); skipped {} keep_state, {} active-mounted, {} newer than --older-than",
                     matched.len(),
                     skipped_pinned,
                     skipped_active_deps,
@@ -178,7 +186,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
                 }))
             } else {
                 Output::Text(format!(
-                    "Unpinned {} run(s) (~{total_gib:.2} GiB eligible for automatic archive-verified purge; skipped {} active-mounted, {} errors).",
+                    "Unpinned {} run(s) in {scope} (~{total_gib:.2} GiB eligible for automatic archive-verified purge; skipped {} active-mounted, {} errors).",
                     unpinned.len(),
                     skipped_active_deps,
                     error_list.len()
@@ -226,7 +234,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
                 }))
             } else if results_list.is_empty() && error_list.is_empty() {
                 Output::Text(format!(
-                    "No eligible runs to purge (skipped {skipped_pinned} keep_state, {skipped_recent} newer than --older-than)."
+                    "No eligible runs to purge in {scope} (skipped {skipped_pinned} keep_state, {skipped_recent} newer than --older-than)."
                 ))
             } else {
                 let mut requested = 0usize;
@@ -256,7 +264,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
                 out_lines.insert(
                                     0,
                                     format!(
-                                        "Batch purge: {requested} requested, {blocked} blocked{err_note} (~{total_gib:.2} GiB matched; skipped {skipped_pinned} keep_state, {skipped_recent} recent)"
+                                        "Batch purge in {scope}: {requested} requested, {blocked} blocked{err_note} (~{total_gib:.2} GiB matched; skipped {skipped_pinned} keep_state, {skipped_recent} recent)"
                                     ),
                                 );
                 if blocked > 0 && !force {

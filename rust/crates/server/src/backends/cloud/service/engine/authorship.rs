@@ -229,7 +229,7 @@ impl Service {
                 .checkpoints(project, parent_run, &parent_attempt, None)
                 .ok()
                 .and_then(|v| {
-                    let last = v["checkpoints"].as_array()?.last()?;
+                    let last = ml_exp_core::checkpoints::latest(&v, !cross_executor)?;
                     Some((
                         last["attempt_id"]
                             .as_str()

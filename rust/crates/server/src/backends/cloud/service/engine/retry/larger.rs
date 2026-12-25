@@ -59,22 +59,18 @@ impl Service {
                 .checkpoints(&b.project, &b.run_id, &b.attempt_id, None)
                 .ok()
                 .and_then(|doc| {
-                    let last = doc["checkpoints"].as_array()?.last()?;
+                    let last = ml_exp_core::checkpoints::latest(&doc, true)?;
                     if last["attempt_id"].as_str() != Some(b.attempt_id.as_str()) {
                         return None;
                     }
                     let cid = last["checkpoint_id"].as_str()?.to_owned();
-                    let created_ok = match last["created_at"].as_str().and_then(|s| {
-                        time::OffsetDateTime::parse(
-                            s,
-                            &time::format_description::well_known::Rfc3339,
-                        )
-                        .ok()
-                    }) {
-                        Some(ts) => (now_dt.unix_timestamp() - ts.unix_timestamp()).abs() <= 240,
-                        None => true,
-                    };
-                    created_ok.then_some(cid)
+                    let registered = time::OffsetDateTime::parse(
+                        last["registered_at"].as_str()?,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()?;
+                    let age = now_dt.unix_timestamp() - registered.unix_timestamp();
+                    (age.abs() <= 240).then_some(cid)
                 });
             let Some(ckpt_id) = fresh_ckpt else {
                 return Ok(false);

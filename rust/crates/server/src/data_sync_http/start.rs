@@ -9,6 +9,13 @@ pub(super) async fn start_sync(
     let req: SyncRequest = serde_json::from_slice(&bytes)
         .map_err(|_| invalid("invalid JSON body for /api/data/sync"))?;
     validate_dataset_name(&req.name)?;
+    if req
+        .dst_path
+        .as_deref()
+        .is_some_and(|path| !plain_absolute(path))
+    {
+        return Err(invalid("dst_path must be an absolute path without .."));
+    }
     if req.from_executor == req.to_executor {
         return Err(invalid("from_executor and to_executor must differ"));
     }
@@ -173,7 +180,7 @@ pub(super) async fn start_sync(
                 ));
             };
 
-            let dst_path = req.dst_path.clone().unwrap_or_else(|| {
+            let default_path = {
                 if to_is_slurm {
                     let mr = slurm
                         .as_ref()
@@ -187,7 +194,17 @@ pub(super) async fn start_sync(
                 } else {
                     format!("/mnt/workspace/datasets/{}", req.name)
                 }
-            });
+            };
+            let registered = if to_is_cloud {
+                cloud_svc.shared_dataset_path(&req.to_executor, &req.name)
+            } else {
+                slurm
+                    .as_ref()
+                    .and_then(|s| s.slurm_shared_dataset_path(&req.to_executor, &req.name))
+            };
+            let dst_path = req.dst_path.clone().unwrap_or_else(|| default_path.clone());
+            // Anything else at the destination belongs to somebody, and is never deleted.
+            let replace = dst_path == default_path || registered.as_ref() == Some(&dst_path);
 
             let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 4 * 3600;
             let prefix = format!("ml-expd-data-sync/{sync_id}");
@@ -258,6 +275,30 @@ pub(super) async fn start_sync(
                 let mut st = bg_status;
                 let cancelled = AtomicBool::new(false);
 
+                if let (false, Some(s)) = (to_is_cloud, slurm_bg.as_ref()) {
+                    let check = json!({"dst_path": st.dst_path, "replace": replace,
+                        "get_urls": {}, "check_only": true})
+                    .to_string();
+                    let refused = match s.run_ssh_python(
+                        &st.to_executor,
+                        DOWNLOAD_TAR_CHUNKS_PY,
+                        check.as_bytes(),
+                        60,
+                    ) {
+                        Ok((0, _, _)) => None,
+                        Ok((_, _, err)) => Some(err.trim().to_owned()),
+                        Err(e) => Some(e),
+                    };
+                    if let Some(reason) = refused {
+                        st.state = "FAILED".into();
+                        st.phase = "DESTINATION_REFUSED".into();
+                        st.detail = Some(reason);
+                        st.updated_at = now_rfc3339();
+                        save(&st);
+                        return;
+                    }
+                }
+
                 // Stage 1: Source -> OSS
                 let upload_cfg = serde_json::to_string(&json!({
                     "src_path": st.src_path,
@@ -321,6 +362,7 @@ pub(super) async fn start_sync(
                 let dl_cfg = serde_json::to_string(&json!({
                     "sync_id": st.sync_id,
                     "dst_path": st.dst_path,
+                    "replace": replace,
                     "get_urls": get_urls,
                 }))
                 .unwrap_or_default();

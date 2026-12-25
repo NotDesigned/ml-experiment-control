@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.41 (2026-12-25)
+
+- A Run on PAI or an agent continues from its latest checkpoint. The server listed checkpoints by their hash, so `ml-exp resume`, `ml-exp submit --resume-from RUN` and automatic continuations took an arbitrary older step. A step that is not copied to OSS yet is left out when its restore could fail and an earlier one is safe.
+- A batch `ml-exp purge` without a Project is refused. It used to cover every Project, other people's Runs included. `-A` still selects them all, and the output names the scope.
+- `ml-exp purge RUN` no longer takes `--failed`, `--cancelled`, `--terminal` or `--older-than` beside the name. The name was ignored, and every matching Run was purged.
+- `ml-exp data sync --dst-path DIR` refuses a directory that already holds other files. It used to delete them.
+- `ml-exp submit --batch FILE --confirm` asks before each Run. It used to submit them all without a question.
+
 ## 0.45.40 (2026-12-25)
 
 - A Run on PAI or an agent whose last checkpoint was registered twice reports its end and its results again. The metrics file beside a checkpoint had grown, so the last scan gave the same step a second identity, and the server refused that packet and every later one.

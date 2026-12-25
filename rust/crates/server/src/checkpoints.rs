@@ -161,6 +161,8 @@ impl Store {
             .map_err(why!(Error::Document))?;
             values.push(value);
         }
+        // A file name is a hash, so its order says nothing. The last entry is the latest step.
+        values.sort_by_cached_key(checkpoints::order);
         Ok(values)
     }
 

@@ -34,7 +34,11 @@ pub(super) fn handle(
                 client,
                 spec,
                 &state_dir,
-                hooks(&mut |_| Ok(true), &mut printed, wait),
+                hooks(
+                    &mut |summary| confirm(summary, !args.confirm),
+                    &mut printed,
+                    wait,
+                ),
             )
         }
     }) {

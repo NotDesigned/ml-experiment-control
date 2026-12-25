@@ -244,13 +244,13 @@ pub(crate) struct PurgeArgs {
     #[arg(long, requires = "usage")]
     pub(crate) all: bool,
     /// Batch-select unpurged `FAILED` Runs (skips `keep_state` pinned checkpoints unless `--include-pinned`).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["runs", "attempt"])]
     pub(crate) failed: bool,
     /// Batch-select unpurged `CANCELLED` / `TIMEOUT` / `PREEMPTED` Runs (skips `keep_state` unless `--include-pinned`).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["runs", "attempt"])]
     pub(crate) cancelled: bool,
     /// Batch-select all unpurged terminal Runs (`FAILED`, `CANCELLED`, `TIMEOUT`, `PREEMPTED`, `SUCCEEDED`; skips `keep_state` unless `--include-pinned`).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["runs", "attempt"])]
     pub(crate) terminal: bool,
     /// Include `keep_state` pinned Runs in batch `--failed` / `--cancelled` / `--terminal` selection (still protects Runs mounted by an active Run).
     #[arg(long)]
@@ -259,7 +259,7 @@ pub(crate) struct PurgeArgs {
     #[arg(long)]
     pub(crate) unpin: bool,
     /// Only batch-select Runs ended at least this long ago (e.g. `1d`, `12h`, `30m`).
-    #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
+    #[arg(long, conflicts_with = "runs", value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) older_than: Option<u64>,
     /// Preview a batch without purging or unpinning. Explicit Run names are unsupported.
     #[arg(long, conflicts_with = "runs")]

@@ -52,3 +52,25 @@ fn a_second_registration_of_a_step_never_holds_back_the_end_of_the_run() {
         assert_eq!(kept[0]["files"], named(&g, "a", "1").unwrap()["files"]);
     }
 }
+
+#[test]
+fn checkpoints_are_listed_by_step_so_the_last_one_is_the_latest() {
+    let g = MetricGap::with_archive(true);
+    let context = g.package.checkpoint_context.as_ref().unwrap();
+    let store =
+        ml_exp_server::checkpoints::Store::open_existing(&g.f.settings.registry_root).unwrap();
+    for step in [1000, 9537, 20, 3, 5000, 400] {
+        let ready = json!({"step":step,"files":[{"path":format!("work/step-{step}.pt"),
+            "bytes":17,"sha256":format!("{step:064}")}]});
+        store
+            .register(context, &ready, "2026-12-25T00:00:00Z")
+            .unwrap();
+    }
+    let steps: Vec<_> = store
+        .list(context)
+        .unwrap()
+        .iter()
+        .map(|row| row["step"].as_u64().unwrap())
+        .collect();
+    assert_eq!(steps, [3, 20, 400, 1000, 5000, 9537]);
+}

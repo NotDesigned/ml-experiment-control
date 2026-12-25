@@ -28,6 +28,8 @@ use std::{
 
 mod polling;
 mod start;
+#[cfg(test)]
+mod tests;
 use polling::get_sync;
 use start::start_sync;
 
@@ -74,6 +76,19 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 fn invalid(msg: &'static str) -> Error {
     error(422, "INVALID_DATA_SYNC_REQUEST", msg)
+}
+
+fn plain_absolute(path: &str) -> bool {
+    use std::path::{Component, Path};
+    path.len() > 1
+        && Path::new(path)
+            .components()
+            .enumerate()
+            .all(|(i, part)| match part {
+                Component::RootDir => i == 0,
+                Component::Normal(_) => i > 0,
+                _ => false,
+            })
 }
 
 fn sync_file_name(sync_id: &str) -> Result<String, Error> {
@@ -250,6 +265,10 @@ import concurrent.futures, hashlib, json, os, pathlib, shutil, socket, subproces
 cfg = json.loads(sys.argv[1]) if len(sys.argv) > 1 else json.load(sys.stdin)
 dst = pathlib.Path(cfg["dst_path"])
 get_urls = cfg["get_urls"]
+if not cfg["replace"] and dst.exists() and (not dst.is_dir() or any(dst.iterdir())):
+    sys.exit(f"{dst} already holds files, and data sync replaces only its own copy of this dataset; choose an empty or new path")
+if cfg.get("check_only"):
+    sys.exit(0)
 staging = dst.parent / (".staging-" + dst.name + "-" + cfg["sync_id"][:8])
 staging.mkdir(parents=True, exist_ok=True)
 

@@ -139,8 +139,7 @@ impl Service {
                 .ok();
             let latest_ckpt = ckpts
                 .as_ref()
-                .and_then(|v| v["checkpoints"].as_array())
-                .and_then(|arr| arr.last())
+                .and_then(|listing| ml_exp_core::checkpoints::latest(listing, true))
                 .and_then(|c| c["checkpoint_id"].as_str())
                 .map(str::to_owned);
             let req = common::Request {

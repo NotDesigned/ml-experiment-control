@@ -169,8 +169,7 @@ pub(super) fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec,
             .ok();
         if let Some(ckpt) = ckpts_doc
             .as_ref()
-            .and_then(|d| d["checkpoints"].as_array())
-            .and_then(|arr| arr.last())
+            .and_then(|listing| ml_exp_core::checkpoints::latest(listing, true))
         {
             if let Some(cid) = ckpt["checkpoint_id"].as_str() {
                 let att = ckpt["attempt_id"].as_str().unwrap_or(src_att);
