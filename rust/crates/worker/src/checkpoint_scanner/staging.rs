@@ -164,16 +164,24 @@ pub(super) fn hash_stable_file(root: &Directory, rel_path: &str) -> io::Result<H
 }
 
 /// Snapshot a small companion file into `.checkpoint-staging/<gen>/<rel_path>` (sealed `0400`)
-/// and return its `(bytes, sha256)` computed directly from the staged snapshot.
+/// and return its `(bytes, sha256)` computed directly from the staged snapshot. A snapshot
+/// that is there already stays: it may be the registered one, which is not in the object
+/// store yet, and a second scan of the same generation must find the same bytes.
 pub(super) fn stage_and_hash_companion(
     state_root: &Directory,
     staging_gen: &Directory,
     rel_path: &str,
 ) -> io::Result<Option<(u64, String)>> {
-    let src = match open_relative(state_root, rel_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let (parent, name) = ensure_parent(staging_gen, rel_path)?;
+    let staged = parent.entry_exists(OsStr::new(&name))?;
+    let src = if staged {
+        parent.open_regular_read(OsStr::new(&name))?
+    } else {
+        match open_relative(state_root, rel_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
     };
     let mut data = Vec::new();
     src.take(MAX_COMPANION_FILE_BYTES + 1)
@@ -181,18 +189,16 @@ pub(super) fn stage_and_hash_companion(
     if data.len() as u64 > MAX_COMPANION_FILE_BYTES {
         return Ok(None);
     }
-    let (parent, name) = ensure_parent(staging_gen, rel_path)?;
-    let partial = format!(".{name}.staging");
-    let _ = parent.remove_staged_regular(OsStr::new(&partial));
-    if parent.entry_exists(OsStr::new(&name))? {
-        let _ = parent.remove_staged_regular(OsStr::new(&name));
+    if !staged {
+        let partial = format!(".{name}.staging");
+        let _ = parent.remove_staged_regular(OsStr::new(&partial));
+        let mut dst = parent.create_new_regular(OsStr::new(&partial))?;
+        dst.write_all(&data)?;
+        dst.sync_all()?;
+        seal_regular(&dst, false)?;
+        drop(dst);
+        parent.publish_regular_as(OsStr::new(&partial), OsStr::new(&name))?;
     }
-    let mut dst = parent.create_new_regular(OsStr::new(&partial))?;
-    dst.write_all(&data)?;
-    dst.sync_all()?;
-    seal_regular(&dst, false)?;
-    drop(dst);
-    parent.publish_regular_as(OsStr::new(&partial), OsStr::new(&name))?;
     let sha = format!("{:x}", Sha256::digest(&data));
     Ok(Some((data.len() as u64, sha)))
 }

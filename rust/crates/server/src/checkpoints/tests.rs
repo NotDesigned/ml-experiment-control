@@ -196,7 +196,9 @@ fn generation_collision_and_corrupt_receipt_fail_closed() {
         .unwrap();
     assert!(matches!(
         store.register(&context, &ready(5, "step-0004", 8), "2026-10-28T00:00:00Z"),
-        Err(Error::GenerationConflict)
+        Err(Error::GenerationConflict {
+            same_weights: false
+        })
     ));
     let path = temp.path().join(format!(
         "persistent-checkpoints/demo/trial/attempt-001/{}.json",

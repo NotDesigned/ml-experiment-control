@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.40 (2026-12-25)
+
+- A Run on PAI or an agent whose last checkpoint was registered twice reports its end and its results again. The metrics file beside a checkpoint had grown, so the last scan gave the same step a second identity, and the server refused that packet and every later one.
+- When a trainer writes other weights under a registered step, the server keeps `state/` until someone decides, and shows `CHECKPOINT_STEP_REPLACED`.
+- A busy checkpoint registry asks workers to try again. It used to refuse, which ended a restore and dropped an upload.
+
 ## 0.45.39 (2026-12-25)
 
 - `ml-exp exec` and `ml-exp attach-eval` stop a PAI job that still waits for a machine when they give up. It used to stay in the queue, run later for nobody and hold its GPU.

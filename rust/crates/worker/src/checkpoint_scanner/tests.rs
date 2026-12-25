@@ -83,6 +83,27 @@ fn sidecar_discovers_checkpoint_stages_companions_and_survives_companion_mutatio
     assert!(!scanner.poll(temp.path(), Some("work/train/checkpoints/step_*.pt"), false));
 }
 
+/// The last scan starts without memory. It must name the registered step as it was, and
+/// leave the snapshot that the upload still needs.
+#[test]
+fn a_new_scan_after_the_metrics_grew_finds_the_same_checkpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("step_7.pt"), b"weights").unwrap();
+    fs::write(work.join("metrics.jsonl"), b"{}\n").unwrap();
+    let scan = || {
+        assert!(Scanner::new(Duration::ZERO).poll(temp.path(), Some("work/step_*.pt"), true));
+        fs::read(temp.path().join("checkpoint.ready.json")).unwrap()
+    };
+    let first = scan();
+    fs::write(work.join("metrics.jsonl"), b"{}\n{}\n{}\n").unwrap();
+    assert_eq!(scan(), first);
+    fs::write(work.join("step_7.pt"), b"other weights").unwrap();
+    assert_ne!(scan(), first);
+}
+
 #[test]
 fn async_queue_registers_checkpoint_off_thread() {
     let temp = tempfile::tempdir().unwrap();

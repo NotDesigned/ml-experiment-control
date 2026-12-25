@@ -1,5 +1,13 @@
 //! Accept worker packets and list checkpoints.
 use super::*;
+use crate::{
+    backends::cloud::service::engine::checkpoint_archive::registry_refusal,
+    checkpoints::Error as Registry,
+};
+
+/// The trainer wrote other weights under a step that is registered. They are only on the
+/// backend, so the state must stay there.
+const REPLACED: &str = "CHECKPOINT_STEP_REPLACED";
 
 impl Service {
     pub fn receive(
@@ -56,19 +64,38 @@ impl Service {
                 previous.as_ref().is_some_and(|s| s.complete),
             )
             .map_err(why!(cloud::Error::evidence()))?;
+        // Kept once set: a later packet without a problem of its own must not let the purge
+        // delete weights that nobody registered.
+        let mut checkpoint_error = previous
+            .as_ref()
+            .and_then(|saved| saved.checkpoint_error.clone())
+            .filter(|error| error == REPLACED)
+            .or_else(|| packet.checkpoint_error.clone());
         if let Some(document) = &packet.checkpoint {
             let context = self.checkpoint_context(&prepared)?;
             let (_, manifest) =
                 ml_exp_core::checkpoints::validate_document(document, Some(&context), None)
                     .map_err(why!(cloud::Error::evidence()))?;
-            crate::checkpoints::Store::open_existing(&self.settings.registry_root)
-                .map_err(why!(cloud::Error::evidence()))?
-                .register(
-                    &context,
-                    &json!({"step":manifest.step,"files":document["files"]}),
-                    now,
-                )
-                .map_err(why!(cloud::Error::evidence()))?;
+            let registered = self.checkpoint_registry()?.register(
+                &context,
+                &json!({"step":manifest.step,"files":document["files"]}),
+                now,
+            );
+            // The worker repeats a refused packet for ever, and it carries the end of the
+            // Run too. So a checkpoint that cannot be registered never refuses the packet.
+            match registered {
+                Ok(_) | Err(Registry::Withdrawn) => {}
+                Err(Registry::GenerationConflict { same_weights }) => {
+                    eprintln!(
+                        "worker-exchange: {project}/{run}/{attempt} named step {} again, same weights: {same_weights}",
+                        manifest.step
+                    );
+                    if !same_weights {
+                        checkpoint_error = Some(REPLACED.into());
+                    }
+                }
+                Err(error) => return Err(registry_refusal(error)),
+            }
         }
         let records = self.exchange_records(&prepared)?;
         let record_guard = records
@@ -179,7 +206,7 @@ impl Service {
             counts,
             complete,
             inputs: packet.inputs.clone(),
-            checkpoint_error: packet.checkpoint_error.clone(),
+            checkpoint_error,
             stdout_head,
             stderr_head,
         };

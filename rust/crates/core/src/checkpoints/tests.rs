@@ -101,6 +101,23 @@ fn registration_and_generation_conflicts_are_explicit() {
 }
 
 #[test]
+fn only_the_text_beside_a_flexible_checkpoint_may_differ() {
+    let context = context(&context_value()).unwrap();
+    let document = |weights: &str, metrics: &str, directory: &str| {
+        let ready = json!({"step":7,"files":[
+            {"path":format!("{directory}/step-7.pt"),"bytes":7,"sha256":weights.repeat(64)},
+            {"path":format!("{directory}/metrics.jsonl"),"bytes":3,"sha256":metrics.repeat(64)}]});
+        document(&context, &ready).unwrap()
+    };
+    let first = document("a", "1", "work");
+    assert!(same_weights(&first, &document("a", "2", "work")).unwrap());
+    assert!(!same_weights(&first, &document("b", "1", "work")).unwrap());
+    let unit = document("a", "1", "checkpoints/step-7");
+    assert!(!same_weights(&unit, &document("a", "2", "checkpoints/step-7")).unwrap());
+    assert!(is_companion("work/Config.YAML") && !is_companion("work/json"));
+}
+
+#[test]
 fn explicit_restore_refuses_foreign_projects_storage_paths_and_unregistered_choices() {
     let root = "/shared/runs";
     let mut context = context(&context_value()).unwrap();

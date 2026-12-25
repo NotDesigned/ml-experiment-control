@@ -62,6 +62,7 @@ mod observers;
 mod oss_mounts;
 mod other_backend;
 mod purges;
+mod repeated_checkpoints;
 mod routing;
 mod slurm_preparations;
 mod sync_jobs;

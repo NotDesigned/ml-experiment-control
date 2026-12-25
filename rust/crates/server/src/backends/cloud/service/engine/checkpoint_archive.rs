@@ -26,8 +26,21 @@ fn unix(now: &str) -> cloud::Result<i64> {
     )
 }
 
+/// A worker takes a refusal as final and drops the copy or the restore, but a registry that
+/// is only busy answers a moment later.
+pub(super) fn registry_refusal(error: crate::checkpoints::Error) -> cloud::Error {
+    crate::why::record(file!(), line!(), &error);
+    match error {
+        crate::checkpoints::Error::Busy => cloud::Error {
+            code: "CHECKPOINT_REGISTRY_BUSY".into(),
+            http_status: Some(503),
+            uncertain: false,
+        },
+        _ => cloud::Error::evidence(),
+    }
+}
 impl Service {
-    fn checkpoint_registry(&self) -> cloud::Result<crate::checkpoints::Store> {
+    pub(super) fn checkpoint_registry(&self) -> cloud::Result<crate::checkpoints::Store> {
         crate::checkpoints::Store::open_existing(&self.settings.registry_root)
             .map_err(why!(cloud::Error::evidence()))
     }
@@ -39,7 +52,7 @@ impl Service {
         let context = self.checkpoint_context(prepared)?;
         self.checkpoint_registry()?
             .list_archived(&context)
-            .map_err(why!(cloud::Error::evidence()))
+            .map_err(registry_refusal)
     }
     pub fn receive_checkpoint_archive(
         &self,
@@ -75,7 +88,7 @@ impl Service {
             let (document, receipt) = self
                 .checkpoint_registry()?
                 .archived(&source, id)
-                .map_err(why!(cloud::Error::evidence()))?
+                .map_err(registry_refusal)?
                 .ok_or_else(missing)?;
             let receipt = receipt.ok_or_else(unavailable)?;
             return objects
@@ -107,7 +120,7 @@ impl Service {
                 .map_err(why!(cloud::Error::evidence()))?;
             registry
                 .archived(&context, id)
-                .map_err(why!(cloud::Error::evidence()))?
+                .map_err(registry_refusal)?
                 .ok_or_else(missing)
         };
         match &request.operation {
@@ -218,14 +231,14 @@ impl Service {
                 }
                 let kept = registry
                     .record_archive(&context, &receipt)
-                    .map_err(why!(cloud::Error::evidence()))?;
+                    .map_err(registry_refusal)?;
                 Ok(json!({"archived": true, "receipt": kept}))
             }
             Operation::Synced => self.record_unfinished_sync(&prepared, now),
             Operation::WithdrawVanished { checkpoint_id } => {
                 if registry
                     .withdraw_vanished(&context, checkpoint_id, now)
-                    .map_err(why!(cloud::Error::evidence()))?
+                    .map_err(registry_refusal)?
                 {
                     Ok(json!({"withdrawn": true, "checkpoint_id": checkpoint_id}))
                 } else {

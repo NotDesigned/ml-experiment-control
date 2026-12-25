@@ -141,13 +141,7 @@ fn is_companion_metadata_file(name: &str) -> bool {
     if is_temp_or_hidden(name) || name == "checkpoint.ready.json" {
         return false;
     }
-    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "txt" | "yaml" | "yml" | "json" | "jsonl" | "toml" | "cfg" | "ini"
-    )
+    ml_exp_core::checkpoints::is_companion(name)
 }
 
 /// Extract a training step number from a relative checkpoint path, falling back to

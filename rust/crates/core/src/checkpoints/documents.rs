@@ -126,6 +126,33 @@ pub fn restore_plan(value: &Value, expected_scope: Option<&str>) -> Result<Resto
     })
 }
 
+/// A text file that a trainer may go on writing beside a checkpoint, such as its metrics.
+pub fn is_companion(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "txt" | "yaml" | "yml" | "json" | "jsonl" | "toml" | "cfg" | "ini"
+        )
+    })
+}
+
+/// Whether two manifests of one generation hold the same weights and differ only in the
+/// text files beside them. A checkpoint directory is one unit, so there any change counts.
+pub fn same_weights(left: &Value, right: &Value) -> Result<bool> {
+    let weights = |value: &Value| -> Result<Vec<FileRecord>> {
+        let (_, manifest) = validate_document(value, None, None)?;
+        let legacy = manifest.is_legacy();
+        let mut files = manifest.files;
+        files.retain(|file| legacy || !is_companion(&file.path));
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    };
+    let left = weights(left)?;
+    Ok(!left.is_empty() && left == weights(right)?)
+}
+
 pub fn ensure_generation_compatible(existing: &[Value], candidate: &Value) -> Result<()> {
     let (_, candidate_manifest) = validate_document(candidate, None, None)?;
     for value in existing {
