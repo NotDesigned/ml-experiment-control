@@ -183,6 +183,24 @@ fn a_rejected_submit_without_an_option_still_has_a_cause() {
 }
 
 #[test]
+fn recovered_submission_busy_is_not_reported_after_retry() {
+    assert_eq!(
+        classify("wait", Some("HTTP 503 SUBMISSION_BUSY".into()), None),
+        None
+    );
+    assert_eq!(
+        classify(
+            "wait",
+            Some("HTTP 503 SUBMISSION_BUSY".into()),
+            Some(&WaitExit::Timeout)
+        )
+        .unwrap()
+        .1,
+        "WAIT_TIMEOUT after HTTP 503 SUBMISSION_BUSY"
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(
