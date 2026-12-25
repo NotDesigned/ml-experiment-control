@@ -99,7 +99,10 @@ const SUBMIT_CAUSES: [(&str, &str); 15] = [
     ),
     (" is not registered on ", "SUBMIT_SHARED_DATASET_NOT_FOUND"),
     ("storage critically low on ", "SUBMIT_STORAGE_LOW"),
-    (" training job was submitted", "SUBMIT_PREPARATION_FAILED"),
+    (
+        ". No training job was submitted",
+        "SUBMIT_PREPARATION_FAILED",
+    ),
     ("shows no job has been sent yet", "SUBMIT_NOT_SENT"),
 ];
 
@@ -114,8 +117,12 @@ const EXPECTED: [(u16, &str); 6] = [
     (409, "SHARED_DATASET_NOT_FOUND"),
 ];
 
-/// The option that a message begins with. That part is always the program's own text.
+/// The option that a message begins with. Only "NAME is not a valid Run name" and its like
+/// begin with a word of the user's.
 fn leading_option(detail: &str) -> Option<&str> {
+    if detail.contains(" is not a valid ") && detail.ends_with(" name") {
+        return None;
+    }
     let start = detail.strip_prefix("invalid ").unwrap_or(detail);
     let name = start.strip_prefix("--")?;
     let end = name

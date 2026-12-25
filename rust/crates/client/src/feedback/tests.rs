@@ -293,3 +293,20 @@ fn classify_reported_submit_and_cancel_outcomes() {
         ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
     );
 }
+
+#[test]
+fn a_name_that_looks_like_an_option_never_reaches_a_category() {
+    for detail in [
+        "--secret is not a valid Run name",
+        "--secret is not a valid name",
+    ] {
+        let error = Error::Submit(detail.into());
+        for command in ["submit", "logs"] {
+            let (_, message) = classify(command, None, Some(&error)).unwrap();
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+    let waiting = "still preparing, and no training job was submitted. Run this command again";
+    let (_, message) = classify("submit", None, Some(&Error::Submit(waiting.into()))).unwrap();
+    assert_ne!(message, "SUBMIT_PREPARATION_FAILED");
+}

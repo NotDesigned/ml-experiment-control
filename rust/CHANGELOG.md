@@ -3,6 +3,29 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.45 (2026-12-25)
+
+Submissions that wait on the server:
+
+- A detached `ml-exp submit` no longer loses its job when a step fails after the image is ready, such as a busy lock, low storage or a server stop at the wrong moment. The server repeats the step. It ends a submission that waited for 24 hours, with a reason, and tells you to submit under a new Run name.
+- The server prepares and sends a detached job in one go. It used to refuse its own request at that point, and the job stayed unsent until someone ran the command again.
+- A Slurm job whose delivery to the gateway fails is delivered again for up to 30 minutes, unless the gateway refused the login. One SSH failure used to drop a detached job.
+- A server restart during an image build no longer ends the submissions that wait for that build, and a build that never reached the builder is started later. The server gives up after 3 hours.
+- A failed dataset copy is repeated, three copies in all, and then the reason is given. Two Runs that need the same new dataset at the same moment wait for each other.
+- When `ml-exp submit` stops at a failed copy or delivery, it says that the server may still start the job later and that `ml-exp cancel RUN` stops that.
+- `ml-exp cancel RUN` works again when an earlier attempt with the same Run name failed or was cancelled. It also stops a job that was prepared but never sent.
+- `ml-exp ps` and `ml-exp list --active` show Runs that wait for the server to submit them (`AWAITING_SUBMISSION`).
+
+Reported by users:
+
+- When a Slurm job fails or is cancelled, its exit receipt and last log lines follow within seconds. They used to come 30 to 40 seconds later, and until then `ml-exp status` said that there was no exit receipt and `ml-exp logs` was empty. FB-3915ce0a4decdf09, FB-68797a1813bd77a3.
+- `ml-exp reconcile` on a Slurm submission that was never sent says so, and why. It used to answer HTTP 500. FB-166a2737f5a55346.
+- `ml-exp exec` without `--image` finds the last image used on its executor, however many Runs of other executors are newer. When there is none, the message names `--image` and `--mount-run`. The same search serves `ml-exp data sync`. FB-a981ee7288e8b86a.
+- Reading results of a Slurm Run that are not published yet names the command that publishes them, and `ml-exp logs` for a job that still runs. FB-028b669ed62f2ced, FB-2826bd7ea92e6e41, FB-d8a3aaeabe4191d6, FB-701f9d19a67a0a68, FB-0837853f59fb6553.
+- `ml-exp logs` with too many lines says that `--lines` and `--head` take 1 to 10000 and that `--all` reads the whole log. FB-28e5563484472457.
+- Automatic feedback names the cause of a rejected `submit`, `cat`, `results`, `state` or `data`, or else its option, and never a value. FB-2b9d78d88ac09f0e, FB-78929a5814869c9f, FB-b14984b12511ca13.
+- A Run name that does not exist or is already taken, an unknown shared dataset, and a resume that needs an archived checkpoint are no longer reported as bugs of the program. FB-f8fb3b058d5e8f29, FB-c22b4ba50751ad50, FB-3ef6598e77fb2470.
+
 ## 0.45.44 (2026-12-25)
 
 Training and checkpoints. These take effect for Attempts created from this release on, and agents need the new worker:
