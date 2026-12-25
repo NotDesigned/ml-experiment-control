@@ -58,8 +58,33 @@ pub(crate) fn settle(
             _ => String::new(),
         };
         Output::Text(format!(
-            "Reconciled {}/{} ({submission}): {st}{sched_suffix}{err}",
-            latest.project, latest.run_id
+            "Reconciled {}/{} ({submission}): {st}{sched_suffix}{err}{}",
+            latest.project,
+            latest.run_id,
+            unsent_note(&val)
         ))
     })
+}
+
+/// There is nothing to settle for a submission that was never sent. Say so, and why.
+fn unsent_note(view: &serde_json::Value) -> String {
+    use ml_exp_core::slurm::delivery::DeliveryFailure;
+    if view["status"] != "PREPARED" {
+        return String::new();
+    }
+    let reason = serde_json::from_value::<DeliveryFailure>(view["delivery_failure"].clone())
+        .map(|reason| format!(": {}", reason.detail()))
+        .unwrap_or_default();
+    format!(". No job has been sent yet{reason}")
+}
+
+#[test]
+fn an_unsent_submission_says_so_with_the_delivery_failure() {
+    use serde_json::json;
+    let note = |status: &str, reason: serde_json::Value| {
+        unsent_note(&json!({"status":status,"delivery_failure":reason}))
+    };
+    assert_eq!(note("PREPARED", json!(null)), ". No job has been sent yet");
+    assert!(note("PREPARED", json!("CONNECTION_FAILED")).contains("sent yet: SSH connection"));
+    assert_eq!(note("VERIFIED", json!(null)), "");
 }

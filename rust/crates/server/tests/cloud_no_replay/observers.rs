@@ -366,6 +366,35 @@ fn a_diagnostic_uses_the_image_of_the_run_it_mounts() {
     assert_eq!(image("later"), newer.image);
 }
 
+/// Many newer Runs of another executor must not hide the last image of this one.
+#[test]
+fn a_diagnostic_finds_the_image_behind_the_runs_of_other_executors() {
+    let f = Fixture::new(Kind::Pai);
+    let service = f.open();
+    let start = || {
+        let request = serde_json::from_value(
+            json!({"executor":f.executor,"project":"demo","command":["true"]}),
+        )
+        .unwrap();
+        service.start_ephemeral_exec(request, T_EXECUTE, &AtomicBool::new(false))
+    };
+    assert_eq!(start().unwrap_err().code, "EXEC_IMAGE_REQUIRED");
+    f.ready(&service, "train");
+    let slots = f.settings.registry_root.join("cloud-submissions/slots");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    for number in 0..40 {
+        let slot = slots.join(format!("{number:064x}.json"));
+        let image = format!("registry.example/team/other@sha256:{}", "6".repeat(64));
+        private(
+            &slot,
+            &json!({"execution":{"backend_id":"other","job":{"image":image}}}),
+        );
+        let slot = fs::File::options().write(true).open(slot).unwrap();
+        slot.set_modified(later).unwrap();
+    }
+    assert_eq!(start().unwrap()["image"], f.runtime.image);
+}
+
 /// One Slurm backend's configuration over the fixture's registry and source.
 /// Copied from the fixture in `backends/slurm/tests/submission_tests.rs`, which is
 /// private to its crate.

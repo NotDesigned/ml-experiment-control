@@ -46,6 +46,11 @@ the observer skips worker and metric reads for that round. A failed query
 leaves those probes enabled so the server can still receive evidence from a
 job that has started or finished.
 
+When a query reports that a job ended, the observer reads its worker next, before
+any other job. The exit receipt and the last log lines follow the final state within
+seconds, unless the gateway does not answer. Until then `ml-exp status` says that no
+exit receipt has reached the server.
+
 Each job has its own scheduler retry deadline. With the default 10-second
 interval, consecutive scheduler failures schedule a new query after 20, 40,
 then 60 seconds. A successful scheduler read resets that delay. The cap

@@ -143,7 +143,7 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "remote worker state or accepted metric history changed; previous evidence is retained and no provider mutation was issued",
             ),
             E::ArtifactNeedsReconciliation => (409,"RECONCILE_REQUIRED","Slurm has not confirmed this submission. Use ml-exp reconcile PROJECT/RUN to inspect the original request. Do not resubmit."),
-            E::ArtifactsPending => (409,"ARTIFACTS_NOT_READY","No archive has been published for this attempt. Check status or collect results after completion."),
+            E::ArtifactsPending => (409,"ARTIFACTS_NOT_READY","the results have not been published. Once the job has ended, `ml-exp results RUN --collect` publishes them"),
             E::ArtifactTimeout => (503,"ARTIFACT_CONTROL_TIMEOUT","Timed out waiting for the archive helper. Retry the read."),
             E::ArtifactIncomplete => (503,"ARTIFACT_CONTROL_INCOMPLETE","The archive helper disconnected before sending a complete response. Retry the read."),
             E::ArtifactTransport => (503,"ARTIFACT_TRANSPORT_FAILED","Could not open the SSH archive stream. Retry the read."),

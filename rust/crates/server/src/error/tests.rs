@@ -13,6 +13,7 @@ fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
     for (code, status) in [
         ("INPUT_NOT_READY", 409),
         ("EXEC_CONFIG_TOO_LARGE", 422),
+        ("EXEC_IMAGE_REQUIRED", 422),
         ("EXEC_CANCEL_UNSUPPORTED", 422),
         ("LAUNCH_METADATA_TOO_LARGE", 422),
         ("DATASET_NOT_FOUND", 404),

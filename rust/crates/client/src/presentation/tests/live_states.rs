@@ -241,7 +241,9 @@ fn failed_slurm_job_without_a_receipt_shows_the_scheduler_exit() {
         (
             "FAILED",
             "1:0",
-            Some("Slurm reported FAILED with exit code 1"),
+            Some(
+                "Slurm reported FAILED with exit code 1; no exit receipt from the worker has reached the server",
+            ),
         ),
         (
             "OUT_OF_MEMORY",

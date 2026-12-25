@@ -339,7 +339,12 @@ impl Service {
         if self.dispatch_phase(action).is_some() {
             return self.get(action, now);
         }
-        if self.actions.observe(action)?["execution"]["status"] == "EXECUTING" {
+        let status = self.actions.observe(action)?["execution"]["status"].clone();
+        // Never claimed, so no request to the scheduler was ever sent.
+        if status == "PREPARED" {
+            return self.get(action, now);
+        }
+        if status == "EXECUTING" {
             let _idle = self.idle_script(action)?;
             let mut identity = [0u8; 16];
             getrandom::fill(&mut identity).map_err(why!(Error::Configuration))?;

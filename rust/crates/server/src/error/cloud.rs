@@ -312,6 +312,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "RUN_ALREADY_EXISTS",
                     "a Run with this name already exists in the Project with a different frozen configuration (code, resources, walltime, or flags changed); choose a new Run name (e.g. `<run>-v2`) or use `ml-exp resume <run> --update-code`",
                 ),
+                ("EXEC_IMAGE_REQUIRED", _) => (
+                    422,
+                    "EXEC_IMAGE_REQUIRED",
+                    "no earlier Run on this executor names an image to start from; pass --image NAME@sha256:DIGEST, or --mount-run RUN to use the image of that Run",
+                ),
                 (_, Some(422)) => (
                     422,
                     "INVALID_CLOUD_REQUEST",

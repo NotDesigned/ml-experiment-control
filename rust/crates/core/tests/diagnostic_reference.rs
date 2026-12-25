@@ -186,3 +186,16 @@ fn shared_sensitive_keys_quoted_credentials_and_numeric_token_echo_never_enter_d
         assert!(result.contains("[REDACTED]"));
     }
 }
+
+/// PAI and Slurm have different codes for this, and the user has the same thing to do.
+#[test]
+fn unpublished_results_name_the_command_that_publishes_them() {
+    for code in ["ARTIFACT_NOT_PUBLISHED", "ARTIFACTS_NOT_READY"] {
+        let body = br#"{"detail":"not published"}"#;
+        let text = HttpFailure::from_response(409, Some(code), None, body, "", 0).to_string();
+        assert!(text.contains(code), "{text}");
+        assert!(text.contains("`ml-exp results RUN --collect`"), "{text}");
+        assert!(text.contains("`ml-exp logs RUN`"), "{text}");
+        assert!(!text.contains("saved identities"), "{text}");
+    }
+}

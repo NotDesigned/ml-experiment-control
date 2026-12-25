@@ -94,9 +94,9 @@ pub(super) fn handle(
                 .to_owned()
         })
     } else {
-        if !(1..=10000).contains(&lines) {
-            return Err(ml_exp_client::Error::Observation(
-                "logs require stdout/stderr/both and 1..10000 lines",
+        if !all && !(1..=10000).contains(&lines) {
+            return Err(ml_exp_client::Error::Submit(
+                "--lines and --head take 1 to 10000 lines; --all reads the whole log".into(),
             )
             .into());
         }

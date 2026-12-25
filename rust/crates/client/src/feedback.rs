@@ -18,7 +18,8 @@ pub enum WaitExit {
 }
 
 /// A command, how one of its messages begins, and the category of that message.
-const CAUSES: [(&str, &str, &str); 11] = [
+const CAUSES: [(&str, &str, &str); 12] = [
+    ("data", "data sync ", "DATA_SYNC_FAILED"),
     (
         "attach-eval",
         "evaluation finished with exit code 0, but no numeric metrics",
@@ -64,6 +65,55 @@ const CAUSES: [(&str, &str, &str); 11] = [
     ),
 ];
 
+/// What reading one file of a result archive can answer, in every command that does it.
+const RESULT_FILE_CAUSES: [(&str, &str); 3] = [
+    ("invalid relative path for cat: ", "RESULT_PATH_INVALID"),
+    (
+        "results are not archived on the server yet; ",
+        "RESULTS_NOT_ARCHIVED",
+    ),
+    ("file '", "RESULT_FILE_NOT_FOUND"),
+];
+
+/// Fixed words in a refusal by `submit` that names no option, and their category.
+const SUBMIT_CAUSES: [(&str, &str); 15] = [
+    ("nothing says ", "SUBMIT_SETTING_MISSING"),
+    ("no executor named ", "SUBMIT_EXECUTOR_NOT_FOUND"),
+    (" is currently OFFLINE", "SUBMIT_EXECUTOR_OFFLINE"),
+    (" is not accepting new Runs", "SUBMIT_EXECUTOR_CLOSED"),
+    (" shape holds this request", "SUBMIT_RESOURCES_TOO_LARGE"),
+    ("unknown runtime '", "SUBMIT_RUNTIME_NOT_FOUND"),
+    (
+        " needs a Dockerfile starting with FROM ",
+        "SUBMIT_DOCKERFILE_MISSING",
+    ),
+    (
+        " is not among the files to upload",
+        "SUBMIT_FILE_NOT_UPLOADED",
+    ),
+    ("dataset alias @", "SUBMIT_DATASET_NOT_FOUND"),
+    (" was not found; available: ", "SUBMIT_DATASET_NOT_FOUND"),
+    (
+        ", but submit requires a usable archive",
+        "SUBMIT_DATASET_NOT_READY",
+    ),
+    (" is not registered on ", "SUBMIT_SHARED_DATASET_NOT_FOUND"),
+    ("storage critically low on ", "SUBMIT_STORAGE_LOW"),
+    (" training job was submitted", "SUBMIT_PREPARATION_FAILED"),
+    ("shows no job has been sent yet", "SUBMIT_NOT_SENT"),
+];
+
+/// Answers of a healthy server to an ordinary request: the results are not there yet, or a
+/// name that the user chose is missing or taken.
+const EXPECTED: [(u16, &str); 6] = [
+    (404, "EXPERIMENT_NOT_FOUND"),
+    (409, "ARTIFACTS_NOT_READY"),
+    (409, "ARTIFACT_NOT_PUBLISHED"),
+    (409, "RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE"),
+    (409, "RUN_ALREADY_EXISTS"),
+    (409, "SHARED_DATASET_NOT_FOUND"),
+];
+
 /// The option that a message begins with. That part is always the program's own text.
 fn leading_option(detail: &str) -> Option<&str> {
     let start = detail.strip_prefix("invalid ").unwrap_or(detail);
@@ -91,9 +141,20 @@ fn validation_label(command: &str, detail: &str) -> String {
         } else if let Some(option) = leading_option(detail) {
             return format!("SUBMIT_VALIDATION: {option}");
         } else {
-            "SUBMIT_VALIDATION"
+            SUBMIT_CAUSES
+                .iter()
+                .find(|(words, _)| detail.contains(words))
+                .map_or("SUBMIT_VALIDATION", |(_, label)| *label)
         }
         .into();
+    }
+    if matches!(command, "cat" | "results" | "state") {
+        if let Some((_, label)) = RESULT_FILE_CAUSES
+            .iter()
+            .find(|(start, _)| detail.starts_with(start))
+        {
+            return (*label).into();
+        }
     }
     if let Some((_, _, label)) = CAUSES
         .iter()
@@ -109,7 +170,11 @@ fn validation_label(command: &str, detail: &str) -> String {
     {
         return "CLIENT_VALIDATION".into();
     }
-    format!("{}_ERROR", command.replace('-', "_").to_ascii_uppercase())
+    let label = format!("{}_ERROR", command.replace('-', "_").to_ascii_uppercase());
+    match leading_option(detail) {
+        Some(option) => format!("{label}: {option}"),
+        None => label,
+    }
 }
 
 fn classify(
@@ -144,11 +209,9 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => {
-                // A result that is not published yet is an ordinary wait.
-                let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
-                let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
                 (
-                    if waits { "friction" } else { "bug" },
+                    if expected { "friction" } else { "bug" },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }

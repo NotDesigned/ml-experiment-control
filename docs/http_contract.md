@@ -125,7 +125,8 @@ runs before filtering or sampling. Unknown query parameters are refused. See
 `/api/submissions/ID/cancel` and `/api/submissions/ID/retry`. Dispatch uses
 `/api/submissions/ID/execute`, with the exact returned confirmation and an optional
 `reason`, recorded with the execution. Observation uses `GET /api/submissions/ID`; explicit
-`/api/submissions/ID/reconcile` never resubmits the operation. Retry creates a new
+`/api/submissions/ID/reconcile` never resubmits the operation. A Slurm Submission that was
+never sent answers with its saved `PREPARED` view and any `delivery_failure`. Retry creates a new
 Attempt in the same frozen Run from an explicit checkpoint or `--from-start`; it does
 not select a checkpoint or submit. In `resume_from` (retry or Run creation) and
 `restart_from`, `attempt_id` may be left out when the server lists the

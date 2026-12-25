@@ -39,7 +39,7 @@ pub(super) fn slurm_exit_reason(scheduler: &Value) -> Option<String> {
         (_, signal) => format!("signal {signal}"),
     };
     Some(format!(
-        "Slurm reported {state} with {end}; the worker sent no exit receipt"
+        "Slurm reported {state} with {end}; no exit receipt from the worker has reached the server"
     ))
 }
 

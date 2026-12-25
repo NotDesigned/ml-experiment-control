@@ -162,10 +162,15 @@ impl Polled for Polling {
             Some(&label),
             outcome.as_ref().map(|_| ()),
         );
+        let ended = |value: &Value| {
+            serde_json::from_value(value["scheduler_observation"]["status"]["state"].clone())
+                .is_ok_and(RunState::is_terminal)
+        };
         match outcome {
+            // The receipt and the last log lines explain the end, so they come next.
             Ok(value)
                 if phase == Phase::Scheduler
-                    && value["scheduler_observation"]["status"]["state"] == "SUCCEEDED"
+                    && ended(&value)
                     && self
                         .service
                         .load(action)

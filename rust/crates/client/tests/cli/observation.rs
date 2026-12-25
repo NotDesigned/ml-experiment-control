@@ -123,6 +123,33 @@ pub(super) fn serve_responses(
 }
 
 #[test]
+fn too_many_log_lines_are_refused_with_the_option_that_reads_them_all() {
+    for count in ["0", "20000"] {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+        let health = serde_json::json!({"ok":true,"capabilities":[]});
+        let server = serve_responses(
+            listener,
+            vec![("/api/health".into(), health)],
+            "cli-lines-test-secret",
+        );
+        let output = command(temp.path())
+            .env("ML_EXPD_API_TOKEN", "cli-lines-test-secret")
+            .args(["--url", &base, "logs", "demo/train", "-n", count])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--lines"), "{stderr}");
+        assert!(stderr.contains("1 to 10000"), "{stderr}");
+        assert!(stderr.contains("--all"), "{stderr}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn invalid_watch_duration_is_rejected_before_connection_or_configuration_io() {
     let temp = tempfile::tempdir().unwrap();
     for seconds in ["NaN", "inf", "-1", "1e300"] {

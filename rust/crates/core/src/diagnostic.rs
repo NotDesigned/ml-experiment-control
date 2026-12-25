@@ -175,12 +175,16 @@ impl std::fmt::Display for HttpFailure {
         if let Some(warning) = &self.version_warning {
             write!(f, "{warning} ")?;
         }
-        if self.error_code == "ARTIFACT_NOT_PUBLISHED" {
+        // PAI and agents answer with the first code, Slurm with the second.
+        if matches!(
+            self.error_code.as_str(),
+            "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
+        ) {
             return write!(
                 f,
                 "HTTP {} {}: the results have not been published. Once the job has ended, \
-                 `ml-exp results --collect` publishes them with a zero-GPU job and does not \
-                 run training again",
+                 `ml-exp results RUN --collect` publishes them without a GPU and does not \
+                 run training again. `ml-exp logs RUN` shows a job that still runs",
                 self.status, self.error_code
             );
         }

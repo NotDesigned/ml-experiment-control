@@ -250,7 +250,8 @@ impl Service {
                 return Ok(image);
             }
         }
-        // Fallback: most recently modified prepared slot on this executor.
+        // Fallback: most recently modified prepared slot on this executor, however many
+        // Runs of other executors are newer.
         let slots_dir = self.slots.path();
         let mut recent: Vec<(std::time::SystemTime, String)> = self
             .slots
@@ -270,7 +271,7 @@ impl Service {
             })
             .collect();
         recent.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, name) in recent.into_iter().take(32) {
+        for (_, name) in recent {
             if let Ok(v) = read(&self.slots, &name) {
                 if v["execution"]["backend_id"].as_str() == Some(executor) {
                     if let Some(image) = pinned(&v) {

@@ -26,7 +26,7 @@ fn cat_errors_hide_paths_and_preserve_prior_events() {
     let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
     assert_eq!(
         classify("cat", None, Some(&invalid)),
-        Some(("friction", "CAT_ERROR".into()))
+        Some(("friction", "RESULT_PATH_INVALID".into()))
     );
 
     let missing = Error::Submit(
@@ -34,8 +34,21 @@ fn cat_errors_hide_paths_and_preserve_prior_events() {
     );
     assert_eq!(
         classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
-        Some(("friction", "CAT_ERROR after HTTP 503 API_ERROR".into()))
+        Some((
+            "friction",
+            "RESULT_FILE_NOT_FOUND after HTTP 503 API_ERROR".into()
+        ))
     );
+    let unpublished = "results are not archived on the server yet; wait for completion";
+    for (command, label) in [
+        ("cat", "RESULTS_NOT_ARCHIVED"),
+        ("results", "RESULTS_NOT_ARCHIVED"),
+        ("state", "RESULTS_NOT_ARCHIVED"),
+        ("logs", "LOGS_ERROR"),
+    ] {
+        assert_eq!(validation_label(command, unpublished), label);
+    }
+    assert_eq!(validation_label("cat", "sample"), "CAT_ERROR");
 }
 
 #[test]
@@ -100,6 +113,23 @@ fn submit_validation_names_the_option_and_hides_its_value() {
     ] {
         assert_eq!(validation_label("submit", detail), label);
     }
+    // Other commands name it too.
+    for (command, detail, label) in [
+        (
+            "logs",
+            "--lines and --head take 1 to 10000",
+            "LOGS_ERROR: --lines",
+        ),
+        ("data", "--oss names oss://secret/", "DATA_ERROR: --oss"),
+        ("wait", "invalid --until 'secret'", "WAIT_ERROR: --until"),
+        (
+            "data",
+            "data sync secret failed (secret)",
+            "DATA_SYNC_FAILED",
+        ),
+    ] {
+        assert_eq!(validation_label(command, detail), label);
+    }
     for (detail, label) in [
         (
             "timed out waiting for verified result publication (secret)",
@@ -112,6 +142,43 @@ fn submit_validation_names_the_option_and_hides_its_value() {
     ] {
         assert_eq!(validation_label("results", detail), label);
         assert_eq!(validation_label("cat", detail), "CAT_ERROR");
+    }
+}
+
+#[test]
+fn a_rejected_submit_without_an_option_still_has_a_cause() {
+    for (detail, label) in [
+        (
+            "nothing says what to run: put the command after `--`",
+            "SUBMIT_SETTING_MISSING",
+        ),
+        (
+            "no executor named secret; `ml-exp backend` lists them",
+            "SUBMIT_EXECUTOR_NOT_FOUND",
+        ),
+        (
+            "executor 'secret' is currently OFFLINE (gateway unreachable)",
+            "SUBMIT_EXECUTOR_OFFLINE",
+        ),
+        (
+            "/home/secret needs a Dockerfile starting with FROM IMAGE@sha256:DIGEST",
+            "SUBMIT_DOCKERFILE_MISSING",
+        ),
+        (
+            "dataset `secret` (asset.1) was not found; available: none",
+            "SUBMIT_DATASET_NOT_FOUND",
+        ),
+        (
+            "dataset `secret` (asset.1) is UPLOADING, but submit requires a usable archive; available: none",
+            "SUBMIT_DATASET_NOT_READY",
+        ),
+        (
+            "the image build failed: secret. No training job was submitted",
+            "SUBMIT_PREPARATION_FAILED",
+        ),
+        ("another secret", "SUBMIT_VALIDATION"),
+    ] {
+        assert_eq!(validation_label("submit", detail), label);
     }
 }
 
@@ -149,13 +216,18 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
             "OBSERVATION_ERROR: this Run has no results yet after HTTP 503 API_ERROR".into()
         ))
     );
-    for (code, kind) in [
-        ("ARTIFACTS_NOT_READY", "friction"),
-        ("ARTIFACT_NOT_PUBLISHED", "friction"),
-        ("SUBMISSION_CONFLICT", "bug"),
+    for (status, code, kind) in [
+        (409, "ARTIFACTS_NOT_READY", "friction"),
+        (409, "ARTIFACT_NOT_PUBLISHED", "friction"),
+        (409, "RUN_ALREADY_EXISTS", "friction"),
+        (409, "SHARED_DATASET_NOT_FOUND", "friction"),
+        (404, "EXPERIMENT_NOT_FOUND", "friction"),
+        (503, "EXPERIMENT_NOT_FOUND", "bug"),
+        (409, "CLOUD_EVIDENCE_UNAVAILABLE", "bug"),
+        (409, "SUBMISSION_CONFLICT", "bug"),
     ] {
         let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
-            409,
+            status,
             Some(code),
             None,
             b"{}",
@@ -164,7 +236,7 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
         );
         assert_eq!(
             classify("results", None, Some(&Error::Http(Box::new(failure)))),
-            Some((kind, format!("HTTP 409 {code}")))
+            Some((kind, format!("HTTP {status} {code}")))
         );
     }
 }

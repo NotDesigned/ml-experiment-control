@@ -72,6 +72,12 @@ fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them(
     assert_eq!(failed["status"], "PREPARED");
     assert_eq!(failed["delivery_failure"], "UNCONFIRMED");
     assert!(!failed.to_string().contains(log.to_str().unwrap()));
+    // Nothing was claimed, so nothing is uncertain and the reason stays readable.
+    let settled = service
+        .reconcile(&id, NOW, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(settled["status"], "PREPARED");
+    assert_eq!(settled["delivery_failure"], "UNCONFIRMED");
     let run_view = || {
         let submission = service.for_run("demo", "first", NOW).unwrap();
         native::project_run(

@@ -100,7 +100,8 @@ registry file is capped at 4 MiB. Writes fail explicitly when full.
 After the API advertises feedback support, the CLI makes at most one best-effort
 report per invocation for nonzero exits, HTTP 5xx or structured BLOCKED results.
 It sends only a command name and structured diagnostic codes with available
-run context. Raw arguments, logs and error bodies are excluded. Failures before
+run context. A rejected command is reported by its cause or by the name of the option,
+never by a value. Raw arguments, logs and error bodies are excluded. Failures before
 an authenticated response and offline failures may go unreported. Set
 `ML_EXPD_FEEDBACK=0` to disable automatic reports. Manual feedback still works.
 Never include credentials or private data in free text.

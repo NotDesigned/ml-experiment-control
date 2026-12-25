@@ -75,6 +75,32 @@ fn pending_result() -> Result<Value> {
     Ok(json!({"scheduler_observation":{"status":{"state":"QUEUED","raw_state":"PENDING"}}}))
 }
 
+/// The scheduler says that a job ended. Only its worker says why, so no other job goes first.
+#[test]
+fn the_worker_is_read_right_after_any_end_of_its_job() {
+    for (command, state) in [("exit 0", "COMPLETED"), ("exit 7", "FAILED")] {
+        let attempt = ModelAttempt::new(command);
+        let service = Arc::new(attempt.reopen());
+        let polling = Polling {
+            service: Arc::clone(&service),
+            pending: PendingRounds::default(),
+            _checkpoints: std::array::from_fn(|_| Worker::spawn("idle", |_| ()).unwrap()),
+            limit: std::time::Duration::from_secs(30),
+        };
+        let worker_is_next = || {
+            matches!(
+                polling.sample(attempt.action(), Phase::Scheduler, &AtomicBool::new(false)),
+                crate::background::Sample::WorkerNext
+            )
+        };
+        assert!(!worker_is_next(), "{state}: the job still runs");
+        attempt.end_job(&service, state);
+        assert!(worker_is_next(), "{state}");
+        attempt.receive(&service);
+        assert!(!worker_is_next(), "{state}: the receipt is known");
+    }
+}
+
 #[test]
 fn failed_scheduler_refresh_restores_probes_despite_saved_pending() {
     let pending = PendingRounds::default();
