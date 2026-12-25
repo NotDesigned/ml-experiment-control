@@ -273,10 +273,10 @@ impl Service {
                     if part_crc64.is_empty() {
                         // A frozen worker from before part CRCs, which cannot be
                         // replaced: read the whole archive back, as it always was.
-                        objects.verify(&saved.bundle.archive).map_err(io)?;
+                        objects.verify(&saved.bundle.archive).map_err(store_io)?;
                     } else if !objects
                         .wrong_archive_parts(&saved.bundle.archive, &part_crc64)
-                        .map_err(io)?
+                        .map_err(store_io)?
                         .is_empty()
                     {
                         // A part that is missing or differs from what the worker sent.

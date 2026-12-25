@@ -50,6 +50,32 @@ fn asynchronous_delete_stays_visible_and_observed_until_absence_is_confirmed() {
     assert!(!saved.needs_refresh(now));
 }
 #[test]
+fn a_refused_deletion_is_not_sent_again_until_somebody_asks() {
+    let mut saved = stopped_receipt();
+    let now = saved.recipe.expires_at + 1;
+    saved.stop_requested = true;
+    saved.delete_requested = true;
+    for (operation, http_status, again) in [
+        ("DeleteInstance", 400, false),
+        ("DeleteInstance", 403, false),
+        ("DeleteInstance", 429, true),
+        ("DeleteInstance", 503, true),
+        ("StopInstance", 400, true),
+    ] {
+        saved.last_error = Some(OperationError {
+            operation: operation.into(),
+            response: cloud::FailureEvidence {
+                code: "BadRequestErrorProblem".into(),
+                http_status,
+                message: None,
+                request_id: None,
+            },
+        });
+        assert_eq!(saved.needs_refresh(now), again, "{operation} {http_status}");
+        assert_eq!(Service::debug_view(&saved)["state"], "DELETING");
+    }
+}
+#[test]
 fn only_positive_dsw_validation_rejection_is_terminal_without_a_provider_handle() {
     for (status, code, expected) in [
         (Some(400), "ValidationError", true),

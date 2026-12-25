@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod files;
+use files::download_replacing;
 pub use files::{cat as cat_file, download as download_file, list as files, logs as verified_logs};
 
 mod download;

@@ -55,6 +55,7 @@ mod builders;
 mod claims;
 mod continuing;
 mod copies;
+mod data_syncs;
 mod direct_uploads;
 mod exec_cancel;
 mod execute_once;

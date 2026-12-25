@@ -48,6 +48,13 @@ fn refused(code: &str) -> cloud::Error {
         uncertain: false,
     }
 }
+pub(super) fn too_many_files() -> cloud::Error {
+    cloud::Error {
+        code: "DATASET_MANIFESTS_TOO_LARGE".into(),
+        http_status: Some(422),
+        uncertain: false,
+    }
+}
 fn configured_import_summary(
     definition: &datasets::Definition,
 ) -> cloud::Result<datasets::Summary> {

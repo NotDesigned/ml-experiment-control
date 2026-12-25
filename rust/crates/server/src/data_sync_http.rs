@@ -18,6 +18,7 @@ use axum::{
     routing::{get, post},
 };
 use ml_exp_core::datasets::SharedDataset;
+use ml_exp_io::directory::Directory;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -26,10 +27,12 @@ use std::{
     time::Duration,
 };
 
+mod interrupted;
 mod polling;
 mod start;
 #[cfg(test)]
 mod tests;
+pub use interrupted::settle_interrupted_syncs;
 use polling::get_sync;
 use start::start_sync;
 
@@ -104,17 +107,37 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
+fn save_sync_status(slots: &Directory, status: &SyncStatus) {
+    if let (Ok(fname), Ok(bytes)) = (
+        sync_file_name(&status.sync_id),
+        serde_json::to_vec_pretty(status),
+    ) {
+        let _ = slots.replace_regular(OsStr::new(&fname), &bytes);
+    }
+}
+
 fn write_sync_status(api_svc: &api::Api, status: &SyncStatus) {
-    let Ok(fname) = sync_file_name(&status.sync_id) else {
-        return;
-    };
-    let Ok(bytes) = serde_json::to_vec_pretty(status) else {
-        return;
-    };
     if let Some(cloud) = api_svc.cloud() {
-        let _ = cloud
-            .slots_dir()
-            .replace_regular(OsStr::new(&fname), &bytes);
+        save_sync_status(cloud.slots_dir(), status);
+    }
+}
+
+/// The names of the temporary objects. With the sync's ID they give every key, so a later
+/// process can delete them too.
+fn staging_names() -> impl Iterator<Item = String> {
+    std::iter::once("manifest.json".to_owned())
+        .chain((0..MAX_CHUNKS).map(|i| format!("part_{i:03}")))
+}
+
+fn staging_key(sync_id: &str, name: &str) -> String {
+    format!("ml-expd-data-sync/{sync_id}/{name}")
+}
+
+fn delete_staging(objects: Option<&crate::objects::Store>, sync_id: &str) {
+    if let Some(objects) = objects {
+        for name in staging_names() {
+            let _ = objects.delete_transfer_key(&staging_key(sync_id, &name));
+        }
     }
 }
 
@@ -207,6 +230,9 @@ def put_bytes(url, data):
                 raise
             time.sleep(3 * attempt)
 
+# A broken SSH connection ends the parent process and nothing else.
+parent = os.getppid() if "SSH_CONNECTION" in os.environ else None
+
 class ChunkUploader:
     def __init__(self):
         self.buf = bytearray()
@@ -229,6 +255,8 @@ class ChunkUploader:
             return
         name = f"part_{self.idx:03d}"
         assert name in put_urls, f"dataset exceeds max supported chunks ({len(put_urls)-1})"
+        if parent is not None and os.getppid() != parent:
+            sys.exit("nobody waits for this upload any more")
         h = hashlib.sha256(self.buf).hexdigest()
         put_bytes(put_urls[name], self.buf)
         self.parts.append({"name": name, "bytes": len(self.buf), "sha256": h})

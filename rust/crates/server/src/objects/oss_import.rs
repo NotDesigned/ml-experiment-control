@@ -114,7 +114,11 @@ impl Store {
         for (k, v) in headers {
             request = request.header(k, v);
         }
-        request.body(body).send().map_err(|_| invalid())
+        request
+            .body(body)
+            .send()
+            .map_err(|error| error.without_url())
+            .map_err(why_chain!(unanswered()))
     }
 
     fn import_head(&self, key: &str) -> io::Result<Option<ObjectIdentity>> {
@@ -138,7 +142,7 @@ impl Store {
                     .ok_or_else(invalid)?;
                 Ok(Some(ObjectIdentity { bytes, etag }))
             }
-            _ => Err(invalid()),
+            _ => Err(unexpected(response.status())),
         }
     }
 
@@ -175,10 +179,13 @@ impl Store {
             Vec::new(),
         )?;
         if response.status() != 200 {
-            return Err(invalid());
+            return Err(unexpected(response.status()));
         }
         let mut text = String::new();
-        response.take(16385).read_to_string(&mut text)?;
+        response
+            .take(16385)
+            .read_to_string(&mut text)
+            .map_err(why_chain!(unanswered()))?;
         if text.len() > 16384 {
             return Err(invalid());
         }
@@ -227,10 +234,13 @@ impl Store {
             Vec::new(),
         )?;
         if response.status() != 200 {
-            return Err(invalid());
+            return Err(unexpected(response.status()));
         }
         let mut text = String::new();
-        response.take(16385).read_to_string(&mut text)?;
+        response
+            .take(16385)
+            .read_to_string(&mut text)
+            .map_err(why_chain!(unanswered()))?;
         if text.len() > 16384 {
             return Err(invalid());
         }
@@ -253,14 +263,14 @@ impl Store {
             body.into_bytes(),
         )?;
         if !matches!(response.status().as_u16(), 200 | 409) {
-            return Err(invalid());
+            return Err(unexpected(response.status()));
         }
         // A 200 may contain an XML Error. Only a subsequent HEAD is evidence of
         // the committed destination. A lost completion response is recovered by
         // the same HEAD at the beginning of the next visit.
         self.import_head(&key)?
-            .filter(|m| m.bytes == size)
-            .ok_or_else(invalid)
+            .ok_or_else(unanswered)
+            .and_then(|m| (m.bytes == size).then_some(m).ok_or_else(invalid))
     }
 
     pub fn import_read_ticket(

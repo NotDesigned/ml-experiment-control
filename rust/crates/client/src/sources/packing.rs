@@ -2,7 +2,9 @@
 use super::*;
 
 impl ExcludeMatcher {
-    pub(super) fn from_root_and_extra(root_dir: &Path, extra: &[String]) -> Self {
+    /// An ignore file that cannot be used is an error, because without it the upload would
+    /// hold what the user excluded.
+    pub(super) fn from_root_and_extra(root_dir: &Path, extra: &[String]) -> Result<Self, Error> {
         let mut lines: Vec<String> = [
             "metrics.jsonl",
             "train_metrics.jsonl",
@@ -15,19 +17,40 @@ impl ExcludeMatcher {
         .map(String::from)
         .collect();
         let ignore_path = root_dir.join(".mlexpignore");
-        if let Ok(meta) = std::fs::symlink_metadata(&ignore_path) {
-            if meta.is_file() && meta.len() <= 256 * 1024 {
-                if let Ok(content) = std::fs::read_to_string(&ignore_path) {
-                    for line in content.lines() {
-                        lines.push(line.to_owned());
-                    }
-                }
+        let unusable = |reason: &str| {
+            Error::Submit(format!(
+                "cannot use {}: {reason}. Nothing was uploaded",
+                ignore_path.display()
+            ))
+        };
+        match std::fs::symlink_metadata(&ignore_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(unusable(
+                    "it must be a regular file, not a link or directory",
+                ));
             }
+            Ok(meta) if meta.len() > 256 * 1024 => {
+                return Err(unusable("it is larger than 256 KiB"));
+            }
+            Ok(_) => {
+                let content = std::fs::read_to_string(&ignore_path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::InvalidData {
+                        unusable("it is not UTF-8 text; save it as UTF-8")
+                    } else {
+                        unusable("it cannot be read")
+                    }
+                })?;
+                // Some editors put a byte order mark before the first rule.
+                let rules = content.strip_prefix('\u{feff}').unwrap_or(&content);
+                lines.extend(rules.lines().map(str::to_owned));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(unusable("it cannot be read")),
         }
         for pat in extra {
             lines.push(pat.clone());
         }
-        Self::from_lines(&lines)
+        Ok(Self::from_lines(&lines))
     }
 
     pub(super) fn from_lines(lines: &[String]) -> Self {
@@ -143,7 +166,7 @@ pub fn pack_directory_with_excludes(
     }
     let root = Directory::open(&normalized, false).map_err(|_| packing())?;
     let limits = policy();
-    let exclude_matcher = ExcludeMatcher::from_root_and_extra(&normalized, extra_excludes);
+    let exclude_matcher = ExcludeMatcher::from_root_and_extra(&normalized, extra_excludes)?;
     let nested = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let selection = git_selection(&normalized)?;
     if selection.as_ref().is_some_and(|s| s.files.is_empty()) {

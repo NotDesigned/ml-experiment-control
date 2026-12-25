@@ -58,6 +58,13 @@ impl DirectUpload {
             .unwrap();
         upload
     }
+    /// Point the service at an address where nothing listens.
+    fn disconnect(&mut self) {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        self.service.redirect_objects_for_tests(origin);
+    }
     pub(super) fn asset(&self) -> String {
         self.definition.asset_id()
     }
@@ -387,4 +394,26 @@ fn through_the_server_recovers_from_a_wrong_object_no_record_accepted() {
         // The server had the bytes: it checked the stored copy by HEAD, not by a read.
         assert_eq!(c.oss.gets(), 0);
     }
+}
+
+#[test]
+fn a_store_that_does_not_answer_refuses_nothing() {
+    let mut c = DirectUpload::new(Kind::Pai);
+    let origin = c.oss.start();
+    let unanswered = |result: cloud::Result<Value>| {
+        let shown = error::Error::from(result.unwrap_err());
+        assert_eq!(
+            (shown.status, shown.code),
+            (503, "OBJECT_STORE_UNAVAILABLE")
+        );
+    };
+    assert_eq!(c.put(&c.archive), 200);
+    c.disconnect();
+    unanswered(c.uploaded());
+    c.service.redirect_objects_for_tests(origin.clone());
+    c.uploaded().unwrap();
+    c.disconnect();
+    unanswered(c.complete());
+    c.service.redirect_objects_for_tests(origin);
+    assert_eq!(c.complete().unwrap()["archive_verified"], true);
 }

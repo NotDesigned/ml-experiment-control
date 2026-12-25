@@ -92,8 +92,12 @@ pub(super) fn sign(
         .map(encode)
         .collect::<Vec<_>>()
         .join("/");
-    let mut headers: BTreeMap<String, String> =
-        BTreeMap::from([("content-type".into(), "application/json".into())]);
+    let mut headers = BTreeMap::new();
+    // PAI DSW reads the body of a request that names a type, and refuses a DELETE without
+    // one: "EOF". The provider documents no body for it, and its SDK then names no type.
+    if request.method != Method::Delete || !body.is_empty() {
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+    }
     match &request.endpoint {
         Endpoint::Pai { product, .. } => {
             if !valid_acs_date(date)
@@ -167,6 +171,38 @@ fn valid_acs_date(value: &str) -> bool {
 mod tests {
     use super::*;
     use ml_exp_core::cloud::{Endpoint, Product};
+    #[test]
+    fn a_delete_without_a_body_names_no_content_type() {
+        let request = |method, body| Request {
+            endpoint: Endpoint::Pai {
+                product: Product::PaiDsw,
+                region: "us-southeast-1".into(),
+            },
+            method,
+            action: "Fixture".into(),
+            path: "/api/v2/instances/dsw-1".into(),
+            query: BTreeMap::new(),
+            body,
+            read_only: false,
+        };
+        for (method, body, named) in [
+            (Method::Delete, None, false),
+            (Method::Delete, Some(serde_json::json!({})), true),
+            (Method::Put, Some(serde_json::json!({})), true),
+            (Method::Post, None, true),
+        ] {
+            let signed = sign(
+                &request(method, body),
+                "exampleID",
+                "exampleSecret",
+                None,
+                "2026-10-29T00:00:00Z",
+                "nonce-123",
+            )
+            .unwrap();
+            assert_eq!(signed.headers.contains_key("content-type"), named);
+        }
+    }
     #[test]
     fn exact_signatures_bind_body_query_identity_and_never_accept_header_injection() {
         let request = Request {

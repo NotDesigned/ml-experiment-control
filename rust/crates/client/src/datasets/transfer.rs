@@ -1,5 +1,6 @@
 //! List, upload and download datasets.
 use super::*;
+use crate::transport::{fetch_part, rewind_to};
 
 pub fn list(
     client: &Client,
@@ -228,22 +229,27 @@ pub fn download(
         .part_count()
         .map_err(|_| Error::Response)?
     {
-        let ticket = client.post(
-            &format!("/api/projects/{project}/datasets/{executor}/{asset}/download-ticket"),
-            &serde_json::json!({"part":part}),
-        )?;
         let expected = metadata
             .definition
             .part_size(part)
             .map_err(|_| Error::Response)?;
-        if ticket["part"] != part || ticket["bytes"] != expected {
-            return Err(Error::Response);
-        }
-        let crc64 = client.download_object(
-            ticket["url"].as_str().ok_or(Error::Response)?,
-            expected,
-            temporary.as_file_mut(),
-        )?;
+        let start = part * ml_exp_core::multipart::PART_BYTES;
+        let (ticket, crc64) = fetch_part(part, &mut std::thread::sleep, || {
+            let ticket = client.post(
+                &format!("/api/projects/{project}/datasets/{executor}/{asset}/download-ticket"),
+                &serde_json::json!({"part":part}),
+            )?;
+            if ticket["part"] != part || ticket["bytes"] != expected {
+                return Err(Error::Response);
+            }
+            rewind_to(temporary.as_file_mut(), start)?;
+            let crc64 = client.download_object(
+                ticket["url"].as_str().ok_or(Error::Response)?,
+                expected,
+                temporary.as_file_mut(),
+            )?;
+            Ok((ticket, crc64))
+        })?;
         if !crate::transport::crc64_matches(&ticket, crc64) {
             return Err(Error::Observation(
                 "a dataset part differs from what was uploaded (CRC-64); output was not published",

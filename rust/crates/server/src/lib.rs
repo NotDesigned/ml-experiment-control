@@ -15,6 +15,7 @@ mod capacity_http;
 pub mod checkpoints;
 mod data_delivery_http;
 mod data_sync_http;
+pub use data_sync_http::settle_interrupted_syncs;
 mod dataset_http;
 pub mod deletion;
 pub mod deployment;

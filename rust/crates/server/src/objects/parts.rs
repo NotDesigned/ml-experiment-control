@@ -1,6 +1,11 @@
 //! Verify, sign and delete object parts.
 use super::*;
 
+/// One lost connection must not end an upload that ran for hours, and its caller may have
+/// no other try.
+const HEAD_ATTEMPTS: u32 = 3;
+const HEAD_LIMIT: Duration = Duration::from_secs(10);
+
 impl Store {
     /// Read the whole archive back through this host. Only for a worker too old to
     /// report its parts' CRC-64: its frozen binary cannot be replaced.
@@ -75,6 +80,18 @@ impl Store {
     /// `None` when there is no object. A HEAD without the CRC header is an error: it
     /// says nothing about the bytes.
     pub(super) fn head(&self, key: &str) -> io::Result<Option<(u64, u64)>> {
+        for attempt in 1..HEAD_ATTEMPTS {
+            match self.head_once(key) {
+                Err(error) if may_pass(&error) => {
+                    std::thread::sleep(Duration::from_millis(250) * attempt.pow(2));
+                }
+                answered => return answered,
+            }
+        }
+        self.head_once(key)
+    }
+
+    fn head_once(&self, key: &str) -> io::Result<Option<(u64, u64)>> {
         let response = self
             .http
             .head(self.signed_url(
@@ -82,9 +99,10 @@ impl Store {
                 key,
                 time::OffsetDateTime::now_utc().unix_timestamp() + 300,
             )?)
+            .timeout(HEAD_LIMIT)
             .send()
             .map_err(|error| error.without_url())
-            .map_err(why_chain!(invalid()))?;
+            .map_err(why_chain!(unanswered()))?;
         // Read directly: reqwest reports the empty body of a HEAD as length 0.
         let header = |name: &str| -> io::Result<u64> {
             response
@@ -105,7 +123,7 @@ impl Store {
                 };
                 Ok(Some((len, crc)))
             }
-            _ => Err(invalid()),
+            _ => Err(unexpected(response.status())),
         }
     }
 
@@ -223,7 +241,11 @@ impl Store {
         );
         match self.settings.provider {
             ObjectProvider::Oss => self.signed_url_oss(method, &full_key, expires, false),
-            ObjectProvider::S3 => self.signed_url_s3(method, &full_key, expires, 300),
+            // SigV4 dates a signature at its start, which must not lie in the future.
+            ObjectProvider::S3 => {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                self.signed_url_s3(method, &full_key, expires, (expires - now).max(1))
+            }
         }
     }
 
@@ -264,9 +286,9 @@ impl Store {
             )?)
             .send()
             .map_err(|error| error.without_url())
-            .map_err(why_chain!(invalid()))?;
+            .map_err(why_chain!(unanswered()))?;
         if !matches!(response.status().as_u16(), 204 | 404) {
-            return Err(invalid());
+            return Err(unexpected(response.status()));
         }
         Ok(())
     }
@@ -343,9 +365,9 @@ impl Store {
         let response = req
             .body(bytes.to_vec())
             .send()
-            .map_err(why_chain!(invalid()))?;
+            .map_err(why_chain!(unanswered()))?;
         if !matches!(response.status().as_u16(), 200 | 409 | 412) {
-            return Err(invalid());
+            return Err(unexpected(response.status()));
         }
         match self.head(&key)? {
             Some(found) if found == (bytes.len() as u64, crc) => Ok(crc),

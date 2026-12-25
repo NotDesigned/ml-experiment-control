@@ -1,5 +1,8 @@
 use super::*;
-use crate::{backends::cloud::adapter::Transport, sources};
+use crate::{
+    backends::cloud::adapter::{Shared, Transport},
+    sources,
+};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -28,7 +31,7 @@ impl Transport for Provider {
         Ok(json!({"Jobs":[],"TotalCount":0}))
     }
 }
-struct Fixture {
+pub(in super::super) struct Fixture {
     temp: tempfile::TempDir,
     settings: read_config::Settings,
     sources: Arc<sources::Service>,
@@ -36,7 +39,7 @@ struct Fixture {
     provider: Arc<Provider>,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let registry = temp.path().join("registry");
         read_config::initialize(&registry).unwrap();
@@ -81,13 +84,16 @@ impl Fixture {
         }
     }
     fn open(&self) -> Service {
+        self.open_with(self.provider.clone())
+    }
+    pub(in super::super) fn open_with(&self, transport: Shared) -> Service {
         Service::open_with_transport(
             self.settings.clone(),
             Settings::from_slice(&self.config).unwrap(),
             self.sources.clone(),
             None,
             Default::default(),
-            self.provider.clone(),
+            transport,
         )
         .unwrap()
     }
@@ -191,6 +197,14 @@ fn a_bound_report_publishes_once_without_reading_any_object_body() {
             .oss_import_exchange("demo", "pai", &asset, &channel.token, "oss-complete", wrong)
             .is_err()
     );
+    let mut long = body.clone();
+    long["definition"]["files"] = (0..3000)
+        .map(|i| json!({"path":format!("f{i:05}"),"bytes":0,"sha256":"b".repeat(64)}))
+        .collect();
+    let refused = service
+        .oss_import_exchange("demo", "pai", &asset, &channel.token, "oss-complete", long)
+        .unwrap_err();
+    assert_eq!(refused.code, "DATASET_MANIFESTS_TOO_LARGE");
     for _ in 0..2 {
         assert_eq!(
             service
@@ -241,6 +255,63 @@ fn a_bound_report_publishes_once_without_reading_any_object_body() {
         .unwrap();
     assert_eq!(reconciled["status"], "ARCHIVED");
     assert!(fixture.temp.path().exists());
+}
+#[test]
+fn a_store_that_does_not_answer_leaves_the_import_to_go_on() {
+    let fixture = Fixture::new();
+    let mut service = fixture.open();
+    let source = fixture.source();
+    service
+        .import_oss_dataset("demo", "pai", source.clone())
+        .unwrap();
+    let asset = source.asset_id();
+    let token = service.oss_channel("demo", "pai", &asset).unwrap().token;
+    let copy = |service: &Service| {
+        let body = json!({"part":0});
+        let error = service
+            .oss_import_exchange("demo", "pai", &asset, &token, "oss-copy", body)
+            .unwrap_err();
+        let shown = crate::error::Error::from(error);
+        (shown.status, shown.code)
+    };
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    service.redirect_objects_for_tests(origin);
+    assert_eq!(copy(&service), (503, "OBJECT_STORE_UNAVAILABLE"));
+    // The verifier's own earlier request is still at work on this part.
+    let lock = format!("{}.part-0.lock", name("demo", "pai", &asset).unwrap());
+    let create = LockOptions {
+        create: true,
+        ..Default::default()
+    };
+    let held = service.slots.lock(OsStr::new(&lock), create).unwrap();
+    assert_eq!(copy(&service), (503, "CLOUD_RUN_BUSY"));
+    drop(held);
+    let saved = service.oss_saved("demo", "pai", &asset).unwrap().unwrap();
+    assert_ne!(saved.status, "FAILED");
+}
+#[test]
+fn a_large_archive_gets_the_time_it_needs_or_is_refused_before_any_effect() {
+    let fixture = Fixture::new();
+    let service = fixture.open();
+    let archive = |parts: u64| Import {
+        archive_bytes: parts * PART_BYTES,
+        ..fixture.source()
+    };
+    let refused = service
+        .import_oss_dataset("demo", "pai", archive(21_601))
+        .unwrap_err();
+    let shown = crate::error::Error::from(refused);
+    assert_eq!((shown.status, shown.code), (422, "OSS_IMPORT_TOO_LARGE"));
+    assert_eq!(fixture.provider.creates.load(Ordering::SeqCst), 0);
+    // 100 GiB. The refusal above did not claim the asset.
+    let source = archive(6_400);
+    service
+        .import_oss_dataset("demo", "pai", source.clone())
+        .unwrap();
+    let saved = service.oss_saved("demo", "pai", &source.asset_id());
+    assert_eq!(saved.unwrap().unwrap().job.max_time_seconds, 25_600);
 }
 #[test]
 fn a_changed_source_is_refused_before_any_new_effect() {

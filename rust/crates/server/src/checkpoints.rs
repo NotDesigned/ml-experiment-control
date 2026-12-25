@@ -114,6 +114,24 @@ impl Store {
         serde_json::from_slice(&bytes).map_err(why!(Error::Document))
     }
 
+    /// A document that is valid for its own name is complete. A stop between publishing and
+    /// sealing leaves it writable, and sealing it now finishes the same write.
+    fn read_document(directory: &Directory, name: &OsStr, context: &Context) -> Result<Value> {
+        let file = directory.open_regular_read(name)?;
+        let value: Value =
+            serde_json::from_slice(&directory.read_whole(name)?).map_err(why!(Error::Document))?;
+        checkpoints::validate_document(
+            &value,
+            Some(context),
+            name.to_str().and_then(|name| name.strip_suffix(".json")),
+        )
+        .map_err(why!(Error::Document))?;
+        if ml_exp_io::directory::require_sealed(&file).is_err() {
+            ml_exp_io::directory::seal_regular(&file, false)?;
+        }
+        Ok(value)
+    }
+
     fn names(directory: &Directory) -> Result<Vec<std::ffi::OsString>> {
         let mut names = directory
             .entry_names_limited(checkpoints::MAX_FILES)?
@@ -140,10 +158,7 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            let value = Self::read_value(&directory, &name)?;
-            checkpoints::validate_document(&value, Some(context), Some(checkpoint_id))
-                .map_err(why!(Error::Document))?;
-            return Ok(vec![value]);
+            return Ok(vec![Self::read_document(&directory, &name, context)?]);
         }
         let mut values = Vec::new();
         for name in Self::names(&directory)? {
@@ -152,14 +167,7 @@ impl Store {
             {
                 continue;
             }
-            let value = Self::read_value(&directory, &name)?;
-            checkpoints::validate_document(
-                &value,
-                Some(context),
-                name.to_str().and_then(|name| name.strip_suffix(".json")),
-            )
-            .map_err(why!(Error::Document))?;
-            values.push(value);
+            values.push(Self::read_document(&directory, &name, context)?);
         }
         // A file name is a hash, so its order says nothing. The last entry is the latest step.
         values.sort_by_cached_key(checkpoints::order);

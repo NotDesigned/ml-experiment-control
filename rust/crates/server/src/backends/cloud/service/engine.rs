@@ -110,6 +110,18 @@ pub(super) fn op(error: operations::Error) -> cloud::Error {
 pub(super) fn io(_: std::io::Error) -> cloud::Error {
     cloud::Error::evidence()
 }
+/// A failed request to the object store. A worker takes a refusal as final and ends, so a
+/// store that did not answer must not look like one.
+fn store_io(error: std::io::Error) -> cloud::Error {
+    if !crate::objects::may_pass(&error) {
+        return io(error);
+    }
+    cloud::Error {
+        code: "OBJECT_STORE_UNAVAILABLE".into(),
+        http_status: Some(503),
+        uncertain: false,
+    }
+}
 fn encode(value: &impl Serialize) -> cloud::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(why!(cloud::Error::evidence()))
 }

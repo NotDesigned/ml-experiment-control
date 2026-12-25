@@ -43,9 +43,9 @@ catalog reports `delete_supported`.
 
 Stop/delete requests can remain `STOPPING`/`DELETING` while the provider acts.
 The server continues requested cleanup about every 30 seconds, at most 16 machines
-per pass. A permission denial
-(HTTP 403) pauses automatic retries; fix the permission and explicitly refresh. DSW deletion is complete
-only after the machine is absent. There is no automatic restart. An expired or deleted identity cannot be reused
+per pass. When the provider refuses a deletion (HTTP 4xx, shown as `last_error`),
+automatic retries pause: fix the cause, then run `debug refresh` or `debug delete` again.
+DSW deletion is complete only after the machine is absent. There is no automatic restart. An expired or deleted identity cannot be reused
 for a new machine; choose a new request ID.
 
 Save work under the approved persistent mount: DSW `/mnt/workspace`.

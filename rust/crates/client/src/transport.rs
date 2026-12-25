@@ -8,10 +8,12 @@ use crate::Error;
 use crate::config::{ProxyPolicy, api_url, normalize_url, validate_token};
 
 mod errors;
+mod parts;
 mod requests;
 #[cfg(test)]
 use errors::version_warning;
 use errors::{http_error, incompatible_version};
+pub(crate) use parts::{fetch_part, rewind_to};
 
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 /// Maximum automatic retries for idempotent read-only GET requests on transient
@@ -269,9 +271,8 @@ impl Client {
         &self,
         url: &str,
         expected: u64,
-        file: &mut std::fs::File,
+        output: &mut impl std::io::Write,
     ) -> Result<u64, Error> {
-        use std::io::Write;
         let mut response = self.object_reader(url, expected)?;
         let mut total = 0u64;
         let mut crc = ml_exp_core::checkpoints::archive::Crc64::default();
@@ -286,10 +287,12 @@ impl Client {
                 return Err(Error::Response);
             }
             crc.update(&buffer[..n]);
-            file.write_all(&buffer[..n]).map_err(|_| Error::Response)?;
+            output
+                .write_all(&buffer[..n])
+                .map_err(|_| Error::Response)?;
         }
         if total != expected {
-            return Err(Error::Response);
+            return Err(Error::Transport);
         }
         Ok(crc.finish())
     }
@@ -319,6 +322,9 @@ impl Client {
             .timeout(Duration::from_secs(300))
             .send()
             .map_err(|_| Error::Transport)?;
+        if ml_exp_core::retry::may_pass(response.status().as_u16()) {
+            return Err(Error::Transport);
+        }
         if response.status() != 200 || response.content_length() != Some(expected) {
             return Err(Error::Response);
         }

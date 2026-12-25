@@ -10,11 +10,7 @@ impl Service {
         payload: &[u8],
     ) -> cloud::Result<Value> {
         if let Command::Begin { definition } = &command {
-            definition.manifest_budget().map_err(|_| cloud::Error {
-                code: "DATASET_MANIFESTS_TOO_LARGE".into(),
-                http_status: Some(422),
-                uncertain: false,
-            })?;
+            definition.manifest_budget().map_err(|_| too_many_files())?;
         }
         if !self.has_datasets() {
             return Err(cloud::Error::configuration());
@@ -110,9 +106,9 @@ impl Service {
                             &[number],
                             saved.discards,
                         )?;
-                        put().map_err(io)?
+                        put().map_err(store_io)?
                     }
-                    other => other.map_err(io)?,
+                    other => other.map_err(store_io)?,
                 };
                 let _lock = self.lock("datasets.dataset_transfer#2")?;
                 saved = self
@@ -155,7 +151,7 @@ impl Service {
                             &saved.state.definition,
                             &saved.part_crc64,
                         )
-                        .map_err(io)?;
+                        .map_err(store_io)?;
                     if wrong.is_empty() {
                         return self.dataset_archive_verified(
                             project,
@@ -257,7 +253,7 @@ impl Service {
             .as_ref()
             .ok_or_else(cloud::Error::configuration)?
             .data_part_head(project, executor, &saved.state.definition, part)
-            .map_err(io)?;
+            .map_err(store_io)?;
         match head {
             None => return Err(refused("DATASET_PART_NOT_STORED")),
             Some(found) if found != (record.bytes, crc64) => {
@@ -326,7 +322,7 @@ impl Service {
         for part in removing {
             objects
                 .delete_data(project, executor, &definition, *part)
-                .map_err(io)?;
+                .map_err(store_io)?;
         }
         let _lock = self.lock("datasets.dataset_discard_parts#2")?;
         let mut current = self

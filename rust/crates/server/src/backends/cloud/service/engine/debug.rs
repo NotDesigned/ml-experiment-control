@@ -89,9 +89,21 @@ struct Saved {
     last_error: Option<OperationError>,
 }
 impl Saved {
+    /// The provider read the last deletion and refused it. The same request gets the same
+    /// answer, so only a person sends it again.
+    fn delete_refused(&self) -> bool {
+        self.last_error.as_ref().is_some_and(|error| {
+            let status = error.response.http_status;
+            error.operation == "DeleteInstance"
+                && (400..500).contains(&status)
+                && !ml_exp_core::retry::may_pass(status)
+        })
+    }
     fn needs_refresh(&self, timestamp: i64) -> bool {
-        !self.deleted
-            && (self.delete_requested || !(self.terminal && self.network_clean))
+        if self.deleted || self.delete_refused() {
+            return false;
+        }
+        (self.delete_requested || !(self.terminal && self.network_clean))
             && (self.recipe.expires_at <= timestamp
                 || self.stop_requested
                 || self.delete_requested

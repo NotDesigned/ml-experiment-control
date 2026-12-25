@@ -61,6 +61,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "OSS_DATASET_VERIFICATION_FAILED",
                     "OSS dataset tar, archive SHA256, byte count or member inventory is invalid",
                 ),
+                ("OSS_IMPORT_TOO_LARGE", _) => (
+                    422,
+                    "OSS_IMPORT_TOO_LARGE",
+                    "an OSS import takes an archive of at most 337 GiB, which is what one job can copy and check in 24 hours; split the archive, nothing was started",
+                ),
                 ("DATASET_PART_NOT_STORED", _) => (
                     409,
                     "DATASET_PART_NOT_STORED",
@@ -340,6 +345,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     503,
                     "OCI_TO_SIF_UNCONFIRMED",
                     "the Slurm image conversion on the gateway did not finish; see `ml-exp env show` for the gateway output, then run `ml-exp env materialize` for this Runtime",
+                ),
+                ("OBJECT_STORE_UNAVAILABLE", _) => (
+                    503,
+                    "OBJECT_STORE_UNAVAILABLE",
+                    "the object store did not answer; repeat the same request",
                 ),
                 ("CLOUD_EFFECT_BUSY", _) => (
                     503,

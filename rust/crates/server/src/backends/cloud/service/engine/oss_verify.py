@@ -4,6 +4,7 @@ Only this server-authored, zero-GPU job receives the import-scoped capability.
 Neither account credentials nor signed object tickets appear in logs or reports.
 """
 import hashlib
+import http.client
 import io
 import json
 import sys
@@ -39,8 +40,9 @@ def call(config, operation, value):
         except urllib.error.HTTPError as error:
             if error.code not in (408, 429, 500, 502, 503, 504):
                 raise ValueError("IMPORT_REQUEST_REJECTED") from None
-        except (urllib.error.URLError, OSError):
-            pass
+        except (urllib.error.URLError, OSError, http.client.HTTPException,
+                json.JSONDecodeError, UnicodeDecodeError):
+            pass  # An answer that breaks off is no answer. Every operation can be repeated.
         time.sleep(min(2 ** attempt, 20))
     raise ValueError("IMPORT_TRANSPORT_FAILED")
 
@@ -78,10 +80,11 @@ class Parts(io.RawIOBase):
                             or int(response.headers.get("Content-Length", "-1")) != expected):
                         raise ValueError("OBJECT_IDENTITY_CHANGED")
                     data = response.read(expected + 1)
-                    if len(data) != expected:
-                        raise ValueError("OBJECT_SIZE_MISMATCH")
+                    # A connection that closes early gives fewer bytes and no error.
+                    if len(data) < expected:
+                        raise ConnectionError
                     return data
-            except (urllib.error.URLError, OSError):
+            except (urllib.error.URLError, OSError, http.client.HTTPException):
                 time.sleep(min(2 ** attempt, 10))
         raise ValueError("OBJECT_READ_FAILED")
 
@@ -117,10 +120,16 @@ def path_valid(path):
             and len(path.split("/")) <= 128)
 
 
+def encoded(value):
+    """The number of bytes that the server counts for this part of the file list."""
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+
+
 def verify(config, fetch=None):
     reader = Parts(config, fetch)
     files = {}
     expanded = 0
+    listed = encoded({"sha256": config["sha256"], "archive_bytes": config["archive_bytes"], "files": []}) - 1
     with tarfile.open(fileobj=reader, mode="r|") as archive:
         for entry in archive:
             if (entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
@@ -130,6 +139,10 @@ def verify(config, fetch=None):
             expanded += entry.size
             if expanded > config["archive_bytes"]:
                 raise ValueError("ARCHIVE_SIZE_REFUSED")
+            # No Run could mount a longer list, so the rest is not read.
+            listed += encoded({"path": entry.name, "bytes": entry.size, "sha256": "0" * 64}) + 1
+            if listed > config["definition_bytes"]:
+                raise ValueError("DATASET_MANIFESTS_TOO_LARGE")
             digest, size = hashlib.sha256(), 0
             with archive.extractfile(entry) as stream:
                 while True:

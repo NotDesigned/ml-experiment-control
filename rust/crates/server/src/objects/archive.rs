@@ -170,7 +170,9 @@ impl Read for Reader<'_> {
         loop {
             if let Some(response) = &mut self.current {
                 let limit = buf.len().min(self.remaining.saturating_add(1) as usize);
-                let n = response.read(&mut buf[..limit])?;
+                let n = response
+                    .read(&mut buf[..limit])
+                    .map_err(why_chain!(unanswered()))?;
                 if n as u64 > self.remaining {
                     return Err(invalid());
                 }
@@ -192,9 +194,12 @@ impl Read for Reader<'_> {
                 .http
                 .get(self.store.url("GET", self.archive, self.part, expires)?)
                 .send()
-                .map_err(why_chain!(invalid()))?;
+                .map_err(why_chain!(unanswered()))?;
+            if response.status() != 200 {
+                return Err(unexpected(response.status()));
+            }
             self.remaining = (self.archive.bytes - self.part * PART_BYTES).min(PART_BYTES);
-            if response.status() != 200 || response.content_length() != Some(self.remaining) {
+            if response.content_length() != Some(self.remaining) {
                 return Err(invalid());
             }
             self.current = Some(response);

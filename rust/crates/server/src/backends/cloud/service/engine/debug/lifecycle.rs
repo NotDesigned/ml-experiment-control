@@ -143,6 +143,7 @@ impl Service {
                         .stop(&saved.recipe, &provider_id, true)
                         .map_err(why!(cloud::Error::configuration()))?;
                     self.debug_call(&mut saved, client, &request)?;
+                    saved.last_error = None;
                     if Self::debug_lookup(profile, client, &saved)?.is_none() {
                         saved.deleted = true;
                     }

@@ -41,6 +41,27 @@ fn published_plan_without_initial_execution_can_be_claimed_after_restart() {
 }
 
 #[test]
+fn a_directory_without_a_plan_blocks_no_other_run_unless_it_was_committed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let plan = action_plan();
+    let id = plan["action_id"].as_str().unwrap();
+    store.save_plan(&plan, NOW, &uid(1)).unwrap();
+    let scope = |run: &str| -> Scope {
+        let mut scope = plan["scope"].clone();
+        scope["object_id"] = json!(run);
+        serde_json::from_value(scope).unwrap()
+    };
+    // A stop after the directory was made, or a full disk.
+    fs::create_dir(store.directory("action-1111111111111111").unwrap()).unwrap();
+    assert!(!store.has_scope_history(&scope("other")).unwrap());
+    assert!(store.has_scope_history(&scope("train")).unwrap());
+    // A committed Action whose plan is gone may belong to any Run.
+    fs::remove_file(store.directory(id).unwrap().join("plan.json")).unwrap();
+    assert!(store.has_scope_history(&scope("other")).is_err());
+}
+
+#[test]
 fn a_claim_past_the_gate_commits_nothing() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

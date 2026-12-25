@@ -16,6 +16,8 @@ mod objects;
 struct Oss {
     objects: Mutex<Map<String, Vec<u8>>>,
     requests: Mutex<Vec<String>>,
+    /// What the next connections get instead of an answer: this status, or nothing.
+    faults: Mutex<std::collections::VecDeque<Option<&'static str>>>,
 }
 fn serve(oss: Arc<Oss>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -23,6 +25,19 @@ fn serve(oss: Arc<Oss>) -> String {
     std::thread::spawn(move || {
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
+            let fault = oss.faults.lock().unwrap().pop_front();
+            if let Some(status) = fault {
+                if let Some(status) = status {
+                    let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                    while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
             let mut reader = BufReader::new(socket.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -202,6 +217,28 @@ fn the_size_and_crc_of_a_part_are_read_from_a_real_head_without_its_bytes() {
         .unwrap();
     assert_eq!(head().unwrap(), None);
     assert!(no_get(&oss));
+}
+#[test]
+fn a_head_that_fails_in_passing_is_sent_again_and_a_refusal_is_not() {
+    let oss = Arc::new(Oss::default());
+    let (_temp, store) = store(&oss);
+    let (archive, state) = asset();
+    let crc = ml_exp_core::checkpoints::archive::crc64(&archive);
+    let bytes = archive.len() as u64;
+    oss.objects.lock().unwrap().insert(key(&state), archive);
+    let head = |faults: &[Option<&'static str>]| {
+        *oss.faults.lock().unwrap() = faults.iter().copied().collect();
+        let answer = store.data_part_head("demo", "pai", &state.definition, 0);
+        (answer, oss.faults.lock().unwrap().len())
+    };
+    let (answer, left) = head(&[None, Some("503 Service Unavailable")]);
+    assert_eq!((answer.unwrap(), left), (Some((bytes, crc)), 0));
+    let (answer, left) = head(&[None; 4]);
+    assert!(may_pass(&answer.unwrap_err()));
+    assert_eq!(left, 1);
+    let (answer, left) = head(&[Some("403 Forbidden"); 2]);
+    assert!(!may_pass(&answer.unwrap_err()));
+    assert_eq!(left, 1);
 }
 /// No object body was ever read through this host.
 fn no_get(oss: &Oss) -> bool {

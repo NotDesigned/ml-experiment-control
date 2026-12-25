@@ -1,5 +1,58 @@
 //! Data sync jobs and the image of a diagnostic.
 use super::*;
+use std::time::Instant;
+
+/// How long a stopped upload may take to end.
+const SYNC_STOP_WAIT: Duration = Duration::from_secs(60);
+const SYNC_POLL: Duration = Duration::from_secs(5);
+
+/// Ask again while another provider call holds the effects journal.
+fn when_free<T>(
+    deadline: Instant,
+    pause: Duration,
+    mut ask: impl FnMut() -> cloud::Result<T>,
+) -> cloud::Result<T> {
+    loop {
+        match ask() {
+            Err(error) if error.code == "CLOUD_EFFECT_BUSY" && Instant::now() < deadline => {
+                std::thread::sleep(pause);
+            }
+            answered => return answered,
+        }
+    }
+}
+
+/// Its names follow from the sync, so a later process finds the same job.
+fn sync_job(
+    sync_id: &str,
+    stage_tag: &str,
+    image: String,
+    command: Vec<String>,
+    read_only_storage: bool,
+) -> cloud::Result<Job> {
+    let token = canonical::digest(&json!(["data-sync-job.v1", sync_id, stage_tag]))
+        .map_err(why!(cloud::Error::evidence()))?[..32]
+        .to_owned();
+    let job = Job {
+        project: "ephemeral".into(),
+        run_id: format!("datasync-{stage_tag}-{}", &token[..20]),
+        attempt_id: "attempt-001".into(),
+        submission_token: token,
+        source_id: format!("source.{}", "0".repeat(64)),
+        image,
+        command,
+        gpus: 0,
+        cpus: 4,
+        memory_gb: 8,
+        max_time_seconds: 7200,
+        priority: 5,
+        read_only_storage,
+        oss_mounts: BTreeMap::new(),
+    };
+    job.validate()
+        .map_err(why!(cloud::Error::configuration()))?;
+    Ok(job)
+}
 
 /// The last line of a failed job, or what the provider says about one that wrote none.
 /// A line with an address is left out, because the addresses given to a job are signed.
@@ -25,6 +78,9 @@ pub(super) fn last_words(diag: &Value) -> String {
 }
 
 impl Service {
+    /// How long a sync waits for one of its jobs, the time in the queue included.
+    pub(crate) const SYNC_JOB_WAIT: Duration = Duration::from_secs(7200);
+
     pub(crate) fn slots_dir(&self) -> &Directory {
         &self.slots
     }
@@ -36,8 +92,8 @@ impl Service {
         saved.code_source_id
     }
 
-    /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download.
-    /// Returns the job, its state, and why it failed as far as anyone says.
+    /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download, and wait
+    /// for it. Returns the job, its state, and why it failed as far as anyone says.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_data_sync_job(
         &self,
@@ -47,64 +103,48 @@ impl Service {
         read_only_storage: bool,
         python_script: &str,
         config_json: &str,
+        limit: Duration,
         cancelled: &AtomicBool,
     ) -> cloud::Result<(String, String, String)> {
         let backend = self.backend(executor)?;
         let image = self.resolve_exec_image(executor, None, &[])?;
-        let token = canonical::digest(&json!(["data-sync-job.v1", sync_id, stage_tag]))
-            .map_err(why!(cloud::Error::evidence()))?[..32]
-            .to_owned();
-        let job = Job {
-            project: "ephemeral".into(),
-            run_id: format!("datasync-{stage_tag}-{}", &token[..20]),
-            attempt_id: "attempt-001".into(),
-            submission_token: token,
-            source_id: format!("source.{}", "0".repeat(64)),
+        let command = ["python3", "-u", "-c", python_script, config_json];
+        let job = sync_job(
+            sync_id,
+            stage_tag,
             image,
-            command: vec![
-                "python3".into(),
-                "-u".into(),
-                "-c".into(),
-                python_script.into(),
-                config_json.into(),
-            ],
-            gpus: 0,
-            cpus: 4,
-            memory_gb: 8,
-            max_time_seconds: 7200,
-            priority: 5,
+            Vec::from(command.map(str::to_owned)),
             read_only_storage,
-            oss_mounts: BTreeMap::new(),
-        };
-        job.validate()
-            .map_err(why!(cloud::Error::configuration()))?;
+        )?;
         let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
-        let mut status = self.submit_once_or_reconcile(
+        let status = self.submit_once_or_reconcile(
             adapter,
             &job,
             Allocation::Guaranteed,
             &|| Ok(()),
             cancelled,
         )?;
+        let waited = self.await_sync_job(adapter, &job, status, limit, cancelled);
+        let ended = waited.as_ref().is_ok_and(has_ended);
+        // An upload that goes on would write to a staging copy that was already deleted. A
+        // download fails without that copy, and then removes its own partial files.
+        let stopped = !ended
+            && stage_tag == "up"
+            && self
+                .stop_sync_job(adapter, &job)
+                .is_ok_and(|status| has_ended(&status));
+        let status = waited?;
         let job_id = status["handle"]["job_id"].as_str().unwrap_or("").to_owned();
-        let deadline = std::time::Instant::now() + Duration::from_secs(7200);
-        while !has_ended(&status) && std::time::Instant::now() < deadline {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(cloud::Error::configuration());
-            }
-            std::thread::sleep(Duration::from_secs(5));
-            status = self.sync_outbox.reconcile(
-                adapter,
-                &job,
-                Allocation::Guaranteed,
-                &|| Ok(()),
-                cancelled,
-            )?;
-        }
         let state = status["observation"]["state"]
             .as_str()
             .unwrap_or("QUEUED")
             .to_owned();
+        if !ended {
+            let minutes = limit.as_secs() / 60;
+            let end = if stopped { ", so it was stopped" } else { "" };
+            let said = format!(" {minutes} minutes after it was submitted{end}");
+            return Ok((job_id, state, said));
+        }
         let handle = serde_json::from_value(status["handle"].clone()).ok();
         let said = handle
             .filter(|_| state == "FAILED")
@@ -116,6 +156,67 @@ impl Service {
             .map(|diag| last_words(&diag))
             .unwrap_or_default();
         Ok((job_id, state, said))
+    }
+
+    /// The last observation of the job: its end, or what was known at the limit.
+    fn await_sync_job(
+        &self,
+        adapter: &Adapter<Shared>,
+        job: &Job,
+        mut status: Value,
+        limit: Duration,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
+        let deadline = Instant::now() + limit;
+        while !has_ended(&status) && Instant::now() < deadline {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(cloud::Error::configuration());
+            }
+            std::thread::sleep(SYNC_POLL);
+            status = when_free(deadline, SYNC_POLL, || {
+                self.sync_outbox.reconcile(
+                    adapter,
+                    job,
+                    Allocation::Guaranteed,
+                    &|| Ok(()),
+                    cancelled,
+                )
+            })?;
+        }
+        Ok(status)
+    }
+
+    fn stop_sync_job(&self, adapter: &Adapter<Shared>, job: &Job) -> cloud::Result<Value> {
+        let never = AtomicBool::new(false);
+        let guard = || -> cloud::Result<()> { Ok(()) };
+        let allocation = Allocation::Guaranteed;
+        let deadline = Instant::now() + SYNC_STOP_WAIT;
+        // The reply that named the job may have been lost.
+        let status = when_free(deadline, SYNC_POLL, || {
+            self.sync_outbox
+                .reconcile(adapter, job, allocation, &guard, &never)
+        })?;
+        if has_ended(&status) {
+            return Ok(status);
+        }
+        let status = when_free(deadline, SYNC_POLL, || {
+            self.sync_outbox
+                .stop(adapter, job, allocation, &guard, &never)
+        })?;
+        self.await_sync_job(adapter, job, status, SYNC_STOP_WAIT, &never)
+    }
+
+    /// Stop the upload of a sync that nobody drives any more, if it had a job.
+    pub(crate) fn stop_data_sync_upload(&self, executor: &str, sync_id: &str) -> cloud::Result<()> {
+        let backend = self.backend(executor)?;
+        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
+        // The journal finds a job by its names, and returns it as it was submitted.
+        let image = format!("any/image@sha256:{}", "0".repeat(64));
+        let named = sync_job(sync_id, "up", image, vec!["python3".into()], true)?;
+        if let Some(job) = self.sync_outbox.recorded_job(&named)? {
+            self.stop_sync_job(adapter, &job)?;
+        }
+        Ok(())
     }
 
     /// Pick a pinned `@sha256:...` container image for an ephemeral 0-GPU job on `executor`:
@@ -185,3 +286,6 @@ impl Service {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -118,7 +118,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp data list` | List dataset identities and delivery readiness, shared datasets (`--shared`) or a directory of the OSS bucket (`--oss`) |
 | `ml-exp data alias` | Bind or delete a project-scoped dataset short alias |
 | `ml-exp data aliases` | List project-scoped dataset aliases |
-| `ml-exp data sync` | Copy or link a shared dataset to another executor |
+| `ml-exp data sync` | Copy or link a shared dataset to another executor. A server restart ends a running sync as FAILED; repeat the command |
 | `ml-exp data download` | Download a dataset archive |
 | `ml-exp data publish` | Prepare data on persistent storage with a zero-GPU copy |
 | `ml-exp data upload` | Upload a directory as an immutable dataset |

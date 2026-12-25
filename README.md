@@ -24,7 +24,8 @@ Source packing excludes `metrics.jsonl`, `train_metrics.jsonl`, `stdout.log`,
 `stderr.log`, `wandb/` and `mlruns/` by default. For a deliberate fixture use
 a negated rule such as `!tests/fixtures/metrics.jsonl` in `.mlexpignore`. A name
 without `/` in `.mlexpignore`, `exclude` or `--exclude` matches at every depth. Write
-`/data` to leave out only the top-level directory and keep `src/data`.
+`/data` to leave out only the top-level directory and keep `src/data`. A `.mlexpignore`
+that is a link, larger than 256 KiB or not UTF-8 text stops the upload.
 Directories under `scratch`, `artifacts`, `outputs` or `results` containing
 `metrics.jsonl`, `stdout.log` and `stderr.log` together are always omitted,
 including their nested files. The server rejects new raw archives containing

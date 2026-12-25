@@ -158,6 +158,39 @@ fn an_archive_receipt_is_kept_once_beside_its_document() {
 }
 
 #[test]
+fn a_stop_before_a_document_is_sealed_does_not_block_its_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let context = context();
+    let now = "2026-10-28T00:00:00Z";
+    let first = store
+        .register(&context, &ready(1, "step-1", 7), now)
+        .unwrap();
+    let id = first["checkpoint_id"].as_str().unwrap();
+    let path = temp.path().join(format!(
+        "persistent-checkpoints/demo/trial/attempt-001/{id}.json"
+    ));
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // The worker sends the same packet again, and then the next one.
+    let again = store.register(&context, &ready(1, "step-1", 7), "2026-10-28T00:01:00Z");
+    assert_eq!(again.unwrap(), first);
+    assert_eq!(mode(), 0o400);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    store
+        .register(&context, &ready(2, "step-2", 7), now)
+        .unwrap();
+    assert_eq!(store.list(&context).unwrap().len(), 2);
+    assert_eq!(mode(), 0o400);
+    // Another content under this name stays refused, and stays as it was found.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, b"{}").unwrap();
+    assert!(matches!(store.list(&context), Err(Error::Document)));
+    assert_eq!(mode(), 0o600);
+}
+
+#[test]
 fn archive_usage_is_unknown_after_withdrawal_before_deletion() {
     let temp = tempfile::tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();

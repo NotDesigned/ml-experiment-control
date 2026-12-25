@@ -1,5 +1,6 @@
 //! Verified archive download and filtered extraction.
 use super::*;
+use crate::transport::{fetch_part, rewind_to};
 
 pub(super) fn verify_existing_archive(
     output: &Path,
@@ -22,6 +23,9 @@ pub(super) trait ArchiveTransport {
     fn send_artifact(&self, plan: &Plan) -> Result<Value, Error>;
     fn download_artifact(&self, plan: &DownloadPlan, file: &mut File) -> Result<(), Error>;
     fn download_object(&self, url: &str, bytes: u64, file: &mut File) -> Result<u64, Error>;
+    fn wait(&self, delay: std::time::Duration) {
+        std::thread::sleep(delay);
+    }
 }
 
 impl ArchiveTransport for Client {
@@ -94,19 +98,24 @@ pub(super) fn download_verified(
             }
             for part in 0..count {
                 let request = super::plan(action, "download-ticket", Some(json!({"part":part})))?;
-                let ticket = client.send_artifact(&request)?;
-                let bytes = (receipt.bytes - part * part_bytes).min(part_bytes);
-                if ticket["part"] != part
-                    || ticket["bytes"] != bytes
-                    || ticket["headers"] != json!({})
-                {
-                    return Err(Error::Response);
-                }
-                let crc64 = client.download_object(
-                    ticket["url"].as_str().ok_or(Error::Response)?,
-                    bytes,
-                    temporary.as_file_mut(),
-                )?;
+                let start = part * part_bytes;
+                let bytes = (receipt.bytes - start).min(part_bytes);
+                let (ticket, crc64) = fetch_part(part, &mut |delay| client.wait(delay), || {
+                    let ticket = client.send_artifact(&request)?;
+                    if ticket["part"] != part
+                        || ticket["bytes"] != bytes
+                        || ticket["headers"] != json!({})
+                    {
+                        return Err(Error::Response);
+                    }
+                    rewind_to(temporary.as_file_mut(), start)?;
+                    let crc64 = client.download_object(
+                        ticket["url"].as_str().ok_or(Error::Response)?,
+                        bytes,
+                        temporary.as_file_mut(),
+                    )?;
+                    Ok((ticket, crc64))
+                })?;
                 if !crate::transport::crc64_matches(&ticket, crc64) {
                     return Err(Error::Observation(
                         "a downloaded part differs from what the worker uploaded (CRC-64); no ACK was sent",
@@ -268,12 +277,9 @@ pub fn download_and_extract_filtered(
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|_| invalid())?;
             }
-            // If an identical or older file already exists locally, remove before Noclobber persist
-            // so repeated `ml-exp results <RUN> --glob ...` works idempotently like full unpack.
-            if dst.is_file() {
-                let _ = std::fs::remove_file(&dst);
-            }
-            download_file(client, action, archive_path, &dst, health)?;
+            // An older copy gives way like in a full unpack, but only to a verified one: after a
+            // release the local copy may be the last.
+            download_replacing(client, action, archive_path, &dst, health)?;
         }
         return Ok(json!({
             "submission_id": action,

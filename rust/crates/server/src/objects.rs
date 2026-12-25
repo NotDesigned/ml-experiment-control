@@ -1,6 +1,8 @@
-//! Private object storage effects (`AlibabaOss` + `S3Compatible` AWS SigV4 for AWS S3,
-//! Cloudflare R2, MinIO, etc.). Large archives are immutable 16MiB objects; the API
+//! Private object storage effects (`AlibabaOss` + `S3Compatible` AWS SigV4 for stores such
+//! as Cloudflare R2). Large archives are immutable 16MiB objects; the API
 //! retains receipts only, never payload files or full archive buffers.
+//! A part sent to an S3 store carries its CRC-64 in a header that the ticket does not
+//! sign, because the server does not know the value yet. AWS S3 refuses such a request.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use ml_exp_core::{
@@ -57,6 +59,26 @@ pub struct Store {
 }
 fn invalid() -> io::Error {
     io::Error::other("object store scope, credentials or response cannot be verified")
+}
+/// The store did not answer, or cannot now. This says nothing about an object, and the same
+/// request may be sent again.
+fn unanswered() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "object store did not answer; nothing is known about its objects",
+    )
+}
+/// Whether the same request may succeed later.
+pub fn may_pass(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+}
+/// A status that the request does not expect.
+fn unexpected(status: reqwest::StatusCode) -> io::Error {
+    if ml_exp_core::retry::may_pass(status.as_u16()) {
+        unanswered()
+    } else {
+        invalid()
+    }
 }
 fn safe_component(s: &str) -> bool {
     !s.is_empty()

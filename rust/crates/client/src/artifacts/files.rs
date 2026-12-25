@@ -13,17 +13,36 @@ pub fn list(client: &Client, action: &str, health: &Value) -> Result<Value, Erro
     )
 }
 
+/// Holds one complete part at a time, so that a connection that breaks costs one part.
 struct Parts<'a> {
     client: &'a Client,
     action: &'a str,
     bytes: u64,
     count: u64,
     number: u64,
-    remaining: u64,
-    response: Option<reqwest::blocking::Response>,
+    current: io::Cursor<Vec<u8>>,
 }
-fn stream_error() -> io::Error {
-    io::Error::other("result archive part is unavailable or changed")
+impl Parts<'_> {
+    fn fetch(&self, number: u64) -> Result<Vec<u8>, Error> {
+        let request = plan(self.action, "download-ticket", Some(json!({"part":number})))?;
+        let expected = (self.bytes - number * multipart::PART_BYTES).min(multipart::PART_BYTES);
+        crate::transport::fetch_part(number, &mut std::thread::sleep, || {
+            let ticket = self.client.send_artifact(&request)?;
+            if ticket["part"] != number
+                || ticket["bytes"] != expected
+                || ticket["headers"] != json!({})
+            {
+                return Err(Error::Response);
+            }
+            let mut part = Vec::with_capacity(expected as usize);
+            self.client.download_object(
+                ticket["url"].as_str().ok_or(Error::Response)?,
+                expected,
+                &mut part,
+            )?;
+            Ok(part)
+        })
+    }
 }
 impl Read for Parts<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -31,48 +50,14 @@ impl Read for Parts<'_> {
             return Ok(0);
         }
         loop {
-            if let Some(response) = &mut self.response {
-                let count = buffer.len().min(self.remaining.saturating_add(1) as usize);
-                let n = response.read(&mut buffer[..count])?;
-                if n as u64 > self.remaining {
-                    return Err(stream_error());
-                }
-                if n > 0 {
-                    self.remaining -= n as u64;
-                    return Ok(n);
-                }
-                if self.remaining != 0 {
-                    return Err(stream_error());
-                }
-                self.response = None;
+            let n = self.current.read(buffer)?;
+            if n > 0 || self.number >= self.count {
+                return Ok(n);
             }
-            if self.number >= self.count {
-                return Ok(0);
-            }
-            let request = plan(
-                self.action,
-                "download-ticket",
-                Some(json!({"part":self.number})),
-            )
-            .map_err(|_| stream_error())?;
-            let ticket = self
-                .client
-                .send_artifact(&request)
-                .map_err(|_| stream_error())?;
-            let bytes =
-                (self.bytes - self.number * multipart::PART_BYTES).min(multipart::PART_BYTES);
-            if ticket["part"] != self.number
-                || ticket["bytes"] != bytes
-                || ticket["headers"] != json!({})
-            {
-                return Err(stream_error());
-            }
-            self.response = Some(
-                self.client
-                    .object_reader(ticket["url"].as_str().ok_or_else(stream_error)?, bytes)
-                    .map_err(|_| stream_error())?,
-            );
-            self.remaining = bytes;
+            let part = self
+                .fetch(self.number)
+                .map_err(|_| io::Error::other("result archive part is unavailable or changed"))?;
+            self.current = io::Cursor::new(part);
             self.number += 1;
         }
     }
@@ -82,6 +67,26 @@ pub fn download(
     action: &str,
     path: &str,
     output: &Path,
+    health: &Value,
+) -> Result<Value, Error> {
+    save(client, action, path, output, false, health)
+}
+/// Another file at `output` stays until the new one is complete and verified.
+pub(super) fn download_replacing(
+    client: &Client,
+    action: &str,
+    path: &str,
+    output: &Path,
+    health: &Value,
+) -> Result<Value, Error> {
+    save(client, action, path, output, true, health)
+}
+fn save(
+    client: &Client,
+    action: &str,
+    path: &str,
+    output: &Path,
+    replace: bool,
     health: &Value,
 ) -> Result<Value, Error> {
     validate_action_id(action).map_err(|_| invalid())?;
@@ -100,6 +105,8 @@ pub fn download(
             "requested file is absent from the verified archive inventory",
         ))?;
     let reused = match std::fs::symlink_metadata(&output) {
+        // The link is replaced, not the file behind it.
+        Ok(meta) if replace && meta.file_type().is_symlink() && output.is_file() => false,
         Ok(meta) => {
             if !meta.is_file() || meta.file_type().is_symlink() {
                 return Err(invalid());
@@ -107,12 +114,13 @@ pub fn download(
             let (sha, size) =
                 ml_exp_io::artifacts::hash(&mut File::open(&output).map_err(|_| invalid())?)
                     .map_err(|_| invalid())?;
-            if sha != record.sha256 || size != record.bytes {
+            let same = sha == record.sha256 && size == record.bytes;
+            if !same && !replace {
                 return Err(Error::Observation(
                     "existing local file differs; it was not overwritten",
                 ));
             }
-            true
+            same
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(_) => return Err(invalid()),
@@ -129,9 +137,12 @@ pub fn download(
         ml_exp_io::artifacts::copy_result_file(&mut source, receipt, path, temporary.as_file_mut())
             .map_err(|_| invalid())?;
         temporary.as_file().sync_all().map_err(|_| invalid())?;
-        temporary
-            .persist_noclobber(&output)
-            .map_err(|_| Error::Observation("destination changed; no file was overwritten"))?;
+        let saved = if replace {
+            temporary.persist(&output)
+        } else {
+            temporary.persist_noclobber(&output)
+        };
+        saved.map_err(|_| Error::Observation("destination changed; no file was overwritten"))?;
         ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
     Ok(
@@ -276,8 +287,7 @@ fn archive_reader<'a>(
             bytes: receipt.bytes,
             count,
             number: 0,
-            remaining: 0,
-            response: None,
+            current: Default::default(),
         };
 
         Ok(Box::new(parts))

@@ -147,6 +147,51 @@ fn an_unrecorded_wrong_object_is_reported_as_different_bytes_not_a_failed_store(
 }
 
 #[test]
+fn a_staging_address_of_an_s3_store_is_valid_from_now_for_its_whole_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let credentials = temp.path().join("credentials");
+    ml_exp_io::write_atomic(
+        &credentials,
+        br#"{"access_key_id":"id","access_key_secret":"secret"}"#,
+        true,
+    )
+    .unwrap();
+    let store = Store::open(Settings {
+        provider: ObjectProvider::S3,
+        endpoint: "acc123.r2.cloudflarestorage.com".into(),
+        bucket: "mybucket".into(),
+        prefix: "ml-expd/".into(),
+        credentials_file: credentials,
+        region: None,
+        path_style: true,
+    })
+    .unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let address = store
+        .presign_transfer("PUT", "ml-expd-data-sync/sync/part_000", now + 4 * 3600)
+        .unwrap();
+    let query: Map<_, _> = url::Url::parse(&address)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let seconds: i64 = query["X-Amz-Expires"].parse().unwrap();
+    assert!((4 * 3600 - 60..=4 * 3600).contains(&seconds), "{seconds}");
+    let stamp = |unix: i64| {
+        let at = time::OffsetDateTime::from_unix_timestamp(unix).unwrap();
+        let (day, hour) = (at.date(), at.time());
+        format!(
+            "{day}T{:02}{:02}{:02}Z",
+            hour.hour(),
+            hour.minute(),
+            hour.second()
+        )
+        .replace('-', "")
+    };
+    assert!((stamp(now)..=stamp(now + 60)).contains(&query["X-Amz-Date"]));
+}
+
+#[test]
 fn s3_compatible_sigv4_presigns_and_verifies_parts_on_r2_and_path_style_minio() {
     struct FakeS3Object {
         bytes: Vec<u8>,

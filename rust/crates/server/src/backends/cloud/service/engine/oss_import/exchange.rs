@@ -1,4 +1,5 @@
 //! Answer the import job and show its copy.
+use super::super::datasets::too_many_files;
 use super::*;
 
 impl Service {
@@ -75,7 +76,7 @@ impl Service {
         report
             .definition
             .manifest_budget()
-            .map_err(|_| cloud::Error::configuration())?;
+            .map_err(|_| too_many_files())?;
         if report.request_id != saved.request_id
             || saved.status == "FAILED"
             || report.parts.len() as u64
@@ -115,12 +116,10 @@ impl Service {
         let mut dataset = self
             .data_saved(project, executor, asset)?
             .ok_or_else(missing)?;
-        for (number, part) in report.parts {
-            dataset.state = dataset
-                .state
-                .record_part(number, part)
-                .map_err(why!(cloud::Error::evidence()))?;
-        }
+        dataset.state = dataset
+            .state
+            .record_parts(report.parts)
+            .map_err(why!(cloud::Error::evidence()))?;
         dataset.archive_verified = true;
         dataset.import_source = Some(saved.source);
         self.slots
@@ -152,7 +151,15 @@ impl Service {
                     ..Default::default()
                 },
             )
-            .map_err(why_lock!(cloud::Error::evidence()))?;
+            .map_err(why_lock!(
+                // The verifier asked again before its first request had ended.
+                cloud::Error {
+                    code: "CLOUD_RUN_BUSY".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                },
+                cloud::Error::evidence()
+            ))?;
         if matches!(saved.status.as_str(), "ARCHIVED" | "FAILED") {
             return Err(conflict());
         }
@@ -164,7 +171,9 @@ impl Service {
             .map_err(why!(cloud::Error::configuration()))?;
         let source_identity = match &saved.source_identity {
             Some(v) => v.clone(),
-            None => objects.import_source_identity(&saved.source).map_err(io)?,
+            None => objects
+                .import_source_identity(&saved.source)
+                .map_err(store_io)?,
         };
         {
             let _lock = self.lock("oss_import.snapshot")?;
@@ -188,7 +197,7 @@ impl Service {
         }
         let identity = match objects
             .import_part_identity(&saved.project, &saved.executor, &saved.source, part)
-            .map_err(io)?
+            .map_err(store_io)?
         {
             Some(identity) => identity,
             None => {
@@ -197,7 +206,7 @@ impl Service {
                     None => {
                         let id = objects
                             .begin_import_part(&saved.project, &saved.executor, &saved.source, part)
-                            .map_err(io)?;
+                            .map_err(store_io)?;
                         let _lock = self.lock("oss_import.upload")?;
                         saved = self
                             .oss_saved(&saved.project, &saved.executor, &asset)?
@@ -216,7 +225,7 @@ impl Service {
                         &source_identity.etag,
                         &upload,
                     )
-                    .map_err(io)?
+                    .map_err(store_io)?
             }
         };
         if identity.bytes != size {

@@ -110,6 +110,18 @@ fn an_attempt_reads_only_its_own_frozen_code_and_the_run_can_say_what_it_was_mad
             .ends_with("/code-run/attempt-001/code")
     );
     assert_eq!(plain_package.manifest.workdir, "/workspace");
+    // A Run may be named like an exec job. It reads its own code all the same.
+    service
+        .create_run("demo", request("exec-code", Some(&code_id)), NOW)
+        .unwrap();
+    let named = package("exec-code", "c");
+    let served = |token: &str| service.worker_code("demo", "exec-code", "attempt-001", token);
+    assert_eq!(
+        served(&named.channel.token).unwrap()["source_id"],
+        code_id.as_str()
+    );
+    let refused = served(&plain_package.channel.token).unwrap_err();
+    assert_eq!(refused.http_status, Some(401));
     let frozen: Value =
         serde_json::from_slice(&fs::read(world.runs().join("code-run/manifest.json")).unwrap())
             .unwrap();

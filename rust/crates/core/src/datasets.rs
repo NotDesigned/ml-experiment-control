@@ -293,24 +293,21 @@ impl State {
         Ok(())
     }
     pub fn record_part(&self, number: u64, part: multipart::PartRecord) -> Result<Self> {
+        self.record_parts(BTreeMap::from([(number, part)]))
+    }
+    /// All of them or none. The state is copied and checked once, however many there are.
+    pub fn record_parts(&self, parts: BTreeMap<u64, multipart::PartRecord>) -> Result<Self> {
         self.validate()?;
-        if self.definition.part_size(number)? != part.bytes
-            || crate::sources::validate_archive_digest(&part.sha256).is_err()
-        {
-            return Err(Error);
-        }
-        if let Some(old) = self.parts.get(&number) {
-            return if old == &part {
-                Ok(self.clone())
-            } else {
-                Err(Error)
-            };
-        }
-        if self.ready.is_some() {
-            return Err(Error);
-        }
         let mut next = self.clone();
-        next.parts.insert(number, part);
+        for (number, part) in parts {
+            if self.parts.get(&number).is_some_and(|old| *old != part)
+                || self.ready.is_some() && !self.parts.contains_key(&number)
+            {
+                return Err(Error);
+            }
+            next.parts.insert(number, part);
+        }
+        // Checks each number, size and hash.
         next.validate()?;
         Ok(next)
     }

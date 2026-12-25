@@ -1,9 +1,11 @@
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tarfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("oss_verify", ROOT / "rust/crates/server/src/backends/cloud/service/engine/oss_verify.py")
@@ -25,7 +27,7 @@ def archive(entries):
 
 def inputs(data):
     config = {"sha256": hashlib.sha256(data).hexdigest(), "archive_bytes": len(data),
-              "part_bytes": 1024, "part_count": (len(data) + 1023) // 1024}
+              "part_bytes": 1024, "part_count": (len(data) + 1023) // 1024, "definition_bytes": 248 * 1024}
     calls = []
     def fetch(number):
         calls.append(number)
@@ -33,7 +35,44 @@ def inputs(data):
     return config, fetch, calls
 
 
+class Answer(io.BytesIO):
+    """A response that may close before its Content-Length."""
+    status = 200
+
+    def __init__(self, body, length=None, etag=None):
+        super().__init__(body)
+        self.headers = {"Content-Length": str(len(body) if length is None else length), "ETag": etag}
+
+
 class Verification(unittest.TestCase):
+    def test_a_connection_that_closes_early_is_tried_again(self):
+        body = b"x" * 1024
+        ticket = {"part": 0, "bytes": 1024, "etag": "e", "headers": {},
+                  "url": "https://bucket.oss-test-internal.aliyuncs.com/part"}
+        answers = [Answer(b'{"part":'), Answer(json.dumps(ticket).encode()), Answer(body[:100], 1024, "e"),
+                   Answer(json.dumps(ticket).encode()), Answer(body, etag="e")]
+        config = {"url": "https://api.example", "token": "t", "part_bytes": 1024, "archive_bytes": 1024}
+        with mock.patch.object(VERIFY.OPENER, "open", side_effect=answers) as opened, \
+                mock.patch.object(VERIFY.time, "sleep"):
+            self.assertEqual(VERIFY.Parts(config).download(0), body)
+        self.assertEqual(opened.call_count, 5)
+
+    def test_a_file_list_that_no_run_can_mount_stops_the_reading(self):
+        data = archive([(f"f{i:03}", b"", tarfile.REGTYPE) for i in range(200)])
+        config, fetch, calls = inputs(data)
+        report = VERIFY.verify(config, fetch)
+        size = len(json.dumps(report["definition"], separators=(",", ":")))
+        config["definition_bytes"] = size
+        VERIFY.verify(config, fetch)
+        config["definition_bytes"] = size - 1
+        with self.assertRaisesRegex(ValueError, "DATASET_MANIFESTS_TOO_LARGE"):
+            VERIFY.verify(config, fetch)
+        config["definition_bytes"] = 1000
+        del calls[:]
+        with self.assertRaisesRegex(ValueError, "DATASET_MANIFESTS_TOO_LARGE"):
+            VERIFY.verify(config, fetch)
+        self.assertLess(len(calls), config["part_count"] // 2)
+
     def test_streams_each_destination_once_and_hashes_files_across_part_boundaries(self):
         body = b"model" * 1000
         data = archive([("weights/model.bin", body, tarfile.REGTYPE), ("empty", b"", tarfile.REGTYPE)])

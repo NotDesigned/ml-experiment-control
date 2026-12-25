@@ -202,6 +202,55 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
     }
 }
 #[test]
+fn a_selected_file_replaces_the_local_one_only_once_it_is_complete() {
+    let (body, published) = fixture();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&body).unwrap();
+    let proof = ml_exp_io::artifacts::verify(&mut file, &published.bundle.archive).unwrap();
+    let released = published
+        .acknowledge(proof, "2026-10-29T00:00:00Z", true)
+        .unwrap();
+    for (state, local, requests, saved) in [
+        // After a release the local copy may be the last one.
+        (&released, "weights", 2, Some("weights")),
+        (&released, "older", 2, None),
+        (&published, "older", 3, Some("weights")),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (served, body) = (state.clone(), body.clone());
+        let worker = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut socket, _) = listener.accept().unwrap();
+                let archive = format!("get /api/submissions/{ACTION}/artifacts/");
+                if read(&mut socket).0.starts_with(&archive) {
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                    socket.write_all(&body).unwrap();
+                } else {
+                    reply(&mut socket, &served);
+                }
+            }
+        });
+        let client = Client::new(&format!("http://{addr}"), "synthetic-token".into()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("weights.bin");
+        std::fs::write(&target, local).unwrap();
+        let globs = ["weights.bin".to_owned()];
+        let result = artifacts::download_and_extract_filtered(
+            &client,
+            ACTION,
+            root.path(),
+            &globs,
+            &health(),
+        );
+        assert_eq!(result.is_ok(), saved.is_some(), "{result:?}");
+        let left = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(left, saved.unwrap_or(local));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        worker.join().unwrap();
+    }
+}
+#[test]
 fn streamed_download_verifies_then_acknowledges_once_and_reuses_saved_bytes_after_lost_ack() {
     let (body, state) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

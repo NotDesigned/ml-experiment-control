@@ -103,7 +103,12 @@ impl Store {
             let expected = serde_json::to_value(scope)?;
             let mut found = false;
             for id in ids {
-                let plan = self.plan(&id, lock)?;
+                let plan = match self.plan(&id, lock) {
+                    // A stop between the directory and its plan. No plan was ever returned,
+                    // so nothing was submitted under this ID.
+                    Err(Error::NotFound) if !committed.contains(&id) => continue,
+                    plan => plan?,
+                };
                 if plan.get("scope") == Some(&expected) {
                     found = true;
                 }

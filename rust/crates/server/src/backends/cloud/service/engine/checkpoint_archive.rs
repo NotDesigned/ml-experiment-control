@@ -186,7 +186,7 @@ impl Service {
                 // different object is a fact. Neither records a receipt.
                 if !objects
                     .verify_checkpoint_parts(&document, part_crc64)
-                    .map_err(io)?
+                    .map_err(store_io)?
                 {
                     return Err(mismatch());
                 }

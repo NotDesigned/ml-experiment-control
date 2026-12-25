@@ -4,7 +4,10 @@
 use super::*;
 use crate::objects::ObjectIdentity;
 use ml_exp_core::{
-    cloud::{Job, pai::Allocation},
+    cloud::{
+        Job,
+        pai::{Allocation, MAX_JOB_SECONDS},
+    },
     datasets::{self, Command, oss::Import},
     multipart::{PART_BYTES, PartRecord},
 };
@@ -13,6 +16,9 @@ use subtle::ConstantTimeEq;
 mod exchange;
 
 const SCRIPT: &str = include_str!("oss_verify.py");
+/// One part took 1.85 seconds between two continents: five requests to the bucket and one
+/// read. The verifier takes one part after another.
+const SECONDS_PER_PART: u64 = 4;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
@@ -41,6 +47,18 @@ fn conflict() -> cloud::Error {
         http_status: Some(409),
         uncertain: false,
     }
+}
+/// The time limit of the job that imports this many parts.
+fn job_seconds(parts: u64) -> cloud::Result<u64> {
+    let seconds = (parts * SECONDS_PER_PART).max(3600);
+    if seconds > MAX_JOB_SECONDS {
+        return Err(cloud::Error {
+            code: "OSS_IMPORT_TOO_LARGE".into(),
+            http_status: Some(422),
+            uncertain: false,
+        });
+    }
+    Ok(seconds)
 }
 impl Service {
     pub fn has_oss_import(&self) -> bool {
@@ -221,8 +239,10 @@ impl Service {
                 .map_err(why!(cloud::Error::evidence()))?;
                 let request_id = id[..32].to_owned();
                 let channel = self.oss_channel(project, executor, &asset)?;
+                let parts = ml_exp_core::multipart::part_count(source.archive_bytes)
+                    .map_err(why!(cloud::Error::configuration()))?;
                 let config = json!({"url":channel.url,"token":channel.token,"request_id":request_id,"sha256":source.sha256,"archive_bytes":source.archive_bytes,
-                    "part_bytes":PART_BYTES,"part_count":ml_exp_core::multipart::part_count(source.archive_bytes).map_err(why!(cloud::Error::configuration()))?});
+                    "part_bytes":PART_BYTES,"part_count":parts,"definition_bytes":datasets::MAX_DEFINITION_BYTES});
                 let job = Job {
                     project: project.into(),
                     run_id: format!("oss-import-{request_id}"),
@@ -241,7 +261,7 @@ impl Service {
                     gpus: 0,
                     cpus: 2,
                     memory_gb: 4,
-                    max_time_seconds: 3600,
+                    max_time_seconds: job_seconds(parts)?,
                     priority: 5,
                     read_only_storage: true,
                     oss_mounts: BTreeMap::new(),
@@ -332,4 +352,4 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

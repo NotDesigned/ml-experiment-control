@@ -150,7 +150,8 @@ failure, and the bytes stay as found. See [recovery](recovery.md#interrupted-dat
 An upload's file list is limited to what one Run can mount: about 248 KiB, roughly
 2,000 files with 30-byte paths. `data upload` refuses a larger dataset after packing
 and before it sends anything; the server's Begin answers 422
-`DATASET_MANIFESTS_TOO_LARGE` for any other caller and for `data import-oss`. Package
+`DATASET_MANIFESTS_TOO_LARGE` for any other caller. `data import-oss` learns the list while
+it reads the tar, and fails with that `error` as soon as the list is too long. Package
 many small files into fewer. The same applies to an import recipe at Run creation,
 because a recipe does not go through Begin.
 
@@ -283,8 +284,10 @@ ml-exp data download --project study --executor pai-h200 \
   --asset asset.ACTUAL_HASH --output ./downloaded-data.tar
 ```
 
-Import creates one durable CPU job (0 GPUs, 2 CPUs, 4 GiB, up to one hour),
-returning an `oss-import.v2` progress response without waiting for the tar. Repeat
+Import creates one durable CPU job (0 GPUs, 2 CPUs, 4 GiB, up to one hour, or up to
+4 seconds for each 16 MiB of a larger tar),
+returning an `oss-import.v2` progress response without waiting for the tar. A tar above
+337 GiB is refused with 422 `OSS_IMPORT_TOO_LARGE`, because a job ends after 24 hours. Repeat
 `import-oss` with the identical source to reconcile the same job; it never submits
 another job after an uncertain provider response. `data show --project study
 --executor pai-h200 --asset asset.ACTUAL_HASH` reads its retained progress without

@@ -35,6 +35,41 @@ fn mlexpignore_and_extra_excludes_filter_dirs_globs_and_report_top_dirs() {
 }
 
 #[test]
+fn an_ignore_file_that_cannot_be_used_stops_the_upload_and_a_byte_order_mark_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("train.py"), b"x").unwrap();
+    std::fs::write(root.join("secret.txt"), b"x").unwrap();
+    let ignore = root.join(".mlexpignore");
+    std::fs::write(&ignore, "\u{feff}secret.txt\n").unwrap();
+    assert!(
+        !pack_directory(root)
+            .unwrap()
+            .paths
+            .contains(&"secret.txt".to_owned())
+    );
+    let refused = || match pack_directory(root) {
+        Err(error) => error.to_string(),
+        Ok(packed) => panic!("packed {:?}", packed.paths),
+    };
+    // PowerShell 5.1 writes UTF-16 by default.
+    let utf16: Vec<u8> = "\u{feff}secret.txt\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&ignore, utf16).unwrap();
+    assert!(refused().contains("save it as UTF-8"), "{}", refused());
+    std::fs::write(&ignore, "# x\n".repeat(80 * 1024)).unwrap();
+    assert!(refused().contains("larger than 256 KiB"));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&ignore).unwrap();
+        std::os::unix::fs::symlink(root.join("train.py"), &ignore).unwrap();
+        assert!(refused().contains("regular file"));
+    }
+}
+
+#[test]
 fn a_plain_exclude_name_reports_the_nested_paths_it_also_removes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

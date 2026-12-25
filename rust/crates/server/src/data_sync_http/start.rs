@@ -1,5 +1,6 @@
 //! Start one dataset sync.
 use super::*;
+use crate::backends::cloud::service::Service;
 
 pub(super) async fn start_sync(
     State(state): State<Arc<AppState>>,
@@ -207,40 +208,17 @@ pub(super) async fn start_sync(
             let replace = dst_path == default_path || registered.as_ref() == Some(&dst_path);
 
             let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 4 * 3600;
-            let prefix = format!("ml-expd-data-sync/{sync_id}");
             let mut put_urls = serde_json::Map::new();
             let mut get_urls = serde_json::Map::new();
-            let mut staging_keys = Vec::with_capacity(MAX_CHUNKS + 1);
-            let m_key = format!("{prefix}/manifest.json");
-            put_urls.insert(
-                "manifest.json".into(),
-                json!(objects
-                    .presign_transfer("PUT", &m_key, expires)
-                    .map_err(|_| error(500, "OSS_SIGN_FAILED", "failed to sign staging manifest PUT"))?),
-            );
-            get_urls.insert(
-                "manifest.json".into(),
-                json!(objects
-                    .presign_transfer("GET", &m_key, expires)
-                    .map_err(|_| error(500, "OSS_SIGN_FAILED", "failed to sign staging manifest GET"))?),
-            );
-            staging_keys.push(m_key);
-            for i in 0..MAX_CHUNKS {
-                let pname = format!("part_{i:03}");
-                let pkey = format!("{prefix}/{pname}");
-                put_urls.insert(
-                    pname.clone(),
-                    json!(objects
-                        .presign_transfer("PUT", &pkey, expires)
-                        .map_err(|_| error(500, "OSS_SIGN_FAILED", "failed to sign part PUT"))?),
-                );
-                get_urls.insert(
-                    pname,
-                    json!(objects
-                        .presign_transfer("GET", &pkey, expires)
-                        .map_err(|_| error(500, "OSS_SIGN_FAILED", "failed to sign part GET"))?),
-                );
-                staging_keys.push(pkey);
+            for name in staging_names() {
+                let key = staging_key(&sync_id, &name);
+                let sign = |method: &str| {
+                    objects
+                        .presign_transfer(method, &key, expires)
+                        .map_err(|_| error(500, "OSS_SIGN_FAILED", "failed to sign a staging address"))
+                };
+                put_urls.insert(name.clone(), json!(sign("PUT")?));
+                get_urls.insert(name, json!(sign("GET")?));
             }
 
             let initial = SyncStatus {
@@ -265,13 +243,7 @@ pub(super) async fn start_sync(
             let slots_bg = cloud_svc.slots_dir().clone();
 
             std::thread::spawn(move || {
-                let save = |st: &SyncStatus| {
-                    if let (Ok(fname), Ok(bytes)) =
-                        (sync_file_name(&st.sync_id), serde_json::to_vec_pretty(st))
-                    {
-                        let _ = slots_bg.replace_regular(OsStr::new(&fname), &bytes);
-                    }
-                };
+                let save = |st: &SyncStatus| save_sync_status(&slots_bg, st);
                 let mut st = bg_status;
                 let cancelled = AtomicBool::new(false);
 
@@ -314,11 +286,12 @@ pub(super) async fn start_sync(
                         true,
                         UPLOAD_TAR_CHUNKS_PY,
                         &upload_cfg,
+                        Service::SYNC_JOB_WAIT,
                         &cancelled,
                     ) {
                         Ok((_, state, _)) if state == "SUCCEEDED" => Ok(()),
                         Ok((jid, state, said)) => {
-                            Err(format!("PAI upload job {jid} ended with state {state}{said}"))
+                            Err(format!("PAI upload job {jid} is {state}{said}"))
                         }
                         Err(e) => Err(format!("PAI upload job failed: {}", e.code)),
                     }
@@ -345,11 +318,7 @@ pub(super) async fn start_sync(
                     st.detail = Some(err_msg);
                     st.updated_at = now_rfc3339();
                     save(&st);
-                    if let Some(obj) = cloud_svc.objects_store() {
-                        for k in &staging_keys {
-                            let _ = obj.delete_transfer_key(k);
-                        }
-                    }
+                    delete_staging(cloud_svc.objects_store(), &st.sync_id);
                     return;
                 }
 
@@ -375,11 +344,12 @@ pub(super) async fn start_sync(
                         false,
                         DOWNLOAD_TAR_CHUNKS_PY,
                         &dl_cfg,
+                        Service::SYNC_JOB_WAIT,
                         &cancelled,
                     ) {
                         Ok((_, state, _)) if state == "SUCCEEDED" => Ok(()),
                         Ok((jid, state, said)) => {
-                            Err(format!("PAI download job {jid} ended with state {state}{said}"))
+                            Err(format!("PAI download job {jid} is {state}{said}"))
                         }
                         Err(e) => Err(format!("PAI download job failed: {}", e.code)),
                     }
@@ -401,11 +371,7 @@ pub(super) async fn start_sync(
                 };
 
                 // Always clean up temporary OSS staging objects
-                if let Some(obj) = cloud_svc.objects_store() {
-                    for k in &staging_keys {
-                        let _ = obj.delete_transfer_key(k);
-                    }
-                }
+                delete_staging(cloud_svc.objects_store(), &st.sync_id);
 
                 if let Err(err_msg) = stage2_res {
                     st.state = "FAILED".into();

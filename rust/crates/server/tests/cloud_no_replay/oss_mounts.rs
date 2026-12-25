@@ -5,7 +5,7 @@ const LISTED: &[u8] = b"<ListBucketResult><IsTruncated>false</IsTruncated><Conte
 const NOTHING: &[u8] = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
 
 /// The service with a bucket in the region of its PAI executor.
-fn service(f: &Fixture, endpoint: &str) -> (Arc<FakeOss>, Service) {
+pub(super) fn service(f: &Fixture, endpoint: &str) -> (Arc<FakeOss>, Service) {
     let credentials = f.temp.path().join("oss-credentials");
     private(
         &credentials,

@@ -172,6 +172,16 @@ fn durable_parts_cannot_disappear_or_change_and_incomplete_data_is_not_ready() {
         bytes: PART_BYTES,
     };
     let next = s.record_part(0, part.clone()).unwrap();
+    // Several at once are all recorded, or none is.
+    let mut several = BTreeMap::from([(0, part.clone()), (1, part.clone())]);
+    let both = next.record_parts(several.clone()).unwrap();
+    assert_eq!(both, next.record_part(1, part.clone()).unwrap());
+    several.get_mut(&0).unwrap().sha256 = "6".repeat(64);
+    assert!(next.record_parts(several.clone()).is_err());
+    assert!(
+        s.record_parts(BTreeMap::from([(320, part.clone())]))
+            .is_err()
+    );
     assert!(next.validate_successor(&s).is_err());
     assert_eq!(next.record_part(0, part).unwrap(), next);
     assert!(

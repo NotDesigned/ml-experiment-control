@@ -64,28 +64,31 @@ impl Service {
         attempt: &str,
         token: &str,
     ) -> cloud::Result<String> {
-        if attempt == "attempt-001" {
-            if let Some(exec_id) = run.strip_prefix("exec-") {
-                let denied = || cloud::Error {
-                    code: "WORKER_AUTH_DENIED".into(),
-                    http_status: Some(403),
-                    uncertain: false,
-                };
-                let source_id = self
-                    .agent_broker
+        // A Run may be named like an exec job, which is never a Run.
+        let exec = run
+            .strip_prefix("exec-")
+            .filter(|_| attempt == "attempt-001")
+            .and_then(|exec_id| {
+                self.agent_broker
                     .exec_code_source(exec_id)
                     .or_else(|| self.saved_exec_code_source(exec_id))
-                    .ok_or_else(denied)?;
-                let expected = self
-                    .exchange
-                    .as_ref()
-                    .ok_or_else(denied)?
-                    .exec_code_channel(&self.workspace, project, exec_id, &source_id)?;
-                if !bool::from(expected.token.as_bytes().ct_eq(token.as_bytes())) {
-                    return Err(denied());
-                }
-                return Ok(source_id);
+                    .map(|source_id| (exec_id, source_id))
+            });
+        if let Some((exec_id, source_id)) = exec {
+            let denied = || cloud::Error {
+                code: "WORKER_AUTH_DENIED".into(),
+                http_status: Some(403),
+                uncertain: false,
+            };
+            let expected = self
+                .exchange
+                .as_ref()
+                .ok_or_else(denied)?
+                .exec_code_channel(&self.workspace, project, exec_id, &source_id)?;
+            if !bool::from(expected.token.as_bytes().ct_eq(token.as_bytes())) {
+                return Err(denied());
             }
+            return Ok(source_id);
         }
         self.worker_authorized(project, run, attempt, token)?
             .code_source_id

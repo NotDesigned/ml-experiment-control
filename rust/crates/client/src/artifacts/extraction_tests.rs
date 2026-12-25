@@ -75,6 +75,79 @@ fn unpack_never_truncates_a_shared_output() {
 
 const ACTION: &str = "action-0123456789abcdef";
 
+fn published(receipt: artifacts::ArchiveReceipt) -> State {
+    use artifacts::publication::{Bundle, CONTRACT};
+    State::new(Bundle {
+        contract: CONTRACT.into(),
+        intent_sha256: format!("sha256:{}", "1".repeat(64)),
+        config_sha256: format!("sha256:{}", "2".repeat(64)),
+        archive: receipt,
+        skipped: Default::default(),
+    })
+    .unwrap()
+}
+
+/// An object store whose connection breaks in the middle of its first answer.
+struct Breaking {
+    state: State,
+    bytes: Vec<u8>,
+    attempts: std::cell::Cell<usize>,
+}
+
+impl ArchiveTransport for Breaking {
+    fn send_artifact(&self, plan: &Plan) -> Result<Value, Error> {
+        if plan.path().ends_with("/download-ticket") {
+            return Ok(json!({"part":0,"bytes":self.bytes.len(),"url":"ticket","headers":{}}));
+        }
+        let mut state = self.state.clone();
+        if let Some(body) = plan.body() {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            let proof = serde_json::from_value(request["proof"].clone()).unwrap();
+            state = state
+                .acknowledge(proof, "2026-01-01T00:00:00Z", false)
+                .unwrap();
+        }
+        Ok(
+            json!({"submission_id":ACTION,"download_available":true,"scheduler_mutation_performed":false,
+            "state":state,"download":{"kind":"oss-parts","part_bytes":multipart::PART_BYTES,"part_count":1}}),
+        )
+    }
+
+    fn download_artifact(&self, _: &DownloadPlan, _: &mut File) -> Result<(), Error> {
+        panic!("unexpected download through the server")
+    }
+
+    fn download_object(&self, _: &str, _: u64, file: &mut File) -> Result<u64, Error> {
+        use std::io::Write;
+        self.attempts.set(self.attempts.get() + 1);
+        if self.attempts.get() == 1 {
+            file.write_all(&self.bytes[..self.bytes.len() / 2]).unwrap();
+            return Err(Error::Transport);
+        }
+        file.write_all(&self.bytes).unwrap();
+        Ok(0)
+    }
+
+    fn wait(&self, _: std::time::Duration) {}
+}
+
+#[test]
+fn a_part_whose_connection_breaks_is_read_again_from_its_start() {
+    let source = tempfile::tempdir().unwrap();
+    let root = Directory::open(source.path(), false).unwrap();
+    let (_, receipt) = archive(&root, "result");
+    let store = Breaking {
+        state: published(receipt),
+        bytes: std::fs::read(source.path().join("saved.tar")).unwrap(),
+        attempts: Default::default(),
+    };
+    let saved = source.path().join("again.tar");
+    let health = json!({"capabilities":["native-artifacts.v1"]});
+    download_verified(&store, ACTION, &saved, false, &health, None).unwrap();
+    assert_eq!(std::fs::read(saved).unwrap(), store.bytes);
+    assert_eq!(store.attempts.get(), 2);
+}
+
 struct Stream {
     state: State,
     bytes: Vec<u8>,
@@ -144,19 +217,11 @@ impl ArchiveTransport for Stream {
 
 #[test]
 fn streamed_extraction_gates_ack_and_recovers_after_invalid_replies() {
-    use artifacts::publication::{Bundle, CONTRACT};
     let source = tempfile::tempdir().unwrap();
     let root = Directory::open(source.path(), false).unwrap();
     let (file, receipt) = archive(&root, "result");
     drop(file);
-    let state = State::new(Bundle {
-        contract: CONTRACT.into(),
-        intent_sha256: format!("sha256:{}", "1".repeat(64)),
-        config_sha256: format!("sha256:{}", "2".repeat(64)),
-        archive: receipt,
-        skipped: Default::default(),
-    })
-    .unwrap();
+    let state = published(receipt);
     let health = json!({"capabilities":["native-artifacts.v1"]});
     for fault in [
         "conflict",
