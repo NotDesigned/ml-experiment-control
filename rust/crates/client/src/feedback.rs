@@ -233,6 +233,18 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
+            Error::SubmissionUnconfirmed { source, .. } => {
+                let cause = source.as_deref().and_then(|cause| {
+                    classify(command, None, Some(cause)).map(|(_, message)| message)
+                });
+                (
+                    "friction",
+                    cause.map_or_else(
+                        || "SUBMIT_NO_CONFIRMATION".into(),
+                        |cause| format!("SUBMIT_NO_CONFIRMATION after {cause}"),
+                    ),
+                )
+            }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
