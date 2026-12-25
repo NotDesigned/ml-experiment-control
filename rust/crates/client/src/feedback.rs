@@ -242,7 +242,13 @@ fn classify(
         // A command that printed its whole output first fails with the cause inside.
         return classify(command, event, Some(source));
     } else {
-        ("bug", "COMMAND_FAILED".into())
+        let label = match command {
+            "submit" => "SUBMIT_ERROR",
+            "results" => "RESULTS_ERROR",
+            _ => "COMMAND_FAILED",
+        }
+        .into();
+        ("bug", label)
     };
     if let Some(previous) = event.filter(|s| s != &message) {
         message.push_str(" after ");
