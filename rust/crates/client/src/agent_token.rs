@@ -1,6 +1,6 @@
 //! The token that a provisioner gives its machines: the one supplied, or a scoped one
 //! that is revoked when the command ends.
-use crate::Client;
+use crate::{Client, rented};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -12,9 +12,19 @@ pub(crate) struct ScopedToken<'a> {
 
 impl Drop for ScopedToken<'_> {
     fn drop(&mut self) {
-        if let Some(id) = self.minted.take() {
-            let _ = self.client.delete(&format!("/api/agents/tokens/{id}"));
-        }
+        let Some(id) = self.minted.take() else {
+            return;
+        };
+        rented::release(
+            &format!("agent token {id}"),
+            &format!("ml-exp agent token revoke {id}"),
+            || match self.client.delete(&format!("/api/agents/tokens/{id}")) {
+                Err(e) if e.http().is_none_or(|failure| failure.status != 404) => {
+                    Err(e.to_string())
+                }
+                _ => Ok(()),
+            },
+        );
     }
 }
 

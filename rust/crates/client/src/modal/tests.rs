@@ -29,6 +29,10 @@ fn parses_modal_gpu_specs_and_renders_secret_free_runner() {
     assert!(py.contains("modal.Volume.from_name(\"ml-exp-cache\""));
     assert!(py.contains("provisioner=modal-serverless"));
     assert!(!py.contains("ml_exp_agt_"));
+    assert!(py.contains("\"machine=ml-exp-modal-h100-1\""));
+    // Modal ends the container after 2 hours, so the agent drains its job two minutes earlier.
+    assert!(py.contains("timeout=7200"));
+    assert!(py.contains("\"--max-session-hours\", \"1.9667\""));
 
     let apps = parse_modal_apps_json(
         r#"[

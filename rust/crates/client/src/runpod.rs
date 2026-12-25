@@ -7,32 +7,33 @@
 //! `L40S`, `L4`, `RTX 5090`, `RTX 4090`, etc.) paired with the `ml-exp` Reverse-Pull Agent
 //! protocol and automatic `podTerminate` teardown on completion so zero idle cents leak.
 use crate::presentation::fmt_table;
-use crate::{Client, agent_token};
+use crate::{
+    Client, agent_token,
+    rented::{self, Contact, Fleet},
+};
 use ml_exp_core::cloud::agent::{ProvisionerHeartbeatRequest, gpu_model_slug};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod account;
 mod autoscale;
 mod pods;
-use account::PodGuard;
+use account::{PodGuard, pod_status};
 pub use account::{
     RunPodAccountSnapshot, fetch_account, format_pods_view, format_quotes, format_usage,
     list_pods_view, quote_view, render_pod_bootstrap_shell, stop_pods, terminate_pod, usage_view,
 };
 pub use autoscale::autoscale;
+use pods::{CONNECT_LIMIT, deploy_pod, wait_until_pod_exits};
 pub use pods::{RunPodAutoscaleOptions, RunPodUpOptions, up};
-use pods::{deploy_pod, wait_until_pod_exits};
 
 pub const RUNPOD_GRAPHQL_URL: &str = "https://api.runpod.io/graphql";
 pub const DEFAULT_RUNPOD_WORK_ROOT: &str = "/workspace/ml-exp";
@@ -188,8 +189,19 @@ pub fn normalize_gpu_query_slug(raw: &str) -> String {
     gpu_model_slug(stripped)
 }
 
-/// Match a user GPU selector (exact RunPod `gpuTypeId`, slug like `h100`/`rtx4090`, or substring)
-/// against available RunPod GPU quotes, preferring in-stock lowest On-Demand/Spot price.
+/// Whether `text` holds `query` as whole words: `L4` is no part of `NVIDIA L40S`.
+fn has_words(text: &str, query: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric();
+    !query.is_empty()
+        && text.match_indices(query).any(|(at, found)| {
+            !text[..at].ends_with(word) && !text[at + found.len()..].starts_with(word)
+        })
+}
+
+/// Match a user GPU selector (RunPod `gpuTypeId`, slug like `h100`/`rtx4090`, or words of a
+/// name) against available RunPod GPU quotes, preferring in-stock lowest On-Demand/Spot price.
+/// Only the quotes that match it best count, so that no other model is rented instead.
 pub fn select_best_gpu_quote<'a>(
     quotes: &'a [RunPodGpuQuote],
     query: &str,
@@ -213,16 +225,24 @@ pub fn select_best_gpu_quote<'a>(
         }
     };
 
+    let rank = |g: &RunPodGpuQuote| {
+        if g.gpu_type_id.eq_ignore_ascii_case(q_trim) || g.display_name.eq_ignore_ascii_case(q_trim)
+        {
+            return 0;
+        }
+        let words = has_words(&g.gpu_type_id, &q_lower) || has_words(&g.display_name, &q_lower);
+        match (g.executor_slug == format!("runpod-{wanted_slug}"), words) {
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, true) => 3,
+            (false, false) => u8::MAX,
+        }
+    };
+    let best = quotes.iter().map(rank).min().filter(|r| *r < u8::MAX)?;
     let mut candidates: Vec<&RunPodGpuQuote> = quotes
         .iter()
         .filter(|g| cloud_ok(g) && price_of(g).is_some_and(|p| p > 0.0))
-        .filter(|g| {
-            g.gpu_type_id.eq_ignore_ascii_case(q_trim)
-                || g.display_name.eq_ignore_ascii_case(q_trim)
-                || g.executor_slug == format!("runpod-{wanted_slug}")
-                || g.gpu_type_id.to_ascii_lowercase().contains(&q_lower)
-                || g.display_name.to_ascii_lowercase().contains(&q_lower)
-        })
+        .filter(|g| rank(g) == best)
         .collect();
 
     candidates.sort_by(|a, b| {
@@ -233,17 +253,14 @@ pub fn select_best_gpu_quote<'a>(
             "" | "-" => 3,
             _ => 4,
         };
-        let exact_a = a.gpu_type_id.eq_ignore_ascii_case(q_trim);
-        let exact_b = b.gpu_type_id.eq_ignore_ascii_case(q_trim);
-        exact_b
-            .cmp(&exact_a)
-            .then_with(|| rank_stock(&a.stock_status).cmp(&rank_stock(&b.stock_status)))
-            .then_with(|| b.memory_gb.cmp(&a.memory_gb))
+        rank_stock(&a.stock_status)
+            .cmp(&rank_stock(&b.stock_status))
             .then_with(|| {
                 let pa = price_of(a).unwrap_or(f64::MAX);
                 let pb = price_of(b).unwrap_or(f64::MAX);
                 pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| b.memory_gb.cmp(&a.memory_gb))
     });
     candidates.into_iter().next()
 }

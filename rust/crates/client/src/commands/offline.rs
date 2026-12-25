@@ -25,6 +25,37 @@ fn stopped(names: &serde_json::Value, none: &str, some: &str) -> String {
     }
 }
 
+/// Print what a `down` command stopped. A machine that it could not stop may still cost
+/// money, so that fails the command. `key` names the stopped ones and `id` a failed one.
+fn down(
+    json: bool,
+    value: &serde_json::Value,
+    (key, none, some): (&str, &str, &str),
+    id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let failed: Vec<String> = value["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|error| {
+            format!(
+                "\n  {}: {}",
+                error[id].as_str().unwrap_or("-"),
+                error["error"].as_str().unwrap_or("-")
+            )
+        })
+        .collect();
+    let any_stopped = value[key].as_array().is_some_and(|names| !names.is_empty());
+    if json || any_stopped || failed.is_empty() {
+        write_value(json, value, |value| stopped(&value[key], none, some))?;
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let error = format!("not stopped, and maybe still billing:{}", failed.concat());
+    Err(Box::new(output::Reported(error.as_str().into())))
+}
+
 /// Whether the command was one of these.
 pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
     if let Command::Agent {
@@ -83,13 +114,12 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
                     return Err("specify session name(s) or pass `--all`".into());
                 }
                 let value = ml_exp_client::colab::stop_sessions(colab_bin, sessions, *all)?;
-                write_value(args.json, &value, |value| {
-                    stopped(
-                        &value["stopped"],
-                        "No matching Colab sessions stopped.",
-                        "Stopped Colab session(s)",
-                    )
-                })?;
+                let text = (
+                    "stopped",
+                    "No matching Colab sessions stopped.",
+                    "Stopped Colab session(s)",
+                );
+                down(args.json, &value, text, "session")?;
                 return Ok(true);
             }
             _ => {}
@@ -125,13 +155,12 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
                 }
                 let key = ml_exp_client::runpod::resolve_api_key(api_key.as_deref())?;
                 let value = ml_exp_client::runpod::stop_pods(&key, pods, *all)?;
-                write_value(args.json, &value, |value| {
-                    stopped(
-                        &value["terminated"],
-                        "No matching RunPod instances terminated.",
-                        "Terminated RunPod instance(s)",
-                    )
-                })?;
+                let text = (
+                    "terminated",
+                    "No matching RunPod instances terminated.",
+                    "Terminated RunPod instance(s)",
+                );
+                down(args.json, &value, text, "pod_id")?;
                 return Ok(true);
             }
             _ => {}
@@ -153,13 +182,12 @@ pub(crate) fn handle(args: &Args) -> Result<bool, Box<dyn std::error::Error>> {
             return Err("specify Modal App ID(s) or pass `--all`".into());
         }
         let value = ml_exp_client::modal::stop_apps(modal_bin, apps, *all)?;
-        write_value(args.json, &value, |value| {
-            stopped(
-                &value["stopped"],
-                "No matching Modal serverless apps stopped.",
-                "Stopped Modal serverless app(s)",
-            )
-        })?;
+        let text = (
+            "stopped",
+            "No matching Modal serverless apps stopped.",
+            "Stopped Modal serverless app(s)",
+        );
+        down(args.json, &value, text, "app_id")?;
         return Ok(true);
     }
     if let Command::Init(InitArgs { dir, .. }) = &args.command {

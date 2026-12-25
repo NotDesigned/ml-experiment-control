@@ -9,6 +9,7 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
         ml_exp_core::identity::validate_id(ex)
             .map_err(|_| format!("invalid executor ID '{ex}'"))?;
     }
+    let stop = rented::stop_on_signals("runpod")?;
     let (agent_token, _tok_guard) = agent_token::resolve(
         client,
         opts.token_file.as_deref(),
@@ -19,21 +20,25 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
         false,
     )?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let active_pods = Arc::new(AtomicU32::new(0));
+    let mut fleet = Fleet::new(
+        "runpod",
+        &opts.executors,
+        opts.max_pods.max(1),
+        opts.idle_shutdown_minutes,
+        &stop,
+    );
     let mut cached_account = fetch_account(&opts.api_key).unwrap_or_default();
     let mut cached_quotes = fetch_quotes(&opts.api_key, 1, opts.cloud).unwrap_or_default();
     let mut last_refresh = Instant::now();
-    let mut last_spawn_by_exec: BTreeMap<String, Instant> = BTreeMap::new();
     let poll = Duration::from_secs(opts.poll_secs.clamp(5, 60));
 
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp runpod autoscale] STANDBY for [{}] (mode={}, max_pods={}, balance=${:.2})",
         opts.executors.join(", "),
         if opts.spot { "spot" } else { "on-demand" },
         opts.max_pods,
         cached_account.balance_usd.unwrap_or(0.0)
-    );
+    ));
 
     while !stop.load(Ordering::Relaxed) {
         if last_refresh.elapsed() >= Duration::from_secs(60) {
@@ -57,7 +62,6 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
                 }
             })
             .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |a| a.min(p))));
-        let current_active = active_pods.load(Ordering::Relaxed);
         let hb = ProvisionerHeartbeatRequest {
             provider: if opts.spot {
                 "runpod-spot".into()
@@ -69,7 +73,7 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
             usage_rate_hr: cached_account.spend_per_hr_usd,
             balance_usd: cached_account.balance_usd,
             price_per_hr_usd: min_price,
-            active_vms: current_active,
+            active_vms: fleet.active(),
             max_vms: opts.max_pods.max(1),
             ttl_secs: (opts.poll_secs.clamp(5, 60) * 3).max(45),
             work_root: Some(opts.work_root.clone()),
@@ -78,113 +82,67 @@ pub fn autoscale(client: &Client, opts: RunPodAutoscaleOptions) -> Result<(), St
             "/api/agents/provisioner/heartbeat",
             &serde_json::to_value(&hb).unwrap_or(Value::Null),
         ) {
-            eprintln!("[ml-exp runpod autoscale] heartbeat warning: {err}");
+            rented::note(format_args!(
+                "[ml-exp runpod autoscale] heartbeat warning: {err}"
+            ));
         }
 
         let balance_ok = cached_account
             .balance_usd
             .is_none_or(|b| b >= opts.min_balance_usd);
-        if balance_ok {
-            if let Ok(agents_doc) = client.get("/api/agents") {
-                if let Some(arr) = agents_doc["agents"].as_array() {
-                    for row in arr {
-                        let Some(ex_id) = row["executor_id"].as_str() else {
-                            continue;
-                        };
-                        if !opts.executors.iter().any(|w| w == ex_id) {
-                            continue;
-                        }
-                        let queued = row["queued_jobs"].as_u64().unwrap_or(0);
-                        let sessions = row["session_count"].as_u64().unwrap_or(0);
-                        if queued == 0 || sessions > 0 {
-                            continue;
-                        }
-                        if active_pods.load(Ordering::Relaxed) >= opts.max_pods.max(1) {
-                            break;
-                        }
-                        if last_spawn_by_exec
-                            .get(ex_id)
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(45))
-                        {
-                            continue;
-                        }
-                        let Some(chosen) =
-                            select_best_gpu_quote(&cached_quotes, ex_id, opts.spot, opts.cloud)
-                                .cloned()
-                        else {
-                            continue;
-                        };
-                        let bid = if opts.spot {
-                            opts.max_bid.or_else(|| {
-                                chosen
-                                    .spot_usd_hr
-                                    .map(|p| (p * 1.05 * 100.0).ceil() / 100.0)
-                            })
-                        } else {
-                            None
-                        };
-                        last_spawn_by_exec.insert(ex_id.to_owned(), Instant::now());
-                        active_pods.fetch_add(1, Ordering::Relaxed);
-
-                        let api_key = opts.api_key.clone();
-                        let server_url = opts.server_url.clone();
-                        let work_root = opts.work_root.clone();
-                        let image = opts.image.clone();
-                        let disk_gb = opts.container_disk_gb;
-                        let spot = opts.spot;
-                        let cloud = opts.cloud;
-                        let token = agent_token.clone();
-                        let idle_mins = opts.idle_shutdown_minutes;
-                        let ex_owned = ex_id.to_owned();
-                        let active_ref = Arc::clone(&active_pods);
-                        let stop_ref = Arc::clone(&stop);
-                        thread::spawn(move || {
-                            let ts = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            let name = format!("ml-exp-{ex_owned}-{ts}");
-                            match deploy_pod(
-                                &api_key,
-                                &name,
-                                &chosen.gpu_type_id,
-                                1,
-                                spot,
-                                bid,
-                                cloud,
-                                &image,
-                                disk_gb,
-                                0,
-                                &server_url,
-                                &ex_owned,
-                                &work_root,
-                                &token,
-                                idle_mins,
-                                false,
-                            ) {
-                                Ok(pod) => {
-                                    if let Some(pid) = pod["id"].as_str().map(str::to_owned) {
-                                        let _guard = PodGuard {
-                                            api_key: api_key.clone(),
-                                            pod_id: pid.clone(),
-                                            keep: false,
-                                        };
-                                        let _ = wait_until_pod_exits(&api_key, &pid, &stop_ref);
-                                    }
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[ml-exp runpod autoscale] spawn for {ex_owned} failed: {err}"
-                                    );
-                                }
-                            }
-                            active_ref.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                }
+        let agents = client.get("/api/agents").unwrap_or_default();
+        for executor in fleet.wanted(&agents) {
+            if !balance_ok || fleet.full() {
+                break;
             }
+            let quote = select_best_gpu_quote(&cached_quotes, &executor, opts.spot, opts.cloud);
+            let Some(chosen) = quote.cloned() else {
+                continue;
+            };
+            let spot_bid = chosen
+                .spot_usd_hr
+                .map(|p| (p * 1.05 * 100.0).ceil() / 100.0);
+            let bid = opts.max_bid.or(spot_bid).filter(|_| opts.spot);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let name = format!("ml-exp-{executor}-{ts}");
+            let (client, opts, token) = (client.clone(), opts.clone(), agent_token.clone());
+            let stop = Arc::clone(&stop);
+            fleet.start(name, executor, move |name, executor| {
+                let pod = deploy_pod(
+                    &opts.api_key,
+                    name,
+                    &chosen.gpu_type_id,
+                    1,
+                    opts.spot,
+                    bid,
+                    opts.cloud,
+                    &opts.image,
+                    opts.container_disk_gb,
+                    0,
+                    &opts.server_url,
+                    executor,
+                    &opts.work_root,
+                    &token,
+                    opts.idle_shutdown_minutes,
+                    false,
+                    false,
+                )?;
+                let pod_id = pod["id"]
+                    .as_str()
+                    .ok_or("RunPod deploy response missing pod id; see `ml-exp agent runpod ls`")?;
+                let _guard = PodGuard {
+                    api_key: opts.api_key.clone(),
+                    pod_id: pod_id.to_owned(),
+                    keep: false,
+                };
+                let connect = Some(CONNECT_LIMIT);
+                wait_until_pod_exits(&client, &opts.api_key, pod_id, name, connect, &stop)
+            });
         }
-        thread::sleep(poll);
+        rented::pause(&stop, poll);
     }
     Ok(())
 }

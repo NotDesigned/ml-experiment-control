@@ -405,6 +405,10 @@ fn client() -> std::process::ExitCode {
     let json = args.json;
     let mut reporting = None;
     let result = run(args, &mut reporting);
+    // It was asked to stop and has cleaned up, which is no failure to report.
+    if ml_exp_client::rented::interrupted() {
+        return std::process::ExitCode::from(130);
+    }
     if let (Some(client), Some((name, sub))) = (reporting, matches.subcommand()) {
         let arg = |k: &str| sub.try_get_one::<String>(k).ok().flatten().cloned();
         let run = arg("run").or_else(|| arg("run_pos")).or_else(|| {

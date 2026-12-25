@@ -18,15 +18,15 @@ pub(super) fn run_one_modal_container(
     detach: bool,
     image: Option<&str>,
     volume: Option<&str>,
-) -> Result<String, String> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let app_name = format!("ml-exp-{executor}-{ts}");
+    app_name: &str,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("interrupted before a container was started".into());
+    }
     let modal_gpu_arg = gpu_spec.modal_gpu_arg(gpus);
     let script = render_modal_runner_python(
-        &app_name,
+        app_name,
         server_url,
         executor,
         work_root,
@@ -39,31 +39,24 @@ pub(super) fn run_one_modal_container(
         image,
         volume,
     );
-    let tmp_path =
-        std::env::temp_dir().join(format!("ml-exp-modal-{}-{ts}.py", std::process::id()));
-    fs::write(&tmp_path, script)
-        .map_err(|e| format!("failed to write temporary Modal runner: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    let _tmp_guard = TempScript(tmp_path.clone());
+    let script = rented::script("ml-exp-modal-", &script)?;
 
     let mut args = vec!["run".to_owned()];
     if detach {
         args.push("--detach".into());
     }
-    args.push(tmp_path.to_string_lossy().into_owned());
+    args.push(script.to_string_lossy().into_owned());
 
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp modal] launching serverless container '{app_name}' (gpu={modal_gpu_arg}, executor={executor})..."
-    );
+    ));
+    // Modal stops the app when this command ends, unless it runs with `--detach`.
     let status = Command::new(modal_bin)
         .args(&args)
         .env("ML_EXP_AGENT_TOKEN", agent_token)
         .stdin(Stdio::null())
-        .status()
+        .spawn()
+        .and_then(|child| rented::wait(child, stop))
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 MODAL_INSTALL_HINT.to_owned()
@@ -77,7 +70,15 @@ pub(super) fn run_one_modal_container(
             status.code()
         ));
     }
-    Ok(app_name)
+    Ok(())
+}
+
+fn app_name(executor: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("ml-exp-{executor}-{ts}")
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +108,7 @@ pub fn up(client: &Client, opts: ModalUpOptions) -> Result<Value, String> {
     } else {
         opts.executor.clone()
     };
+    let stop = rented::stop_on_signals("modal")?;
     let (agent_token, _tok_guard) = agent_token::resolve(
         client,
         opts.token_file.as_deref(),
@@ -116,7 +118,8 @@ pub fn up(client: &Client, opts: ModalUpOptions) -> Result<Value, String> {
             "max_sessions":8,"note":format!("ml-exp agent modal up ({resolved_executor})")}),
         opts.detach,
     )?;
-    let app_name = run_one_modal_container(
+    let app_name = app_name(&resolved_executor);
+    run_one_modal_container(
         &opts.modal_bin,
         &opts.server_url,
         &spec,
@@ -132,6 +135,8 @@ pub fn up(client: &Client, opts: ModalUpOptions) -> Result<Value, String> {
         opts.detach,
         opts.image.as_deref(),
         opts.volume.as_deref(),
+        &app_name,
+        &stop,
     )?;
     Ok(json!({
         "app_name": app_name,
@@ -173,6 +178,7 @@ pub fn autoscale(client: &Client, opts: ModalAutoscaleOptions) -> Result<(), Str
     // Verify `modal` binary is installed upfront.
     let _ = run_modal_capture(&opts.modal_bin, &["--version".into()])?;
 
+    let stop = rented::stop_on_signals("modal")?;
     let (agent_token, _tok_guard) = agent_token::resolve(
         client,
         opts.token_file.as_deref(),
@@ -183,22 +189,26 @@ pub fn autoscale(client: &Client, opts: ModalAutoscaleOptions) -> Result<(), Str
         false,
     )?;
 
-    let active_containers = Arc::new(AtomicU32::new(0));
-    let mut last_spawn_by_exec: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut fleet = Fleet::new(
+        "modal",
+        &opts.executors,
+        opts.max_containers.max(1),
+        opts.idle_shutdown_minutes,
+        &stop,
+    );
     let poll = Duration::from_secs(opts.poll_secs.clamp(5, 60));
     let min_price = gpu_map
         .values()
         .map(ModalGpuSpec::reference_price_per_hr_usd)
         .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |a| a.min(p))));
 
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp modal autoscale] STANDBY for [{}] (max_containers={}, per-second serverless billing)",
         opts.executors.join(", "),
         opts.max_containers
-    );
+    ));
 
-    loop {
-        let current_active = active_containers.load(Ordering::Relaxed);
+    while !stop.load(Ordering::Relaxed) {
         let hb = ProvisionerHeartbeatRequest {
             provider: "modal-serverless".into(),
             executors: opts.executors.clone(),
@@ -206,7 +216,7 @@ pub fn autoscale(client: &Client, opts: ModalAutoscaleOptions) -> Result<(), Str
             usage_rate_hr: None,
             balance_usd: None,
             price_per_hr_usd: min_price,
-            active_vms: current_active,
+            active_vms: fleet.active(),
             max_vms: opts.max_containers.max(1),
             ttl_secs: (opts.poll_secs.clamp(5, 60) * 3).max(45),
             work_root: Some(opts.work_root.clone()),
@@ -215,74 +225,43 @@ pub fn autoscale(client: &Client, opts: ModalAutoscaleOptions) -> Result<(), Str
             "/api/agents/provisioner/heartbeat",
             &serde_json::to_value(&hb).unwrap_or(Value::Null),
         ) {
-            eprintln!("[ml-exp modal autoscale] heartbeat warning: {err}");
+            rented::note(format_args!(
+                "[ml-exp modal autoscale] heartbeat warning: {err}"
+            ));
         }
 
-        if let Ok(agents_doc) = client.get("/api/agents") {
-            if let Some(arr) = agents_doc["agents"].as_array() {
-                for row in arr {
-                    let Some(ex_id) = row["executor_id"].as_str() else {
-                        continue;
-                    };
-                    let Some(spec) = gpu_map.get(ex_id).cloned() else {
-                        continue;
-                    };
-                    let queued = row["queued_jobs"].as_u64().unwrap_or(0);
-                    let sessions = row["session_count"].as_u64().unwrap_or(0);
-                    if queued == 0 || sessions >= queued {
-                        continue;
-                    }
-                    if active_containers.load(Ordering::Relaxed) >= opts.max_containers.max(1) {
-                        break;
-                    }
-                    if last_spawn_by_exec
-                        .get(ex_id)
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
-                    {
-                        continue;
-                    }
-                    last_spawn_by_exec.insert(ex_id.to_owned(), Instant::now());
-                    active_containers.fetch_add(1, Ordering::Relaxed);
-
-                    let modal_bin = opts.modal_bin.clone();
-                    let server_url = opts.server_url.clone();
-                    let work_root = opts.work_root.clone();
-                    let image = opts.image.clone();
-                    let volume = opts.volume.clone();
-                    let cpus = opts.cpus;
-                    let memory_gb = opts.memory_gb;
-                    let timeout_secs = opts.timeout_secs;
-                    let idle_mins = opts.idle_shutdown_minutes;
-                    let token = agent_token.clone();
-                    let ex_owned = ex_id.to_owned();
-                    let active_ref = Arc::clone(&active_containers);
-                    thread::spawn(move || {
-                        if let Err(err) = run_one_modal_container(
-                            &modal_bin,
-                            &server_url,
-                            &spec,
-                            1,
-                            cpus,
-                            memory_gb,
-                            timeout_secs,
-                            &ex_owned,
-                            &work_root,
-                            &token,
-                            idle_mins,
-                            true,
-                            false,
-                            image.as_deref(),
-                            volume.as_deref(),
-                        ) {
-                            eprintln!(
-                                "[ml-exp modal autoscale] container for {ex_owned} failed: {err}"
-                            );
-                        }
-                        active_ref.fetch_sub(1, Ordering::Relaxed);
-                    });
-                }
+        let agents = client.get("/api/agents").unwrap_or_default();
+        for executor in fleet.wanted(&agents) {
+            if fleet.full() {
+                break;
             }
+            let Some(spec) = gpu_map.get(&executor).cloned() else {
+                continue;
+            };
+            let (opts, token, stop) = (opts.clone(), agent_token.clone(), Arc::clone(&stop));
+            fleet.start(app_name(&executor), executor, move |name, executor| {
+                run_one_modal_container(
+                    &opts.modal_bin,
+                    &opts.server_url,
+                    &spec,
+                    1,
+                    opts.cpus,
+                    opts.memory_gb,
+                    opts.timeout_secs,
+                    executor,
+                    &opts.work_root,
+                    &token,
+                    opts.idle_shutdown_minutes,
+                    true,
+                    false,
+                    opts.image.as_deref(),
+                    opts.volume.as_deref(),
+                    name,
+                    &stop,
+                )
+            });
         }
-        thread::sleep(poll);
+        rented::pause(&stop, poll);
     }
+    Ok(())
 }

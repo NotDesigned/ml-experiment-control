@@ -268,6 +268,30 @@ impl AgentBroker {
         out
     }
 
+    /// The jobs that wait for a machine of this executor, in claim order, and what each needs.
+    fn queue_view(&self, executor: &str) -> Vec<Value> {
+        let Ok(guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut jobs: Vec<&AgentJobRecord> = guard
+            .jobs
+            .values()
+            .filter(|job| job.queued_for(executor))
+            .collect();
+        jobs.sort_by(|a, b| a.queue_order(b));
+        jobs.iter()
+            .map(|job| {
+                json!({
+                    "job_id": job.job_id,
+                    "run": format!("{}/{}", job.project, job.run_id),
+                    "gpus": job.gpus,
+                    "cpus": job.cpus,
+                    "memory_gb": job.memory_gb,
+                })
+            })
+            .collect()
+    }
+
     pub fn list_agents_view(&self) -> Value {
         let executors: Vec<SavedAgentExecutor> = self.saved_executors();
         let mut items = Vec::with_capacity(executors.len());
@@ -293,6 +317,7 @@ impl AgentBroker {
                 "disk_total_bytes": snap.disk_total_bytes,
                 "min_seconds_until_deadline": snap.min_seconds_until_deadline,
                 "queued_jobs": snap.queued_jobs,
+                "queue": self.queue_view(ex),
                 "running_jobs": snap.running_jobs,
                 "last_heartbeat_at": snap.last_heartbeat_at,
                 "autoscale_ready": snap.autoscale_ready,

@@ -23,6 +23,7 @@ pub mod presentation;
 pub mod projects;
 pub mod purge_state;
 pub mod read;
+pub mod rented;
 pub mod repo_config;
 pub mod runpod;
 pub mod runtime;

@@ -261,10 +261,10 @@ pub(crate) enum AgentRunpodCmd {
         /// Claim and run a single queued job, then exit and terminate the Pod immediately.
         #[arg(long)]
         once: bool,
-        /// Return immediately after deploying the Pod without waiting for teardown.
+        /// Return immediately after deploying the Pod. Nothing here watches it then: the Pod deletes itself when its agent exits, and `ml-exp agent runpod down` ends it earlier.
         #[arg(long)]
         detach: bool,
-        /// Keep the RunPod Pod alive when this command exits instead of calling `podTerminate`.
+        /// Keep the RunPod Pod alive when this command or its agent exits. It bills until `ml-exp agent runpod down`.
         #[arg(long)]
         keep: bool,
         /// Override control-plane HTTPS URL (defaults to saved `ml-exp config` URL).

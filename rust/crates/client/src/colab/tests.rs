@@ -61,7 +61,9 @@ fn headless_bootstrap_never_embeds_secret_token() {
         11.0,
         15,
         Some("v5e1"),
+        "ml-exp-tpu-v5e1-1",
     );
+    assert!(py.contains("\"machine=ml-exp-tpu-v5e1-1\""));
     assert!(py.contains("os.environ.get(\"ML_EXP_AGENT_TOKEN\""));
     assert!(py.contains("--tpu-model"));
     assert!(py.contains("v5e1"));

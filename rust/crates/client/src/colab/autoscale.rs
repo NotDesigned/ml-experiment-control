@@ -12,7 +12,7 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
     }
     // Verify `colab` CLI is installed and authorized up front.
     let initial_usage = fetch_usage(&opts.colab_bin)?;
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp colab autoscale] {} · watching {} executor(s): {}",
         format_usage(&json!({
             "balance_cu": initial_usage.balance_cu,
@@ -21,7 +21,8 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
         })),
         hw_map.len(),
         opts.executors.join(", ")
-    );
+    ));
+    let stop = rented::stop_on_signals("colab")?;
 
     let (token, _tok_guard) = scoped_token(
         client,
@@ -32,18 +33,22 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
         "ml-exp agent colab autoscale",
     )?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let active_vms = Arc::new(AtomicU32::new(0));
-    let launching: Arc<Mutex<BTreeMap<String, u32>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut fleet = Fleet::new(
+        "colab",
+        &opts.executors,
+        opts.max_vms,
+        opts.idle_shutdown_minutes,
+        &stop,
+    );
     let poll = Duration::from_secs(opts.poll_secs.clamp(5, 60));
     let mut cached_usage = initial_usage;
     let mut last_usage_check = Instant::now();
     let mut seq = 0u64;
 
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp colab autoscale] STANDBY active (max_vms={}, idle_shutdown={}m). Press Ctrl-C to stop.",
         opts.max_vms, opts.idle_shutdown_minutes
-    );
+    ));
 
     while !stop.load(Ordering::Relaxed) {
         if last_usage_check.elapsed() >= Duration::from_secs(60) {
@@ -52,7 +57,6 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
             }
             last_usage_check = Instant::now();
         }
-        let current_active = active_vms.load(Ordering::Relaxed);
         let hb = ProvisionerHeartbeatRequest {
             provider: "google-colab-cli".into(),
             executors: opts.executors.clone(),
@@ -60,7 +64,7 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
             usage_rate_hr: cached_usage.usage_rate_hr,
             balance_usd: None,
             price_per_hr_usd: None,
-            active_vms: current_active,
+            active_vms: fleet.active(),
             max_vms: opts.max_vms.max(1),
             ttl_secs: (opts.poll_secs.clamp(5, 60) * 3).max(45),
             work_root: Some(opts.work_root.clone()),
@@ -69,107 +73,60 @@ pub fn autoscale(client: &Client, opts: ColabAutoscaleOptions) -> Result<(), Str
             "/api/agents/provisioner/heartbeat",
             &serde_json::to_value(&hb).unwrap_or(Value::Null),
         ) {
-            eprintln!("[ml-exp colab autoscale] warning: provisioner heartbeat failed: {err}");
+            rented::note(format_args!(
+                "[ml-exp colab autoscale] warning: provisioner heartbeat failed: {err}"
+            ));
         }
 
-        if let Ok(agents_doc) = client.get("/api/agents") {
-            if let Some(arr) = agents_doc["agents"].as_array() {
-                for row in arr {
-                    let Some(ex_id) = row["executor_id"].as_str() else {
-                        continue;
-                    };
-                    let Some(hw) = hw_map.get(ex_id) else {
-                        continue;
-                    };
-                    let queued = row["queued_jobs"].as_u64().unwrap_or(0);
-                    let sessions = row["session_count"].as_u64().unwrap_or(0) as u32;
-                    let max_sess = row["max_sessions"].as_u64().unwrap_or(4) as u32;
-                    let draining = row["draining"].as_bool().unwrap_or(false);
-                    if queued == 0 || draining {
-                        continue;
-                    }
-                    let cur_total = active_vms.load(Ordering::Relaxed);
-                    if cur_total >= opts.max_vms {
-                        continue;
-                    }
-                    if let (Some(floor), Some(bal)) = (opts.min_balance_cu, cached_usage.balance_cu)
-                    {
-                        if bal < floor {
-                            eprintln!(
-                                "[ml-exp colab autoscale] budget guard: balance {bal:.2} CU < floor {floor:.2} CU; skipping scale-up for {ex_id}"
-                            );
-                            continue;
-                        }
-                    }
-                    let in_flight = launching
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(ex_id).copied())
-                        .unwrap_or(0);
-                    if sessions + in_flight >= max_sess || in_flight as u64 >= queued {
-                        continue;
-                    }
-                    // Scale up 1 VM for this queued executor!
-                    seq += 1;
-                    let sess_name = format!(
-                        "ml-exp-{}-{}",
-                        hw.slug(),
-                        (SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                            % 10_000)
-                            + seq
-                    );
-                    active_vms.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut m) = launching.lock() {
-                        *m.entry(ex_id.to_owned()).or_insert(0) += 1;
-                    }
-                    let colab_bin = opts.colab_bin.clone();
-                    let server_url = opts.server_url.clone();
-                    let hw_cloned = hw.clone();
-                    let ex_owned = ex_id.to_owned();
-                    let work_root = opts.work_root.clone();
-                    let tok = token.clone();
-                    let high_mem = opts.high_mem;
-                    let max_hours = opts.max_session_hours;
-                    let idle_mins = opts.idle_shutdown_minutes;
-                    let active_ref = Arc::clone(&active_vms);
-                    let launch_ref = Arc::clone(&launching);
-                    eprintln!(
-                        "[ml-exp colab autoscale] {ex_owned} has {queued} queued job(s) -> scaling up '{sess_name}'"
-                    );
-                    thread::spawn(move || {
-                        let res = run_one_colab_vm(
-                            &colab_bin,
-                            &server_url,
-                            &sess_name,
-                            &hw_cloned,
-                            high_mem,
-                            &ex_owned,
-                            &work_root,
-                            &tok,
-                            max_hours,
-                            idle_mins,
-                            false,
-                        );
-                        if let Err(err) = res {
-                            eprintln!(
-                                "[ml-exp colab autoscale] VM '{sess_name}' ended with error: {err}"
-                            );
-                        }
-                        active_ref.fetch_sub(1, Ordering::Relaxed);
-                        if let Ok(mut m) = launch_ref.lock() {
-                            if let Some(cnt) = m.get_mut(&ex_owned) {
-                                *cnt = cnt.saturating_sub(1);
-                            }
-                        }
-                    });
+        let agents = client.get("/api/agents").unwrap_or_default();
+        for executor in fleet.wanted(&agents) {
+            let Some(hw) = hw_map.get(&executor).cloned() else {
+                continue;
+            };
+            if fleet.full() {
+                break;
+            }
+            if let (Some(floor), Some(bal)) = (opts.min_balance_cu, cached_usage.balance_cu) {
+                if bal < floor {
+                    rented::note(format_args!(
+                        "[ml-exp colab autoscale] budget guard: balance {bal:.2} CU < floor {floor:.2} CU; skipping scale-up for {executor}"
+                    ));
+                    continue;
                 }
             }
+            seq += 1;
+            let sess_name = format!(
+                "ml-exp-{}-{}",
+                hw.slug(),
+                (SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    % 10_000)
+                    + seq
+            );
+            rented::note(format_args!(
+                "[ml-exp colab autoscale] {executor} has a queued job for one more machine -> scaling up '{sess_name}'"
+            ));
+            let (opts, token, stop) = (opts.clone(), token.clone(), Arc::clone(&stop));
+            fleet.start(sess_name, executor, move |name, executor| {
+                run_one_colab_vm(
+                    &opts.colab_bin,
+                    &opts.server_url,
+                    name,
+                    &hw,
+                    opts.high_mem,
+                    executor,
+                    &opts.work_root,
+                    &token,
+                    opts.max_session_hours,
+                    opts.idle_shutdown_minutes,
+                    false,
+                    &stop,
+                )
+            });
         }
-
-        thread::sleep(poll);
+        rented::pause(&stop, poll);
     }
     Ok(())
 }

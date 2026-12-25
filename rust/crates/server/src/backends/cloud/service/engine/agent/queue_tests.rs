@@ -99,3 +99,40 @@ fn queue_diagnostics_follow_claim_order_and_session_drain() {
         );
     }
 }
+
+#[test]
+fn the_agent_list_says_what_each_waiting_job_needs() {
+    let root = tempfile::tempdir().unwrap();
+    let broker = AgentBroker::open(root.path()).unwrap();
+    let profile: agent::Profile = serde_json::from_value(json!({
+        "executor":"pool", "work_root":"/work", "max_gpus":8, "max_cpus":64,
+        "max_memory_gb":256, "max_walltime_seconds":60, "ephemeral":true,
+        "max_sessions":4
+    }))
+    .unwrap();
+    broker.ensure_static_executor(&profile).unwrap();
+    let stamp = "2026-01-01T00:00:00Z";
+    for (id, state, priority, gpus) in [
+        ("small", "QueuedForAgent", 1, 1),
+        ("running", "Running", 9, 1),
+        ("urgent", "QueuedForAgent", 5, 2),
+    ] {
+        let job: AgentJobRecord = serde_json::from_value(json!({
+            "job_id":id,"executor":"pool","project":"demo","run_id":id,
+            "attempt_id":"attempt-001","submission_token":"fixture",
+            "gpus":gpus,"cpus":8,"memory_gb":32,"max_time_seconds":60,"priority":priority,
+            "provider_state":state,"enqueued_at":stamp,"updated_at":stamp,"updated_unix":0
+        }))
+        .unwrap();
+        broker.state.lock().unwrap().jobs.insert(id.into(), job);
+    }
+    let row = &broker.list_agents_view()["agents"][0];
+    assert_eq!(row["queued_jobs"], 2);
+    assert_eq!(
+        row["queue"],
+        json!([
+            {"job_id":"urgent","run":"demo/urgent","gpus":2,"cpus":8,"memory_gb":32},
+            {"job_id":"small","run":"demo/small","gpus":1,"cpus":8,"memory_gb":32},
+        ])
+    );
+}

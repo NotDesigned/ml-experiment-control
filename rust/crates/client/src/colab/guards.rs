@@ -1,27 +1,37 @@
 //! Session, token and script guards, and one supervised Colab VM.
 use super::*;
 
-impl Drop for SessionGuard {
+struct SessionGuard<'a> {
+    colab_bin: &'a str,
+    session_name: &'a str,
+}
+
+impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
-        if !self.keep {
-            eprintln!(
-                "[ml-exp colab] releasing Colab VM '{}' via `colab stop`...",
-                self.session_name
-            );
-            let _ = run_colab_capture(
-                &self.colab_bin,
-                &["stop".into(), "-s".into(), self.session_name.clone()],
-            );
-        }
+        let name = self.session_name;
+        rented::note(format_args!(
+            "[ml-exp colab] releasing Colab VM '{name}' via `colab stop`..."
+        ));
+        rented::release(
+            &format!("Colab VM '{name}'"),
+            &format!("ml-exp agent colab down {name}"),
+            || {
+                let args = ["stop".into(), "-s".into(), name.to_owned()];
+                run_colab_capture(self.colab_bin, &args).map(drop)
+            },
+        );
     }
 }
 
-pub(super) struct TempScript(pub(super) PathBuf);
-
-impl Drop for TempScript {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+/// `colab exec` gives up when the VM prints nothing for this long, and a training job may be
+/// silent for hours. Some versions count the whole call instead, so this outlasts the session.
+fn exec_timeout_seconds(max_session_hours: f64) -> u64 {
+    let hours = if max_session_hours > 0.0 {
+        max_session_hours.min(168.0)
+    } else {
+        168.0
+    };
+    (hours * 3600.0).ceil() as u64 + 3600
 }
 
 /// Colab machines are small, and a user should know that a token exists for them.
@@ -44,9 +54,9 @@ pub(super) fn scoped_token<'a>(
         false,
     )?;
     if let Some(id) = &guard.minted {
-        eprintln!(
+        rented::note(format_args!(
             "[ml-exp colab] minted ephemeral scoped `colab-*` token {id} (auto-revoked on exit)"
-        );
+        ));
     }
     Ok((token, guard))
 }
@@ -64,65 +74,64 @@ pub(super) fn run_one_colab_vm(
     max_session_hours: f64,
     idle_shutdown_minutes: u64,
     keep: bool,
+    stop: &AtomicBool,
 ) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("interrupted before a VM was started".into());
+    }
     let mut new_args = vec!["new".into(), "-s".into(), session_name.to_owned()];
     new_args.extend(hardware.colab_new_args(high_mem));
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp colab] provisioning VM '{session_name}' ({:?}{})...",
         hardware,
         if high_mem { ", high-mem" } else { "" }
-    );
+    ));
     run_colab_capture(colab_bin, &new_args)?;
-    let _guard = SessionGuard {
-        colab_bin: colab_bin.to_owned(),
-        session_name: session_name.to_owned(),
-        keep,
-    };
+    let _guard = (!keep).then(|| SessionGuard {
+        colab_bin,
+        session_name,
+    });
 
-    let script = render_headless_bootstrap_python(
+    let bootstrap = render_headless_bootstrap_python(
         server_url,
         executor,
         work_root,
         max_session_hours,
         idle_shutdown_minutes,
         hardware.tpu_model(),
+        session_name,
     );
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = std::env::temp_dir().join(format!(
-        "ml-exp-colab-bootstrap-{}-{ts}.py",
-        std::process::id()
-    ));
-    fs::write(&tmp_path, script)
-        .map_err(|e| format!("failed to write temporary bootstrap script: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    let _tmp_guard = TempScript(tmp_path.clone());
+    // Every user of this computer can read a command line, so the token goes in the file.
+    let script = rented::script(
+        "ml-exp-colab-bootstrap-",
+        &format!(
+            "import os\nos.environ[\"ML_EXP_AGENT_TOKEN\"] = {}\n{bootstrap}",
+            json!(agent_token)
+        ),
+    )?;
 
     let mut exec_args = vec![
         "exec".into(),
         "-s".into(),
         session_name.to_owned(),
-        "--env".into(),
-        format!("ML_EXP_AGENT_TOKEN={agent_token}"),
+        "--timeout".into(),
+        exec_timeout_seconds(max_session_hours).to_string(),
     ];
     if let Some(tpu) = hardware.tpu_model() {
         exec_args.push("--env".into());
         exec_args.push(format!("ML_EXP_AGENT_TPU_MODEL={tpu}"));
     }
     exec_args.push("-f".into());
-    exec_args.push(tmp_path.to_string_lossy().into_owned());
+    exec_args.push(script.to_string_lossy().into_owned());
 
-    eprintln!("[ml-exp colab] VM '{session_name}' ready; connecting agent to {server_url}...");
+    rented::note(format_args!(
+        "[ml-exp colab] VM '{session_name}' ready; connecting agent to {server_url}..."
+    ));
     let status = Command::new(colab_bin)
         .args(&exec_args)
         .stdin(Stdio::null())
-        .status()
+        .spawn()
+        .and_then(|child| rented::wait(child, stop))
         .map_err(|e| format!("failed to run `{colab_bin} exec`: {e}"))?;
     if !status.success() {
         return Err(format!(
@@ -152,6 +161,7 @@ pub struct ColabUpOptions {
 
 pub fn up(client: &Client, opts: ColabUpOptions) -> Result<Value, String> {
     let count = opts.count.clamp(1, 8);
+    let stop = rented::stop_on_signals("colab")?;
     let (token, _tok_guard) = scoped_token(
         client,
         opts.token_file.as_ref(),
@@ -186,6 +196,7 @@ pub fn up(client: &Client, opts: ColabUpOptions) -> Result<Value, String> {
         let max_hours = opts.max_session_hours;
         let idle_mins = opts.idle_shutdown_minutes;
         let keep = opts.keep;
+        let stop = Arc::clone(&stop);
         handles.push(thread::spawn(move || {
             let res = run_one_colab_vm(
                 &colab_bin,
@@ -199,6 +210,7 @@ pub fn up(client: &Client, opts: ColabUpOptions) -> Result<Value, String> {
                 max_hours,
                 idle_mins,
                 keep,
+                &stop,
             );
             (sess_name, res)
         }));

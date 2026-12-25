@@ -67,10 +67,15 @@ pub(super) fn handle(ctx: &Context<'_>, command: AgentRunpodCmd) -> CommandResul
             if ctx.json {
                 Output::Json(value)
             } else if detach {
+                let pod = value["pod_id"].as_str().unwrap_or("-");
                 Output::Text(format!(
-                    "RunPod instance '{}' deployed in background for executor '{}'.",
-                    value["pod_id"].as_str().unwrap_or("-"),
+                    "RunPod instance '{pod}' deployed in background for executor '{}'. {} End it with `ml-exp agent runpod down {pod}`.",
                     value["executor"].as_str().unwrap_or("-"),
+                    if keep {
+                        "It bills until you end it."
+                    } else {
+                        "It deletes itself when its agent exits; `ml-exp agent runpod ls` shows whether it did."
+                    },
                 ))
             } else {
                 Output::Text(format!(

@@ -8,17 +8,17 @@
 use crate::{
     Client,
     agent_token::{self, ScopedToken},
+    rented::{self, Fleet},
 };
 use ml_exp_core::cloud::agent::ProvisionerHeartbeatRequest;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -207,7 +207,7 @@ pub fn parse_sessions_output(stdout: &str) -> Vec<ColabSessionRow> {
 }
 
 /// Render the Python bootstrap script executed inside the Colab VM via `colab exec -f`.
-/// Never embeds any secret token: reads `ML_EXP_AGENT_TOKEN` passed via `colab exec --env`.
+/// Never embeds any secret token: it reads `ML_EXP_AGENT_TOKEN`, which the caller sets.
 pub fn render_headless_bootstrap_python(
     server_url: &str,
     executor: &str,
@@ -215,12 +215,14 @@ pub fn render_headless_bootstrap_python(
     max_session_hours: f64,
     idle_shutdown_minutes: u64,
     tpu_model: Option<&str>,
+    session_name: &str,
 ) -> String {
     let server = server_url.trim_end_matches('/');
     let tpu_line = match tpu_model {
         Some(m) => format!("    \"--tpu-model\", {:?},\n", m),
         None => String::new(),
     };
+    let machine = format!("machine={session_name}");
     format!(
         r#"import os, stat, subprocess, sys, urllib.request
 
@@ -252,6 +254,7 @@ cmd = [
     "--max-session-hours", "{max_session_hours:.2}",
     "--idle-shutdown-minutes", "{idle_shutdown_minutes}",
 {tpu_line}    "--label", "provisioner=google-colab-cli",
+    "--label", {machine:?},
 ]
 rc = subprocess.run(cmd, env=os.environ.copy(), check=False).returncode
 sys.exit(rc)
@@ -260,7 +263,12 @@ sys.exit(rc)
 }
 
 fn run_colab_capture(colab_bin: &str, args: &[String]) -> Result<String, String> {
-    let out = Command::new(colab_bin)
+    let mut command = Command::new(colab_bin);
+    if matches!(args.first().map(String::as_str), Some("new" | "stop")) {
+        // Half done, either would leave a VM that nobody stops.
+        rented::shield(&mut command);
+    }
+    let out = command
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -393,12 +401,6 @@ pub fn stop_sessions(colab_bin: &str, names: &[String], stop_all: bool) -> Resul
         }
     }
     Ok(json!({"stopped": stopped, "errors": errors}))
-}
-
-struct SessionGuard {
-    colab_bin: String,
-    session_name: String,
-    keep: bool,
 }
 
 #[cfg(test)]

@@ -6,20 +6,21 @@
 //! per-second-billed Serverless GPUs (`T4`, `L4`, `A10G`, `L40S`, `A100`, `A100-80GB`,
 //! `H100`, `H200`, `B200`) with zero `@app.function` decorators in user training code.
 use crate::presentation::fmt_table;
-use crate::{Client, agent_token};
+use crate::{
+    Client, agent_token,
+    rented::{self, Fleet},
+};
 use ml_exp_core::cloud::agent::ProvisionerHeartbeatRequest;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 mod containers;
@@ -119,6 +120,14 @@ pub fn render_modal_runner_python(
         None => String::new(),
     };
     let once_py = if once { "True" } else { "False" };
+    // Modal kills the container at `timeout`. The agent has to drain its job before that. A
+    // container of a few minutes would drain at once, so it gets no deadline.
+    let deadline = if timeout_secs >= 900 {
+        let hours = (timeout_secs - 120) as f64 / 3600.0;
+        format!("        \"--max-session-hours\", \"{hours:.4}\",\n")
+    } else {
+        String::new()
+    };
     format!(
         r#"import os, stat, subprocess, sys, urllib.request
 import modal
@@ -158,7 +167,8 @@ def run_ml_exp_worker(agent_token: str):
         "--work-root", work_root,
         "--ephemeral",
         "--idle-shutdown-minutes", "{idle_shutdown_minutes}",
-        "--label", "provisioner=modal-serverless",
+{deadline}        "--label", "provisioner=modal-serverless",
+        "--label", "machine={app_name}",
     ]
     if {once_py}:
         cmd.append("--once")
@@ -321,13 +331,6 @@ pub fn stop_apps(modal_bin: &str, app_ids: &[String], stop_all: bool) -> Result<
         "stopped": stopped,
         "errors": errors,
     }))
-}
-
-struct TempScript(PathBuf);
-impl Drop for TempScript {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 #[cfg(test)]

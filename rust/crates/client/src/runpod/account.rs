@@ -254,16 +254,49 @@ pub fn render_pod_bootstrap_shell(
     work_root: &str,
     idle_shutdown_minutes: u64,
     once: bool,
+    pod_name: &str,
+    keep: bool,
 ) -> String {
     let server = server_url.trim_end_matches('/');
     let once_flag = if once { " --once" } else { "" };
+    // RunPod starts an ended container again and bills it, so the Pod has to delete itself.
+    // Both spellings of `runpodctl` are in use. If neither works the agent stays gone, and
+    // the client that watches this Pod terminates it.
+    let end = if keep {
+        ""
+    } else {
+        "trap 'set +eu; runpodctl pod delete $RUNPOD_POD_ID || runpodctl remove pod $RUNPOD_POD_ID; sleep infinity' EXIT; "
+    };
     format!(
-        "set -euo pipefail; \
+        "set -euo pipefail; {end}\
          mkdir -p '{work_root}' && chmod 700 '{work_root}'; \
          curl -fsSL -H \"Authorization: Bearer $ML_EXP_AGENT_TOKEN\" '{server}/api/agent/v1/worker-binary' -o /tmp/ml-exp-worker-rs; \
          chmod +x /tmp/ml-exp-worker-rs; \
-         /tmp/ml-exp-worker-rs agent --server '{server}' --executor '{executor}' --work-root '{work_root}' --ephemeral --idle-shutdown-minutes {idle_shutdown_minutes}{once_flag} --label provisioner=runpod"
+         /tmp/ml-exp-worker-rs agent --server '{server}' --executor '{executor}' --work-root '{work_root}' --ephemeral --idle-shutdown-minutes {idle_shutdown_minutes}{once_flag} --label provisioner=runpod --label machine={pod_name}"
     )
+}
+
+/// What RunPod wants the Pod to be, or `None` when the Pod is gone.
+pub(super) fn pod_status(
+    http: &reqwest::blocking::Client,
+    api_key: &str,
+    pod_id: &str,
+) -> Result<Option<String>, String> {
+    let query = r#"
+        query MlExpPodStatus($podId: String!) {
+            pod(input: { podId: $podId }) {
+                id
+                desiredStatus
+            }
+        }
+    "#;
+    let variables = json!({ "podId": pod_id });
+    let data = graphql_call(http, RUNPOD_GRAPHQL_URL, api_key, query, variables)?;
+    match data.get("pod") {
+        Some(Value::Null) => Ok(None),
+        Some(pod) => Ok(Some(pod["desiredStatus"].as_str().unwrap_or("").to_owned())),
+        None => Err("RunPod API gave no Pod status".into()),
+    }
 }
 
 pub(super) struct PodGuard {
@@ -274,12 +307,29 @@ pub(super) struct PodGuard {
 
 impl Drop for PodGuard {
     fn drop(&mut self) {
-        if !self.keep {
-            eprintln!(
-                "[ml-exp runpod] terminating RunPod instance '{}' so billing stops immediately...",
-                self.pod_id
-            );
-            let _ = terminate_pod(&self.api_key, &self.pod_id);
+        let Self {
+            api_key,
+            pod_id,
+            keep,
+        } = &*self;
+        if *keep {
+            return;
         }
+        rented::note(format_args!(
+            "[ml-exp runpod] terminating RunPod instance '{pod_id}' so billing stops immediately..."
+        ));
+        rented::release(
+            &format!("RunPod instance '{pod_id}'"),
+            &format!("ml-exp agent runpod down {pod_id}"),
+            || {
+                terminate_pod(api_key, pod_id).or_else(|error| {
+                    // It may have deleted itself already.
+                    match http_client().and_then(|http| pod_status(&http, api_key, pod_id)) {
+                        Ok(None) => Ok(()),
+                        _ => Err(error),
+                    }
+                })
+            },
+        );
     }
 }

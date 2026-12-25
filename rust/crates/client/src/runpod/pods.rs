@@ -19,10 +19,18 @@ pub(super) fn deploy_pod(
     agent_token: &str,
     idle_shutdown_minutes: u64,
     once: bool,
+    keep: bool,
 ) -> Result<Value, String> {
     let http = http_client()?;
-    let script =
-        render_pod_bootstrap_shell(server_url, executor, work_root, idle_shutdown_minutes, once);
+    let script = render_pod_bootstrap_shell(
+        server_url,
+        executor,
+        work_root,
+        idle_shutdown_minutes,
+        once,
+        pod_name,
+        keep,
+    );
     // RunPod GraphQL `dockerArgs` executes via container entrypoint or `bash -lc "..."`.
     let docker_args = format!("bash -lc {}", serde_json::to_string(&script).unwrap());
     let env_list = json!([
@@ -101,47 +109,36 @@ pub(super) fn deploy_pod(
     }
 }
 
+/// How long a Pod may take to load its image and connect.
+pub(super) const CONNECT_LIMIT: Duration = Duration::from_secs(3600);
+
+/// Wait until the Pod is gone, its agent is gone, or an interrupt. `connect` limits the wait
+/// for an agent that never appears.
 pub(super) fn wait_until_pod_exits(
+    client: &Client,
     api_key: &str,
     pod_id: &str,
+    pod_name: &str,
+    connect: Option<Duration>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let http = http_client()?;
-    let query = r#"
-        query MlExpPodStatus($podId: String!) {
-            pod(input: { podId: $podId }) {
-                id
-                desiredStatus
-                lastStatusChange
-                runtime {
-                    uptimeInSeconds
-                }
-            }
-        }
-    "#;
     let started = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_secs(10));
-        if stop.load(Ordering::Relaxed) {
-            break;
+    let mut contact = Contact::new(connect);
+    while rented::pause(stop, Duration::from_secs(10)) {
+        match pod_status(&http, api_key, pod_id) {
+            Ok(None) => return Ok(()),
+            Ok(Some(status))
+                if matches!(status.as_str(), "EXITED" | "TERMINATED" | "STOPPED")
+                    && started.elapsed() >= Duration::from_secs(20) =>
+            {
+                return Ok(());
+            }
+            _ => {}
         }
-        let Ok(data) = graphql_call(
-            &http,
-            RUNPOD_GRAPHQL_URL,
-            api_key,
-            query,
-            json!({ "podId": pod_id }),
-        ) else {
-            continue;
-        };
-        let pod = &data["pod"];
-        if pod.is_null() {
-            return Ok(());
-        }
-        let status = pod["desiredStatus"].as_str().unwrap_or("");
-        if matches!(status, "EXITED" | "TERMINATED" | "STOPPED")
-            && started.elapsed() >= Duration::from_secs(20)
-        {
+        let agents = client.get("/api/agents").ok();
+        let listed = agents.map(|agents| rented::listed(&agents, pod_name));
+        if contact.lost(listed, Instant::now()) {
             return Ok(());
         }
     }
@@ -202,21 +199,25 @@ pub fn up(client: &Client, opts: RunPodUpOptions) -> Result<Value, String> {
         opts.executor.clone()
     };
     let keep_pod = opts.keep || opts.detach;
-    let (agent_token, _tok_guard) = agent_token::resolve(
+    let stop = rented::stop_on_signals("runpod")?;
+    let (agent_token, mut tok_guard) = agent_token::resolve(
         client,
         opts.token_file.as_deref(),
         &opts.token_env,
         "runpod",
         json!({"work_root":opts.work_root,"max_gpus":opts.gpus.clamp(1, 8),"max_cpus":128,"max_memory_gb":1024,
             "max_sessions":4,"note":format!("ml-exp agent runpod up ({resolved_executor})")}),
-        opts.detach,
+        false,
     )?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("interrupted before a Pod was rented".into());
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let pod_name = format!("ml-exp-{resolved_executor}-{ts}");
-    eprintln!(
+    rented::note(format_args!(
         "[ml-exp runpod] launching {}x {} ({}, executor={})...",
         opts.gpus.max(1),
         chosen.gpu_type_id,
@@ -229,7 +230,7 @@ pub fn up(client: &Client, opts: RunPodUpOptions) -> Result<Value, String> {
             )
         },
         resolved_executor
-    );
+    ));
     let pod = deploy_pod(
         &opts.api_key,
         &pod_name,
@@ -247,6 +248,7 @@ pub fn up(client: &Client, opts: RunPodUpOptions) -> Result<Value, String> {
         &agent_token,
         opts.idle_shutdown_minutes,
         opts.once,
+        opts.keep,
     )?;
     let pod_id = pod["id"]
         .as_str()
@@ -257,15 +259,23 @@ pub fn up(client: &Client, opts: RunPodUpOptions) -> Result<Value, String> {
         pod_id: pod_id.clone(),
         keep: keep_pod,
     };
-    eprintln!(
+    if keep_pod {
+        // The Pod outlives this command, and its agent needs the token.
+        tok_guard.minted = None;
+    }
+    rented::note(format_args!(
         "[ml-exp runpod] Pod '{}' deployed -> executor '{}' (cost=${:.2}/hr)",
         pod_id,
         resolved_executor,
         pod["costPerHr"].as_f64().unwrap_or(0.0)
-    );
+    ));
     if !opts.detach {
-        let stop = AtomicBool::new(false);
-        wait_until_pod_exits(&opts.api_key, &pod_id, &stop)?;
+        // The server that this client asks lists the agent only if the agent reports there.
+        let connect = (opts.server_url == client.base_url()).then_some(CONNECT_LIMIT);
+        wait_until_pod_exits(client, &opts.api_key, &pod_id, &pod_name, connect, &stop)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err("interrupted".into());
+        }
     }
     Ok(json!({
         "pod_id": pod_id,
