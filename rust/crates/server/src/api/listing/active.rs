@@ -47,6 +47,7 @@ impl Api {
                     "queued",
                     "building",
                     "preparing_image",
+                    "awaiting_submission",
                 ]
                 .into_iter()
                 .map(str::to_owned)

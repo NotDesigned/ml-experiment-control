@@ -143,6 +143,27 @@ fn only_failures_that_waiting_cannot_fix_stop_the_wait() {
 }
 
 #[test]
+fn what_the_server_may_still_do_after_this_command_is_said() {
+    let copy = |armed: bool| {
+        stopped_now(&json!({"run_id":"training","auto_submit":armed,
+            "data":{"new_request_allowed":true}}))
+        .unwrap()
+    };
+    let delivery = |reason: &str| {
+        failure(
+            &json!({"status":"PREPARED","run_id":"training","preparation_id":"setup.x",
+            "delivery_failure":reason}),
+        )
+        .unwrap()
+    };
+    let stop = "`ml-exp cancel training` stops that";
+    assert!(copy(true).contains(stop));
+    assert!(!copy(false).contains(stop));
+    assert!(delivery("CONNECTION_FAILED").contains(stop));
+    assert!(!delivery("AUTHENTICATION_FAILED").contains(stop));
+}
+
+#[test]
 fn only_new_log_lines_are_shown() {
     let lines = |text: &[&str]| -> Vec<String> { text.iter().map(|s| s.to_string()).collect() };
     let shown = lines(&["a", "b", "c"]);

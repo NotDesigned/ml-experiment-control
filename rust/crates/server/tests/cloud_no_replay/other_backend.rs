@@ -83,6 +83,24 @@ pub(super) fn slurm_open(
     runtime: native::Runtime,
     profile: native::Profile,
 ) -> (slurm_service::Service, std::path::PathBuf) {
+    let (backend, calls) = slurm_backend(f, target, runtime, profile);
+    let service = slurm_service::Service::open(
+        f.settings.clone(),
+        f.sources.clone(),
+        None,
+        vec![backend],
+        true,
+    )
+    .unwrap();
+    (service, calls)
+}
+
+pub(super) fn slurm_backend(
+    f: &Fixture,
+    target: helper::Target,
+    runtime: native::Runtime,
+    profile: native::Profile,
+) -> (slurm_service::Backend, std::path::PathBuf) {
     let root = f.temp.path();
     for name in ["ssh-config", "known-hosts"] {
         // A test may open this service more than once, and these refuse to be replaced.
@@ -101,45 +119,38 @@ pub(super) fn slurm_open(
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    let service = slurm_service::Service::open(
-        f.settings.clone(),
-        f.sources.clone(),
-        None,
-        vec![slurm_service::Backend {
-            profile,
-            ssh: SshConfig {
-                target,
-                ssh_binary: script,
-                config_file: root.join("ssh-config"),
-                known_hosts_file: root.join("known-hosts"),
-                target_alias: "fake-gateway".into(),
-                helper_path: "/opt/ml-expd/bin/ml-exp-worker-rs".into(),
-                helper_config_path: "/etc/ml-expd/slurm-helper.json".into(),
-                local_cwd: root.into(),
-                agent_socket: Some(root.join("agent.sock")),
-                budget: Budget {
-                    timeout: Duration::from_secs(5),
-                    connect_timeout_seconds: 1,
-                    termination_grace: Duration::from_millis(20),
-                    drain_grace: Duration::from_millis(100),
-                },
+    let backend = slurm_service::Backend {
+        profile,
+        ssh: SshConfig {
+            target,
+            ssh_binary: script,
+            config_file: root.join("ssh-config"),
+            known_hosts_file: root.join("known-hosts"),
+            target_alias: "fake-gateway".into(),
+            helper_path: "/opt/ml-expd/bin/ml-exp-worker-rs".into(),
+            helper_config_path: "/etc/ml-expd/slurm-helper.json".into(),
+            local_cwd: root.into(),
+            agent_socket: Some(root.join("agent.sock")),
+            budget: Budget {
+                timeout: Duration::from_secs(5),
+                connect_timeout_seconds: 1,
+                termination_grace: Duration::from_millis(20),
+                drain_grace: Duration::from_millis(100),
             },
-            runtimes: BTreeMap::from([(runtime.runtime_id.clone(), runtime)]),
-            data_helper_config: None,
-            script_preparation: false,
-            delivery: None,
-            worker_binary: None,
-            worker_sha256: None,
-            platform: None,
-            accelerator: None,
-            device_model: None,
-            default_runtime: None,
-            shared_datasets: Vec::new(),
-        }],
-        true,
-    )
-    .unwrap();
-    (service, calls)
+        },
+        runtimes: BTreeMap::from([(runtime.runtime_id.clone(), runtime)]),
+        data_helper_config: None,
+        script_preparation: false,
+        delivery: None,
+        worker_binary: None,
+        worker_sha256: None,
+        platform: None,
+        accelerator: None,
+        device_model: None,
+        default_runtime: None,
+        shared_datasets: Vec::new(),
+    };
+    (backend, calls)
 }
 
 pub(super) fn stops_at_slurm_load(result: Result<Value, slurm_service::Error>) {

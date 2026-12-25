@@ -212,6 +212,32 @@ pub struct PendingStatus {
     pub image_error_detail: Option<String>,
 }
 
+/// Whether a started image build has no known result, because the reply was lost or the
+/// API restarted. It may still be running, so this is no failure yet: only the builder,
+/// or the gateway for a conversion, can tell.
+pub fn build_unresolved(runtime: &Value) -> bool {
+    let error = &runtime["build_error"];
+    // The original cause is kept beside a later "receipt missing".
+    let cause = if error["build_failure"].is_null() {
+        error
+    } else {
+        &error["build_failure"]
+    };
+    runtime["status"] == "RECONCILE_REQUIRED"
+        && match cause["code"].as_str() {
+            Some("BUILD_RECEIPT_MISSING" | "NATIVE_BUILD_RPC_UNCERTAIN") => true,
+            // The look at the builder itself failed, which says nothing about the build.
+            Some("BUILD_RECOVERY_UNCHECKED" | "BUILD_PUBLICATION_UNRESOLVED") => true,
+            // SSH ends with 255, or without an exit code, when it lost the gateway.
+            Some("OCI_TO_SIF_UNCONFIRMED") => {
+                let process = &error["process"];
+                process.is_object()
+                    && (process["exit_code"].is_null() || process["exit_code"] == 255)
+            }
+            _ => false,
+        }
+}
+
 /// Classify a preparation view (`setup_view`) when no scheduler submission exists yet.
 /// `age_seconds` is `Some(now - mtime)` when known (e.g. from `.setup.json` on disk).
 pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus {
@@ -258,6 +284,19 @@ pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus
             } else {
                 "building image on DSW"
             };
+        return PendingStatus {
+            state: "PREPARING_IMAGE",
+            note: phase_label.to_owned(),
+            phase_label: Some(phase_label),
+            image_error_code: None,
+            image_error_detail: None,
+        };
+    }
+
+    let armed = prep["auto_submit"] == true && prep["auto_submitted"] != true;
+    if armed && build_unresolved(runtime) {
+        // The server keeps asking, and gives the preparation up itself when it stops.
+        let phase_label = "checking an interrupted image build";
         return PendingStatus {
             state: "PREPARING_IMAGE",
             note: phase_label.to_owned(),
@@ -325,10 +364,7 @@ pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus
         };
     }
 
-    if prep["auto_submit"] == true
-        && prep["auto_submitted"] != true
-        && matches!(rt_status, "READY" | "EXISTING")
-    {
+    if armed && matches!(rt_status, "READY" | "EXISTING") {
         return PendingStatus {
             state: "AWAITING_SUBMISSION",
             note: "awaiting auto-submit".to_owned(),
@@ -338,9 +374,7 @@ pub fn classify_pending(prep: &Value, age_seconds: Option<i64>) -> PendingStatus
         };
     }
 
-    if (prep["auto_submit"] == true && prep["auto_submitted"] != true)
-        || age_seconds.is_some_and(|age| age <= IDLE_PREPARATION_GRACE_SECONDS)
-    {
+    if armed || age_seconds.is_some_and(|age| age <= IDLE_PREPARATION_GRACE_SECONDS) {
         return PendingStatus {
             state: "PREPARING_IMAGE",
             note: "preparing environment".to_owned(),

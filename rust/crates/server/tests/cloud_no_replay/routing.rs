@@ -327,6 +327,34 @@ fn an_owner_that_is_not_configured_answers_501_and_the_other_backend_is_never_as
     }
 }
 
+/// The server may still send a later Attempt, as the next step of a change it began, so
+/// only an unsent first one is said to stay unsent.
+#[tokio::test]
+async fn a_cancelled_job_that_was_never_sent_is_told_so_only_for_the_first_attempt() {
+    let f = Fixture::new(Kind::Pai);
+    let service = Arc::new(f.open());
+    let app = routing_app(&f, routing_api(&f, None, Some(service.clone())));
+    let cancel = async |action: &str| {
+        let path = format!("/api/submissions/{action}/cancel");
+        let body = json!({"confirmation":format!("CANCEL {action}")}).to_string();
+        let (status, answer) = routed(&app, "POST", &path, &body).await;
+        assert_eq!(status, 409, "{answer}");
+        answer["code"].clone()
+    };
+    let (first, _) = f.ready(&service, "train");
+    assert_eq!(cancel(&first).await, "SUBMISSION_NOT_SENT");
+    f.execute(&service, &first).unwrap();
+    f.provider.world().terminal = true;
+    let flag = AtomicBool::new(false);
+    service
+        .retry(&first, retry_request("train"), T_RECONCILE, &flag)
+        .unwrap();
+    let second = f.prepare(&service, "train");
+    let second = second["submission_id"].as_str().unwrap();
+    assert_eq!(cancel(second).await, "CLOUD_EVIDENCE_UNAVAILABLE");
+    assert_eq!(f.provider.creates(), 1);
+}
+
 /// Routing reads the Run's own manifest. A scan of the Project would stop at the first
 /// bad entry and refuse every other Run there, W&B publication included.
 #[tokio::test]

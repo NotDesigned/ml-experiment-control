@@ -80,7 +80,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ListArgs) -> CommandResult {
         }
         let effective_state = if active {
             Some(
-                "running,starting,queued,building,preparing_image,finalizing,submitting,unconfirmed",
+                "running,starting,queued,building,preparing_image,awaiting_submission,finalizing,submitting,unconfirmed",
             )
         } else {
             state.as_deref()

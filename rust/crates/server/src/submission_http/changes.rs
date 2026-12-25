@@ -211,12 +211,17 @@ pub(super) async fn change(
         state,
         on_timeout(&operation),
         std::time::Duration::from_secs(120),
-        move |api, now| {
-            let now = clock(now)?;
+        move |api, now_unix| {
+            let now = clock(now_unix)?;
             let (_, transition) = crate::projects::transition_context().map_err(Error::from)?;
             let expires = crate::renewal::expiry(&now)?;
-            runs::apply(
-                api.action_owner(&identity)?,
+            let owner = api.action_owner(&identity)?;
+            let cancelling = matches!(operation, Operation::Cancel(_));
+            if cancelling {
+                crate::preparation_http::disarm(api, &identity, now_unix)?;
+            }
+            let result = runs::apply(
+                owner,
                 &identity,
                 operation,
                 Context {
@@ -224,7 +229,25 @@ pub(super) async fn change(
                     expires: &expires,
                     transition_id: &transition,
                 },
-            )
+            );
+            match result {
+                Err(refused)
+                    if cancelling
+                        && refused.status == 409
+                        // The server may still send a later Attempt of a change it began.
+                        && api.submission(&identity, now_unix).is_ok_and(|current| {
+                            current["status"] == "PREPARED"
+                                && current["attempt_id"] == "attempt-001"
+                        }) =>
+                {
+                    Err(Error {
+                        status: 409,
+                        code: "SUBMISSION_NOT_SENT",
+                        detail: "this job was never sent to its scheduler, so there is nothing to stop; the server does not send it by itself any more",
+                    })
+                }
+                result => result,
+            }
         },
     )
     .await

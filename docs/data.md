@@ -208,8 +208,9 @@ on exit. During the second phase, copying parts does not fetch signed URLs.
 
 The complete command, channels, Runtime and request are retained before any
 provider effect. Repeating the same call observes the same CPU job, including
-after an API restart or launcher/URL change. Failed or uncertain jobs are never
-replaced automatically. `data show` reads cached evidence without querying the
+after an API restart or launcher/URL change. Uncertain jobs are never replaced. A failed
+one is replaced by a new request, or by a preparation that waits for the dataset.
+`data show` reads cached evidence without querying the
 provider. Only a complete verified READY receipt allows later training to reuse
 the cache without another download.
 
@@ -234,8 +235,13 @@ that last case is contradictory evidence.
 The new job has its own deterministic identity from the new request ID. On PAI,
 `--runtime` may name another READY Runtime; without it the original Runtime is kept.
 The old job stays retained for `data diagnose`. Publishing the old ID again returns
-`DATA_COPY_REQUEST_SUPERSEDED` and creates nothing. `experiment continue` shows the
-failure and never chooses a new ID. READY still requires the worker's verified receipt.
+`DATA_COPY_REQUEST_SUPERSEDED` and creates nothing. READY still requires the worker's
+verified receipt.
+
+A preparation that waits for the dataset does the same by itself: its next step after a
+proven failure starts a new copy with an ID of its own. After three copies it answers
+`DATA_COPY_FAILED`, and the server gives up a submission that waits for it. Find the cause,
+then submit again under a new Run name. That starts a new copy.
 
 ## Read-only diagnostics
 

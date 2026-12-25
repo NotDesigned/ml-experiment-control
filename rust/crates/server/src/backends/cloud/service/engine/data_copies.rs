@@ -28,6 +28,9 @@ fn superseded_name(
             .map_err(why!(cloud::Error::evidence()))?
     ))
 }
+/// How many copies of one dataset a preparation starts before it gives up.
+const COPIES_PER_PREPARATION: usize = 3;
+
 fn identity_conflict() -> cloud::Error {
     cloud::Error {
         code: "DATA_COPY_IDENTITY_CONFLICT".into(),
@@ -47,6 +50,38 @@ pub(super) fn allows_new_request(status: &Value) -> bool {
     )
 }
 impl Service {
+    /// The request of a preparation's next copy, when `current` is proven to have failed or
+    /// there is none. Each one follows from the one before, so a repeat of the same step
+    /// names the same copy, and their number is bounded without a counter.
+    pub(super) fn next_copy_request(
+        &self,
+        project: &str,
+        executor: &str,
+        asset: &str,
+        preparation: &str,
+        current: Option<&str>,
+    ) -> cloud::Result<String> {
+        let mut seed = json!([preparation, asset]);
+        for _ in 0..COPIES_PER_PREPARATION {
+            let request =
+                canonical::digest(&seed).map_err(why!(cloud::Error::evidence()))?[..32].to_owned();
+            let superseded = superseded_name(project, executor, asset, &request)?;
+            if current != Some(request.as_str())
+                && !self
+                    .slots
+                    .entry_exists(OsStr::new(&superseded))
+                    .map_err(io)?
+            {
+                return Ok(request);
+            }
+            seed = json!([preparation, asset, request]);
+        }
+        Err(cloud::Error {
+            code: "DATA_COPY_FAILED".into(),
+            http_status: Some(409),
+            uncertain: false,
+        })
+    }
     /// Refuse `request` unless it is new and a fresh read of the provider proves the
     /// current job ended without success. No outbox entry means nothing is proven.
     pub(super) fn prove_copy_replaceable(

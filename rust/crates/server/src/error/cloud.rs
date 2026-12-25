@@ -247,6 +247,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "DATA_COPY_REQUEST_SUPERSEDED",
                     "a newer request replaced this dataset copy request; another copy was not created",
                 ),
+                ("DATA_COPY_FAILED", _) => (
+                    409,
+                    "DATA_COPY_FAILED",
+                    "every copy of a dataset that this preparation started has failed; find the cause with `ml-exp data diagnose`, then submit again under a new Run name, which starts a new copy",
+                ),
                 ("DATA_COPY_RUNTIME_REQUIRED", _) => (
                     422,
                     "DATA_COPY_RUNTIME_REQUIRED",

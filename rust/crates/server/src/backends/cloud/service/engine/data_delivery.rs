@@ -88,6 +88,33 @@ impl Service {
             .map_err(io)?;
         Ok(json!({"asset_id":asset,"status":"READY"}))
     }
+    /// Only one caller at a time drives the delivery of a dataset. Another one waits a
+    /// little and is then told to repeat the same request; nothing was decided for it.
+    fn delivering(&self, project: &str, executor: &str, asset: &str) -> cloud::Result<FileLock> {
+        self.slots
+            .lock(
+                OsStr::new(&format!(
+                    "{}.delivery.lock",
+                    Self::data_name(project, executor, asset)?
+                )),
+                LockOptions {
+                    create: true,
+                    wait: Wait::Until {
+                        deadline: std::time::Instant::now() + LOCK_WAIT,
+                        cancelled: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .map_err(why_lock!(
+                cloud::Error {
+                    code: "CLOUD_RUN_BUSY".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                },
+                cloud::Error::evidence()
+            ))
+    }
     pub fn publish_dataset(
         self: &Arc<Self>,
         project: &str,
@@ -96,19 +123,7 @@ impl Service {
         request_id: &str,
         runtime_id: Option<&str>,
     ) -> cloud::Result<Value> {
-        let _effect = self
-            .slots
-            .lock(
-                OsStr::new(&format!(
-                    "{}.delivery.lock",
-                    Self::data_name(project, executor, asset)?
-                )),
-                LockOptions {
-                    create: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(why_lock!(cloud::Error::evidence()))?;
+        let _effect = self.delivering(project, executor, asset)?;
         ml_exp_core::submission::validate_submission_token(request_id)
             .map_err(why!(cloud::Error::configuration()))?;
         if !self.enabled {
@@ -128,29 +143,16 @@ impl Service {
     /// reference the same unmaterialized immutable `asset.<hash>` share any active
     /// in-flight copy job instead of colliding with `DATA_COPY_IDENTITY_CONFLICT`,
     /// and once READY return immediately without touching the copy-job state machine.
+    /// A copy that is proven to have failed is started again, a few times in all.
     pub(super) fn ensure_dataset_materialized(
         self: &Arc<Self>,
         project: &str,
         executor: &str,
         asset: &str,
-        fallback_request_id: &str,
+        preparation: &str,
         runtime_id: Option<&str>,
     ) -> cloud::Result<Value> {
-        let _effect = self
-            .slots
-            .lock(
-                OsStr::new(&format!(
-                    "{}.delivery.lock",
-                    Self::data_name(project, executor, asset)?
-                )),
-                LockOptions {
-                    create: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(why_lock!(cloud::Error::evidence()))?;
-        ml_exp_core::submission::validate_submission_token(fallback_request_id)
-            .map_err(why!(cloud::Error::configuration()))?;
+        let _effect = self.delivering(project, executor, asset)?;
         if !self.enabled {
             return Err(cloud::Error::configuration());
         }
@@ -174,8 +176,8 @@ impl Service {
                     saved.copy_runtime.as_ref().map(|r| r.runtime_id.clone()),
                 )
             }
-            _ => (
-                fallback_request_id.to_owned(),
+            current => (
+                self.next_copy_request(project, executor, asset, preparation, current)?,
                 runtime_id.map(str::to_owned),
             ),
         };

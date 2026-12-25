@@ -51,6 +51,18 @@ pub enum DeliveryFailure {
 }
 
 impl DeliveryFailure {
+    /// Whether the same delivery can succeed later although nobody changes anything. A
+    /// refused login does not count: repeating it can lock the account on the gateway.
+    pub fn may_pass(self) -> bool {
+        matches!(
+            self,
+            Self::Unconfirmed
+                | Self::GatewayTimedOut
+                | Self::InputIncomplete
+                | Self::ConnectionFailed
+        )
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::CheckpointRestore => "SLURM_CHECKPOINT_RESTORE_FAILED",

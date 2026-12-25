@@ -366,3 +366,42 @@ fn a_pai_copy_with_no_recorded_job_says_so_without_reading_the_provider() {
     assert!(view.get("read_only_diagnostic").is_none());
     assert_eq!(c.provider.world().calls.len(), calls);
 }
+
+/// Another Run drives the delivery of the same dataset. This one waits for a moment, and
+/// then gets the answer that a client repeats.
+#[test]
+fn a_neighbour_that_drives_the_same_dataset_is_waited_for() {
+    let c = CopyFixture::new(Kind::Pai, 3);
+    let service = c.open();
+    let digest = canonical::digest(&json!(["demo", c.f.executor, c.asset])).unwrap();
+    let name = format!("dataset-{digest}.json.delivery.lock");
+    let hold = || {
+        let slots = c.f.settings.registry_root.join("cloud-submissions/slots");
+        Directory::open(&slots, false)
+            .unwrap()
+            .lock(
+                std::ffi::OsStr::new(&name),
+                LockOptions {
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let neighbour = hold();
+    let published = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| c.publish(&service, REQUEST_A));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        drop(neighbour);
+        waiting.join().unwrap()
+    });
+    assert_eq!(published.unwrap()["copy_job"]["phase"], "OWNED");
+    let _neighbour = hold();
+    let busy = c.publish(&service, REQUEST_A).unwrap_err();
+    assert_eq!(
+        (busy.code.as_str(), busy.http_status),
+        ("CLOUD_RUN_BUSY", Some(503))
+    );
+    assert_eq!(c.provider.creates(), 1);
+}

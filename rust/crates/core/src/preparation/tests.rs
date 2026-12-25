@@ -166,3 +166,54 @@ fn classify_pending_separates_active_builds_failures_and_abandoned_preparations(
     }
     assert_eq!(armed_s.note, "awaiting auto-submit");
 }
+
+#[test]
+fn an_armed_build_without_a_known_result_is_still_being_prepared() {
+    let armed = |build_error: Value| {
+        json!({"status":"PREPARING","auto_submit":true,"auto_submitted":false,
+            "runtime":{"status":"RECONCILE_REQUIRED","build_error":build_error}})
+    };
+    let dropped = json!({"code":"OCI_TO_SIF_UNCONFIRMED","phase":"OCI_TO_SIF",
+        "process":{"exit_code":255,"timed_out":false}});
+    let timed_out = json!({"code":"OCI_TO_SIF_UNCONFIRMED","phase":"OCI_TO_SIF",
+        "process":{"exit_code":null,"timed_out":true}});
+    let refused = json!({"code":"OCI_TO_SIF_UNCONFIRMED","phase":"OCI_TO_SIF",
+        "stderr":"disk full","process":{"exit_code":1,"timed_out":false}});
+    for (error, expected) in [
+        (json!({"code":"BUILD_RECEIPT_MISSING"}), "PREPARING_IMAGE"),
+        (
+            json!({"code":"BUILD_RECOVERY_UNCHECKED"}),
+            "PREPARING_IMAGE",
+        ),
+        (
+            json!({"code":"NATIVE_BUILD_RPC_UNCERTAIN"}),
+            "PREPARING_IMAGE",
+        ),
+        (
+            json!({"code":"BUILD_RECEIPT_MISSING","build_failure":{"code":"NATIVE_BUILD_RPC_UNCERTAIN"}}),
+            "PREPARING_IMAGE",
+        ),
+        (dropped.clone(), "PREPARING_IMAGE"),
+        (timed_out, "PREPARING_IMAGE"),
+        (
+            json!({"code":"BUILD_RECEIPT_MISSING","build_failure":{"code":"PAI_DSW_BUILD_FAILED"}}),
+            "FAILED",
+        ),
+        (json!({"code":"PAI_DSW_BUILD_FAILED"}), "FAILED"),
+        (refused, "FAILED"),
+    ] {
+        let prep = armed(error.clone());
+        assert_eq!(classify_pending(&prep, None).state, expected, "{error}");
+    }
+
+    // Nobody asks again for a preparation that is not armed, or was given up.
+    for (key, value) in [("auto_submit", json!(false)), ("abandoned", json!(true))] {
+        let mut prep = armed(dropped.clone());
+        prep[key] = value;
+        assert_eq!(classify_pending(&prep, None).state, "FAILED", "{key}");
+    }
+    // The builder has proven that nothing is left of this one.
+    let mut proven = armed(json!({"code":"BUILD_RECEIPT_MISSING","retry_safe":true}));
+    proven["runtime"]["status"] = json!("PREPARED");
+    assert_eq!(classify_pending(&proven, None).state, "FAILED");
+}

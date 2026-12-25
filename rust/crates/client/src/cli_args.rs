@@ -278,7 +278,7 @@ pub(crate) struct PsArgs {
     /// Filter by executor name, e.g. `pai-h200` or `ascend-950dt`.
     #[arg(long)]
     pub(crate) executor: Option<String>,
-    /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
+    /// Comma-separated state filter (default: active states `running,starting,queued,building,preparing_image,awaiting_submission,finalizing,submitting,unconfirmed`).
     /// Unconfirmed submissions are hidden after 24 hours. Use --state unconfirmed or --all to include them.
     #[arg(long)]
     pub(crate) state: Option<String>,
@@ -317,7 +317,7 @@ pub(crate) struct ListArgs {
     /// Unconfirmed submissions are hidden after 24 hours. Use --state unconfirmed or --all to include them.
     #[arg(long)]
     pub(crate) state: Option<String>,
-    /// Show only active Runs (`running,starting,queued,building,preparing_image,finalizing,unconfirmed`).
+    /// Show only active Runs (`running,starting,queued,building,preparing_image,awaiting_submission,finalizing,submitting,unconfirmed`).
     #[arg(long, conflicts_with = "state")]
     pub(crate) active: bool,
     /// Put all active Runs first (`RUNNING > STARTING > PREPARING_IMAGE / AWAITING_SUBMISSION > QUEUED`), followed by 5 most recent terminal Runs.

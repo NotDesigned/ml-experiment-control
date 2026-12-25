@@ -53,6 +53,33 @@ fn server_version_auto_update_notice_appears_in_human_mode_and_stays_silent_in_j
     }
 }
 
+#[test]
+fn list_active_asks_for_every_state_before_a_job_ends() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+    let states = "running,starting,queued,building,preparing_image,awaiting_submission,finalizing,submitting,unconfirmed";
+    let answer = json!({"project": "demo", "runs": []});
+    let responses = vec![
+        ("/api/health".to_string(), json!({"capabilities": []})),
+        (
+            format!("/api/runs/demo?limit=20&include_expired=false&state={states}"),
+            answer.clone(),
+        ),
+    ];
+    let server = serve_responses(listener, responses, "cli-active-test-secret");
+    let output = command(temp.path())
+        .env("ML_EXPD_API_TOKEN", "cli-active-test-secret")
+        .args(["--url", &base, "--json", "list", "--active", "--project"])
+        .arg("demo")
+        .output()
+        .unwrap();
+    assert_eq!(json_output(output), answer);
+    server.join().unwrap();
+}
+
 /// Health answers, then the next request is refused as the server refuses a busy lock.
 pub(super) fn serve_busy(listener: std::net::TcpListener) -> std::thread::JoinHandle<Vec<String>> {
     use std::time::Instant;

@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod auto_submit;
+#[doc(hidden)]
+pub use auto_submit::AutoSubmit;
 pub use auto_submit::start_auto_submit_worker;
 
 fn invalid() -> Error {
@@ -186,14 +188,26 @@ async fn advance(
                     .map_err(Into::into);
             }
         }
-        let guard = Transition::claim(api, &id)?;
-        guard.advance(&project, context)
+        // The server may be sending this very job. Its client then sees the result, and does
+        // not send the same Submission beside it.
+        match Transition::wait(api, &id) {
+            Ok(guard) => guard.advance(&project, context),
+            Err(busy) => {
+                let view = api.cloud_only()?.experiment_status(&project, &id)?;
+                if view["submission"].is_null() {
+                    Err(busy)
+                } else {
+                    Ok(view)
+                }
+            }
+        }
     })
     .await
 }
 
 // A cloud preparation can hand off to Slurm after releasing its storage lock.
 // Serialize cancellation with both continuation paths across that handoff.
+// The server also holds it while it sends an armed Submission.
 // Never hold a mutex during a build, backend I/O or reconciliation.
 struct Transition<'a> {
     api: &'a api::Api,
@@ -222,6 +236,17 @@ impl<'a> Transition<'a> {
             return Err(busy);
         }
         Ok(Self { api, id })
+    }
+
+    /// Wait a little for whoever holds it, as for the service lock.
+    fn wait(api: &'a api::Api, id: &'a str) -> Result<Self, Error> {
+        for _ in 0..50 {
+            if let Ok(claimed) = Self::claim(api, id) {
+                return Ok(claimed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Self::claim(api, id)
     }
 
     fn advance(&self, project: &str, context: runs::Context<'_>) -> Result<Value, Error> {
@@ -268,6 +293,29 @@ impl<'a> Transition<'a> {
     }
 }
 
+/// A person cancels this submission. The server must not send it by itself afterwards,
+/// also when the job was never sent and there is nothing to stop yet.
+pub(crate) fn disarm(api: &api::Api, submission: &str, now_unix: f64) -> Result<(), Error> {
+    let Some(cloud) = api.cloud() else {
+        return Ok(());
+    };
+    let pending = cloud.pending_auto_submit_preparations();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // It only names the Run, so a failed read does not keep the cancellation from the job.
+    let current = api.submission(submission, now_unix).unwrap_or_default();
+    for armed in pending {
+        if armed.submission.as_deref() == Some(submission)
+            || current["project"] == armed.project && current["run_id"] == armed.run_id
+        {
+            let _guard = Transition::wait(api, &armed.id)?;
+            cloud.disarm(&armed.project, &armed.id)?;
+        }
+    }
+    Ok(())
+}
+
 fn permanent_refusal(err: &Error) -> bool {
     err.status == 422 || err.code == "RUN_CREATION_DISABLED" && err.status == 403
 }
@@ -290,12 +338,15 @@ async fn cancel(
         if Value::Object(payload) != json!({"confirmation":format!("CANCEL {id}"),"run_id":run}) {
             return Err(invalid());
         }
+        // A Run without a submission is what an interrupted step left. The server goes on
+        // from there, so it can still be cancelled.
         if !view["submission"].is_null() || !view["attempt_id"].is_null()
             || (view["abandoned"] == true && view["cancelled"] != true)
-            || api.preparation_run_exists(&project, run)? {
+            || (api.preparation_run_exists(&project, run)?
+                && api.experiment_submissions(&project, run, None)?["submissions"] != json!([])) {
             return Err(Error {
                 status:409, code:"PREPARATION_ALREADY_SETTLED",
-                detail:"preparation has ended or a Run exists, check status before cancelling",
+                detail:"preparation has ended or its Run has a submission, check status before cancelling",
             });
         }
         cloud.cancel_preparation(&project, &id)?;

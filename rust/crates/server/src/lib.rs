@@ -29,6 +29,8 @@ pub mod objects;
 pub mod operations;
 pub mod periodic;
 mod preparation_http;
+#[doc(hidden)]
+pub use preparation_http::AutoSubmit;
 pub use preparation_http::start_auto_submit_worker;
 pub mod projects;
 pub mod read_config;

@@ -5,6 +5,7 @@ use super::{oss_datasets::SharedInputs, *};
 use ml_exp_core::preparation::Request;
 
 mod progress;
+pub use progress::Armed;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

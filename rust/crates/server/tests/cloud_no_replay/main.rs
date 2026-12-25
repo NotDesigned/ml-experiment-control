@@ -50,6 +50,7 @@ use std::{
     time::Duration,
 };
 
+mod armed;
 mod automatic_retry;
 mod builders;
 mod claims;
@@ -60,6 +61,7 @@ mod direct_uploads;
 mod exec_cancel;
 mod execute_once;
 mod gap_fills;
+mod gateway_failures;
 mod metric_gap;
 mod observers;
 mod oss_mounts;
@@ -74,10 +76,11 @@ use copies::dataset_setup;
 use execute_once::{expired_gate, external, open_gate, renewal, retry_request};
 use metric_gap::{MetricGap, PAGE};
 use observers::slurm_parts;
-use other_backend::{CopyFixture, CopyProvider, slurm_open, slurm_side};
+use other_backend::{CopyFixture, CopyProvider, slurm_backend, slurm_open, slurm_side};
 use routing::{refusal, routed, routing_api, routing_app};
 use slurm_preparations::{
-    preparation_request, prepared_over_http, slurm_preparation, slurm_preparation_side,
+    PREPARATIONS, preparation_request, prepared_over_http, slurm_preparation,
+    slurm_preparation_side,
 };
 
 const T_CREATE: &str = "2026-10-29T00:00:00Z";

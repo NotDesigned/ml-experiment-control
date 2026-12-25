@@ -270,7 +270,7 @@ mod maintenance;
 mod materialization;
 mod metric_gap;
 mod preparations;
-pub use preparations::{Continue, ExternalExecutors};
+pub use preparations::{Armed, Continue, ExternalExecutors};
 mod renewal;
 mod sync_jobs;
 pub(super) use sync_jobs::has_ended;

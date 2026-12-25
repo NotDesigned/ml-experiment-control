@@ -1,14 +1,35 @@
 //! Continue, finish, submit or cancel a preparation.
 use super::*;
 
+/// A preparation that the server submits by itself and has not settled yet.
+pub struct Armed {
+    pub project: String,
+    pub id: String,
+    pub run_id: String,
+    pub submission: Option<String>,
+    /// Since a client last armed it, or since it started if that was later.
+    pub waited: std::time::Duration,
+}
+
 impl Service {
-    /// Discover retained preparation slots before a Run or Action exists.
+    /// When this record last changed.
+    fn changed_at(&self, slot: &OsStr) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.slots.path().join(slot))
+            .ok()?
+            .modified()
+            .ok()
+    }
+
+    /// Discover retained preparation slots before a Run or Action exists. One that was
+    /// given up or cancelled does not hide a later one of the same Run, and is shown only
+    /// when there is no other.
     pub fn experiment_for_run(&self, project: &str, run: &str) -> cloud::Result<Option<Value>> {
         ml_exp_core::identity::validate_id(project)
             .and_then(|_| ml_exp_core::identity::validate_id(run))
             .map_err(why!(cloud::Error::configuration()))?;
         self.project_hash(project)?;
-        let mut found = None;
+        let mut live: Option<Saved> = None;
+        let mut ended: Option<(Option<std::time::SystemTime>, Saved)> = None;
         for slot in self.slots.entry_names().map_err(io)? {
             let Some(id) = slot.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
@@ -17,16 +38,23 @@ impl Service {
             if value["project"] != project || value["request"]["run"]["run_id"] != run {
                 continue;
             }
-            if found.is_some() {
+            let saved = self.setup_load(project, id)?;
+            if saved.is_abandoned() {
+                let at = self.changed_at(&slot);
+                if ended.as_ref().is_none_or(|(newest, _)| at > *newest) {
+                    ended = Some((at, saved));
+                }
+            } else if live.replace(saved).is_some() {
                 return Err(cloud::Error {
                     code: "PREPARATION_ID_REQUIRED".into(),
                     http_status: Some(409),
                     uncertain: false,
                 });
             }
-            found = Some(self.experiment_status(project, id)?);
         }
-        Ok(found)
+        live.or(ended.map(|(_, saved)| saved))
+            .map(|saved| self.setup_view(&saved))
+            .transpose()
     }
 
     /// Read all `.setup.json` slots that have not yet settled (submitted + auto-submit
@@ -72,15 +100,13 @@ impl Service {
     pub fn pending_preparations(&self, project: &str) -> cloud::Result<Vec<(i64, Value)>> {
         ml_exp_core::identity::validate_id(project).map_err(why!(cloud::Error::configuration()))?;
         self.project_hash(project)?;
-        let slots_dir = self.slots.path();
         let mut results = Vec::new();
         for (_, slot, saved) in self.unsettled_setups()? {
             if saved.submission.is_some() || saved.is_abandoned() || saved.project != project {
                 continue;
             }
-            let mtime = std::fs::metadata(slots_dir.join(&slot))
-                .ok()
-                .and_then(|m| m.modified().ok())
+            let mtime = self
+                .changed_at(&slot)
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
@@ -130,11 +156,17 @@ impl Service {
             if saved.submission.is_some() || saved.is_abandoned() {
                 return self.setup_view(&saved).map(Continue::View);
             }
+            let before = encode(&saved)?;
             saved.started = true;
             let still_needed = self.follow_current_worker(&mut saved)?;
-            self.slots
-                .replace_regular(OsStr::new(&name(id)?), &encode(&saved)?)
-                .map_err(io)?;
+            let bytes = encode(&saved)?;
+            // The age of an armed preparation is the time of its file, so a step that
+            // changes nothing must not renew it.
+            if !saved.auto_submit || bytes != before {
+                self.slots
+                    .replace_regular(OsStr::new(&name(id)?), &bytes)
+                    .map_err(io)?;
+            }
             (saved, still_needed)
         };
         // Only if the old build became retryable between the two looks.
@@ -191,14 +223,11 @@ impl Service {
                     .data_saved(project, &run.executor, &input.asset_id)?
                     .is_some_and(|s| s.state.ready.is_none())
                 {
-                    let fallback_request_id = canonical::digest(&json!([id, &input.asset_id]))
-                        .map_err(why!(cloud::Error::evidence()))?[..32]
-                        .to_owned();
                     let data = self.ensure_dataset_materialized(
                         project,
                         &run.executor,
                         &input.asset_id,
-                        &fallback_request_id,
+                        id,
                         Some(run.runtime_id.as_str()),
                     )?;
                     if data["ready"].is_null() {
@@ -275,25 +304,51 @@ impl Service {
         self.setup_view(&saved)
     }
 
-    /// Return `(project, preparation_id, existing_submission_id)` for all preparations
-    /// armed for server-side auto-submit that have not yet settled.
-    pub fn pending_auto_submit_preparations(&self) -> Vec<(String, String, Option<String>)> {
+    /// All preparations armed for server-side auto-submit that have not yet settled.
+    pub fn pending_auto_submit_preparations(&self) -> Vec<Armed> {
         let Ok(setups) = self.unsettled_setups() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (id, _, saved) in setups {
+        for (id, slot, saved) in setups {
             if saved.auto_submit && !saved.auto_submitted && !saved.is_abandoned() {
-                let sub_id = saved
-                    .submission
-                    .as_ref()
-                    .and_then(|s| s.get("submission_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                out.push((saved.project, id, sub_id));
+                // Without an age nothing bounds it, so it waits for a pass that can read it.
+                let Some(changed) = self.changed_at(&slot) else {
+                    continue;
+                };
+                out.push(Armed {
+                    run_id: saved
+                        .request
+                        .run
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    submission: saved
+                        .submission
+                        .as_ref()
+                        .and_then(|s| s["submission_id"].as_str())
+                        .map(str::to_owned),
+                    waited: changed.elapsed().unwrap_or_default(),
+                    project: saved.project,
+                    id,
+                });
             }
         }
         out
+    }
+
+    /// A person cancelled the Run of this preparation, so the server must not submit it
+    /// by itself any more.
+    pub(crate) fn disarm(&self, project: &str, id: &str) -> cloud::Result<()> {
+        let saved = self.setup_load(project, id)?;
+        if saved.is_settled() {
+            Ok(())
+        } else if saved.submission.is_some() {
+            self.mark_auto_submitted(project, id)
+        } else {
+            self.cancel_preparation(project, id)
+        }
     }
 
     pub fn mark_auto_submitted(&self, project: &str, id: &str) -> cloud::Result<()> {

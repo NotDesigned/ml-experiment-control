@@ -149,6 +149,27 @@ ml-exp run continue PREPARATION_ID --project my-study --confirmation 'PREPARE PR
 
 Low-level source, Runtime, Run and submission APIs remain available.
 
+### Submission without a client
+
+`ml-exp submit` arms its preparation. The server then goes on by itself, looks every 10
+seconds, and sends the job once. `ml-exp status` shows the reason when it gives up.
+
+| What happens | What the server does |
+| --- | --- |
+| A step is refused as busy or for low storage, or the API stops between two steps | Repeats the step |
+| The image build was never sent to the builder | Starts it, for up to 3 hours |
+| The reply of a started build is lost, for example in an API restart | Asks the builder again for up to 3 hours. It never starts a second build |
+| A dataset copy is proven to have failed or to have been stopped | Starts the next copy, three in all |
+| The delivery to a Slurm gateway fails before anything is sent, or a bare-metal host has too few free devices | Repeats it until the 30-minute approval of the Submission ends. It does not repeat a delivery whose login the gateway refuses |
+| The build fails, the Run is refused, or another request took the Run name | Gives up |
+| 24 hours pass since a client last armed it | Gives up |
+
+`ml-exp cancel RUN` ends this as long as no job was sent. A Submission that is prepared but
+not sent answers `SUBMISSION_NOT_SENT`: nothing runs, and the server no longer sends it.
+
+A preparation that was given up has ended, even when its cause is gone. The same `submit`
+then only shows the reason again. Submit under a new Run name.
+
 ## Data delivery diagnosis
 
 For a cloud Attempt, `GET /api/submissions/{id}/progress` includes `input_delivery`

@@ -24,6 +24,15 @@ pub fn failure(value: &Value) -> Option<String> {
     if let Ok(reason) = serde_json::from_value::<ml_exp_core::slurm::delivery::DeliveryFailure>(
         value["delivery_failure"].clone(),
     ) {
+        // Only a new submit is armed, and only its outcome names a preparation.
+        if reason.may_pass() && value["preparation_id"].is_string() {
+            return Some(format!(
+                "{}. The server may deliver it again and start the job later; \
+                 `ml-exp cancel {}` stops that",
+                reason.detail(),
+                value["run_id"].as_str().unwrap_or("RUN")
+            ));
+        }
         return Some(reason.detail().into());
     }
     if value["status"] == "SUBMITTING"

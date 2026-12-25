@@ -265,10 +265,18 @@ pub(super) fn stopped(view: &Value, builder_idle: bool) -> Option<String> {
         ));
     }
     if view["data"]["new_request_allowed"] == true {
-        return Some(
-            "the dataset copy failed; see `ml-exp data diagnose`, then run this command again"
-                .into(),
-        );
+        let later = if view["auto_submit"] == true {
+            format!(
+                ". The server may start another copy and submit the job later; \
+                 `ml-exp cancel {}` stops that",
+                view["run_id"].as_str().unwrap_or("RUN")
+            )
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "the dataset copy failed; see `ml-exp data diagnose`, then run this command again{later}"
+        ));
     }
     None
 }
