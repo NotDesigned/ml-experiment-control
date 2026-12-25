@@ -183,6 +183,25 @@ fn a_rejected_submit_without_an_option_still_has_a_cause() {
 }
 
 #[test]
+fn wait_503_is_reported_as_service_unavailable_with_safe_cause() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("API_ERROR"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("wait", None, Some(&Error::Http(Box::new(failure)))),
+        Some((
+            "friction",
+            "WAIT_API_UNAVAILABLE: HTTP 503 API_ERROR".into()
+        ))
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(
@@ -190,8 +209,20 @@ fn classify_final_outcome_without_forwarding_details() {
         "recovered: HTTP 503 API_ERROR"
     );
     assert_eq!(
-        classify("wait", event, Some(&WaitExit::Timeout)).unwrap().1,
+        classify("wait", event.clone(), Some(&WaitExit::Timeout))
+            .unwrap()
+            .1,
         "WAIT_TIMEOUT after HTTP 503 API_ERROR"
+    );
+    assert_eq!(
+        classify(
+            "wait",
+            Some("HTTP 503 API_ERROR".into()),
+            Some(&WaitExit::Failed)
+        )
+        .unwrap()
+        .1,
+        "WAIT_RUN_FAILED"
     );
     assert_eq!(
         classify("wait", None, Some(&WaitExit::Failed)).unwrap().1,

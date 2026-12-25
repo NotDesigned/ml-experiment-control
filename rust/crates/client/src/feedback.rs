@@ -228,9 +228,31 @@ fn classify(
         match error {
             Error::Http(f) => {
                 let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
+                // A result that is not published yet is an ordinary wait.
+                let waits = f.status == 409
+                    && ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"]
+                        .contains(&f.error_code.as_str());
+                let unavailable = command == "wait"
+                    && f.status == 503
+                    && matches!(
+                        f.error_code.as_str(),
+                        "API_ERROR" | "SERVICE_UNAVAILABLE" | "GATEWAY_UNAVAILABLE" | ""
+                    );
                 (
-                    if expected { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
+                    if expected || waits || unavailable {
+                        "friction"
+                    } else {
+                        "bug"
+                    },
+                    if unavailable {
+                        format!(
+                            "WAIT_API_UNAVAILABLE: HTTP {} {}",
+                            f.status,
+                            code(&f.error_code)
+                        )
+                    } else {
+                        format!("HTTP {} {}", f.status, code(&f.error_code))
+                    },
                 )
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
@@ -244,9 +266,12 @@ fn classify(
     } else {
         ("bug", "COMMAND_FAILED".into())
     };
-    if let Some(previous) = event.filter(|s| s != &message) {
-        message.push_str(" after ");
-        message.push_str(&previous);
+    // A completed wait can follow a transient event. Its final failure is authoritative.
+    if !matches!(err.downcast_ref::<WaitExit>(), Some(WaitExit::Failed)) {
+        if let Some(previous) = event.filter(|s| s != &message) {
+            message.push_str(" after ");
+            message.push_str(&previous);
+        }
     }
     Some((kind, message))
 }
