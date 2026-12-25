@@ -123,3 +123,84 @@ fn vram_guard_and_persistent_gc_policies_work() {
     assert!(cache.exists());
     assert_eq!(usize::from(a1.exists()) + usize::from(a2.exists()), 1);
 }
+
+fn running_job() -> RunningJob {
+    RunningJob {
+        job_id: "job".into(),
+        lease_id: "lease".into(),
+        project: "demo".into(),
+        run_id: "train".into(),
+        attempt_id: "attempt-001".into(),
+        pid: 0,
+        assigned_gpus: Vec::new(),
+        cpus: 1,
+        memory_gb: 1,
+        drain_grace_secs: 180,
+        state: AgentJobState::Running,
+        cancel_requested: true,
+        cancel_sent_at: Some(Instant::now()),
+        drain_requested: false,
+        drain_sent_at: None,
+    }
+}
+
+#[test]
+fn a_stopped_job_whose_training_has_ended_gets_time_to_deliver_its_checkpoint() {
+    use ml_exp_core::cloud::{exchange, launch};
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().to_str().unwrap();
+    // The place of the receipt is what the launch package says, as on a real agent.
+    let package = launch::compile(launch::Input {
+        root: &format!("{root}/runs"),
+        project: "demo",
+        run: "train",
+        attempt: "attempt-001",
+        workdir: "/workspace",
+        argv: &["/bin/true".into()],
+        timeout_seconds: 60,
+        worker_sha256: &format!("sha256:{}", "a".repeat(64)),
+        storage: launch::StorageLayout {
+            mount: root.into(),
+            runs: format!("{root}/runs").into(),
+            datasets: format!("{root}/datasets").into(),
+        },
+        channel: exchange::Channel {
+            url: "https://api.example/api/worker-exchange/demo/train/attempt-001".into(),
+            token: "b".repeat(64),
+        },
+    })
+    .unwrap();
+    let job = running_job();
+    assert_eq!(stop_grace(work.path(), &job), Duration::from_secs(15));
+    let attempt = &package.config.attempt_root;
+    fs::create_dir_all(attempt).unwrap();
+    fs::write(attempt.join(crate::managed::RECEIPT), b"{}").unwrap();
+    assert!(stop_grace(work.path(), &job) >= Duration::from_secs(600));
+}
+
+#[test]
+fn a_rented_agent_waits_for_a_delivery_and_ends_with_the_last_job() {
+    let work = tempfile::tempdir().unwrap();
+    let job = running_job();
+    let shared = Mutex::new(SharedState {
+        session_id: "session".into(),
+        executor_id: "colab".into(),
+        heartbeat_interval_secs: 15,
+        running: BTreeMap::from([(job.job_id.clone(), job)]),
+        local_draining: false,
+        server_draining: false,
+        reexec_on_drain: false,
+        upgrade_pending: false,
+        need_reregister: false,
+        fatal_disconnect: false,
+        last_activity: Instant::now(),
+        completed_jobs: 0,
+    });
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| stop_children(&shared, work.path(), true));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished());
+        shared.lock().unwrap().running.clear();
+        waiting.join().unwrap();
+    });
+}

@@ -73,41 +73,41 @@ fn download_bytes(
     }
     Ok(bytes)
 }
+/// Longer than the server takes to restart. A GPU waits for this.
+const PACKAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 fn download_with_retries(
     client: &reqwest::blocking::Client,
     url: &str,
     token: &str,
     expected: &str,
+    wait: impl Fn(std::time::Duration),
 ) -> managed::Result<Vec<u8>> {
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(60);
-    for attempt in 0..3 {
-        let result = download_bytes(
-            client,
-            url,
-            token,
-            expected,
-            budget.saturating_sub(started.elapsed()),
-        );
-        let retryable = matches!(
-            &result,
+    let mut count = 0;
+    loop {
+        count += 1;
+        let left = PACKAGE_BUDGET.saturating_sub(started.elapsed());
+        let one_read = left.min(std::time::Duration::from_secs(60));
+        let result = download_bytes(client, url, token, expected, one_read);
+        let retryable = match &result {
             Err(managed::Error::PackageDownload {
                 operation: "request" | "response_body",
-                http_status: None | Some(200 | 429 | 502 | 503 | 504)
-            })
-        );
-        if !retryable || attempt == 2 || started.elapsed() >= budget {
+                http_status,
+            }) => http_status.is_none_or(|status| status == 200 || crate::retry::may_pass(status)),
+            _ => false,
+        };
+        let pause = crate::retry::delay(count);
+        if !retryable
+            || count >= crate::retry::ATTEMPTS
+            || started.elapsed() + pause >= PACKAGE_BUDGET
+        {
             return result;
         }
         if let Err(error) = &result {
             eprintln!("ML_EXPD_PACKAGE_DOWNLOAD=RETRY {error}");
         }
-        std::thread::sleep(
-            std::time::Duration::from_secs(attempt + 1)
-                .min(budget.saturating_sub(started.elapsed())),
-        );
+        wait(pause);
     }
-    unreachable!("bounded package download attempts")
 }
 /// The exact bytes of a package this worker may not be new enough to read. Redirects are
 /// disabled, so the token of the Attempt never follows a different origin.
@@ -134,7 +134,7 @@ pub fn download_raw(url: &str, token: &str, expected: &str) -> managed::Result<V
         .build()
         .map_err(|_| download_error("client", None))?;
     eprintln!("ML_EXPD_PACKAGE_DOWNLOAD=START");
-    download_with_retries(&client, url, token, expected)
+    download_with_retries(&client, url, token, expected, std::thread::sleep)
 }
 /// A package for this worker, of exactly the Attempt it was asked for.
 pub fn scoped(url: &str, token: &str, bytes: &[u8]) -> managed::Result<Package> {
@@ -305,7 +305,7 @@ pub fn run(
     runtime: &BTreeMap<String, String>,
     cancelled: &AtomicBool,
 ) -> managed::Result<Observation> {
-    run_with_options(package, runtime, cancelled, None)
+    run_with_options(package, runtime, cancelled, &Default::default(), None)
 }
 
 #[cfg(test)]

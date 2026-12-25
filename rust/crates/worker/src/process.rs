@@ -1,4 +1,4 @@
-use crate::Execution;
+use crate::{Execution, managed::Supervision};
 use ml_exp_io::{directory::Directory, process};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 struct Log {
@@ -106,7 +106,16 @@ pub(super) fn execute(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> io::Result<Execution> {
-    execute_environment(workdir, output, argv, timeout, cancelled, None)
+    let supervision = Supervision::default();
+    execute_environment(
+        workdir,
+        output,
+        argv,
+        timeout,
+        cancelled,
+        &supervision,
+        None,
+    )
 }
 
 /// Managed launches supply the complete environment explicitly. The local CLI
@@ -117,9 +126,35 @@ pub(crate) fn execute_explicit(
     argv: &[String],
     timeout: Duration,
     cancelled: &AtomicBool,
+    supervision: &Supervision,
     environment: &BTreeMap<String, String>,
 ) -> io::Result<Execution> {
-    execute_environment(workdir, output, argv, timeout, cancelled, Some(environment))
+    execute_environment(
+        workdir,
+        output,
+        argv,
+        timeout,
+        cancelled,
+        supervision,
+        Some(environment),
+    )
+}
+
+/// How long before this worker's own deadline the drain signal goes out. The scheduler
+/// stops the job at its own limit, which comes earlier by `elapsed`, the time the start
+/// took. If the grace would then cover most of what is left, training keeps half of it.
+fn drain_lead(limit: Duration, grace: Duration, elapsed: Duration) -> Duration {
+    let left = limit.saturating_sub(elapsed);
+    let kept = grace.min(left / 2).max(grace.saturating_sub(elapsed));
+    if kept + Duration::from_secs(5) < grace {
+        eprintln!(
+            "[ml-expd] the start took {}s of the time limit, so SIGUSR1 comes {}s before the limit instead of {}s",
+            elapsed.as_secs(),
+            kept.as_secs(),
+            grace.as_secs()
+        );
+    }
+    elapsed + kept
 }
 
 fn execute_environment(
@@ -128,6 +163,7 @@ fn execute_environment(
     argv: &[String],
     timeout: Duration,
     cancelled: &AtomicBool,
+    supervision: &Supervision,
     explicit: Option<&BTreeMap<String, String>>,
 ) -> io::Result<Execution> {
     fs::DirBuilder::new().mode(0o700).create(output)?;
@@ -142,13 +178,22 @@ fn execute_environment(
         ));
     }
     environment.insert("OUTPUT_DIR".into(), canonical_output);
-    let mut hooks = process::ExecutionHooks::default();
+    let mut hooks = process::ExecutionHooks {
+        drain_requested: supervision.drain.clone(),
+        ..Default::default()
+    };
     if let Some(lead) = environment
         .get("ML_EXP_DRAIN_GRACE_SECONDS")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| s > 0)
     {
-        hooks.pre_expiry_signal_lead = Some(Duration::from_secs(lead));
+        let elapsed = supervision
+            .job_started
+            .and_then(|started| SystemTime::now().duration_since(started).ok())
+            .filter(|elapsed| *elapsed < timeout)
+            .unwrap_or_default();
+        hooks.pre_expiry_signal_lead =
+            Some(drain_lead(timeout, Duration::from_secs(lead), elapsed));
     }
     if let Some(stall) = environment
         .get("ML_EXP_STALL_TIMEOUT_SECONDS")
@@ -235,4 +280,28 @@ fn execute_environment(
         result.fail("LOG_CAPTURE", "LOG_SYNC_FAILED");
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_drain_signal_counts_from_the_start_of_the_job_and_leaves_time_to_train() {
+        let hour = 3600;
+        for (limit, grace, elapsed, lead) in [
+            (hour, 240, 0, 240),
+            // Half of a limit is not kept for training when the start took nothing.
+            (600, 480, 0, 480),
+            (hour, 240, 180, 420),
+            // 200 s are left: the grace of 240 s becomes 100 s.
+            (600, 240, 400, 500),
+        ] {
+            let seconds = Duration::from_secs;
+            assert_eq!(
+                drain_lead(seconds(limit), seconds(grace), seconds(elapsed)),
+                seconds(lead)
+            );
+        }
+    }
 }

@@ -41,7 +41,9 @@ mod probes;
 use api::{ApiError, build_http_client, post_json, validate_server_url};
 pub use api::{auto_discover_agent_credentials, signal_running_agents_graceful_reexec};
 pub use cleanup::{gc_completed_runs, runtime_env_overlay};
-use cleanup::{pid_is_alive, post_state_with_retries, prepare_work_root, signal_process_group};
+use cleanup::{
+    pid_is_alive, post_state_with_retries, prepare_work_root, signal_process_group, stop_grace,
+};
 use execs::spawn_claimed_exec;
 use heartbeat::{Heartbeat, exec_in_place, stop_children};
 use inventory::{Free, Registration, check_gpu_model};

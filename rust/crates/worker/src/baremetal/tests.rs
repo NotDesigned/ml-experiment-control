@@ -1,6 +1,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+mod containers;
+
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
@@ -82,7 +84,7 @@ case "$cmd" in
   inspect)
     # last arg is container name
     for arg in "$@"; do last="$arg"; done
-    if [ ! -f "$db/$last.state" ]; then exit 1; fi
+    if [ ! -f "$db/$last.state" ]; then echo "Error: No such container: $last" >&2; exit 1; fi
     raw="$(cat "$db/$last.state")"
     status="$(echo "$raw" | cut -d'|' -f1)"
     code="$(echo "$raw" | cut -d'|' -f2)"
@@ -255,6 +257,7 @@ case "$cmd" in
     if [ -f "$db/$last.state" ]; then
       cat "$db/$last.state"
     else
+      echo "Error response from daemon: No such container: $last" >&2
       exit 1
     fi
     ;;

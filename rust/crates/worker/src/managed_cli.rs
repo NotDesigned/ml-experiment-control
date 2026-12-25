@@ -56,7 +56,7 @@ pub fn main_from(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
             signal_hook::flag::register(signal, Arc::clone(&cancelled))
                 .map_err(|cause| managed::Error::storage("signal handler", &cause))?;
         }
-        managed::run(&config, &cancelled)
+        managed::run_supervised(&config, &cancelled, &managed::Supervision::scheduled())
     })();
     match result {
         Ok(value) => {

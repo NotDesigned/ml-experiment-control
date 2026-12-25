@@ -6,6 +6,7 @@ pub fn run_with_options(
     package: &Package,
     runtime: &BTreeMap<String, String>,
     cancelled: &AtomicBool,
+    supervision: &managed::Supervision,
     detach_checkpoint_archive: Option<&dyn Fn() -> bool>,
 ) -> managed::Result<Observation> {
     prepare(package, runtime)?;
@@ -78,7 +79,7 @@ pub fn run_with_options(
                     Ok(())
                 }
             })
-            .and_then(|_| managed::run(&package.config, cancelled));
+            .and_then(|_| managed::run_supervised(&package.config, cancelled, supervision));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(_guard) = wake.0.lock() {
             wake.1.notify_all();

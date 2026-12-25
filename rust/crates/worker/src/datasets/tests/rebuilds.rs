@@ -193,3 +193,21 @@ fn a_published_tree_is_hashed_after_the_lock_is_released() {
     assert!(f.complete().is_err());
     assert_eq!(f.status(), ready);
 }
+
+#[test]
+fn what_a_kill_or_a_person_left_among_the_parts_does_not_hold_back_a_complete_dataset() {
+    let f = Fixture::new();
+    f.begin();
+    f.upload();
+    let parts = f.directory().join("parts");
+    let temporary = parts.join(format!("{TEMPORARY}{}", "0".repeat(32)));
+    fs::write(&temporary, b"half a part").unwrap();
+    let unknown = parts.join("notes.txt");
+    fs::write(&unknown, b"not a part").unwrap();
+    let ready = f.complete().unwrap().state;
+    assert!(ready.ready.is_some());
+    assert!(!temporary.exists());
+    // Nobody but its owner removes a file that no job wrote.
+    assert!(unknown.exists());
+    assert_eq!(f.complete().unwrap().state, ready);
+}

@@ -1,58 +1,6 @@
 //! Reconcile containers with device leases.
 use super::*;
 
-pub(super) fn inspect_container(
-    cfg: &DriverConfig,
-    container_name: &str,
-    cancelled: &AtomicBool,
-) -> io::Result<Option<ContainerInspect>> {
-    let format = format!(
-        "{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}|{{{{.State.OOMKilled}}}}|{{{{.State.StartedAt}}}}|{{{{.State.FinishedAt}}}}|{{{{index .Config.Labels \"{LABEL_JOB_ID}\"}}}}|{{{{index .Config.Labels \"{LABEL_JOB_NAME}\"}}}}|{{{{index .Config.Labels \"{LABEL_COMMENT}\"}}}}|{{{{index .Config.Labels \"{LABEL_PARTITION}\"}}}}"
-    );
-    let args = vec![
-        "inspect".into(),
-        "--type".into(),
-        "container".into(),
-        "--format".into(),
-        format,
-        container_name.into(),
-    ];
-    let outcome = run_tool(
-        &cfg.docker_program,
-        &args,
-        &cfg.state_root,
-        Duration::from_secs(10),
-        cancelled,
-    )?;
-    if outcome.timed_out || outcome.cancelled {
-        return Err(io::Error::other("docker inspect timed out"));
-    }
-    if outcome.exit_code != Some(0) {
-        return Ok(None);
-    }
-    let text = String::from_utf8(outcome.stdout.bytes)
-        .map_err(|_| io::Error::other("invalid docker inspect output"))?;
-    let parts: Vec<&str> = text.trim_end_matches(['\r', '\n']).split('|').collect();
-    if parts.len() != 9 {
-        return Err(io::Error::other("malformed docker inspect fields"));
-    }
-    let exit_code = parts[1]
-        .parse::<i32>()
-        .map_err(|_| io::Error::other("invalid container exit code"))?;
-    let oom_killed = parts[2] == "true";
-    Ok(Some(ContainerInspect {
-        status: parts[0].to_owned(),
-        exit_code,
-        oom_killed,
-        started_at: parts[3].to_owned(),
-        finished_at: parts[4].to_owned(),
-        label_job_id: parts[5].to_owned(),
-        label_job_name: parts[6].to_owned(),
-        label_comment: parts[7].to_owned(),
-        label_partition: parts[8].to_owned(),
-    }))
-}
-
 pub(super) fn parse_rfc3339_secs(raw: &str) -> Option<i64> {
     if raw.is_empty() || raw.starts_with("0001-01-01") {
         return None;

@@ -17,6 +17,7 @@ pub fn submit(
     let (dir, _lock) = lock_state(cfg, false)?;
     let mut state = read_state(&dir)?;
     let _ = reconcile_leases(cfg, &mut state, cancelled);
+    remove_old_containers(cfg, &mut state, cancelled);
 
     verify_docker_image(cfg, &plan.image, &plan.image_id, cancelled)?;
     let inventory = query_npu_smi(cfg, cancelled)?;
@@ -64,7 +65,7 @@ pub fn submit(
     for &npu in &chosen_npus {
         state.leases.insert(npu, job_id.clone());
     }
-    state.jobs.insert(job_id.clone(), record);
+    state.jobs.insert(job_id.clone(), record.clone());
     write_state(&dir, &state)?;
 
     let mut args: Vec<String> = vec![
@@ -147,10 +148,16 @@ pub fn submit(
         cancelled,
     )?;
     if outcome.exit_code != Some(0) || outcome.timed_out || outcome.cancelled {
-        // Roll back the reserved lease if docker run failed to create the container.
-        state.leases.retain(|_, v| v != &job_id);
-        state.jobs.remove(&job_id);
-        let _ = write_state(&dir, &state);
+        match after_failed_run(cfg, &record, &outcome) {
+            Left::Started => return Ok(job_id),
+            Left::Nothing => {
+                state.leases.retain(|_, v| v != &job_id);
+                state.jobs.remove(&job_id);
+                let _ = write_state(&dir, &state);
+            }
+            // The saved lease and record stay. The next reconciliation settles them.
+            Left::Unknown => {}
+        }
         return Err(io::Error::other("docker run failed"));
     }
 
@@ -215,11 +222,7 @@ pub(super) fn observe_record(
             terminal: true,
         }));
     };
-    if inspected.label_job_id != record.job_id
-        || inspected.label_job_name != record.job_name
-        || inspected.label_comment != record.comment
-        || inspected.label_partition != record.partition
-    {
+    if !owns(&record, &inspected) {
         return Err(io::Error::other("container ownership labels mismatch"));
     }
     let (raw_state, elapsed, exit_code, terminal) = classify_container(&record, &inspected);

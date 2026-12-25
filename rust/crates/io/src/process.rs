@@ -15,15 +15,20 @@ use std::{
     },
     path::Path,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 mod pipes;
 mod supervise;
+mod tree;
 pub use pipes::execute;
 use pipes::{InputState, drain_outputs};
 pub use supervise::execute_with_hooks;
+pub use tree::age;
 
 /// A caller must explicitly preserve or replace the inherited environment.
 pub enum Environment<'a> {
@@ -79,9 +84,13 @@ pub struct Request<'a> {
 /// from `Request` so every existing bounded-command caller stays untouched).
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionHooks {
-    /// Send `SIGUSR1` to the child process group this long before `deadline` so
-    /// training code can flush an atomic checkpoint and exit cleanly (e.g. exit 99).
+    /// Drain the child this long before `deadline`: `SIGUSR1` lets training code flush an
+    /// atomic checkpoint and exit cleanly (e.g. exit 99). A command that does not catch the
+    /// signal dies of it.
     pub pre_expiry_signal_lead: Option<Duration>,
+    /// Drain the child when this becomes true. Without a `pre_expiry_signal_lead` nobody
+    /// said that the command knows the signal, so it is sent only if something catches it.
+    pub drain_requested: Option<Arc<AtomicBool>>,
     /// Terminate the child process group with `WATCHDOG:STALLED` if neither
     /// stdout/stderr nor any watched file shows activity for this duration.
     pub stall_timeout: Option<Duration>,
@@ -197,6 +206,9 @@ struct Group {
     reaped: bool,
 }
 impl Group {
+    fn leader(&self) -> i32 {
+        self.child.id() as i32
+    }
     fn signal(&self, signal: i32) -> io::Result<()> {
         if self.reaped {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));

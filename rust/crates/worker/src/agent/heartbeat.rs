@@ -135,12 +135,12 @@ impl Heartbeat {
                     }
                 }
 
-                // Escalate stubborn cancelled children to SIGKILL after 15s grace.
+                // Escalate to SIGKILL for children that do not end after a stop.
                 let mut sigkill_pids = Vec::new();
                 for job in st.running.values() {
                     if job
                         .cancel_sent_at
-                        .is_some_and(|t| t.elapsed() > Duration::from_secs(15))
+                        .is_some_and(|t| t.elapsed() > stop_grace(&hb_work_root, job))
                         && pid_is_alive(job.pid)
                     {
                         sigkill_pids.push(job.pid);
@@ -262,8 +262,9 @@ impl Heartbeat {
     }
 }
 
-/// Ask the remaining children to stop and wait briefly.
-pub(super) fn stop_children(shared: &Mutex<SharedState>) {
+/// Ask the remaining children to stop and wait briefly. A rented machine goes when the
+/// agent ends, so there the wait lasts while a job delivers what training left.
+pub(super) fn stop_children(shared: &Mutex<SharedState>, work_root: &Path, ephemeral: bool) {
     let remaining_pids: Vec<u32> = shared
         .lock()
         .map(|st| st.running.values().map(|r| r.pid).collect())
@@ -271,14 +272,23 @@ pub(super) fn stop_children(shared: &Mutex<SharedState>) {
     for pid in remaining_pids {
         signal_process_group(pid, libc::SIGTERM);
     }
-    let shutdown_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < shutdown_deadline {
-        let empty = shared
-            .lock()
-            .map(|st| st.running.is_empty())
-            .unwrap_or(true);
-        if empty {
+    let stopped = Instant::now();
+    let mut told = false;
+    loop {
+        let grace = shared.lock().ok().and_then(|st| {
+            let jobs = st.running.values();
+            if ephemeral {
+                jobs.map(|job| stop_grace(work_root, job)).max()
+            } else {
+                jobs.map(|_| Duration::from_secs(15)).max()
+            }
+        });
+        if grace.is_none_or(|grace| stopped.elapsed() >= grace) {
             break;
+        }
+        if !told && stopped.elapsed() >= Duration::from_secs(15) {
+            told = true;
+            eprintln!("ml-exp-agent: waiting for a stopped job to deliver its results");
         }
         thread::sleep(Duration::from_millis(250));
     }

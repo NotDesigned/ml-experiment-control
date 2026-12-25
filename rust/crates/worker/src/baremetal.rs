@@ -30,14 +30,16 @@ use std::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod capacity;
+mod containers;
 mod jobs;
 mod leases;
 pub use capacity::capacity;
+use containers::{Left, after_failed_run, inspect_container, owns, remove_old_containers};
 pub use jobs::{cancel, observe_sacct, observe_squeue, submit};
 use jobs::{read_host_cpus, read_host_memory_bytes};
 pub use leases::preflight_submit;
 use leases::{
-    build_container_verify_command, classify_container, inspect_container, reconcile_leases,
+    build_container_verify_command, classify_container, parse_rfc3339_secs, reconcile_leases,
 };
 
 pub const ENV_CONFIG_PATH: &str = "ML_EXPD_BAREMETAL_CONFIG";

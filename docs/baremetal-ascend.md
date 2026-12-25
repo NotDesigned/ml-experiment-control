@@ -49,6 +49,15 @@ node) without requiring Slurm, Kubernetes, or Apptainer.
    to `server.json`, verify with `ml-expd-rs --config /opt/ml-expd/state/server.json --check`,
    and restart `ml-expd`.
 
+## Containers on the host
+
+- A job ends only when Docker reports its container as ended or says that it does not
+  exist. While Docker does not answer, the job keeps its last state and its NPUs.
+- A finished container keeps its log and its writable layer. Each new job removes up to
+  two finished containers of jobs that are 3 to 14 days old. Older ones stay. To remove
+  every stopped container of `ml-exp`, run
+  `docker container prune --filter label=org.ml-expd.job_id`.
+
 ## Researcher usage
 
 ```bash

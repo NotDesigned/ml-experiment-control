@@ -31,6 +31,9 @@ mod rename;
 use rename::link_regular_new;
 use rename::{rename_between_new, rename_regular_new};
 
+/// How the name of a file starts until its content is complete. A kill leaves it behind.
+pub const TEMPORARY: &str = ".ml-expd-tmp-";
+
 #[derive(Clone, Debug)]
 pub struct Directory {
     inner: Arc<Inner>,

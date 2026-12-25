@@ -4,6 +4,15 @@ use super::*;
 /// Start at most once for this frozen Attempt root. A lost reply can be
 /// inspected; STARTED, damaged state, or missing locks never trigger a replay.
 pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
+    run_supervised(config, cancelled, &Supervision::default())
+}
+
+/// As `run`, for a job that something outside this worker can end.
+pub fn run_supervised(
+    config: &Config,
+    cancelled: &AtomicBool,
+    supervision: &Supervision,
+) -> Result<Observation> {
     let mut held = Held::open(config, true)?;
     let initial = held.observe(config)?;
     if initial.phase == Phase::Finished {
@@ -169,6 +178,7 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         &manifest.argv,
         Duration::from_secs(manifest.timeout_seconds),
         cancelled,
+        supervision,
         &environment,
     )
     .map_err(|_| Error::Uncertain)?;

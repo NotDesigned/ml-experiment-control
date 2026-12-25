@@ -12,7 +12,7 @@ impl Directory {
                 write!(&mut suffix, "{byte:02x}")
                     .map_err(|_| invalid("temporary-name formatting failed"))?;
             }
-            let name = OsString::from(format!(".ml-expd-tmp-{suffix}"));
+            let name = OsString::from(format!("{TEMPORARY}{suffix}"));
             match rfs::openat(
                 &self.inner.file,
                 &name,

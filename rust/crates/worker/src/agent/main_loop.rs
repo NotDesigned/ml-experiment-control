@@ -397,7 +397,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
 
     // Graceful shutdown: signal any remaining active children and wait briefly.
     stop_flag.store(true, Ordering::Relaxed);
-    stop_children(&shared);
+    stop_children(&shared, &work_root, config.ephemeral);
     let _ = hb_thread.join();
     if do_reexec {
         eprintln!(

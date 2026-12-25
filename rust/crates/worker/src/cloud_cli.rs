@@ -90,12 +90,19 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             signal_hook::flag::register(signal, Arc::clone(&cancelled))
                 .map_err(|_| ml_exp_worker::managed::Error::Configuration)?;
         }
-        if args.agent_mode {
-            // Keep cloud-launch alive on SIGUSR1 so the child training script can catch
-            // SIGUSR1, write its final checkpoint, and exit cleanly for OSS upload.
-            let drain_flag = Arc::new(AtomicBool::new(false));
-            let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR1, drain_flag);
-        }
+        let supervision = if args.agent_mode {
+            // The agent sends SIGUSR1 before its machine goes. Training runs in a group of
+            // its own, so its supervisor passes the request on. No scheduler counts here.
+            let drain = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(&drain))
+                .map_err(|_| ml_exp_worker::managed::Error::Configuration)?;
+            ml_exp_worker::managed::Supervision {
+                drain: Some(drain),
+                job_started: None,
+            }
+        } else {
+            ml_exp_worker::managed::Supervision::scheduled()
+        };
         if args.archive_checkpoints_only {
             if package.checkpoint_archive {
                 match ml_exp_worker::cloud_checkpoints::archive_serialized(&package, &cancelled) {
@@ -198,6 +205,7 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             &package,
             &runtime,
             &cancelled,
+            &supervision,
             persistent_agent.then_some(&detach_archiver as &dyn Fn() -> bool),
         )
     };

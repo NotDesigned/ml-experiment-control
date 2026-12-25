@@ -15,13 +15,16 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const LOCK: &str = ".managed-launch.lock";
 const MANIFEST: &str = "launch-manifest.json";
-const RECEIPT: &str = "managed-receipt.json";
+pub(crate) const RECEIPT: &str = "managed-receipt.json";
 
 /// Turns an underlying error into `Error::Storage`, naming this place and the cause.
 macro_rules! storage_failure {
@@ -104,6 +107,30 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<ml_exp_core::managed::Error> for Error {
     fn from(_: ml_exp_core::managed::Error) -> Self {
         Self::Configuration
+    }
+}
+/// What the command's surroundings say while it runs.
+#[derive(Clone, Debug, Default)]
+pub struct Supervision {
+    /// Set when the command should save and stop, because its machine is about to go.
+    pub drain: Option<Arc<AtomicBool>>,
+    /// When the scheduler began to count the time limit. The command starts later, after
+    /// its code, data and checkpoints have arrived.
+    pub job_started: Option<SystemTime>,
+}
+impl Supervision {
+    /// For a job that its scheduler stops at the time limit. Slurm says when the job
+    /// started. Elsewhere this process is the first one of the job's container.
+    pub fn scheduled() -> Self {
+        let slurm = std::env::var("SLURM_JOB_START_TIME")
+            .ok()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+        Self {
+            drain: None,
+            job_started: slurm
+                .or_else(|| SystemTime::now().checked_sub(ml_exp_io::process::age()?)),
+        }
     }
 }
 /// The shell reads private bytes; identity and configuration decisions are pure.
@@ -227,7 +254,7 @@ mod search_path;
 pub(crate) use holding::{hold_unstarted, sample_with_storage};
 pub use holding::{initialize, initialize_with_environment, inspect, sample};
 use running::prepend_path_entry;
-pub use running::run;
 #[cfg(test)]
 use running::{check_workspace, mounted_workspace, start_config};
+pub use running::{run, run_supervised};
 use search_path::normalize_runtime_path;

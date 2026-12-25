@@ -171,7 +171,8 @@ fn transient_503_retries_only_the_same_metadata_get() {
             &client(),
             &url,
             "fixture-token",
-            &helper::sha256_bytes(&body)
+            &helper::sha256_bytes(&body),
+            |_| {}
         )
         .unwrap(),
         body
@@ -184,6 +185,25 @@ fn transient_503_retries_only_the_same_metadata_get() {
             .all(|r| r.starts_with("GET /package HTTP/1.1\r\n"))
     );
     assert_eq!(requests[0], requests[1]);
+}
+
+#[test]
+fn a_server_that_restarts_for_a_minute_does_not_cost_the_job_its_package() {
+    let body = b"same frozen metadata".to_vec();
+    let mut replies = vec![(503, Vec::new()); 5];
+    replies.push((200, body.clone()));
+    let (url, server) = server(replies);
+    let waited = std::cell::Cell::new(Duration::ZERO);
+    let got = download_with_retries(
+        &client(),
+        &url,
+        "fixture-token",
+        &helper::sha256_bytes(&body),
+        |pause| waited.set(waited.get() + pause),
+    );
+    assert_eq!(got.unwrap(), body);
+    assert!(waited.get() >= Duration::from_secs(60));
+    assert_eq!(server.join().unwrap().len(), 6);
 }
 
 #[test]

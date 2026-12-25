@@ -1,8 +1,40 @@
 //! Run one process group to its end.
 use super::*;
 
-/// Same bounded execution as [`execute`], with optional pre-expiry `SIGUSR1`
-/// drain signaling and progress stall-watchdog supervision.
+/// Send the drain signal and return the processes that are saving because of it. Whatever
+/// does not catch the signal dies of it, so the rest of the group gets it only after those:
+/// a launcher may host what its ranks need to finish, and would exit as if they had failed.
+fn drain(group: &Group, expected: bool) -> Vec<tree::Process> {
+    let leader = group.leader();
+    let catching = tree::catching(leader, libc::SIGUSR1);
+    if catching.iter().any(|process| process.pid == leader) || (catching.is_empty() && expected) {
+        eprintln!("[ml-expd] drain: SIGUSR1 sent to the process group");
+        let _ = group.signal(libc::SIGUSR1);
+        return Vec::new();
+    }
+    if catching.is_empty() {
+        eprintln!("[ml-expd] drain: nothing in this job catches SIGUSR1, so none is sent");
+        return catching;
+    }
+    eprintln!(
+        "[ml-expd] drain: SIGUSR1 sent to {} process(es) that catch it; the others follow when those end",
+        catching.len()
+    );
+    for process in &catching {
+        process.signal(libc::SIGUSR1);
+    }
+    // A shell would go on with the next command of its script.
+    if tree::is_shell(leader) {
+        // SAFETY: kill takes no pointers, and the leader is this supervisor's unreaped child.
+        unsafe {
+            libc::kill(leader, libc::SIGUSR1);
+        }
+    }
+    catching
+}
+
+/// Same bounded execution as [`execute`], with optional `SIGUSR1` drain signaling
+/// and progress stall-watchdog supervision.
 pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Result<Outcome> {
     if request.argv.is_empty()
         || request.argv[0].is_empty()
@@ -98,7 +130,8 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
         let pre_expiry_at = hooks
             .pre_expiry_signal_lead
             .and_then(|lead| request.deadline.checked_sub(lead));
-        let mut pre_expiry_sent = false;
+        let mut drained = false;
+        let mut saving: Vec<tree::Process> = Vec::new();
         let mut last_activity = Instant::now();
         let mut last_watch_poll = Instant::now();
         let file_sig = |p: &Path| {
@@ -137,9 +170,15 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
                     result.fail("STDIN", &error);
                 }
             }
+            if !saving.is_empty() {
+                saving.retain(tree::Process::running);
+                if saving.is_empty() {
+                    let _ = group.signal(libc::SIGUSR1);
+                }
+            }
             match group.exited() {
-                Ok(true) => break,
-                Ok(false) => {}
+                Ok(true) if saving.is_empty() => break,
+                Ok(_) => {}
                 Err(error) => {
                     result.fail("WAIT", &error);
                     break;
@@ -157,13 +196,13 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
                 result.timed_out = true;
                 break;
             }
-            if !pre_expiry_sent && pre_expiry_at.is_some_and(|at| now >= at) {
-                pre_expiry_sent = true;
-                let lead_secs = hooks.pre_expiry_signal_lead.map_or(0, |d| d.as_secs());
-                eprintln!(
-                    "[ml-expd] pre-expiry SIGUSR1 sent to process group ({lead_secs}s before walltime)"
-                );
-                let _ = group.signal(libc::SIGUSR1);
+            let requested = hooks
+                .drain_requested
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if !drained && (requested || pre_expiry_at.is_some_and(|at| now >= at)) {
+                drained = true;
+                saving = drain(&group, hooks.pre_expiry_signal_lead.is_some());
             }
             if let Some(stall_limit) = hooks.stall_timeout {
                 if !hooks.stall_watch_paths.is_empty()
@@ -196,6 +235,14 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
         }
     }
     drop(in_pipe);
+    // The leader of a stopped command is not all of it: a shell dies at once, and a launcher
+    // can leave ranks in sessions of their own. Know them before they lose their parent.
+    let stopped = result.cancelled || result.timed_out || result.failure.is_some();
+    let others = if stopped && !group.reaped {
+        tree::below(group.leader())
+    } else {
+        Vec::new()
+    };
     if let Err(error) = group.signal(libc::SIGTERM) {
         result.fail("CLEANUP", &error);
     }
@@ -209,8 +256,8 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
             &mut result,
         );
         match group.exited() {
-            Ok(true) => break,
-            Ok(false) => {}
+            Ok(true) if !others.iter().any(tree::Process::running) => break,
+            Ok(_) => {}
             Err(error) => {
                 result.fail("CLEANUP", &error);
                 break;
@@ -220,6 +267,9 @@ pub fn execute_with_hooks(request: Request<'_>, hooks: ExecutionHooks) -> io::Re
     }
     if let Err(error) = group.signal(libc::SIGKILL) {
         result.fail("CLEANUP", &error);
+    }
+    for process in &others {
+        process.signal(libc::SIGKILL);
     }
     match group.reap() {
         Ok(status) => {

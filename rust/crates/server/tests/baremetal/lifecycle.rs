@@ -130,7 +130,7 @@ case "$cmd" in
     ;;
   inspect)
     for arg in "$@"; do last="$arg"; done
-    if [ ! -f "$db/$last.state" ]; then exit 1; fi
+    if [ ! -f "$db/$last.state" ]; then echo "Error: No such container: $last" >&2; exit 1; fi
     raw="$(cat "$db/$last.state")"
     status="$(echo "$raw" | cut -d'|' -f1)"
     code="$(echo "$raw" | cut -d'|' -f2)"

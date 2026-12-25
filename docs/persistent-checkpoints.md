@@ -56,6 +56,25 @@ On cloud backends the worker does this once for each ready marker and does not h
 the same marker again, so damage after sealing is found when a restore hashes the
 generation, not by a later report.
 
+### Save before the time limit
+
+`--drain-grace 4m` sends `SIGUSR1` four minutes before the time limit, counted from
+the start of the job. Catch it in the training program, save, and exit with 99:
+with `--max-continuations` the Run then continues from that checkpoint. If the start
+of the job used up most of the time limit, the signal comes later and the job log says
+how much time is left.
+
+- The signal goes to the outermost process that catches it, so it reaches a program
+  behind a shell, and each rank of a `torchrun`. A shell in front ends at once and runs
+  no further command. A launcher ends when its ranks have ended.
+- A command in which nothing catches the signal ends from it.
+- An agent with `--max-session-hours` sends the same signal before its machine goes. It
+  reaches a job without `--drain-grace` only if a program in it catches the signal.
+
+A cancel sends `SIGTERM` to the command's process group, and two seconds later `SIGKILL`
+to what is still running, also to processes that started a session of their own. On an
+agent the worker then has up to 30 minutes to deliver the results and the last checkpoint.
+
 ## Register and restore
 
 Registration uploads only metadata. On PAI DLC and managed Slurm gateways with

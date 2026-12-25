@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod drains;
 mod failures;
 
 fn private_directory(path: &Path) {

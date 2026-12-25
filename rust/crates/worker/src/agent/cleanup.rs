@@ -63,6 +63,23 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+/// How long a stopped job may take to end. Once its receipt is there, training is over and
+/// the worker delivers the results and the last checkpoint, which on a rented machine have
+/// no other copy.
+pub(super) fn stop_grace(work_root: &Path, job: &RunningJob) -> Duration {
+    let receipt = work_root
+        .join("runs")
+        .join(&job.project)
+        .join(&job.run_id)
+        .join(&job.attempt_id)
+        .join(crate::managed::RECEIPT);
+    if receipt.exists() {
+        Duration::from_secs(30 * 60)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
 pub(super) fn dir_size_bytes(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;

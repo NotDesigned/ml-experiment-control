@@ -3,7 +3,7 @@
 use ml_exp_core::datasets::{self, Command, Receipt, Reply, Request, State};
 use ml_exp_io::{
     datasets as tree,
-    directory::{Directory, LockOptions, Wait},
+    directory::{Directory, LockOptions, TEMPORARY, Wait},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -200,16 +200,21 @@ impl Store {
         }
         let parts = directory.child(OsStr::new("parts"), false)?;
         for name in parts.entry_names_limited(ml_exp_core::multipart::MAX_PARTS as usize)? {
-            let number = name
-                .to_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(invalid)?;
-            if name != OsStr::new(&number.to_string()) {
+            let text = name.to_str().ok_or_else(invalid)?;
+            let part = text.parse::<u64>().is_ok_and(|n| n.to_string() == text);
+            // A job killed while it wrote a part leaves that part's temporary file.
+            if !part && !text.starts_with(TEMPORARY) {
                 return Err(invalid());
             }
             parts.remove_staged_regular(&name)?;
         }
         Ok(())
+    }
+    /// The dataset is READY and complete by now, so what stays here only takes space.
+    fn cleanup_ready(directory: &Directory) {
+        if let Err(error) = Self::cleanup(directory) {
+            eprintln!("ML_EXPD_DATA_CLEANUP=DEFERRED {error}");
+        }
     }
     fn receipt(&self, state: &State) -> io::Result<Receipt> {
         let root = self.config.root.to_str().ok_or_else(invalid)?;
@@ -248,7 +253,7 @@ impl Store {
             self.rebuild(request, directory, state, stale, cancelled)?;
         }
         Self::save(directory, &next)?;
-        Self::cleanup(directory)?;
+        Self::cleanup_ready(directory);
         Ok(next)
     }
     /// Make the tree from the parts, which stay until READY is saved. A stale tree
@@ -421,7 +426,7 @@ impl Store {
                     .publish(self.receipt(&state)?)
                     .map_err(|_| invalid())?;
                 // Finish a cleanup that a kill cut short after READY was saved.
-                Self::cleanup(&directory)?;
+                Self::cleanup_ready(&directory);
                 (state, Some(directory))
             }
             Command::Complete { .. } => {
