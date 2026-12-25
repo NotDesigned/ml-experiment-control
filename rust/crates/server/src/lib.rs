@@ -104,6 +104,9 @@ pub(crate) struct AppState {
     /// Jobs fetching their worker and code, apart from dataset transfers. Each is streamed
     /// from a file through a small buffer, so even all of these cost the server little.
     download_slots: Arc<tokio::sync::Semaphore>,
+    /// Commands and result downloads that run over SSH while the caller waits. One can last
+    /// an hour, so they never hold a permit that a short request needs.
+    gateway_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// A job that fails before its first report leaves no logs on some providers. These

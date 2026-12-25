@@ -43,7 +43,7 @@ pub(crate) mod wait;
 
 use active::{env_group, fetch_active_runs};
 use full_logs::{LogScan, enrich_full_logs};
-use output::{Output, confirm, hooks, printed, report, write_stdout_line};
+use output::{Output, confirm, finish, hooks, printed, report, write_stdout_line};
 
 pub(crate) type CommandResult = Result<Output, Box<dyn std::error::Error>>;
 

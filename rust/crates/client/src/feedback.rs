@@ -18,7 +18,7 @@ pub enum WaitExit {
 }
 
 /// A command, how one of its messages begins, and the category of that message.
-const CAUSES: [(&str, &str, &str); 12] = [
+const CAUSES: [(&str, &str, &str); 15] = [
     ("data", "data sync ", "DATA_SYNC_FAILED"),
     (
         "attach-eval",
@@ -53,6 +53,17 @@ const CAUSES: [(&str, &str, &str); 12] = [
     ("exec", "ephemeral exec ", "EXEC_COMMAND_FAILED"),
     ("exec", "exec ", "EXEC_NO_MACHINE"),
     ("attach-eval", "exec ", "ATTACH_EVAL_NO_MACHINE"),
+    ("exec", "stopped waiting for exec ", "EXEC_STILL_RUNNING"),
+    (
+        "attach-eval",
+        "stopped waiting for exec ",
+        "ATTACH_EVAL_STILL_RUNNING",
+    ),
+    (
+        "results",
+        "the collector job ended ",
+        "RESULTS_COLLECTOR_FAILED",
+    ),
     (
         "results",
         "timed out waiting for verified result publication",
@@ -227,6 +238,9 @@ fn classify(
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),
         }
+    } else if let Some(source) = err.source() {
+        // A command that printed its whole output first fails with the cause inside.
+        return classify(command, event, Some(source));
     } else {
         ("bug", "COMMAND_FAILED".into())
     };

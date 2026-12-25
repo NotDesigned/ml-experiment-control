@@ -147,6 +147,50 @@ async fn attach_eval_exec_delivers_only_owned_code_and_mounts_the_requested_atte
     assert_eq!(d.sbatch_calls(), 0);
 }
 
+/// Each of these requests lasts as long as its command, up to half an hour.
+#[tokio::test]
+async fn commands_on_a_gateway_leave_room_for_every_other_request() {
+    const COMMANDS: usize = 12;
+    let f = Fixture::new();
+    let root = f.root.path();
+    let app = http_app(&f, true);
+    let (calls, hold) = (root.join("calls"), root.join("hold"));
+    fs::write(&hold, "").unwrap();
+    fs::write(
+        root.join("fake-ssh"),
+        format!(
+            "#!/bin/sh\ncat > /dev/null\nprintf 'call\\n' >> {}\nwhile test -f {}; do sleep 0.05; done\nprintf 'half\\nML_EXPD_EXEC_EXIT=timeout\\n'\n",
+            quote(&calls),
+            quote(&hold)
+        ),
+    )
+    .unwrap();
+    let body = json!({"executor":f.profile.target.backend_id,"command":["true"]}).to_string();
+    let commands: Vec<_> = (0..COMMANDS)
+        .map(|_| {
+            let (app, body) = (app.clone(), body.clone());
+            tokio::spawn(async move { http_request(app, "POST", "/api/exec", &body).await })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let started = || fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+    while started() < COMMANDS && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (status, reply) = http_request(app, "GET", "/api/runs/demo", "").await;
+    fs::remove_file(&hold).unwrap();
+    assert_eq!(status, 200, "{reply}");
+    for command in commands {
+        let (status, reply) = command.await.unwrap();
+        assert_eq!(status, 200, "{reply}");
+        // The gateway ended this command at its limit and still sent its output.
+        assert_eq!(reply["state"], "TIMEOUT");
+        assert_eq!(reply["exit_code"], 124);
+        assert_eq!(reply["logs"][0], "half");
+        assert!(reply["logs"][1].as_str().unwrap().contains("600s"));
+    }
+}
+
 #[test]
 fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
     let d = Delivering::new();

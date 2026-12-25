@@ -202,22 +202,23 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                                     }
                                 }
                             }
+                            let failed = (doc["state"] == "FAILED").then(|| {
+                                let detail = doc["detail"].as_str().unwrap_or("");
+                                ml_exp_client::Error::Submit(format!(
+                                    "data sync {sync_id} failed ({detail})"
+                                ))
+                            });
                             if ctx.json {
-                                Output::Json(doc)
+                                finish(Output::Json(doc), failed.map(Into::into))?
+                            } else if let Some(error) = failed {
+                                return Err(error.into());
                             } else {
                                 let st = doc["state"].as_str().unwrap_or("UNKNOWN");
-                                let detail = doc["detail"].as_str().unwrap_or("");
                                 let dst = doc["dst_path"].as_str().unwrap_or("-");
                                 let regs: Vec<&str> = doc["registered_executors"]
                                     .as_array()
                                     .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
                                     .unwrap_or_default();
-                                if st == "FAILED" {
-                                    return Err(ml_exp_client::Error::Submit(format!(
-                                        "data sync {sync_id} failed ({detail})"
-                                    ))
-                                    .into());
-                                }
                                 let reg_str = if regs.is_empty() {
                                     String::new()
                                 } else {

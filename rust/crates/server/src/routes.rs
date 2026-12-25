@@ -8,6 +8,7 @@ pub fn app(auth: Auth, api: Option<Arc<api::Api>>) -> Router {
         effect_slots: Arc::new(tokio::sync::Semaphore::new(12)),
         data_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         download_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        gateway_slots: Arc::new(tokio::sync::Semaphore::new(12)),
     });
     Router::new()
         .route("/api/health", get(health))

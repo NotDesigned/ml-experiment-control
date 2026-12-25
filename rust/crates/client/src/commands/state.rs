@@ -33,12 +33,13 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
                     presentation::archive_file_list(&latest.project, &latest.run_id, listed, all)
                 }),
                 artifacts::Collection::Pending(summary) => {
+                    let ended = summary["outcome"].is_string();
                     let pending = serde_json::json!({
                         "project": latest.project,
                         "run_id": latest.run_id,
                         "submission_id": submission,
                         "status": if no_wait { "COLLECTING" } else { "UNPUBLISHED" },
-                        "timed_out": !no_wait,
+                        "timed_out": !no_wait && !ended,
                         "collector": summary,
                     });
                     ctx.show(pending, |_| {
@@ -46,7 +47,13 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StateCmd) -> CommandResult {
                             "{}/{}: archive unpublished ({}). {}",
                             latest.project,
                             latest.run_id,
-                            if no_wait { "no wait" } else { "wait timed out" },
+                            if ended {
+                                "its collector ended"
+                            } else if no_wait {
+                                "no wait"
+                            } else {
+                                "wait timed out"
+                            },
                             artifacts::collector_message(&summary)
                         )
                     })

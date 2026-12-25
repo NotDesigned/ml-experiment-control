@@ -96,6 +96,30 @@ fn polling_waits_until_the_budget_ends_or_the_scheduler_is_terminal_and_keeps_th
     }
 }
 
+/// Such a Run may never publish anything, so waiting for its results would never end.
+#[test]
+fn a_run_that_failed_or_was_stopped_ends_the_watch_without_results() {
+    for state in ["FAILED", "CANCELLED", "PREEMPTED", "TIMEOUT"] {
+        let watch = Watch::new(Duration::from_secs(60), selection()).unwrap();
+        let decision = watch
+            .accept(
+                value(Some("attempt-001"), state, "NOT_OBSERVED"),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                decision,
+                Decision::Complete {
+                    reason: End::Settled,
+                    ..
+                }
+            ),
+            "{state}"
+        );
+    }
+}
+
 #[test]
 fn a_preparation_can_bind_once_but_never_switch_or_lose_its_attempt() {
     let watch = Watch::new(Duration::from_secs(60), Selection::default()).unwrap();

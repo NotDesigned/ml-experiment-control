@@ -161,10 +161,14 @@ pub fn results(project: &str, run: &str, value: &Value) -> String {
         if let Some(summary) = value.get("collector") {
             lines.push(crate::artifacts::collector_message(summary));
         }
-        lines.push(format!(
-            "Results: {}; `ml-exp results` downloads them once published",
-            text(get(value, "status"), "collection requested")
-        ));
+        lines.push(if value["collector"]["outcome"].is_string() {
+            "Results: not published".into()
+        } else {
+            format!(
+                "Results: {}; `ml-exp results` downloads them once published",
+                text(get(value, "status"), "collection requested")
+            )
+        });
         return lines.join("\n");
     } else {
         lines.push(format!(

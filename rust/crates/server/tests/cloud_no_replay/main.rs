@@ -58,6 +58,7 @@ mod continuing;
 mod copies;
 mod data_syncs;
 mod direct_uploads;
+mod ended_attempts;
 mod exec_cancel;
 mod execute_once;
 mod gap_fills;

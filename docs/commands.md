@@ -41,6 +41,24 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+### Jobs that a command waits for
+
+`exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
+nonzero status when the job failed, was not confirmed, or still runs when the command
+stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
+tries every Run and names each one that failed.
+
+`--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
+job may wait for a machine for about as long, and is stopped when none came. A job that
+outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
+reads its output. The server keeps the last 4000 lines, on PAI at most 2 MiB. On a
+Slurm executor a command runs over SSH for at most 30 minutes, and the middle of an output
+over 960 KiB is left out.
+
+`attach-eval` evaluates the Attempt that gets the scores. `--checkpoint` takes a path or a
+name in its `state/`, and stops before the evaluation when nothing has that name. A score
+that is NaN or infinite is named and left out.
+
 ## Collected state
 
 | Command | Purpose |

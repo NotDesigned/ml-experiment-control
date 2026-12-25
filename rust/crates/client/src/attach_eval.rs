@@ -5,7 +5,7 @@
 //! `--metrics-file`), and appends the resulting `eval/*` scalar metrics directly back onto
 //! `<RUN>`'s Attempt via `/api/runs/{project}/{run}/attempts/{attempt}/derived-metrics`.
 use crate::{
-    Client, Error,
+    Client, Error, exec_follow,
     observation::{self, Selection},
     projects, read, sources, status,
 };

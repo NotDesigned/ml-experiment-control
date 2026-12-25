@@ -265,6 +265,10 @@ fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
             "ATTACH_EVAL_NO_MACHINE",
         ),
         (
+            "stopped waiting for exec 0123, which is still RUNNING",
+            "ATTACH_EVAL_STILL_RUNNING",
+        ),
+        (
             "--metrics-file /home/me/results.json is empty",
             "ATTACH_EVAL_METRICS_FILE_EMPTY",
         ),
@@ -309,4 +313,33 @@ fn a_name_that_looks_like_an_option_never_reaches_a_category() {
     let waiting = "still preparing, and no training job was submitted. Run this command again";
     let (_, message) = classify("submit", None, Some(&Error::Submit(waiting.into()))).unwrap();
     assert_ne!(message, "SUBMIT_PREPARATION_FAILED");
+}
+
+/// A failure that comes after a complete JSON document is the same failure as in text mode.
+#[test]
+fn a_failure_after_its_output_keeps_the_category_of_its_cause() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Printed(#[source] Box<dyn std::error::Error>);
+    let category = |command: &str, cause: Box<dyn std::error::Error>| {
+        classify(command, None, Some(&Printed(cause))).unwrap()
+    };
+    let failed = Error::Submit("ephemeral exec secret exited with code 2 (FAILED)".into());
+    assert_eq!(
+        category("exec", failed.into()),
+        ("friction", "EXEC_COMMAND_FAILED".into())
+    );
+    assert_eq!(
+        category("wait", WaitExit::Failed.into()),
+        ("friction", "WAIT_RUN_FAILED".into())
+    );
+    assert_eq!(
+        category("cancel", "secret".into()),
+        ("bug", "COMMAND_FAILED".into())
+    );
+    let collector = Error::Submit("the collector job ended FAILED (secret)".into());
+    assert_eq!(
+        category("results", collector.into()).1,
+        "RESULTS_COLLECTOR_FAILED"
+    );
 }

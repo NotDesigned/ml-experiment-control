@@ -389,8 +389,22 @@ impl Service {
             confirmation: format!("SYNC {action}"),
         };
         let sync = self.synchronize(action, &request, now, cancelled)?;
+        // A job that was killed leaves no receipt. Only a worker that reported can prove it.
+        let ended = self
+            .outbox
+            .optional_status(&prepared.execution.job)?
+            .is_some_and(|status| has_ended(&status));
+        let receipt = self
+            .exchange_saved(&prepared)?
+            .filter(|_| ended)
+            .map(|saved| saved.evidence.worker.receipt.is_some());
+        let package = prepared
+            .execution
+            .package()
+            .map_err(why!(cloud::Error::evidence()))?;
         Ok(
-            json!({"submission_id":action,"status":"COLLECTING","download_available":false,"scheduler_mutation_performed":true,"training_replayed":false,"synchronization":sync["synchronization"]}),
+            json!({"submission_id":action,"status":"COLLECTING","download_available":false,"scheduler_mutation_performed":true,"training_replayed":false,"synchronization":sync["synchronization"],
+            "executor":prepared.execution.backend_id,"run_ended":ended,"exit_receipt":receipt,"output_path":package.config.output_path()}),
         )
     }
     pub fn acknowledge_artifacts(

@@ -226,10 +226,10 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
         }
     }
 
-    let mut doc = client.start_exec(&exec_body)?;
+    let doc = client.start_exec(&exec_body)?;
     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
-    let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();
     if !opts.json_mode {
+        let kind = doc["kind"].as_str().unwrap_or("pai-dlc");
         let jid = doc["job_id"]
             .as_str()
             .map(|j| format!(" ({j})"))
@@ -239,86 +239,44 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
             opts.gpus, opts.project, opts.run_id
         );
     }
-
-    let mut printed_lines = 0usize;
-    let mut captured_json: Option<String> = None;
-    let mut consume_logs = |d: &Value| {
-        if let Some(arr) = d.get("logs").and_then(Value::as_array) {
-            for line in arr.iter().skip(printed_lines) {
-                if let Some(s) = line.as_str() {
-                    if let Some(rest) = s.strip_prefix(ATTACH_EVAL_JSON_MARKER) {
-                        captured_json = Some(rest.trim().to_owned());
-                    } else if !opts.json_mode {
-                        println!("{s}");
-                    }
-                }
-            }
-            printed_lines = arr.len();
+    let mut show = |line: &str| {
+        if !opts.json_mode && !line.starts_with(ATTACH_EVAL_JSON_MARKER) {
+            println!("{line}");
         }
     };
-    consume_logs(&doc);
-
-    let is_terminal = |s: &str| {
-        matches!(
-            s,
-            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
-        )
-    };
-    if matches!(kind.as_str(), "pai-dlc" | "agent")
-        && !is_terminal(doc["state"].as_str().unwrap_or(""))
-    {
-        let poll_interval = if kind == "agent" {
-            std::time::Duration::from_millis(600)
-        } else {
-            std::time::Duration::from_secs(2)
-        };
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(opts.time_seconds.saturating_add(180));
-        let mut transient_errs = 0u32;
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(poll_interval);
-            match client.get(&format!("/api/exec/{exec_id}?lines=4000")) {
-                Ok(next_doc) => {
-                    transient_errs = 0;
-                    doc = next_doc;
-                }
-                Err(err)
-                    if crate::transport::is_transient_poll_error(&err) && transient_errs < 8 =>
-                {
-                    transient_errs += 1;
-                    std::thread::sleep(std::time::Duration::from_secs(
-                        u64::from(transient_errs).min(8),
-                    ));
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-            consume_logs(&doc);
-            if is_terminal(doc["state"].as_str().unwrap_or("")) {
-                break;
-            }
-        }
-        if let Some(error) = client.abandon_exec(&doc) {
-            return Err(error);
-        }
+    let allowed = std::time::Duration::from_secs(opts.time_seconds.saturating_add(180));
+    let doc = exec_follow::follow(client, doc, Some(allowed), &mut show)?;
+    if let Some(told) = exec_follow::still_going(&doc) {
+        return Err(Error::Submit(format!(
+            "{told} No metrics were attached to {}/{}",
+            opts.project, opts.run_id
+        )));
     }
+    // The scores are in the last lines, whatever was written before them.
+    let said = |start: &str| {
+        let mut lines = doc["logs"].as_array().into_iter().flatten().rev();
+        lines.find_map(|line| line.as_str()?.strip_prefix(start))
+    };
 
     let exec_state = doc["state"].as_str().unwrap_or("UNKNOWN");
     let exit_code = doc["exit_code"].as_i64().unwrap_or(1);
     if exec_state != "SUCCEEDED" || exit_code != 0 {
+        let reason = said("[attach-eval] ERROR: ")
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
         return Err(Error::Submit(format!(
-            "attach-eval job {exec_id} finished with state={exec_state} exit_code={exit_code}; no metrics were attached to {}/{}",
+            "attach-eval job {exec_id} finished with state={exec_state} exit_code={exit_code}{reason}; no metrics were attached to {}/{}",
             opts.project, opts.run_id
         )));
     }
 
-    let raw_payload = captured_json.ok_or_else(|| {
-        Error::Submit(
-            "attach-eval job exited 0, but evaluation wrapper payload marker was missing from logs"
-                .into(),
-        )
+    let raw_payload = said(ATTACH_EVAL_JSON_MARKER).ok_or_else(|| {
+        Error::Submit(format!(
+            "attach-eval job {exec_id} exited 0, but the last lines of its output lack the scores, so none were attached. `ml-exp get /api/exec/{exec_id}` reads that output"
+        ))
     })?;
-    let raw_objs: Vec<Value> = serde_json::from_str(&raw_payload).map_err(|_| Error::Response)?;
+    let raw_objs: Vec<Value> =
+        serde_json::from_str(raw_payload.trim()).map_err(|_| Error::Response)?;
     let (jsonl, summary) = normalize_eval_objects_to_derived_jsonl(
         &raw_objs,
         &opts.metric_prefix,

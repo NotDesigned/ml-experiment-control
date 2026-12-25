@@ -206,6 +206,7 @@ impl Service {
             env.insert("SOURCE_DIR".into(), source);
             env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
         }
+        let timeout_secs = req.max_time_seconds.clamp(10, 1800);
         let payload = serde_json::to_vec(&json!({
             "exec_id": exec_id,
             "eval_root": evaluation.then_some(&backend.profile.run_root),
@@ -214,12 +215,13 @@ impl Service {
             "env": env,
             "command": req.command,
             "script": req.script,
+            "max_time_seconds": timeout_secs,
         }))
         .map_err(why!(Error::Authority))?;
 
         let mut ssh = backend.ssh.clone();
-        let timeout_secs = req.max_time_seconds.clamp(10, 1800);
-        ssh.budget.timeout = std::time::Duration::from_secs(timeout_secs);
+        // The launcher ends the command in time, and then still sends the end of its output.
+        ssh.budget.timeout = std::time::Duration::from_secs(timeout_secs + 15);
         let result = ssh
             .run(
                 [SLURM_EXEC_LAUNCHER.to_owned()],
@@ -231,9 +233,13 @@ impl Service {
 
         let mut logs = Vec::new();
         let mut parsed_exit = None;
+        let mut timed_out = result.timed_out;
         for line in String::from_utf8_lossy(&result.stdout.bytes).lines() {
             if let Some(tail) = line.strip_prefix(EXIT_MARKER) {
-                if let Ok(code) = tail.trim().parse::<i32>() {
+                if tail.trim() == "timeout" {
+                    timed_out = true;
+                    parsed_exit = Some(124);
+                } else if let Ok(code) = tail.trim().parse::<i32>() {
                     parsed_exit = Some(code);
                 }
                 continue;
@@ -244,7 +250,12 @@ impl Service {
             logs.push(line.to_owned());
         }
         let exit_code = parsed_exit.or(result.exit_code).unwrap_or(1);
-        let state = if result.timed_out {
+        if timed_out {
+            logs.push(format!(
+                "[ml-exp exec] stopped after {timeout_secs}s. A command over SSH runs at most 1800s"
+            ));
+        }
+        let state = if timed_out {
             "TIMEOUT"
         } else if exit_code == 0 {
             "SUCCEEDED"
@@ -267,10 +278,45 @@ impl Service {
 // Evaluation data belongs on the configured filesystem. Keep it separate
 // from the delivered snapshot and the mounted Attempt, even on child failure.
 const SLURM_EXEC_LAUNCHER: &str = r#"python3 -u -c '
-import json, os, pathlib, subprocess, sys, tempfile
+import json, os, pathlib, signal, subprocess, sys, tempfile, threading, time
 cfg = json.load(sys.stdin)
 root = cfg.get("eval_root")
 prefix = ".ml-exp-exec-" + cfg["exec_id"] + "-"
+
+def stop(process, number):
+    try:
+        os.killpg(process.pid, number)
+    except ProcessLookupError:
+        pass
+
+# Ends all that the command started, also what outlives it in the background.
+def expire(process, late):
+    late.set()
+    stop(process, signal.SIGTERM)
+    time.sleep(3)
+    stop(process, signal.SIGKILL)
+
+# The server takes 1 MiB of stdout and 256 KiB of stderr. Send the start and the end of each.
+def relay(process, source, number, room):
+    start, end, lost = room, b"", 0
+    try:
+        with open(number, "wb", closefd=False) as target:
+            for data in iter(lambda: source.read1(65536), b""):
+                target.write(data[:start])
+                target.flush()
+                data, start = data[start:], max(0, start - len(data))
+                end += data
+                if len(end) > room:
+                    lost += len(end) - room
+                    end = end[-room:]
+            if lost:
+                cut = end.find(b"\n") + 1
+                note = "\n[ml-exp exec] %d bytes of output are left out here\n" % (lost + cut)
+                end = note.encode() + end[cut:]
+            target.write(end)
+    except BrokenPipeError:
+        stop(process, signal.SIGTERM)
+
 with tempfile.TemporaryDirectory(prefix=prefix, dir=root or "/tmp") as directory:
     work = pathlib.Path(directory)
     mdir = work / "mounted_runs"
@@ -292,9 +338,27 @@ with tempfile.TemporaryDirectory(prefix=prefix, dir=root or "/tmp") as directory
         sp.write_text(script, encoding="utf-8")
         env["ML_EXP_SCRIPT"] = str(sp)
     env["PYTHONUNBUFFERED"] = "1"
-    p = subprocess.run(cmd or [sys.executable or "python3", "-u", str(sp)], cwd=directory, env=env)
-print(f"ML_EXPD_EXEC_EXIT={p.returncode}", flush=True)
-sys.exit(p.returncode)
+    p = subprocess.Popen(cmd or [sys.executable or "python3", "-u", str(sp)], cwd=directory, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    relays = [threading.Thread(target=relay, args=(p, p.stdout, 1, 480 << 10)),
+              threading.Thread(target=relay, args=(p, p.stderr, 2, 120 << 10))]
+    for thread in relays:
+        thread.start()
+    late = threading.Event()
+    limit = threading.Timer(cfg.get("max_time_seconds"), expire, (p, late))
+    limit.daemon = True
+    limit.start()
+    code = p.wait()
+    for thread in relays:
+        thread.join()
+    limit.cancel()
+    if late.is_set():
+        stop(p, signal.SIGKILL)
+if late.is_set():
+    print("\nML_EXPD_EXEC_EXIT=timeout", flush=True)
+    sys.exit(124)
+print(f"ML_EXPD_EXEC_EXIT={code}", flush=True)
+sys.exit(code)
 '"#;
 
 #[test]

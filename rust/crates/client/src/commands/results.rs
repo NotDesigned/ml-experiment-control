@@ -201,7 +201,15 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             };
             collected.push((latest.project, latest.run_id, val));
         }
-        if ctx.json {
+        let failed = collected
+            .iter()
+            .any(|(_, _, v)| v["collector"]["outcome"].is_string())
+            .then(|| {
+                ml_exp_client::Error::Submit(
+                    "the collector job ended without publishing results".into(),
+                )
+            });
+        let output = if ctx.json {
             if collected.len() == 1 {
                 Output::Json(collected.remove(0).2)
             } else {
@@ -231,7 +239,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
                             .get("status")
                             .and_then(|x| x.as_str())
                             .unwrap_or("collection requested");
-                        if let Some(summary) = v.get("collector") {
+                        if v["collector"]["outcome"].is_string() {
+                            format!("{r}: {}", artifacts::collector_message(&v["collector"]))
+                        } else if let Some(summary) = v.get("collector") {
                             format!("{r}: {st} ({})", artifacts::collector_message(summary))
                         } else {
                             format!("{r}: {st}")
@@ -243,6 +253,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
         } else {
             let (p, r, v) = &collected[0];
             Output::Text(presentation::results(p, r, v))
-        }
+        };
+        finish(output, failed.map(Into::into))?
     })
 }

@@ -266,7 +266,22 @@ async fn start_exec(
         .collect();
 
     let timeout = Duration::from_secs(req.max_time_seconds.clamp(30, 300) + 20);
-    http_effect::execute_timeout(state, OnTimeout::Effect, timeout, move |api_svc, now_f| {
+    // PAI and agents answer with a job at once. A gateway answers when the command has ended.
+    let on_gateway = state.api.as_ref().is_some_and(|api| {
+        req.executor.as_deref().is_some_and(|executor| {
+            !api.cloud().is_some_and(|cloud| cloud.accepts(executor))
+                && api
+                    .submissions()
+                    .is_some_and(|slurm| slurm.accepts(executor))
+        })
+    });
+    let slots = if on_gateway {
+        state.gateway_slots.clone()
+    } else {
+        state.effect_slots.clone()
+    };
+    let effect = OnTimeout::Effect;
+    http_effect::execute_within(state, slots, effect, timeout, move |api_svc, now_f| {
         let chosen_exec = req
             .executor
             .clone()

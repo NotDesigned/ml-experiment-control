@@ -10,6 +10,7 @@ use ml_exp_io::{create_private_dir, write_atomic};
 mod commands;
 mod errors;
 mod observation;
+mod outcomes;
 use observation::serve_responses;
 
 fn command(home: &Path) -> Command {

@@ -51,28 +51,40 @@ pub(crate) fn report(
     } else {
         Output::Text(ml_exp_client::submit::report_any(&value))
     };
-    let Some(reason) = failed else {
+    finish(output, failed.map(Into::into))
+}
+
+/// The output, or the failure of a command whose output is complete, printed first.
+pub(crate) fn finish(
+    output: Output,
+    failed: Option<Box<dyn std::error::Error>>,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let Some(error) = failed else {
         return Ok(output);
     };
     match output {
         Output::Json(value) => write_stdout_line(&serde_json::to_string_pretty(&value)?)?,
         Output::Text(text) => write_stdout_line(&text)?,
     }
-    Err(Box::new(Reported(reason)))
+    Err(Box::new(Reported(error)))
 }
 
 /// A failure whose complete output is already on stdout, so `--json` adds no second
 /// document for it.
 #[derive(Debug)]
-pub(crate) struct Reported(pub(crate) String);
+pub(crate) struct Reported(pub(crate) Box<dyn std::error::Error>);
 
 impl std::fmt::Display for Reported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{}", self.0)
     }
 }
 
-impl std::error::Error for Reported {}
+impl std::error::Error for Reported {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
 
 /// Show what will be spent and ask only when `--confirm` was requested (`!yes`).
 pub(crate) fn confirm(summary: &str, yes: bool) -> Result<bool, ml_exp_client::Error> {

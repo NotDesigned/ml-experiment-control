@@ -9,7 +9,38 @@ fn exec_adapter(backend: &Backend, gpus: u32) -> &Adapter<Shared> {
     }
 }
 
+/// The Attempt that `attach-eval` names for this Run, because its scores go there.
+fn evaluated_attempt<'a>(env: &'a BTreeMap<String, String>, run: &str) -> Option<&'a str> {
+    let evaluated = env.contains_key("ML_EXP_ATTACH_EVAL_ARGV_JSON")
+        && env
+            .get("ML_EXP_ATTACH_EVAL_RUN")
+            .is_some_and(|id| id == run);
+    let attempt = env.get("ML_EXP_ATTACH_EVAL_ATTEMPT")?;
+    evaluated.then_some(attempt.as_str())
+}
+
 impl Service {
+    /// This Attempt, which must exist and still have its `state/`. The current one is not
+    /// checked, as in every other exec.
+    fn existing_state(&self, project: &str, run: &str, attempt: &str) -> cloud::Result<String> {
+        if attempt != self.current_attempt(project, run)? {
+            let prepared = self
+                .saved_attempt(project, run, attempt)?
+                .ok_or_else(missing)?;
+            if matches!(
+                self.purge_summary(&prepared)?["status"].as_str(),
+                Some("PURGING" | "PURGED")
+            ) {
+                return Err(cloud::Error {
+                    code: "STATE_SOURCE_PURGED".into(),
+                    http_status: Some(422),
+                    uncertain: false,
+                });
+            }
+        }
+        Ok(attempt.into())
+    }
+
     /// Submit a 0-GPU read-only CPFS ephemeral diagnostic job on PAI without touching
     /// the main Run registry.
     pub fn start_ephemeral_exec(
@@ -68,7 +99,10 @@ impl Service {
             if inferred_project.is_none() {
                 inferred_project = Some(proj.clone());
             }
-            let attempt_id = self.current_attempt(&proj, &run_id)?;
+            let attempt_id = match evaluated_attempt(&req.env, &run_id) {
+                Some(attempt) => self.existing_state(&proj, &run_id, attempt)?,
+                None => self.current_attempt(&proj, &run_id)?,
+            };
             let state_path = format!(
                 "{}/{proj}/{run_id}/{attempt_id}/state",
                 backend.definition.run_root.trim_end_matches('/')

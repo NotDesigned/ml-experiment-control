@@ -188,37 +188,115 @@ class Tests(unittest.TestCase):
                 decoded = runpy.run_path(str(module))["cfg"]
             self.assertEqual(decoded, {"script": script})
 
-    def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
-        import io
-        import runpy
+    def slurm_exec(self, **cfg):
         import shlex
-        from contextlib import redirect_stdout
-        from unittest.mock import Mock
 
-        root = self.path.parent.resolve()
         server = Path(__file__).resolve().parents[1] / "crates/server/src"
         source = server / "backends/slurm/service/engine/exec.rs"
         launcher = source.read_text().split('const SLURM_EXEC_LAUNCHER: &str = r#"', 1)[1]
         command = shlex.split(launcher.split('"#;', 1)[0])
         self.assertEqual(command[:3], ["python3", "-u", "-c"])
         self.assertEqual(len(command), 4)
-        script = root / "launcher.py"
-        script.write_text(command[-1])
-        cfg = {"exec_id": "fixture", "eval_root": str(root), "script": "# fixture",
-               "env": {"TMPDIR": "/tmp"}}
+        return subprocess.run([sys.executable, *command[1:]], capture_output=True, timeout=60,
+                              input=json.dumps({"exec_id": "fixture", **cfg}).encode())
 
-        def child(argv, *, cwd, env):
-            self.assertEqual(Path(cwd).parent, root)
-            for key in ("TMPDIR", "TMP", "TEMP"):
-                self.assertEqual(env[key], cwd)
-            self.assertEqual(Path(argv[-1]).read_text(), cfg["script"])
-            return Mock(returncode=7)
+    def test_slurm_eval_stages_and_cleans_on_the_configured_filesystem(self):
+        root = self.path.parent.resolve()
+        script = "import os, sys; print(os.getcwd(), *map(os.environ.get, ('TMPDIR', 'TMP', 'TEMP')), " \
+                 "open(sys.argv[0]).readline().strip(), sep='\\n'); sys.exit(7)"
+        done = self.slurm_exec(eval_root=str(root), script="# fixture\n" + script,
+                               env={"TMPDIR": "/tmp"})
+        cwd, tmpdir, tmp, temp, head, marker = done.stdout.decode().splitlines()
+        self.assertEqual(Path(cwd).parent, root)
+        self.assertEqual({tmpdir, tmp, temp}, {cwd})
+        self.assertEqual(head, "# fixture")
+        self.assertEqual((marker, done.returncode), ("ML_EXPD_EXEC_EXIT=7", 7))
+        self.assertFalse(Path(cwd).exists())
 
-        with patch.object(sys, "stdin", io.StringIO(json.dumps(cfg))), redirect_stdout(io.StringIO()), \
-                patch.object(subprocess, "run", side_effect=child) as run, self.assertRaises(SystemExit) as exc:
-            runpy.run_path(str(script))
-        self.assertEqual(exc.exception.code, 7)
-        self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+    def test_slurm_exec_sends_the_end_of_a_long_output(self):
+        """The server keeps the first MiB. The scores of an evaluation are in the last line."""
+        done = self.slurm_exec(script="for i in range(60000): print(i, 'x' * 40)\nprint('SCORES')")
+        self.assertLess(len(done.stdout), 1024 * 1024)
+        lines = done.stdout.decode().splitlines()
+        self.assertEqual(lines[0].split()[0], "0")
+        self.assertEqual(lines[-3].split()[0], "59999")
+        self.assertEqual(lines[-2:], ["SCORES", "ML_EXPD_EXEC_EXIT=0"])
+        self.assertEqual(sum("bytes of output are left out here" in line for line in lines), 1)
+
+    def test_slurm_exec_stops_the_whole_command_at_its_limit(self):
+        script = "import subprocess, sys, time; print('started', flush=True); " \
+                 "print(subprocess.Popen(['sleep', '50']).pid, flush=True); "
+        # The command itself may have ended, and left a child that keeps its output open.
+        for last in ("time.sleep(50)", "sys.exit(0)"):
+            done = self.slurm_exec(script=script + last, max_time_seconds=1)
+            started, child, _, marker = done.stdout.decode().splitlines()
+            self.assertEqual((started, marker), ("started", "ML_EXPD_EXEC_EXIT=timeout"))
+            state = Path("/proc") / child / "stat"
+            self.assertTrue(not state.exists() or state.read_text().split()[2] == "Z")
+
+    def test_pai_exec_pushes_the_last_lines_within_the_request_limit(self):
+        import io
+        import runpy
+        import shutil
+        import uuid
+        from contextlib import redirect_stdout
+        from unittest.mock import MagicMock
+
+        server = Path(__file__).resolve().parents[1] / "crates/server/src"
+        source = server / "backends/cloud/service/engine/exec.rs"
+        launcher = source.read_text().split("fn build_exec_launcher_python()", 1)[1]
+        script = self.path.parent / "launcher.py"
+        script.write_text(launcher.split('r#"', 1)[1].split('"#', 1)[0], encoding="utf-8")
+        cfg = {"exec_id": uuid.uuid4().hex, "output_url": "http://server.invalid", "output_token": "t"}
+        self.addCleanup(shutil.rmtree, f"/tmp/ml-exp-exec-{cfg['exec_id']}", True)
+        many = "for i in range(3000): print(i, 'x' * 1000)\nprint('SCORES')"
+        for command, end, least in ((many, "SCORES", 1000), ("print('x' * 2000000)", "x" * 2000000, 1)):
+            cfg["script"] = command
+            pushed = MagicMock()
+            with patch.object(sys, "argv", ["fixture", json.dumps(cfg)]), redirect_stdout(io.StringIO()), \
+                    patch("urllib.request.urlopen", pushed), self.assertRaises(SystemExit) as exc:
+                runpy.run_path(str(script))
+            self.assertEqual(exc.exception.code, 0)
+            bodies = [call.args[0].data for call in pushed.call_args_list]
+            self.assertLess(max(map(len, bodies)), 2 * 1024 * 1024)
+            last = json.loads(bodies[-1])
+            self.assertTrue(last["lines"] and last["lines"][-1] == end)
+            self.assertEqual((last["exit_code"], last["finished"]), (0, True))
+            self.assertGreaterEqual(len(last["lines"]), least)
+
+    def attach_eval(self, state, code, checkpoint=""):
+        client = Path(__file__).resolve().parents[1] / "crates/client/src/attach_eval/wrapper.rs"
+        wrapper = client.read_text().split("pub fn build_attach_eval_python_wrapper()", 1)[1]
+        env = {**os.environ, "MOUNTED_RUNS_JSON": json.dumps({"r": str(state)}),
+               "ML_EXP_ATTACH_EVAL_RUN": "r", "ML_EXP_ATTACH_EVAL_CKPT_HINT": checkpoint,
+               "ML_EXP_ATTACH_EVAL_ARGV_JSON": json.dumps([sys.executable, "-c", code])}
+        return subprocess.run([sys.executable, "-c", wrapper.split('r#"', 1)[1].split('"#', 1)[0]],
+                              capture_output=True, encoding="utf-8", cwd=state, env=env, timeout=60)
+
+    def test_attach_eval_keeps_the_scores_beside_a_nan_and_an_invalid_byte(self):
+        code = "import os, sys; sys.stdout.buffer.write(b'\\xff\\nML_EXP_METRIC {\"inline\": -Infinity}\\n'); " \
+               "open(os.environ['EVAL_RESULTS_PATH'], 'w').write('{\"acc\": 0.5, \"loss\": NaN, \"big\": 1e999}')"
+        done = self.attach_eval(self.path.parent, code)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        payload = done.stdout.split("ML_EXPD_ATTACH_EVAL_JSON=", 1)[1]
+        self.assertEqual(json.loads(payload, parse_constant=self.fail),
+                         [{"acc": 0.5, "loss": None, "big": None}, {"inline": None}])
+        self.assertIn("NaN or Infinity: loss, big, inline", done.stdout)
+
+    def test_attach_eval_never_replaces_the_checkpoint_that_was_named(self):
+        state = self.path.parent
+        for name in ("step_100.pt", "step_200.pt"):
+            (state / name).touch()
+        code = "import os; print('evaluated', os.environ['CHECKPOINT_PATH'])"
+        for checkpoint, used in ((None, "step_200.pt"), ("step_100.pt", "step_100.pt"), ("step_100", "step_100.pt")):
+            done = self.attach_eval(state, code, checkpoint or "")
+            self.assertIn(f"evaluated {state / used}", done.stdout)
+        for checkpoint in ("step_300", str(state / "step_300.pt")):
+            done = self.attach_eval(state, code, checkpoint)
+            self.assertEqual(done.returncode, 2)
+            self.assertNotIn("evaluated /", done.stdout)
+            self.assertIn("ERROR: nothing in state/ is named", done.stdout)
+            self.assertIn("step_100.pt, step_200.pt", done.stdout)
 
     def test_attach_eval_collects_only_fresh_outputs(self):
         import io

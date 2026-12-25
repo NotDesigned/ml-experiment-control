@@ -110,12 +110,23 @@ pub(crate) async fn execute_timeout(
     timeout: Duration,
     effect: impl FnOnce(&api::Api, f64) -> Result<Value, Error> + Send + 'static,
 ) -> Reply {
+    let slots = state.effect_slots.clone();
+    execute_within(state, slots, on_timeout, timeout, effect).await
+}
+/// As `execute_timeout`, with a permit of `slots` instead of one of the short requests.
+pub(crate) async fn execute_within(
+    state: Arc<AppState>,
+    slots: Arc<tokio::sync::Semaphore>,
+    on_timeout: OnTimeout,
+    timeout: Duration,
+    effect: impl FnOnce(&api::Api, f64) -> Result<Value, Error> + Send + 'static,
+) -> Reply {
     let api = state.api.clone().ok_or(Error {
         status: 501,
         code: "LOCAL_SERVICES_NOT_CONFIGURED",
         detail: "local experiment services are not configured",
     })?;
-    let Ok(permit) = state.effect_slots.clone().try_acquire_owned() else {
+    let Ok(permit) = slots.try_acquire_owned() else {
         let mut response = failure(Error {
             status: 429,
             code: if matches!(on_timeout, OnTimeout::NoEffect) {
@@ -212,6 +223,7 @@ pub(crate) mod tests {
             Arc::new(AppState {
                 data_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 download_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+                gateway_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 auth: crate::Auth {
                     token: TOKEN.into(),
                 },

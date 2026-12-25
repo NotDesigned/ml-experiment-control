@@ -1,5 +1,6 @@
 //! Run a diagnostic command.
 use super::*;
+use ml_exp_client::exec_follow;
 
 pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
     let Context {
@@ -120,24 +121,10 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
     if !shared_data.is_empty() {
         body["shared_data"] = serde_json::json!(shared_data);
     }
-    let mut doc = client.start_exec(&body)?;
+    let doc = client.start_exec(&body)?;
     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
-    let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();
-    let mut printed_lines = 0usize;
-    let emit_new_lines = |d: &serde_json::Value, printed: &mut usize, json_mode: bool| {
-        if json_mode {
-            return;
-        }
-        if let Some(arr) = d.get("logs").and_then(|v| v.as_array()) {
-            for line in arr.iter().skip(*printed) {
-                if let Some(s) = line.as_str() {
-                    println!("{s}");
-                }
-            }
-            *printed = arr.len();
-        }
-    };
     if !ctx.json {
+        let kind = doc["kind"].as_str().unwrap_or("pai-dlc");
         let ex_name = doc["executor"].as_str().unwrap_or("?");
         let jid = doc["job_id"]
             .as_str()
@@ -145,55 +132,44 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
             .unwrap_or_default();
         eprintln!("[ml-exp exec] {exec_id} on {ex_name}{jid} ({kind})");
     }
-    emit_new_lines(&doc, &mut printed_lines, ctx.json);
-    let is_terminal = |s: &str| {
-        matches!(
-            s,
-            "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT" | "PREEMPTED"
-        )
+    let mut show = |line: &str| {
+        if !ctx.json {
+            println!("{line}");
+        }
     };
-    if !detach
-        && matches!(kind.as_str(), "pai-dlc" | "agent")
-        && !is_terminal(doc["state"].as_str().unwrap_or(""))
-    {
-        let poll_interval = if kind == "agent" {
-            std::time::Duration::from_millis(500)
-        } else {
-            std::time::Duration::from_secs(2)
-        };
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(time.saturating_add(120));
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(poll_interval);
-            doc = client.get(&format!("/api/exec/{exec_id}?lines=4000"))?;
-            emit_new_lines(&doc, &mut printed_lines, ctx.json);
-            if is_terminal(doc["state"].as_str().unwrap_or("")) {
-                break;
-            }
-        }
-        if let Some(error) = client.abandon_exec(&doc) {
-            return Err(error.into());
-        }
+    let allowed = std::time::Duration::from_secs(time.saturating_add(120));
+    let doc = exec_follow::follow(client, doc, (!detach).then_some(allowed), &mut show)?;
+    let failed = failure(&doc, detach).map(ml_exp_client::Error::Submit);
+    if ctx.json {
+        return finish(Output::Json(doc), failed.map(Into::into));
     }
-    Ok(if ctx.json {
-        Output::Json(doc)
-    } else {
-        let state = doc["state"].as_str().unwrap_or("UNKNOWN");
-        let exit_code = doc["exit_code"].as_i64();
-        if !detach {
-            eprintln!(
-                "[ml-exp exec] finished state={state} exit_code={}",
-                exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".into())
-            );
-        }
-        if let Some(code) = exit_code.filter(|&c| c != 0) {
-            return Err(ml_exp_client::Error::Submit(format!(
-                "ephemeral exec {exec_id} exited with code {code} ({state})"
-            ))
-            .into());
-        }
-        Output::Text(String::new())
-    })
+    if !detach && exec_follow::ended(&doc) {
+        eprintln!(
+            "[ml-exp exec] finished state={} exit_code={}",
+            doc["state"].as_str().unwrap_or("UNKNOWN"),
+            doc["exit_code"]
+                .as_i64()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into())
+        );
+    }
+    match failed {
+        Some(error) => Err(error.into()),
+        None => Ok(Output::Text(String::new())),
+    }
+}
+
+/// Why this is no success, although the last reply is complete.
+fn failure(exec: &serde_json::Value, detached: bool) -> Option<String> {
+    let id = exec["exec_id"].as_str().unwrap_or("");
+    let state = exec["state"].as_str().unwrap_or("UNKNOWN");
+    if let Some(code) = exec["exit_code"].as_i64().filter(|code| *code != 0) {
+        return Some(format!(
+            "ephemeral exec {id} exited with code {code} ({state})"
+        ));
+    }
+    if state == "SUCCEEDED" || detached && !exec_follow::ended(exec) {
+        return None;
+    }
+    exec_follow::still_going(exec).or_else(|| Some(format!("ephemeral exec {id} ended {state}")))
 }

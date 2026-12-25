@@ -57,6 +57,7 @@ Status/metrics/log reads do not submit, collect, retry or refresh a provider.
 `--state` binds observation to saved dependencies and the original Attempt.
 `status --watch --seconds N` polls that Attempt for a bounded client interval;
 it does not switch to a later Attempt or authorize a restart.
+It ends earlier when the Attempt failed or was stopped, or has published its results.
 The interval is checked between polls; an in-flight HTTP read keeps its own
 request timeout and can finish after the polling interval.
 Absent/stale evidence remains unknown. Poll timestamps are not training heartbeats;
@@ -272,6 +273,15 @@ use `run sync` above when you need to retain that identity explicitly. Collectio
 does not rerun training or require a replacement training Run. Missing backend
 files cannot be reconstructed by collecting, and original FAILED scheduler
 history stays FAILED. Delayed offline logs remain pending, not proof of success.
+
+`ml-exp results RUN --collect` stops waiting as soon as both the Run and that job have
+ended. If nothing was published, the command fails and names the directory that still holds
+the outputs. While the Run is active it keeps waiting, because the Run publishes its results
+itself when it finishes. A Run that was killed leaves no exit receipt. Its results can still
+be published once it has ended and every checkpoint has
+[a verified copy](#checkpoint-copies-and-the-state-purge); until then read the files with
+`ml-exp exec`. Every `--collect` of a submission reads the same job. After a FAILED one,
+[one explicit retry](#native-cpu-sync-recovery) is possible when the Run has ended.
 
 The CPU job takes the backend's `result_job` limits, by default 2 CPUs, 4 GiB and
 6 hours. Set it in the backend's entry in `cloud_config`, for example

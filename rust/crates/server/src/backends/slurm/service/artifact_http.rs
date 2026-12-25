@@ -37,7 +37,7 @@ pub(crate) async fn download(
     let api = state.api.clone().ok_or_else(invalid)?;
     let service = api.slurm_only()?;
     let permit = state
-        .effect_slots
+        .gateway_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| crate::error::Error {

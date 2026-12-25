@@ -215,11 +215,20 @@ env = os.environ.copy()
 out_url = cfg.get("output_url")
 out_tok = cfg.get("output_token")
 
+def last_lines(lines):
+    kept, room = [], 2044 * 1024  # The server refuses a body over 2 MiB.
+    for line in reversed(lines[-4000:]):
+        room -= len(json.dumps(line)) + 2
+        if room < 0:
+            break
+        kept.append(line)
+    return kept[::-1]
+
 def push_output(lines_buf, exit_code=None, finished=False):
     if not out_url or not out_tok:
         return
     body = json.dumps({
-        "lines": lines_buf[-4000:],
+        "lines": last_lines(lines_buf),
         "exit_code": exit_code,
         "finished": finished,
     }).encode("utf-8")

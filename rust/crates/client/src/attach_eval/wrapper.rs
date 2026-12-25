@@ -3,26 +3,14 @@ use super::*;
 
 /// Build the remote Python wrapper executed inside `/api/exec` for `ml-exp attach-eval`.
 pub fn build_attach_eval_python_wrapper() -> &'static str {
-    r#"import json, os, pathlib, re, subprocess, sys
+    r#"import json, math, os, pathlib, re, subprocess, sys
 
 mounts = json.loads(os.environ.get("MOUNTED_RUNS_JSON") or "{}")
 target_run = os.environ.get("ML_EXP_ATTACH_EVAL_RUN", "")
 state_path = mounts.get(target_run) or (next(iter(mounts.values())) if mounts else "")
 ckpt_hint = os.environ.get("ML_EXP_ATTACH_EVAL_CKPT_HINT", "").strip()
 
-def discover_checkpoint(root_str, hint):
-    if not root_str:
-        return None
-    root = pathlib.Path(root_str)
-    if not root.exists():
-        return None
-    if hint:
-        cand = root / hint
-        if cand.exists():
-            return cand
-        matches = list(root.rglob(hint))
-        if matches:
-            return matches[0]
+def find_checkpoints(root):
     step_re = re.compile(r"(?:step|iter|ckpt|checkpoint)[_-]?(\d+)", re.IGNORECASE)
     exts = {".pt", ".pth", ".safetensors", ".ckpt", ".bin"}
     scored = []
@@ -42,10 +30,34 @@ def discover_checkpoint(root_str, hint):
                     mt = 0.0
                 is_latest_alias = fn.lower().startswith(("latest", "last", "final"))
                 scored.append((step_n, 1 if is_latest_alias else 0, mt, p))
-    if scored:
-        scored.sort(key=lambda x: (x[0], x[1], x[2]))
-        return scored[-1][3]
-    return None
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [entry[3] for entry in scored]
+
+def named_checkpoint(root, hint, found):
+    if (root / hint).exists():
+        return root / hint
+    try:
+        matches = list(root.rglob(hint))
+    except (NotImplementedError, ValueError):  # A path from the root is no pattern.
+        matches = []
+    if matches:
+        return matches[0]
+    # step_5000 may stand for step_5000.pt, but only where one file has that name.
+    stems = [p for p in found if p.stem == hint]
+    return stems[0] if len(stems) == 1 else None
+
+def discover_checkpoint(root_str, hint):
+    root = pathlib.Path(root_str) if root_str else None
+    found = find_checkpoints(root) if root and root.exists() else []
+    if not hint:
+        return found[-1] if found else None
+    ckpt = named_checkpoint(root, hint, found) if root and root.exists() else None
+    if ckpt is None:
+        names = ", ".join(str(p.relative_to(root)) for p in found[-8:]) or "none"
+        print(f"[attach-eval] ERROR: nothing in state/ is named {hint}, so nothing was evaluated. "
+              f"Newest checkpoint files: {names}", flush=True)
+        sys.exit(2)
+    return ckpt
 
 import tempfile
 
@@ -97,7 +109,8 @@ def expand_token(tok):
 argv = [expand_token(a) for a in raw_argv]
 
 inline_objs = []
-proc = subprocess.Popen(argv, cwd=str(work), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+proc = subprocess.Popen(argv, cwd=str(work), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", bufsize=1)
 assert proc.stdout is not None
 for line in proc.stdout:
     sys.stdout.write(line)
@@ -138,6 +151,22 @@ for jp in sorted(out_dir.rglob("*.json")):
 
 scratch.cleanup()
 collected.extend(inline_objs)
+
+# JSON has no NaN and no Infinity. One of them must not cost the other scores.
+not_finite = []
+def finite(value, name):
+    if isinstance(value, float) and not math.isfinite(value):
+        not_finite.append(name)
+        return None
+    if isinstance(value, dict):
+        owner = str(value.get("name", "value"))
+        return {k: finite(v, owner if k == "value" else str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [finite(v, name) for v in value]
+    return value
+collected = finite(collected, "value")
+if not_finite:
+    print(f"[attach-eval] not attached, because NaN or Infinity: {', '.join(not_finite[:20])}", flush=True)
 payload_json = json.dumps(collected, separators=(",", ":"), ensure_ascii=True)
 print("ML_EXPD_ATTACH_EVAL_JSON=" + payload_json, flush=True)
 "#
