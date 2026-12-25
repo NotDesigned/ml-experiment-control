@@ -269,7 +269,7 @@ pub(crate) struct SubmitArgs {
     /// Desired total training time across walltime continuations (e.g. `--total-time 72h --time 24h` auto-sets `--max-continuations 2`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time, conflicts_with = "max_continuations")]
     pub(crate) total_time: Option<u64>,
-    /// Send `SIGUSR1` to the training process group this long before `--time` expiry for clean checkpoint + `exit 99` (e.g. `4m`, `10s..=1h`).
+    /// Send `SIGUSR1` to the training processes that handle it this long before `--time` expiry for clean checkpoint + `exit 99` (e.g. `4m`, `10s..=1h`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) drain_grace: Option<u64>,
     /// Terminate and auto-continue the attempt if stdout/stderr, the SDK metrics file, and `$ML_EXP_HEARTBEAT_PATH` all stop updating (e.g. `20m`, `1m..=24h`).

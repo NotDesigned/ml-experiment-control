@@ -64,7 +64,9 @@ with `--max-continuations` the Run then continues from that checkpoint. If the s
 of the job used up most of the time limit, the signal comes later and the job log says
 how much time is left.
 
-- The signal goes to the outermost process that catches it, so it reaches a program
+- For Attempts created since 0.45.44 the signal goes to the outermost process that
+  catches it. Before, it went to the whole process group, and a shell in front died of it.
+  So it reaches a program
   behind a shell, and each rank of a `torchrun`. A shell in front ends at once and runs
   no further command. A launcher ends when its ranks have ended.
 - A command in which nothing catches the signal ends from it.

@@ -118,9 +118,10 @@ pub(super) fn after_failed_run(
                 Left::Unknown
             }
         }
-        // The daemon goes on with a request whose client was cut off, so without an
-        // answer from `docker run` the container can still appear.
-        Ok(_) if answered => Left::Nothing,
+        // One that appears after this can never start, because the client that would have
+        // started it is gone.
+        Ok(None) => Left::Nothing,
+        Ok(Some(_)) if answered => Left::Nothing,
         _ => Left::Unknown,
     }
 }

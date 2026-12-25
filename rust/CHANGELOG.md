@@ -3,6 +3,48 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.44 (2026-12-25)
+
+Training and checkpoints. These take effect for Attempts created from this release on, and agents need the new worker:
+
+- `--drain-grace` gives training its time to save when it runs behind a shell or `torchrun`: the signal reaches the program or the ranks that catch it, and the rest ends after they have saved. A shell or launcher that did not know `SIGUSR1` used to die of it, and training was killed at once.
+- The drain signal counts from the start of the job. It used to come late by the time that code, data and checkpoints took to arrive.
+- A job on an agent with `--max-session-hours` gets the `SIGUSR1` that the agent sends before its machine goes. After a cancel or a deadline the worker has up to 30 minutes to upload the last checkpoint and the results. It used to be killed after 15 to 30 seconds.
+- A cancel, timeout or stall gives every process of the command its two seconds, and ends processes that moved to a session of their own. A hung rank could keep its GPU on an agent machine.
+- A Run can resume from a checkpoint that `--checkpoint-glob` found before its OSS copy exists, and also when copies are switched off. The start used to fail because the metrics file beside the weights had grown.
+- On Slurm, `ml-exp retry RUN --checkpoint ID` works for a checkpoint that a glob found. The job used to wait for its GPUs and then stop with `managed launch identity differs`.
+- Every checkpoint that a PAI or agent Run saved is registered before its worker exits or by a later sync, and copied where copies are on. Only the highest step used to be, and the automatic purge could delete the others.
+- Weights that cannot be registered are named in the job log, and the automatic purge leaves them alone: a file directly in `checkpoints/`, and a directory with a hidden file such as `.metadata`. `ml-exp submit` prints a note for a glob such as `checkpoints/step_*.pt`, which never registers a file.
+- With a glob such as `checkpoint-*/model.safetensors`, the step comes from the directory. On Slurm, a second file for the same step no longer stops the other checkpoints from being copied.
+- A Run whose code rewrote `metrics.jsonl` still reports its end and its results.
+- A job that starts while the server restarts waits for its launch package. It used to give up after a few seconds and fail.
+
+Storage and data:
+
+- An upload of results, checkpoints or datasets survives one lost request to the object store. It used to be given up as refused.
+- `ml-exp data import-oss` survives a short network failure, gets a time limit that fits the archive, and refuses an archive above 337 GiB or with too many files at once.
+- `ml-exp data sync` ends as FAILED with advice to repeat it when the server restarts during the sync, and removes its upload job and temporary copy. It used to stay RUNNING for ever.
+- `ml-exp results RUN --glob ...` keeps your local file until a verified new one replaces it. Downloads of results and datasets fetch a broken part again instead of starting over.
+- Code upload stops with the reason when `.mlexpignore` is a link, larger than 256 KiB or not UTF-8 text. Such a file was ignored, and excluded files were uploaded.
+- `ml-exp debug delete` sends the request as PAI documents it, and a refused deletion waits for `debug refresh` or `debug delete`. It used to be sent again every 30 seconds.
+- A Run on PAI may have a name that starts with `exec-`. A crash while a submission or a checkpoint is being saved no longer blocks others. A dataset upload that was killed while it wrote a part no longer makes that dataset fail for ever.
+
+Metrics, W&B and MLflow:
+
+- One odd record no longer stops the publication of a whole Run: a table with numbers and text in one column, a metric name with `*`, a parameter that appears twice.
+- When W&B says it cannot find a Run, the server retries for 24 hours before it stops. MLflow Runs continue after a deleted experiment is restored.
+- A Run that logged no metric stays `SKIPPED_NO_METRICS`. Older ones that showed `W&B: PENDING 0/N events` are corrected.
+- Evaluating an earlier Run after it was continued no longer replaces the training step and the final state of the shared W&B Run. The automatic note of a continued Run includes its GPU count and code ID.
+- `ml-exp status` and `ml-exp metrics` work for a Run that logged a blank or multi-line `dataset_id`, `checkpoint_id`, `protocol_id` or `timestamp`.
+- `ml-exp metrics` lists the newest points last, and downsampling keeps the final point. `ml-exp status` keeps the training step after metrics are added for an older checkpoint. The SDK's config and table lines no longer appear as a metric named `ml_exp`.
+- `ml-exp list --metric A --metric B` shows the columns it found for a very long Run. `ml-exp logs RUN --head -n 1000` returns more than 500 lines while the server still holds the log from its start.
+
+Bare metal:
+
+- A job is no longer marked FAILED, and its NPUs freed, because Docker did not answer for a moment. A container that started although `docker run` reported a failure is followed as a normal job. Finished containers of jobs 3 to 14 days old are removed when a new job starts.
+
+Operators: `ml-expd-rs --check` warns with `WANDB_ENTITY_NOT_SET` when W&B is enabled without `entity`.
+
 ## 0.45.43 (2026-12-25)
 
 PAI and agents:
