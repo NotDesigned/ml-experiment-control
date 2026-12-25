@@ -148,6 +148,9 @@ pub(super) fn metrics(
                     continue;
                 }
             };
+            if ml_exp_core::records::sdk_envelope(&map) {
+                continue;
+            }
             if identity_conflict(&map, project, run, Some(attempt)) {
                 result
                     .diagnostics

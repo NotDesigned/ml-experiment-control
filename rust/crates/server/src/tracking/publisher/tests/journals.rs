@@ -1,4 +1,5 @@
 //! Restarts, idle journals and failure backoff.
+use super::history::change_saved;
 use super::*;
 
 #[test]
@@ -323,6 +324,47 @@ fn drained_on_metric_journals_close_without_opening_and_keep_late_first_metrics(
         assert_eq!(fixture.cloud()["inits"], 2);
         assert!(!candidate_scopes(&fixture.store).unwrap().contains(&scope));
     }
+}
+
+#[test]
+fn rows_delivered_again_leave_a_skipped_run_skipped() {
+    let mut fixture = Fixture::new(json!({}));
+    let scope = {
+        let guard = fixture.store.guard("demo", "train").unwrap();
+        let route =
+            json!({"enabled":true,"mirror":"on_metric","entity":"fixture","project":"science"});
+        fixture
+            .store
+            .bind(&guard, &route, &json!({"ml_expd":{"run_id":"train"}}))
+            .unwrap();
+        fixture.store.scope(&guard, "attempt-001").unwrap()
+    };
+    fixture.succeed(&scope);
+    settle(&mut fixture, &scope);
+    fixture.succeed(&scope);
+    assert_eq!(fixture.status(&scope)["status"], "SKIPPED_NO_METRICS");
+    // An earlier release put such a Run back to PENDING. The oldest have no watermark.
+    for watermark in [true, false] {
+        change_saved(&fixture, &scope, |state| {
+            if !watermark {
+                state.as_object_mut().unwrap().remove("skipped_through");
+            }
+        });
+        assert_eq!(fixture.status(&scope)["status"], "PENDING");
+        if !watermark {
+            let error = Error::Publication("JOURNAL_AUTHORITY_UNAVAILABLE");
+            record_failure(&fixture.store, &scope, &mut fixture.session, &error);
+        }
+        fixture.restart();
+        assert!(candidate_scopes(&fixture.store).unwrap().contains(&scope));
+        assert_eq!(fixture.visit(&scope).unwrap(), Next::Idle);
+        assert_eq!(fixture.status(&scope)["status"], "SKIPPED_NO_METRICS");
+        assert!(!candidate_scopes(&fixture.store).unwrap().contains(&scope));
+    }
+    assert_eq!(fixture.cloud()["inits"], 0);
+    fixture.append(&scope, 1..=1);
+    until_finished(&mut fixture, &scope);
+    assert_eq!(fixture.status(&scope)["confirmed"], 2);
 }
 
 #[test]

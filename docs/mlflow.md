@@ -109,7 +109,7 @@ address and credentials are not frozen: publication always uses the current `url
 | Attempt | One run named `RUN/attempt-NNN`, tags `ml_expd.project`, `ml_expd.run`, `ml_expd.attempt`, `ml_expd.scope` (`PROJECT/RUN/attempt-NNN`), and `ml_expd.source_id`, `ml_expd.image_id`, `ml_expd.backend` when known |
 | Metric record | Metric with the record's exact `name`, its `value`, `step` = the record's `step`, otherwise `epoch`, otherwise 0 (a fractional value is rounded down), and `timestamp` = the run's start time in milliseconds plus the record's journal sequence |
 | `summary: true` record | Metric `summary/<name>` |
-| Run `parameters` | Params: nested objects become dotted keys (`opt.beta1`), strings stay as they are, other values are their compact JSON; `seed` becomes `ml_expd.seed` |
+| Run `parameters` | Params: nested objects become dotted keys (`opt.beta1`), strings stay as they are, other values are their compact JSON; `seed` becomes `ml_expd.seed`. When a dotted key repeats a nested one, as after `--override opt.lr=0.1`, the last value is sent |
 | Derived batch | More metrics in the same MLflow run |
 | Attempt lifecycle | Run status `RUNNING` while active, then `FINISHED` or `FAILED` |
 
@@ -129,7 +129,8 @@ and the status is set again.
 **What does not fit is skipped and named.** A metric or param name MLflow would
 refuse (characters other than letters, digits, `_ - . /` and spaces, a path that
 normalizes differently such as `a//b` or `a/`, or more than 250 characters), a param
-value over 6000 characters, and params past the first 1000 are not sent. The state
+value over 6000 characters, the earlier values of a repeated param, and params past
+the first 1000 are not sent. The state
 counts skipped points in `skipped_points`, lists up to 20 skipped metric names in
 `skipped_names`, and lists skipped params in `skipped_params`. The journal keeps
 every record.
@@ -165,7 +166,8 @@ the SQL store, one server accepted about 450 to 500 points per second.
 
 If a person deletes the MLflow run, it is never recreated: the scope stops with
 `MLFLOW_RUN_MISSING`. A deleted experiment is reported as
-`MLFLOW_EXPERIMENT_DELETED` and retried; restore it in MLflow to continue.
+`MLFLOW_EXPERIMENT_DELETED` and retried; restore it in MLflow to continue, also for
+the runs that MLflow deleted with it.
 
 ## Status
 

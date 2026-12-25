@@ -304,6 +304,29 @@ fn list_columns_stop_after_the_recent_window_even_without_throughput() {
 }
 
 #[test]
+fn a_column_no_row_holds_keeps_the_found_ones_when_the_scan_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "long", enabled(), json!({}));
+    let guard = store.guard("demo", "long").unwrap();
+    let events: Vec<_> = (1..=20)
+        .map(|step| event(&format!("m{step}"), metric(step as f64, step)))
+        .collect();
+    store.append(&guard, &scope, &events).unwrap();
+    let names = ["custom/loss".to_owned(), "eval/never".to_owned()];
+    let read = |selection| store.selected_within(&guard, "attempt-001", selection, 5);
+    let columns = read(super::super::Selection::Columns {
+        names: &names,
+        throughput: None,
+    })
+    .unwrap();
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0]["value"], 20.0);
+    // A history must be complete or refused.
+    assert!(read(super::super::Selection::History(&names)).is_err());
+}
+
+#[test]
 fn bounded_metric_reads_are_complete_or_fail_without_truncating_science() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();

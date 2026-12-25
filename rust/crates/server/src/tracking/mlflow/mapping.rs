@@ -3,7 +3,7 @@
 //! exact no-op on MLflow's SQL store, which keeps one row per identical point.
 use crate::records::EventRow;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// MLflow's limits for one `runs/log-batch`.
 pub const MAX_METRICS: usize = 1000;
@@ -162,7 +162,8 @@ pub fn next_batch(events: &[EventRow], confirmed: i64, base: i64) -> Batch {
 /// Research parameters as MLflow params: nested objects become dotted keys,
 /// strings stay as they are, and anything else is its compact JSON. A key MLflow
 /// refuses, a value over its length limit or a param past the limit is skipped
-/// and named in the result.
+/// and named in the result. So is all but the last value of one key, such as a nested
+/// value that `--override opt.lr=...` replaced: MLflow refuses a batch that repeats a key.
 pub fn params(config: &Value) -> (Vec<(String, String)>, Vec<String>) {
     let mut params = Vec::new();
     let mut skipped = Vec::new();
@@ -171,9 +172,17 @@ pub fn params(config: &Value) -> (Vec<(String, String)>, Vec<String>) {
     if !data["seed"].is_null() {
         params.push(("ml_expd.seed".into(), compact(&data["seed"])));
     }
+    let last: BTreeMap<String, usize> = params
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (key.clone(), index))
+        .collect();
     let mut kept = Vec::new();
-    for (key, value) in params {
-        if valid_key(&key) && value.chars().count() <= MAX_PARAM_VALUE && kept.len() < PARAMS_LIMIT
+    for (index, (key, value)) in params.into_iter().enumerate() {
+        if last[&key] == index
+            && valid_key(&key)
+            && value.chars().count() <= MAX_PARAM_VALUE
+            && kept.len() < PARAMS_LIMIT
         {
             kept.push((key, value));
         } else {

@@ -106,16 +106,23 @@ impl Health {
     }
 }
 
-fn load(db: &rusqlite::Connection, key: &ScopeRow, through: i64, cached: bool) -> Result<Health> {
-    let saved: Option<(i64, String)> = if cached {
-        db.query_row(
-            "SELECT through_seq,body FROM metric_health WHERE scope_key=? AND through_seq<=?",
-            params![key.key, through],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-    } else {
-        None
+/// The health of the first `through` events, from a saved row that covers at most
+/// `saved_through` of them.
+fn load(
+    db: &rusqlite::Connection,
+    key: &ScopeRow,
+    through: i64,
+    saved_through: Option<i64>,
+) -> Result<Health> {
+    let saved: Option<(i64, String)> = match saved_through {
+        Some(limit) => db
+            .query_row(
+                "SELECT through_seq,body FROM metric_health WHERE scope_key=? AND through_seq<=?",
+                params![key.key, limit],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?,
+        None => None,
     };
     let (after, mut health) = match saved {
         Some((n, body)) => (n, serde_json::from_str(&body)?),
@@ -145,7 +152,7 @@ pub(super) fn advance(
     if before == through {
         return Ok(());
     }
-    let mut health = load(tx, key, before, true)?;
+    let mut health = load(tx, key, before, Some(before))?;
     let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
         row.get(0)
     })?;
@@ -262,7 +269,9 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Value>> {
         let mut scopes = self.run_scopes(guard)?;
-        let cached = self.has_table("metric_health")?;
+        // An append can commit after the totals were read. Its newer row is as good, and
+        // a replay would parse the whole journal and lose the receipt times.
+        let saved_through = self.has_table("metric_health")?.then_some(i64::MAX);
         self.database.read_only(|db| -> Result<()> {
             for scope in &mut scopes {
                 let id = scope["id"].as_str().ok_or(Error::Scope)?;
@@ -271,7 +280,7 @@ impl Store {
                     Health::default()
                 } else {
                     let key = ScopeRow::find(db, id)?;
-                    load(db, &key, through, cached)?
+                    load(db, &key, through, saved_through)?
                 };
                 health.training = None;
                 scope["metrics"] = json!(health);

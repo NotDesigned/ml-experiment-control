@@ -79,8 +79,8 @@ impl Store {
                  AND EXISTS(SELECT 1 FROM scopes WHERE id=?1 AND confirmed=?2)",
                 params![scope, before],
             )?;
+            tx.execute("UPDATE scopes SET status='PENDING' WHERE confirmed<? AND error IS NULL AND status NOT IN ('LOCAL_ONLY','PENDING') AND id=?",params![seq,scope])?;
         }
-        tx.execute("UPDATE scopes SET status='PENDING' WHERE confirmed<? AND error IS NULL AND status NOT IN ('LOCAL_ONLY','PENDING') AND id=?",params![seq,scope])?;
         self.require_guard(guard)?;
             Ok(seq)
         })

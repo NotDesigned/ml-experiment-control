@@ -294,11 +294,16 @@ fn invalid_private_dependencies_block_bootstrap_before_creating_any_namespace() 
     .unwrap();
     write(&fixture.config, &config);
     let before = tree(root);
-    assert_eq!(
-        value(fixture.command("--check"))["configuration_valid"],
-        true
-    );
+    let report = value(fixture.command("--check"));
+    assert_eq!(report["configuration_valid"], true);
+    // Without an entity one failed lookup at start would disable W&B for every new Run.
+    assert_eq!(report["warnings"], json!(["WANDB_ENTITY_NOT_SET"]));
     assert_eq!(before, tree(root));
+    write(
+        &root.join("tracking.json"),
+        &json!({"schema_version":1,"python":"/bin/false","api_key_file":root.join("wandb-key"),"entity":"team"}),
+    );
+    assert!(value(fixture.command("--check")).get("warnings").is_none());
 }
 
 #[test]

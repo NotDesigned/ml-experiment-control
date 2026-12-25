@@ -198,6 +198,24 @@ fn normalized_fractional_steps_survive_health_cache_for_status_and_list() {
 }
 
 #[test]
+fn an_append_during_a_tracking_read_keeps_the_receipt_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path(), SEED).unwrap();
+    let scope = bound(&store, "live", enabled(), json!({}));
+    let guard = store.guard("demo", "live").unwrap();
+    let events = [event("m1", metric(2.0, 1)), event("m2", metric(1.0, 2))];
+    store.append(&guard, &scope, &events).unwrap();
+    // The total was read before another append saved its newer row.
+    let db = Connection::open(store.path()).unwrap();
+    db.execute("UPDATE metric_health SET through_seq=3", [])
+        .unwrap();
+    let metrics = &store.tracking_scopes(&guard).unwrap()[0]["metrics"];
+    assert_eq!(metrics["records"], 2);
+    assert!(metrics["last_received_at"].is_string());
+    assert!(metrics["last_advance_at"].is_string());
+}
+
+#[test]
 fn sdk_rollup_counts_only_new_observations_and_explains_rejections() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path(), SEED).unwrap();

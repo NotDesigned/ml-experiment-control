@@ -221,7 +221,7 @@ pub(crate) fn publish_ended(
             runtime
                 .client
                 .log_batch(&run_id, &[], chunk)
-                .map_err(|error| delivery_error(runtime, &run_id, error))
+                .map_err(|error| delivery_error(runtime, experiment, &run_id, error))
                 .or_else(|error| stop_if_missing(store, &guard, scope, &mut state, error))?;
             if state.status == STOPPED {
                 return Ok(Next::Idle);
@@ -269,7 +269,7 @@ pub(crate) fn publish_ended(
                 runtime
                     .client
                     .log_batch(&run_id, &[], chunk)
-                    .map_err(|error| delivery_error(runtime, &run_id, error))
+                    .map_err(|error| delivery_error(runtime, experiment, &run_id, error))
                     .or_else(|error| stop_if_missing(store, &guard, scope, &mut state, error))?;
                 if state.status == STOPPED {
                     return Ok(Next::Idle);
@@ -281,7 +281,7 @@ pub(crate) fn publish_ended(
             if let Err(error) = runtime
                 .client
                 .log_batch(&run_id, chunk, &[])
-                .map_err(|error| delivery_error(runtime, &run_id, error))
+                .map_err(|error| delivery_error(runtime, experiment, &run_id, error))
             {
                 stop_if_missing(store, &guard, scope, &mut state, error)?;
                 return Ok(Next::Idle);
@@ -300,7 +300,7 @@ pub(crate) fn publish_ended(
                     &guard,
                     scope,
                     &mut state,
-                    delivery_error(runtime, &run_id, err),
+                    delivery_error(runtime, experiment, &run_id, err),
                 )?;
                 return Ok(Next::Idle);
             }
@@ -330,7 +330,7 @@ pub(crate) fn publish_ended(
         runtime
             .client
             .update_run(&run_id, status, now_ms())
-            .map_err(|error| delivery_error(runtime, &run_id, error))
+            .map_err(|error| delivery_error(runtime, experiment, &run_id, error))
             .or_else(|error| stop_if_missing(store, &guard, scope, &mut state, error))?;
         if state.status == STOPPED {
             return Ok(Next::Idle);

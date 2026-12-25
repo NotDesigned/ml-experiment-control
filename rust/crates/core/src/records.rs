@@ -199,6 +199,12 @@ fn frozen_binding(run: &Value, raw_sha256: &str, route: Value) -> Result<Value> 
     Ok(json!({"route":route,"config":{"ml_expd":config}}))
 }
 
+/// A config or table line of the Python SDK. It holds no metric, but `ml_exp`, its wire
+/// version, is a number.
+pub fn sdk_envelope(line: &Map<String, Value>) -> bool {
+    line.get("ml_exp").and_then(Value::as_u64) == Some(1) && !line.contains_key("name")
+}
+
 /// Public, bounded artifact; never treated as a scalar observation or implicit progress.
 pub fn valid_table(table: &Value) -> bool {
     let Some(map) = table.as_object() else {

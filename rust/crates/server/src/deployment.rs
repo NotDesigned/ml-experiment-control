@@ -24,6 +24,9 @@ pub struct Check {
     pub registry_initialized: bool,
     pub projects: usize,
     pub executors: BTreeSet<String>,
+    /// Valid settings that can still surprise an operator, as stable codes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -208,10 +211,20 @@ impl Settings {
                 })
             })?;
         }
+        let mut warnings = Vec::new();
         if let Some(path) = &self.tracking_config {
-            crate::tracking::Settings::load(path)
-                .and_then(|settings| settings.check_references())
+            let settings =
+                crate::tracking::Settings::load(path).map_err(why!(at("tracking_config")))?;
+            settings
+                .check_references()
                 .map_err(why!(at("tracking_config")))?;
+            // The server then asks W&B once when it starts. If that fails, every Run it
+            // creates has W&B disabled for good.
+            if settings.wandb.is_some_and(|wandb| {
+                wandb.enabled && wandb.entity.as_deref().is_none_or(str::is_empty)
+            }) {
+                warnings.push("WANDB_ENTITY_NOT_SET");
+            }
         }
         let parent = ml_exp_io::directory::Directory::open(
             reads
@@ -240,6 +253,7 @@ impl Settings {
             registry_initialized,
             projects: reads.projects.len(),
             executors,
+            warnings,
         })
     }
 

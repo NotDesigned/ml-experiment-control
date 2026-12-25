@@ -98,6 +98,8 @@ class Handle:
         return max(self.lastHistoryStep + 1 - self.lag, 0)
 
     def define_metric(self, name, **options):
+        if "*" in name[:-1]:
+            raise RuntimeError("glob suffixes only")
         data = read()
         data["runs"][self.id]["definitions"][name] = options
         write(data)
@@ -129,6 +131,16 @@ class Handle:
         data["runs"][self.id]["state"] = "finished" if exit_code == 0 else "failed"
         data["finishes"] += 1
         write(data)
+
+
+class Table(dict):
+    """A column holds one kind of value, as in the real SDK, unless mixed types are allowed."""
+
+    def __init__(self, columns, data, allow_mixed_types=False):
+        kinds = [{isinstance(value, str) for value in column if value is not None} for column in zip(*data)]
+        if not allow_mixed_types and any(len(kind) > 1 for kind in kinds):
+            raise TypeError("Data row contained incompatible types")
+        super().__init__(columns=columns, data=data, mixed=allow_mixed_types)
 
 
 class Api:

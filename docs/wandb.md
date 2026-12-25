@@ -51,6 +51,11 @@ training-process environment variable. See the
 [operator guide](operator-guide.md#optional-wb). The native client has no command
 that changes these settings.
 
+Set `entity`. Without it the server asks W&B once, when it starts, for the default
+entity of the key. If that fails, a Run that names no entity itself has W&B disabled
+for good (`DEFAULT_ENTITY_UNAVAILABLE`) when it is created before the next restart.
+`ml-expd-rs --check` reports a missing entity as `WANDB_ENTITY_NOT_SET` in `warnings`.
+
 ## Choose publication per experiment
 
 With `ml-exp submit` (or in `ml-exp.toml`), `--tracking` (`tracking = ...`) chooses
@@ -131,6 +136,9 @@ for epoch-only curves. W&B's internal `_step` counts publication rows, including
 metadata and lifecycle rows. A resumed run can have many rows per training step.
 Always log the restored global training step. Set existing custom panels to
 `global_step` explicitly. Previously published rows are never rewritten.
+W&B reads `*` in a definition as a wildcard, so a metric with `*` in its name is
+sent without a definition: its points and summary arrive, but select `global_step`
+as its axis yourself.
 
 The same exact name appears in the live and final summary. An explicit summary
 wins; otherwise the latest accepted observation is used, never minimum loss or
@@ -223,7 +231,7 @@ prints an explanation and changes nothing.
 | `SYNCED` | New history has been verified and the SDK accepted the summary |
 | `FINISHED` | The W&B Run was finished: `finished` for a Run that succeeded, `failed` otherwise |
 | `RETRY_PENDING` | The last attempt failed. Check `error` for the reason |
-| `REMOTE_RUN_MISSING` | A person deleted the W&B Run; it is never recreated and the scope stops |
+| `REMOTE_RUN_MISSING` | W&B has said for 24 hours that the Run does not exist, normally because a person deleted it. It is never recreated and the scope stops |
 | `LOCAL_ONLY` | W&B publication is disabled for this Run |
 
 | `error` | Meaning |
@@ -233,7 +241,7 @@ prints an explanation and changes nothing.
 | `WANDB_INIT_FAILED`, `WANDB_WRITE_FAILED`, `WANDB_REMOTE_READ_FAILED` | An SDK call failed; retried |
 | `WANDB_HISTORY_NOT_READY` | The index or history page lacks enough evidence to proceed safely |
 | `WANDB_HISTORY_CONFLICT` | A sequence or event ID conflicts with the pending window. Inspect the Run before retrying |
-| `WANDB_REMOTE_RUN_MISSING` | See `REMOTE_RUN_MISSING` |
+| `WANDB_REMOTE_RUN_MISSING` | W&B does not show the Run. The key may have lost access to the project, or a person deleted the Run. Retried for 24 hours, then `REMOTE_RUN_MISSING` |
 | `DISPLAY_NAME_CONFLICT` | Two observations with one name in one row |
 | `JOURNAL_HISTORY_PROJECTION_INVALID`, `JOURNAL_METRIC_DEFINITIONS_INVALID`, `JOURNAL_AUTHORITY_UNAVAILABLE` | A journal record could not be published |
 | `PUBLICATION_STATE_INVALID` | The saved publication state cannot be used |
@@ -281,6 +289,10 @@ The rows go through the same publication as training rows: sent in order from
 the cursor and retried on error. When every row and the summary are sent, the W&B
 Run is finished again: `finished` for a Run that succeeded, `failed` otherwise. The same file sent again changes nothing,
 so the W&B Run is not reopened for it. Training rows are not resent or changed.
+
+A continuation or a later Attempt can share the W&B Run. The summary, the training
+step and the final state then belong to the latest of them. An evaluation of an
+earlier one adds its rows and its own summary values and changes nothing else.
 
 ## Rebuild a finished W&B Run without some metrics
 
@@ -369,4 +381,5 @@ that declare them. Hidden series remain in history. Plot a comparison against
 rows. Older evaluations can arrive after newer training points. The publisher
 applies the summary after each history batch and maintains
 `ml_expd/last_training_step` for `train/` metrics. The SDK sends tables under
-`tables/<name>` with their measured step.
+`tables/<name>` with their measured step. A table with a column that mixes numbers
+and text is sent without column types, because W&B refuses it otherwise.

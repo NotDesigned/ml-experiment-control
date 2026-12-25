@@ -6,7 +6,7 @@ use ml_exp_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,11 +276,17 @@ pub fn validate_journal_observations(records: &[Value], contract: &Value) -> Res
         {
             return Err(Error::Evidence);
         }
+        // The normalizer accepts a blank or multi-line context string, so a journal can
+        // hold one. It says nothing about the measurement: read it as absent.
         let context_text = |key: &str| {
             record
                 .get(key)
                 .filter(|value| !value.is_null())
                 .map(json_text)
+                .filter(|text| {
+                    text.chars().count() > 2000
+                        || !text.trim().is_empty() && !text.chars().any(|c| c < ' ')
+                })
         };
         // Reuse the typed domain's text, finite numeric and context limits.
         // The two diagnostic-only placeholders are validation inputs only;
@@ -351,7 +357,8 @@ pub fn validate_journal_observations(records: &[Value], contract: &Value) -> Res
 
 /// Merge exact-Attempt file observations with its journal observations. The
 /// content identity excludes provenance only; protocol, variant, unit, dataset,
-/// checkpoint and summary intent are never removed from deduplication.
+/// checkpoint and summary intent are never removed from deduplication. The file
+/// is a window on the newest records, so what only it holds follows the journal.
 pub fn merge_metrics(
     records: &[Value],
     live: &[Value],
@@ -364,21 +371,16 @@ pub fn merge_metrics(
         .filter(|count| *count <= MAX_METRIC_OBSERVATIONS)
         .ok_or(Error::OutputLimit)?;
     let schema = schema(contract);
-    let mut all = Vec::new();
+    let mut all = live.to_vec();
     for record in records {
         all.extend(observations(record, &schema, protocol(contract), source)?);
     }
-    all.extend_from_slice(live);
-    let mut keys: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut seen = HashSet::new();
     let mut merged = Vec::new();
     for record in all {
         let mut identity = record.as_object().cloned().ok_or(Error::Evidence)?;
         identity.shift_remove("source");
-        let key = canonical::bytes(&Value::Object(identity))?;
-        if let Some(index) = keys.get(&key) {
-            merged[*index] = record;
-        } else {
-            keys.insert(key, merged.len());
+        if seen.insert(canonical::bytes(&Value::Object(identity))?) {
             merged.push(record);
         }
     }

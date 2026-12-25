@@ -57,6 +57,9 @@ struct Saved {
     /// never recreated, so the scope stops here and shows why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     remote_missing: bool,
+    /// When W&B first answered so. Any later answer from that Run clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing_since: Option<u64>,
     /// The SHA256 of the exclusion list this state publishes a rebuilt W&B Run
     /// for. A server that predates rebuilds cannot load it, so it never sends the
     /// excluded names to the new id.
@@ -238,6 +241,8 @@ struct Visit<'a, 'g> {
     wandb_id: &'a str,
     at: &'a str,
     total: i64,
+    /// The publication state of a later scope that writes to the same W&B Run.
+    later: Option<Value>,
 }
 
 #[cfg(test)]

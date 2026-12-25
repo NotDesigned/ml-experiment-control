@@ -26,6 +26,30 @@ impl Store {
             .map(|v| serde_json::from_str(&v).map_err(Error::from))
             .transpose()
     }
+    /// The publication state of the newest later scope that sent rows to the same W&B
+    /// Run: the continuation of this Run, or its next Attempt.
+    pub(crate) fn later_publication(
+        &self,
+        guard: &RecordGuard<'_>,
+        scope: &str,
+    ) -> Result<Option<Value>> {
+        self.require_scope(guard, scope)?;
+        let state: Option<String> = self.database.read_only(|connection| -> Result<_> {
+            Ok(connection
+                .query_row(
+                    "SELECT w.state FROM scopes s
+                     JOIN scopes l ON l.wandb_id=s.wandb_id AND l.rowid>s.rowid
+                     JOIN native_publications w ON w.scope=l.id
+                     WHERE s.id=? AND l.confirmed>0 ORDER BY l.rowid DESC LIMIT 1",
+                    [scope],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        state
+            .map(|text| serde_json::from_str(&text).map_err(Error::from))
+            .transpose()
+    }
     pub fn save_publication_state(
         &self,
         guard: &RecordGuard<'_>,

@@ -6,6 +6,7 @@ mod history;
 mod journals;
 mod rebuilds;
 mod sessions;
+mod shared;
 use history::expire_window;
 use rebuilds::{
     EXCLUDED, append_derived_text, append_named, assert_rebuilt_rows, end, finished_with_old_names,

@@ -1,4 +1,5 @@
 //! Deleted and rebuilt W&B Runs.
+use super::history::change_saved;
 use super::*;
 
 /// A preempted or killed job never writes METRICS_DRAINED. Once the provider proves it
@@ -64,8 +65,8 @@ fn a_job_the_provider_ended_finishes_its_wandb_run_as_failed_without_new_rows() 
     fixture.assert_each_record_once(&scope, 3);
 }
 
-/// A person deleted the W&B Run. The publisher never recreates it: the scope says so
-/// and stops, and later visits make no W&B request.
+/// A person deleted the W&B Run. The publisher never recreates it: once W&B has said so
+/// for a day the scope stops, and later visits make no W&B request.
 #[test]
 fn a_deleted_wandb_run_is_never_recreated_and_its_scope_stops() {
     let mut fixture = Fixture::new(json!({}));
@@ -82,6 +83,20 @@ fn a_deleted_wandb_run_is_never_recreated_and_its_scope_stops() {
         data["runs"].as_object_mut().unwrap().remove(&id);
     });
     let before = fixture.cloud();
+    let error = fixture.visit(&scope).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::SdkRequest("WANDB_REMOTE_RUN_MISSING")
+    ));
+    record_failure(&fixture.store, &scope, &mut fixture.session, &error);
+    let status = fixture.status(&scope);
+    assert_eq!(status["status"], "RETRY_PENDING");
+    assert_eq!(status["error"], "WANDB_REMOTE_RUN_MISSING");
+    assert!(candidate_scopes(&fixture.store).unwrap().contains(&scope));
+    change_saved(&fixture, &scope, |state| {
+        let since = state["missing_since"].as_u64().unwrap();
+        state["missing_since"] = json!(since - ended::MISSING_FOR);
+    });
     assert_eq!(fixture.visit(&scope).unwrap(), Next::Idle);
     let status = fixture.status(&scope);
     assert_eq!(status["status"], "REMOTE_RUN_MISSING");
@@ -103,6 +118,35 @@ fn a_deleted_wandb_run_is_never_recreated_and_its_scope_stops() {
     assert_eq!(after["logs"], before["logs"]);
     assert_eq!(after["finishes"], before["finishes"]);
     assert_eq!(fixture.status(&scope)["status"], "REMOTE_RUN_MISSING");
+}
+
+/// The SDK gives the same answer while the key cannot see the project. Once it can, the
+/// scope goes on where it was.
+#[test]
+fn a_wandb_run_that_is_visible_again_continues_from_its_cursor() {
+    let mut fixture = Fixture::new(json!({}));
+    let scope = fixture.scope("train");
+    fixture.append(&scope, 1..=2);
+    until_synced(&mut fixture, &scope);
+    let id = fixture.status(&scope)["wandb_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.append(&scope, 3..=3);
+    fixture.restart();
+    let hidden = fixture.cloud()["runs"][&id].clone();
+    fixture.edit_cloud(|data| {
+        data["runs"].as_object_mut().unwrap().remove(&id);
+    });
+    for _ in 0..2 {
+        assert!(fixture.visit(&scope).is_err());
+    }
+    assert!(fixture.state(&scope)["missing_since"].is_u64());
+    fixture.edit_cloud(|data| data["runs"][&id] = hidden);
+    settle(&mut fixture, &scope);
+    assert!(fixture.state(&scope).get("missing_since").is_none());
+    assert_eq!(fixture.status(&scope)["confirmed"], 3);
+    fixture.assert_each_record_once(&scope, 3);
 }
 
 pub(super) const EXCLUDED: &str = "loss/old\neval/old\n\nnever/seen\n";

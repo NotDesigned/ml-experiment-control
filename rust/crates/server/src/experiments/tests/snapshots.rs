@@ -133,7 +133,7 @@ fn tails_are_bounded_and_jsonl_partial_corrupt_and_foreign_rows_remain_diagnosti
     log.extend_from_slice(b"\nlast line\n");
     fs::write(path.join("stdout.log"), log).unwrap();
     fs::write(path.join("stderr.log"), b"bad utf8 \xff\n").unwrap();
-    fs::write(path.join("train_metrics.jsonl"), b"{\"step\":1,\"loss\":2.5}\nnot json\n{\"attempt_id\":\"attempt-002\",\"step\":2,\"loss\":1.0}\n{\"step\":3,\"loss\":0.5}").unwrap();
+    fs::write(path.join("train_metrics.jsonl"), b"{\"ml_exp\":1,\"config\":{\"lr\":0.1}}\n{\"step\":1,\"loss\":2.5}\nnot json\n{\"attempt_id\":\"attempt-002\",\"step\":2,\"loss\":1.0}\n{\"step\":3,\"loss\":0.5}").unwrap();
     let snapshot = f
         .store
         .snapshot_attempt(&f.reference, "attempt-001")

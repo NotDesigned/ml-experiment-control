@@ -377,7 +377,12 @@ fn log_batch(data: &mut Data, request: &Value) -> (u16, Value) {
         if run.params.get(key).is_some_and(|old| old != value) {
             return (400, invalid("param changed"));
         }
-        new_params.insert(key.to_owned(), value.to_owned());
+        if new_params
+            .insert(key.to_owned(), value.to_owned())
+            .is_some()
+        {
+            return (400, invalid("duplicate param keys"));
+        }
     }
     run.params.extend(new_params);
     run.points.extend(points);

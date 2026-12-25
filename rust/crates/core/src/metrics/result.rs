@@ -268,7 +268,10 @@ fn result_from_observations(
         }
     }
     let mut groups = Vec::new();
-    for (_, members) in &contexts {
+    let mut bases = BTreeSet::new();
+    // Records are moved into the result: json! would copy the whole history again.
+    for (key, members) in contexts {
+        bases.insert(key[..4].to_vec());
         let context: Map<_, _> = IDENTITY
             .iter()
             .map(|key| ((*key).to_owned(), field(&members[0], key).clone()))
@@ -305,11 +308,10 @@ fn result_from_observations(
         } else {
             "COMPLETE"
         };
-        groups.push(
-            json!({"identity":context,"state":state,"missing_metrics":missing,"records":members}),
-        );
+        let mut group = json!({"identity":context,"state":state,"missing_metrics":missing});
+        group["records"] = Value::Array(members);
+        groups.push(group);
     }
-    let bases: BTreeSet<_> = contexts.iter().map(|(key, _)| key[..4].to_vec()).collect();
     let current = if bases.len() == 1 {
         if groups
             .iter()
@@ -384,9 +386,11 @@ fn result_from_observations(
                 &missing
             })
         });
-    Ok(
-        json!({"state":state,"required_metrics":required,"missing_metrics":missing,"records":items,"contexts":groups,"current":current,"protocol_id":protocol_id}),
-    )
+    let mut result = json!({"state":state,"required_metrics":required,"missing_metrics":missing,"protocol_id":protocol_id});
+    result["records"] = Value::Array(items);
+    result["contexts"] = Value::Array(groups);
+    result["current"] = current.unwrap_or(Value::Null);
+    Ok(result)
 }
 
 pub fn metric_result(

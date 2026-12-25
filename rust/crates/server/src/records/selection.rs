@@ -24,6 +24,18 @@ impl Store {
         attempt: &str,
         selection: Selection<'_>,
     ) -> Result<Vec<Value>> {
+        self.selected_within(guard, attempt, selection, 500_000)
+    }
+
+    /// Read at most `scan_rows` journal rows. A history that needs more is refused. A
+    /// listing keeps the columns it has found: one that no row holds must not hide them.
+    pub(in crate::records) fn selected_within(
+        &self,
+        guard: &RecordGuard<'_>,
+        attempt: &str,
+        selection: Selection<'_>,
+        mut scan_rows: usize,
+    ) -> Result<Vec<Value>> {
         self.require_guard(guard)?;
         let scope = Scope::new(&guard.project, &guard.run, attempt).encoded()?;
         let (names, latest, mut throughput) = match selection {
@@ -38,11 +50,10 @@ impl Store {
             let keyed = ScopeRow::find(connection, &scope)?;
             let mut out = Vec::new();
             let mut scan_bytes = 64 * 1024 * 1024usize;
-            let mut scan_rows = 500_000usize;
             let mut recent = 16usize;
             // Derived evaluations follow training in the public history. Keep
             // the existing expanded output budgets independently for each.
-            for (sql, mut bytes, mut count) in [
+            'sources: for (sql, mut bytes, mut count) in [
                 (DERIVED, 2 * 1024 * 1024usize, 10_000usize),
                 (TRAINING, 8 * 1024 * 1024usize, 100_000usize),
             ] {
@@ -58,11 +69,19 @@ impl Store {
                         }
                     }
                     recent = recent.saturating_sub(1);
-                    scan_rows = scan_rows.checked_sub(1).ok_or(LIMIT)?;
                     let rusqlite::types::ValueRef::Text(raw) = row.get_ref(1)? else {
                         return Err(Error::Invalid("metric payload"));
                     };
-                    scan_bytes = scan_bytes.checked_sub(raw.len()).ok_or(LIMIT)?;
+                    let (Some(rows_left), Some(bytes_left)) =
+                        (scan_rows.checked_sub(1), scan_bytes.checked_sub(raw.len()))
+                    else {
+                        if latest {
+                            break 'sources;
+                        }
+                        return Err(LIMIT);
+                    };
+                    scan_rows = rows_left;
+                    scan_bytes = bytes_left;
                     let payload =
                         std::str::from_utf8(raw).map_err(|_| Error::Invalid("metric text"))?;
                     // The name is never templated. Escaped strings require

@@ -73,6 +73,7 @@ impl Window {
                 continue;
             }
             match crate::json::mapping(line.as_bytes()) {
+                Ok(map) if crate::records::sdk_envelope(&map) => {}
                 Ok(map) => records.push(Value::Object(map)),
                 Err(_) => invalid += 1,
             }

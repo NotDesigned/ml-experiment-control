@@ -1,7 +1,8 @@
 //! Finish a W&B Run and save the cursor.
 use super::*;
 
-/// Finish the W&B Run: `finished` for a Run that succeeded, `failed` otherwise.
+/// Finish the W&B Run: `finished` for a Run that succeeded, `failed` otherwise. A Run that
+/// a later scope continued shows that scope's end, which it sets itself when it comes.
 pub(super) fn finish(
     visit: &Visit<'_, '_>,
     runtime: &Runtime,
@@ -11,11 +12,20 @@ pub(super) fn finish(
     exit_code: i32,
     cancelled: &AtomicBool,
 ) -> Result<Next> {
-    job["operation"] = json!("finish");
-    job["exit_code"] = json!(exit_code);
-    let finished = session.call(runtime, &job, cancelled)?;
-    if finished["finished"] != true {
-        return Err(Error::Transport);
+    let shown = match &visit.later {
+        None => Some(i64::from(exit_code)),
+        Some(later) if later["remote_finished"] == true => {
+            Some(later["last_exit"].as_i64().unwrap_or(exit_code.into()))
+        }
+        Some(_) => None,
+    };
+    if let Some(shown) = shown {
+        job["operation"] = json!("finish");
+        job["exit_code"] = json!(shown);
+        let finished = session.call(runtime, &job, cancelled)?;
+        if finished["finished"] != true {
+            return Err(Error::Transport);
+        }
     }
     saved.ever_opened = true;
     saved.finished_through = Some(visit.total);

@@ -132,6 +132,14 @@ def session(sdk, api, job, ends=False):
     return handle
 
 
+def result_table(sdk, table):
+    """W&B refuses a column that mixes numbers and text, so such a table goes untyped."""
+    try:
+        return sdk.Table(columns=table["columns"], data=table["rows"])
+    except TypeError:
+        return sdk.Table(columns=table["columns"], data=table["rows"], allow_mixed_types=True)
+
+
 def dispatch(job):
     operation = job["operation"]
     if operation == "workspace":
@@ -168,7 +176,10 @@ def dispatch(job):
     if operation == "apply":
         handle = session(sdk, api, job)
         for definition in job["definitions"]:
-            handle.define_metric(definition["name"], **definition["options"])
+            # In a metric name `*` is a character. W&B reads it as a prefix at the end and
+            # refuses it anywhere else. Such a metric is logged without a definition.
+            if "*" not in definition["name"] or definition["name"] == "ml_expd/*":
+                handle.define_metric(definition["name"], **definition["options"])
         if "sdk_config" in job:
             handle.config.update({"sdk": job["sdk_config"]}, allow_val_change=True)
         transition_note = job.get("transition_note")
@@ -184,7 +195,7 @@ def dispatch(job):
             if record.get("ml_expd/kind") == "metric_table":
                 table = json.loads(record["ml_expd/record"])["table"]
                 record["global_step"] = table["step"]
-                record["tables/" + table["name"]] = sdk.Table(columns=table["columns"], data=table["rows"])
+                record["tables/" + table["name"]] = result_table(sdk, table)
             if note_pending is not None:
                 record.setdefault("ml_expd/transition", note_pending)
                 note_pending = None

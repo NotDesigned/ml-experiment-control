@@ -28,6 +28,22 @@ fn metrics_preserve_arbitrary_context_and_expose_partial_or_corrupt_history() {
         assert_eq!(records.len(), 1);
         assert!(partial);
     }
+    // The SDK's config and table lines carry a number, `ml_exp`, but no metric.
+    let text = format!(
+        "{}\n{line}{}\n",
+        r#"{"ml_exp":1,"config":{"lr":0.1}}"#,
+        r#"{"ml_exp":1,"table":{"name":"eval/t","columns":["n"],"rows":[[1]],"step":7}}"#
+    );
+    let sdk = Window {
+        total_bytes: text.len() as u64,
+        text,
+        ..window.clone()
+    };
+    let (records, partial, invalid) = sdk.metrics();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["name"], "loss");
+    assert!(!partial);
+    assert_eq!(invalid, 0);
     let text = format!("cut prefix\n{line}");
     let tail = Window {
         total_bytes: text.len() as u64 + 100,

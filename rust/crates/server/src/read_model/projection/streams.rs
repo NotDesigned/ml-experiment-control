@@ -15,7 +15,11 @@ pub(super) fn stream_view(
         .and_then(Value::as_array);
     let selected = if local {
         if head {
-            let src = if tail.head_lines.is_empty() {
+            // The pinned head is short. A tail that still holds the whole file has more.
+            let whole = tail.offset_bytes == 0
+                && tail.available_lines == tail.lines.len()
+                && tail.lines.len() >= tail.head_lines.len();
+            let src = if tail.head_lines.is_empty() || whole {
                 &tail.lines
             } else {
                 &tail.head_lines

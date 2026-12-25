@@ -117,9 +117,15 @@ pub fn resolve(rules: &Rules, name: &str) -> Rule {
     rule
 }
 
+/// Measured from a checkpoint, during the Run or after it, and not by training itself.
+pub fn assessed(row: &Value) -> bool {
+    matches!(
+        row["source"].as_str(),
+        Some("periodic-evaluation" | "derived-post-hoc")
+    )
+}
 pub fn is_evaluation(row: &Value) -> bool {
-    row["name"].as_str().is_some_and(|s| s.starts_with("eval/"))
-        || row["source"] == "periodic-evaluation"
+    row["name"].as_str().is_some_and(|s| s.starts_with("eval/")) || assessed(row)
 }
 /// Keep an actual training observation with its original coordinates. A late
 /// checkpoint evaluation must never acquire a newer step by relabelling it.
@@ -129,15 +135,14 @@ pub fn training_observation(row: &Value) -> bool {
         .is_some_and(|s| s.starts_with("train/"))
         && row["step"].as_u64().is_some()
         && row["summary"] != true
-        && row["source"] != "derived-post-hoc"
-        && row["source"] != "periodic-evaluation"
+        && !assessed(row)
         && matches!(row["status"].as_str(), Some("VALID" | "PARTIAL"))
 }
 pub fn progress(records: &[Value]) -> Option<&Value> {
     let last = records
         .iter()
         .rev()
-        .find(|r| r["source"] != "periodic-evaluation")
+        .find(|r| !assessed(r))
         .or_else(|| records.last())?;
     if is_evaluation(last) {
         if let Some(train) = records
@@ -243,7 +248,13 @@ mod tests {
         );
         assert_eq!(progress(std::slice::from_ref(&eval)), Some(&eval));
         let resumed = json!({"name":"train/loss","step":2,"status":"VALID"});
-        assert_eq!(progress(&[train, resumed.clone()]), Some(&resumed));
+        assert_eq!(progress(&[train.clone(), resumed.clone()]), Some(&resumed));
+        // An older checkpoint scored after the end, under a name outside eval/.
+        let mut late = json!({"name":"bench/f1","step":3,"value":0.4,"status":"VALID"});
+        late["source"] = json!("derived-post-hoc");
+        assert!(is_evaluation(&late));
+        assert_eq!(progress(&[train.clone(), late.clone()]), Some(&train));
+        assert_eq!(progress(std::slice::from_ref(&late)), Some(&late));
     }
     #[test]
     fn publication_is_independent_from_visibility_and_tables() {

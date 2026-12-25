@@ -327,3 +327,92 @@ fn a_history_beyond_the_read_budget_still_shows_status_from_the_latest_point() {
     .unwrap();
     assert!(complete.get("metric_history").is_none());
 }
+
+#[test]
+fn a_file_window_after_the_journal_keeps_the_newest_point_last() {
+    let rows: Vec<Value> = (1..=100)
+        .map(|step| metric("loss", json!(step), step))
+        .collect();
+    // The worker's window holds the last twenty records, one more than the journal.
+    let mut snapshot = snapshot();
+    snapshot.attempts[0].metrics.source = Some("attempts/attempt-001/metrics.jsonl".into());
+    snapshot.attempts[0].metrics.records = rows[80..].to_vec();
+    snapshot.attempts[0].metrics.truncated = true;
+    let journal = live(&rows[..99]);
+    let steps = |max_points: usize| -> Vec<u64> {
+        let query = MetricQuery {
+            max_points,
+            names: None,
+        };
+        let live = LiveMetrics {
+            attempt_id: "attempt-001",
+            records: &journal,
+            complete: true,
+        };
+        let result =
+            read_model::attempt_metrics(&snapshot, "attempt-001", &query, Some(live)).unwrap();
+        let records = result["records"].as_array().unwrap();
+        records
+            .iter()
+            .map(|row| row["step"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(steps(1000), (1..=100).collect::<Vec<_>>());
+    assert_eq!(steps(1), [100]);
+    assert_eq!(steps(10).last(), Some(&100));
+}
+
+#[test]
+fn a_blank_or_multi_line_context_string_leaves_the_history_readable() {
+    let rows = live(&[
+        json!({"name":"loss","unit":"nats/token","value":2,"step":1,"dataset_id":"","timestamp":" "}),
+        json!({"name":"loss","unit":"nats/token","value":1,"step":2,"checkpoint_id":"a\nb","protocol_id":""}),
+    ]);
+    assert!(rows.iter().all(|row| row["status"] == "VALID"));
+    let detail = read_model::run_detail(
+        &snapshot(),
+        0.0,
+        Some(LiveMetrics {
+            attempt_id: "attempt-001",
+            records: &rows,
+            complete: true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(detail["evidence"]["model"]["detail"]["step"], 2);
+    let payload =
+        read_model::metric_payload(&rows, &MetricQuery::default(), &json!({}), None, None, true)
+            .unwrap();
+    assert_eq!(payload["records"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["records"][0]["dataset_id"], "");
+    // The length limit still holds.
+    let mut long = rows[0].clone();
+    long["dataset_id"] = json!("\n".repeat(2001));
+    assert!(read_model::validate_journal_observations(&[long], &json!({})).is_err());
+}
+
+#[test]
+fn a_log_head_reads_past_the_pinned_lines_while_the_whole_file_is_there() {
+    let lines: Vec<String> = (1..=5).map(|n| format!("line {n}")).collect();
+    let head = |offset_bytes: u64, count: usize| {
+        let mut snapshot = snapshot();
+        snapshot.attempts[0].stdout = LogTail {
+            source: Some("attempts/attempt-001/stdout.log".into()),
+            lines: lines.clone(),
+            head_lines: lines[..2].to_vec(),
+            available_lines: 5,
+            offset_bytes,
+            ..empty_log()
+        };
+        let query = LogQuery {
+            stream: LogStream::Stdout,
+            lines: count,
+            head: true,
+        };
+        let result = read_model::attempt_logs(&snapshot, "attempt-001", &query).unwrap();
+        result["streams"]["stdout"]["lines"].clone()
+    };
+    assert_eq!(head(0, 4), json!(lines[..4]));
+    // A window that has moved on no longer starts at the first line.
+    assert_eq!(head(4096, 4), json!(lines[..2]));
+}

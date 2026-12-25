@@ -1,6 +1,10 @@
 //! Publish an ended Attempt and send one window.
 use super::*;
 
+/// How long W&B must keep answering that a Run is missing before its scope stops. The
+/// SDK says the same while the key cannot see the project, which an operator can repair.
+pub(super) const MISSING_FOR: u64 = 24 * 60 * 60;
+
 /// `ended` is the provider's proven terminal state of the scope's Attempt. A job the
 /// provider stopped (preempted, killed, timed out) never writes METRICS_DRAINED, yet
 /// its worker can no longer write either, so its W&B Run is finished as failed once
@@ -48,6 +52,18 @@ pub(super) fn publish_ended(
         session.mark_idle(scope, total);
         return Ok(Next::Idle);
     }
+    let (at, _) = crate::projects::transition_context().map_err(why!(Error::Storage))?;
+    let visit = Visit {
+        store,
+        guard: &guard,
+        scope,
+        wandb_id,
+        at: &at,
+        total,
+        later: store
+            .later_publication(&guard, scope)
+            .map_err(why!(Error::Storage))?,
+    };
     let mut reopened = false;
     if saved.remote_finished {
         // Worker and archive delivery can outlive the provider. A skipped
@@ -64,6 +80,18 @@ pub(super) fn publish_ended(
                 .derived_after(&guard, scope, confirmed)
                 .map_err(why!(Error::Storage))?
         {
+            // An earlier release put a skipped Run back to PENDING when its last rows
+            // arrived again, although they added nothing.
+            if status["status"] != "SKIPPED_NO_METRICS"
+                && !saved.ever_opened
+                && confirmed == 0
+                && !store
+                    .has_metric_or_derived_events(&guard, scope)
+                    .map_err(why!(Error::Storage))?
+            {
+                saved.skipped_through = Some(total);
+                save(&visit, &saved, "SKIPPED_NO_METRICS", None)?;
+            }
             return Ok(Next::Idle);
         }
         saved.skipped_through = None;
@@ -71,15 +99,6 @@ pub(super) fn publish_ended(
         saved.state.finished = false;
         reopened = true;
     }
-    let (at, _) = crate::projects::transition_context().map_err(why!(Error::Storage))?;
-    let visit = Visit {
-        store,
-        guard: &guard,
-        scope,
-        wandb_id,
-        at: &at,
-        total,
-    };
     if reopened {
         save(&visit, &saved, "PENDING", None)?;
     }
@@ -166,19 +185,18 @@ pub(super) fn publish_ended(
                     .get("resume_from_run")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())?;
-                let gpus = binding
-                    .pointer("/config/resources/gpus")
-                    .and_then(Value::as_u64);
-                let code = binding["config"]
+                let config = &binding["config"]["ml_expd"];
+                let gpus = config["resources"]["gpus"].as_u64();
+                let code = config
                     .get("code_source_id")
-                    .or_else(|| binding["config"].get("source_id"))
+                    .or_else(|| config.get("source_id"))
                     .and_then(Value::as_str)
                     .map(|s| s.strip_prefix("source.").unwrap_or(s));
                 match (gpus, code) {
                     (Some(g), Some(c)) => Some(format!(
                         "continued from {parent} -> {} ({g} GPU, code={})",
                         parsed.run,
-                        &c[..c.len().min(8)]
+                        c.get(..8).unwrap_or(c)
                     )),
                     (Some(g), None) => Some(format!(
                         "continued from {parent} -> {} ({g} GPU)",
@@ -197,6 +215,8 @@ pub(super) fn publish_ended(
         "lineage_resume":lineage_resume,
         "transition_note":transition_note,
         "resume":if saved.ever_opened || confirmed > 0 {"must"} else {"allow"}});
+    // Saved again only once W&B has answered for this Run.
+    let missing_since = saved.missing_since.take();
     let sent = match step {
         Step::Idle => {
             // A status an earlier release left, such as ACK_PENDING, moves on.
@@ -223,11 +243,20 @@ pub(super) fn publish_ended(
         // A Run this scope opened before is gone. Recreating it would publish a
         // partial copy under the same name, so the scope stops and says why.
         Err(Error::SdkRequest(code @ "WANDB_REMOTE_RUN_MISSING")) => {
+            let now = delivery::now()?;
             // A just-created Run may not be visible to the public API yet.
             if let Some(w) = &saved.pending {
-                if delivery::now()?.saturating_sub(w.issued) < 120 {
+                if now.saturating_sub(w.issued) < 120 {
                     return Ok(Next::Verify);
                 }
+            }
+            let since = missing_since.unwrap_or(now);
+            saved.missing_since = Some(since);
+            if now.saturating_sub(since) < MISSING_FOR {
+                if missing_since.is_none() {
+                    save(&visit, &saved, "PENDING", None)?;
+                }
+                return Err(Error::SdkRequest(code));
             }
             saved.remote_missing = true;
             save(&visit, &saved, "REMOTE_RUN_MISSING", Some(code))?;
@@ -360,7 +389,23 @@ pub(super) fn send(
                 .map(|step| (s["name"].as_str().unwrap_or(""), step))
         })
         .collect::<Vec<_>>();
-    if let Some(step) = latest
+    if visit.later.is_some() {
+        // The summary of a shared W&B Run belongs to its newest scope. An earlier one adds
+        // only its evaluations, and never takes the training step back.
+        let evaluated: BTreeSet<&str> = display["series"]
+            .as_object()
+            .into_iter()
+            .flat_map(|series| series.values())
+            .filter(|s| ml_exp_core::metric_view::assessed(&s["latest"]))
+            .filter_map(|s| s["result"].as_str())
+            .collect();
+        patch
+            .set
+            .retain(|name, _| evaluated.contains(name.as_str()));
+        patch
+            .delete
+            .retain(|name| evaluated.contains(name.as_str()));
+    } else if let Some(step) = latest
         .iter()
         .filter(|(k, _)| k.starts_with("train/"))
         .map(|(_, v)| *v)
