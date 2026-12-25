@@ -144,10 +144,7 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
     let error = Error::Observation("this Run has no results yet");
     assert_eq!(
         classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&error)),
-        Some((
-            "bug",
-            "OBSERVATION_ERROR: this Run has no results yet after HTTP 503 API_ERROR".into()
-        ))
+        Some(("bug", "OBSERVATION_ERROR after HTTP 503 API_ERROR".into()))
     );
     for (code, kind) in [
         ("ARTIFACTS_NOT_READY", "friction"),
@@ -202,6 +199,14 @@ fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
         let (kind, message) = classify("attach-eval", None, Some(&error)).unwrap();
         assert_eq!((kind, message.as_str()), ("friction", label));
     }
+}
+
+#[test]
+fn observation_feedback_never_includes_the_observation_text() {
+    let error = Error::Observation("synthetic user-supplied-looking detail");
+    let (_, message) = classify("wait", None, Some(&error)).unwrap();
+    assert_eq!(message, "OBSERVATION_ERROR");
+    assert!(!message.contains("synthetic"));
 }
 
 #[test]
