@@ -44,6 +44,18 @@ pub fn invalid_key(values: &BTreeMap<String, String>) -> Option<&str> {
     None
 }
 
+/// A name that tells a cloud job which GPUs it has. The machine sets it, so a Run that sets
+/// it too could be created and then never be submitted.
+pub fn device_key(values: &BTreeMap<String, String>) -> Option<&str> {
+    [
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
+    ]
+    .into_iter()
+    .find(|key| values.contains_key(*key))
+}
+
 /// Canonical environment variable name for a mounted run alias (e.g. `gdn2-base` -> `ML_EXP_MOUNT_GDN2_BASE`).
 pub fn mount_env_key(alias: &str) -> String {
     let mut out = String::from("ML_EXP_MOUNT_");

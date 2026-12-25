@@ -39,6 +39,31 @@ fn concise_status_guides_unconfirmed_submission_only() {
 }
 
 #[test]
+fn a_failed_attempt_shows_its_exit_before_what_was_not_found() {
+    let mut value = json!({"project":"demo","run_id":"r","attempt_id":"attempt-001",
+        "scheduler":{"state":"FAILED"},"training":{"exit_code":1},
+        "progress":{"diagnostic":"NO_EXACT_SUBMISSION"}});
+    let reason = |value: &Value| {
+        let shown = concise_status_for(value, true).unwrap();
+        let mut found = shown.lines().filter(|line| line.starts_with("Reason: "));
+        let line = found.next().map(str::to_owned);
+        assert!(found.next().is_none(), "{shown}");
+        line
+    };
+    let exit = Some("Reason: process exited with code 1".to_owned());
+    assert_eq!(reason(&value), exit);
+    value["progress"]["diagnostic"] = json!("SUBMISSION_PROGRESS_UNAVAILABLE");
+    assert_eq!(reason(&value), exit);
+    value["training"] = json!({});
+    assert_eq!(
+        reason(&value).unwrap(),
+        "Reason: SUBMISSION_PROGRESS_UNAVAILABLE"
+    );
+    value["progress"]["diagnostic"] = json!("NO_EXACT_SUBMISSION");
+    assert_eq!(reason(&value), None);
+}
+
+#[test]
 fn concise_eval_respects_rules_and_keeps_raw_scores() {
     let doc = json!({"project":"demo","run_id":"r","scheduler":{"state":"RUNNING"},
             "eval_metrics":{"eval/raw":1,"eval/main":2},

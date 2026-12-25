@@ -125,3 +125,23 @@ fn shared_datasets_populate_request_shared_data_and_check_agent_version() {
         Some(&json!(["fineweb_500m"]))
     );
 }
+
+/// A Run with such a name was created and then never accepted, so its name was lost.
+#[test]
+fn a_cloud_job_cannot_name_its_own_gpus() {
+    let mut s = spec();
+    for kind in ["pai-dlc", "agent"] {
+        let executor = json!({"kind": kind});
+        for key in ["CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"] {
+            s.env.insert(key.into(), "private-value".into());
+            let error = validate_executor_inputs(&s, "pool", &executor)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key) && !error.contains("private-value"));
+            s.env.clear();
+        }
+        s.env.insert("LD_LIBRARY_PATH".into(), "/opt/lib".into());
+        validate_executor_inputs(&s, "pool", &executor).unwrap();
+        s.env.clear();
+    }
+}

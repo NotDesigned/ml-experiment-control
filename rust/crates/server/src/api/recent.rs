@@ -130,6 +130,38 @@ pub(super) fn run_shape_summary(snapshot: &crate::experiments::Snapshot) -> Opti
     }))
 }
 
+/// The time limit that a Run was created with.
+fn walltime_seconds(run_meta: &serde_json::Map<String, Value>) -> Option<u64> {
+    let under = |section: &str| {
+        run_meta
+            .get(section)
+            .and_then(|v| v["walltime_seconds"].as_u64())
+    };
+    run_meta
+        .get("walltime_seconds")
+        .and_then(Value::as_u64)
+        .or_else(|| under("resources"))
+        .or_else(|| under("native_cloud"))
+        .or_else(|| {
+            run_meta
+                .get("backend")
+                .and_then(|b| b["time"].as_str())
+                .and_then(|t| ml_exp_core::slurm::walltime_seconds(t).ok())
+        })
+}
+
+/// How long an ended PAI job ran, when that can be true. PAI ends a job at its limit, so
+/// more than a few minutes beyond it also holds the queue, or the days until a sync read
+/// the files.
+pub(super) fn possible_run_time(
+    run_meta: &serde_json::Map<String, Value>,
+    seconds: u64,
+) -> Option<u64> {
+    walltime_seconds(run_meta)
+        .is_none_or(|limit| seconds <= limit.saturating_add(300))
+        .then_some(seconds)
+}
+
 impl Api {
     pub(super) fn run_timing_summary(
         &self,
@@ -194,7 +226,7 @@ impl Api {
         let mut attempt_created = None;
         let mut started_at: Option<String> = None;
         let mut finished_at: Option<String> = None;
-        // A Slurm submission can start well before scheduler allocation.
+        // A submission can start well before the scheduler gives the job its machines.
         let scheduler_clock = kind == RunKind::Slurm || (kind != RunKind::Cloud && meta.is_some());
         let mut submission_started_at = None;
         if let Some(meta) = meta.filter(|m| {
@@ -207,39 +239,26 @@ impl Api {
             if created_at.is_none() {
                 created_at = meta["created_at"].as_str().map(str::to_owned);
             }
+            submission_started_at = meta["started_at"].as_str();
             if kind == RunKind::Cloud {
                 agent_timing = meta["agent_timing"].clone();
                 attempt_created = meta["created_at"].as_str().map(str::to_owned);
-                started_at = meta["started_at"].as_str().map(str::to_owned);
-                finished_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                started_at = meta["running_at"].as_str().map(str::to_owned);
+                finished_at = meta["finished_at"]
+                    .as_str()
+                    .or_else(|| meta["worker_observed_at"].as_str())
+                    .map(str::to_owned);
+            } else if meta["run_state"] == "UNCONFIRMED"
+                && matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
+            {
+                confirmation_reason = meta["confirmation_reason"].clone();
+                let start = parse_rfc3339(submission_started_at)?;
+                confirmation_wait = now_i.checked_sub(start).and_then(|s| u64::try_from(s).ok());
             } else {
-                submission_started_at = meta["started_at"].as_str();
-                if meta["run_state"] == "UNCONFIRMED"
-                    && matches!(state.as_str(), "UNKNOWN" | "NOT_SUBMITTED")
-                {
-                    confirmation_reason = meta["confirmation_reason"].clone();
-                    let start = parse_rfc3339(meta["started_at"].as_str())?;
-                    confirmation_wait =
-                        now_i.checked_sub(start).and_then(|s| u64::try_from(s).ok());
-                } else {
-                    slurm_elapsed = meta["elapsed_seconds"].as_u64();
-                }
+                slurm_elapsed = meta["elapsed_seconds"].as_u64();
             }
         }
-        let walltime_seconds = run_meta
-            .get("walltime_seconds")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                run_meta
-                    .get("resources")
-                    .and_then(|r| r["walltime_seconds"].as_u64())
-            })
-            .or_else(|| {
-                run_meta
-                    .get("backend")
-                    .and_then(|b| b["time"].as_str())
-                    .and_then(|t| ml_exp_core::slurm::walltime_seconds(t).ok())
-            });
+        let walltime_seconds = walltime_seconds(run_meta);
 
         if created_at.is_none()
             && started_at.is_none()
@@ -293,14 +312,17 @@ impl Api {
         } else if is_running && scheduler_clock {
             slurm_elapsed
         } else if is_running {
+            // A cloud job without a start time may have waited in the queue until just now.
             started_ts
-                .or(created_ts)
+                .or(created_ts.filter(|_| kind != RunKind::Cloud))
                 .and_then(|s| (now_i >= s).then_some((now_i - s) as u64))
         } else if is_terminal && kind != RunKind::Cloud {
             slurm_elapsed
         } else if is_terminal {
-            match (started_ts.or(created_ts), finished_ts) {
-                (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+            let submitted_ts = parse_rfc3339(submission_started_at);
+            match (started_ts.or(submitted_ts).or(created_ts), finished_ts) {
+                (Some(s), Some(e)) if e >= s && agent_timing.is_object() => Some((e - s) as u64),
+                (Some(s), Some(e)) if e >= s => possible_run_time(run_meta, (e - s) as u64),
                 _ => None,
             }
         } else {

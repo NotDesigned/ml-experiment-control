@@ -97,6 +97,12 @@ pub fn execution(
     })?;
     let user_env =
         crate::environment::from_document(run).map_err(|_| Error("frozen Run environment"))?;
+    // The value of the image is passed on unless the Run has its own. Never both: the launch
+    // refuses a name that comes from two sides.
+    package
+        .config
+        .runtime_environment
+        .retain(|name| name != "LD_LIBRARY_PATH" || !user_env.contains_key(name));
     package.manifest.environment.extend(user_env);
     if run["native_cloud"].get("project_cache") == Some(&json!(true)) {
         let root_path = std::path::Path::new(root);

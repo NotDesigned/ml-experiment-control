@@ -128,6 +128,22 @@ fn a_startup_failure_is_one_line_in_status_and_diagnose() {
 }
 
 #[test]
+fn diagnose_never_passes_a_control_character_to_the_terminal() {
+    let shown = provider_diagnostics(&json!({"project":"p","run_id":"r","backend":"pai-dlc",
+        "provider":{"job_id":"dlc1","provider_state":"Failed","sub_status":"\u{1b}[2J",
+            "reason_code":"Error","reason_message":"out of\nmemory\u{1b}]0;title\u{7}",
+            "pods":[{"pod_id":"pod-1","type":"Worker","status":"Failed",
+                "logs":["step 1\r\u{1b}[1Astep 2"]}],
+            "pods_total":1,"events":["pulled\u{9b}2K image"]}}));
+    assert!(shown.contains("out of memory"), "{shown:?}");
+    assert!(shown.contains("step 2"), "{shown:?}");
+    assert!(
+        shown.chars().all(|c| c == '\n' || !c.is_control()),
+        "{shown:?}"
+    );
+}
+
+#[test]
 fn stage_line_compares_a_phase_by_its_canonical_bytes() {
     let worker = json!({"phase":"TRAINING"});
     assert!(stage_line(&json!("TRAINING"), &worker).contains("not a heartbeat"));

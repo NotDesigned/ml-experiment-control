@@ -142,7 +142,11 @@ pub(super) fn preflight_capacity_warnings(
 }
 
 pub(super) fn validate_environment(spec: &Spec) -> Result<(), Error> {
-    if let Some(key) = ml_exp_core::environment::invalid_key(&spec.env) {
+    refuse_key(ml_exp_core::environment::invalid_key(&spec.env))
+}
+
+fn refuse_key(key: Option<&str>) -> Result<(), Error> {
+    if let Some(key) = key {
         let key = if key.len() <= 128 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             key
@@ -227,6 +231,9 @@ pub(super) fn validate_executor_inputs(
         .pointer("/capabilities/launcher")
         .and_then(Value::as_str)
         == Some("ht-run");
+    if matches!(executor["kind"].as_str(), Some("pai-dlc" | "agent")) {
+        refuse_key(ml_exp_core::environment::device_key(&spec.env))?;
+    }
     if ht_run || matches!(executor["kind"].as_str(), Some("slurm" | "baremetal")) {
         ml_exp_core::slurm::managed::resolve_argv(
             &spec.command,

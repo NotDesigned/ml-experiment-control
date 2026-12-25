@@ -68,9 +68,20 @@ impl Api {
 
         let mut all_rows: Vec<Value> = Vec::new();
         let mut projects_scanned: usize = 0;
+        // Each page is cut to the limit. These count every match.
+        let mut total_matched: u64 = 0;
+        let mut usage = Usage::default();
         for project in &known {
             projects_scanned += 1;
-            if let Ok(doc) = self.project_runs(project, &per_project_query, now_unix) {
+            let page = self.project_page(
+                project,
+                &per_project_query,
+                now_unix,
+                &mut usage,
+                |snapshot, attempt, mode| self.journal_metrics(snapshot, attempt, mode).ok(),
+            );
+            if let Ok(doc) = page {
+                total_matched += doc["total_matched"].as_u64().unwrap_or(0);
                 if let Some(runs) = doc["runs"].as_array() {
                     all_rows.extend(runs.iter().cloned());
                 }
@@ -93,40 +104,21 @@ impl Api {
                 .then_with(|| a["run_id"].as_str().cmp(&b["run_id"].as_str()))
         });
 
-        let total_matched = all_rows.len();
-        let mut by_executor: BTreeMap<String, (u64, u64, BTreeMap<String, u64>)> = BTreeMap::new();
-        let mut total_gpus: u64 = 0;
-        for row in &all_rows {
-            let exec = row["executor"].as_str().unwrap_or("unknown").to_owned();
-            let gpus = if row["state"] == "UNCONFIRMED" {
-                0
-            } else {
-                row["gpus"].as_u64().unwrap_or(0)
+        let mut summary = usage.json(total_matched);
+        if query.all_states {
+            // Ended Runs hold no GPUs, and a list of all Runs does not read most of them.
+            let active = ActiveRunsQuery {
+                limit: 1,
+                include_expired: false,
+                states: None,
+                all_states: false,
+                group: query.group.clone(),
+                executor: query.executor.clone(),
+                project: query.project.clone(),
             };
-            let alloc = row["allocation"].as_str().unwrap_or("default").to_owned();
-            total_gpus = total_gpus.saturating_add(gpus);
-            let entry = by_executor
-                .entry(exec)
-                .or_insert_with(|| (0, 0, BTreeMap::new()));
-            entry.0 += 1;
-            entry.1 = entry.1.saturating_add(gpus);
-            if gpus > 0 {
-                *entry.2.entry(alloc).or_insert(0) += gpus;
-            }
+            summary = self.active_runs(&active, now_unix)?["summary"].take();
+            summary["total_runs"] = Value::from(total_matched);
         }
-        let by_executor_json: serde_json::Map<String, Value> = by_executor
-            .into_iter()
-            .map(|(exec, (runs_cnt, gpus_cnt, allocs))| {
-                (
-                    exec,
-                    serde_json::json!({
-                        "runs": runs_cnt,
-                        "gpus": gpus_cnt,
-                        "by_allocation": allocs,
-                    }),
-                )
-            })
-            .collect();
 
         all_rows.truncate(query.limit);
         let payload = serde_json::json!({
@@ -136,11 +128,7 @@ impl Api {
             "group": query.group,
             "executor": query.executor,
             "project": query.project,
-            "summary": {
-                "total_runs": total_matched,
-                "total_gpus": total_gpus,
-                "by_executor": by_executor_json,
-            },
+            "summary": summary,
         });
         read_model::encoded_size(&payload)?;
         Ok(payload)

@@ -41,6 +41,10 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+`ml-exp ps` and `ml-exp list -A` give the total of all matching Runs, not only of the rows
+shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
+in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a

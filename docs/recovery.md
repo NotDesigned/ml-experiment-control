@@ -259,6 +259,10 @@ ml-exp results PROJECT/RUN --attempt ATTEMPT
 With several Runs, `wait` watches all of them through failures unless you use
 `--any` or the timeout expires.
 
+After some ends the server sends the next Attempt of a PAI Run by itself, for example
+after a preemption with `--retry-on-preempt`. `wait` then says so and follows the next
+Attempt. Only `results-ready` keeps to the first one and ends as failed.
+
 Read the saved native Submission before collecting its existing outputs:
 
 ```bash

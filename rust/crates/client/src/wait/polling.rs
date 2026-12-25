@@ -129,13 +129,20 @@ pub fn run(
             } else {
                 String::new()
             };
-            let summary_line =
-                format!("[wait] {} -> {state}{step_str}{publication}", target.run_id);
+            outcomes[idx] = evaluate_target(target, &val, options.until);
+            let goes_on = if outcomes[idx] == RunOutcome::Pending && is_failure(&state) {
+                "; the server sends the next Attempt"
+            } else {
+                ""
+            };
+            let summary_line = format!(
+                "[wait] {} -> {state}{step_str}{publication}{goes_on}",
+                target.run_id
+            );
             if summary_line != last_line[idx] {
                 on_event(&summary_line);
                 last_line[idx] = summary_line;
             }
-            outcomes[idx] = evaluate_run(&val, options.until);
             latest_status[idx] = val;
         }
         if transient_retry_scheduled {

@@ -22,9 +22,8 @@ pub fn run_spec_structured(status_doc: &Value, run_doc: &Value) -> Value {
         .as_str()
         .or_else(|| run_doc["current_attempt_id"].as_str())
         .unwrap_or("attempt-001");
-    let state = status_doc
-        .pointer("/scheduler/state")
-        .and_then(Value::as_str)
+    let state = Some(displayed_status(status_doc, ""))
+        .filter(|state| !state.is_empty())
         .or_else(|| run_doc["scheduler_state"].as_str())
         .unwrap_or("UNKNOWN");
     let created_at = meta["created_at"].as_str();
@@ -46,7 +45,17 @@ pub fn run_spec_structured(status_doc: &Value, run_doc: &Value) -> Value {
     let walltime_seconds = meta
         .pointer("/native_cloud/walltime_seconds")
         .and_then(Value::as_u64)
-        .or_else(|| meta["walltime_seconds"].as_u64());
+        .or_else(|| meta["walltime_seconds"].as_u64())
+        .or_else(|| ml_exp_core::slurm::walltime_seconds(meta["backend"]["time"].as_str()?).ok());
+    // Slurm and bare-metal Runs keep these options in another section, under other names.
+    let option = |cloud: &str, other: &str| {
+        let value = &meta["native_cloud"][cloud];
+        if value.is_null() {
+            &meta["native_creation"][other]
+        } else {
+            value
+        }
+    };
     let allocation = meta
         .pointer("/native_cloud/scheduling/allocation")
         .and_then(Value::as_str);
@@ -54,10 +63,7 @@ pub fn run_spec_structured(status_doc: &Value, run_doc: &Value) -> Value {
         .pointer("/native_cloud/scheduling/priority")
         .and_then(Value::as_u64);
     let seed = meta["seed"].as_i64();
-    let torchrun = meta
-        .pointer("/native_cloud/torchrun")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let torchrun = option("torchrun", "torchrun") == true;
     let code_source_id = meta["code_source_id"].as_str().or_else(|| {
         meta.pointer("/evaluation/protocol/code_source_id")
             .and_then(Value::as_str)
@@ -67,12 +73,8 @@ pub fn run_spec_structured(status_doc: &Value, run_doc: &Value) -> Value {
         .pointer("/container/runtime_id")
         .and_then(Value::as_str);
     let image_id = meta["image_id"].as_str();
-    let checkpoint_glob = meta
-        .pointer("/native_cloud/checkpoint_glob")
-        .and_then(Value::as_str);
-    let checkpoint_archive_mode = meta
-        .pointer("/native_cloud/checkpoint_archive_mode")
-        .and_then(Value::as_str);
+    let checkpoint_glob = option("checkpoint_glob", "checkpoint_glob").as_str();
+    let checkpoint_archive_mode = option("checkpoint_archive_mode", "checkpoint_archive").as_str();
 
     let command: Vec<String> = meta["command"]
         .as_array()
@@ -135,7 +137,10 @@ pub fn run_spec_structured(status_doc: &Value, run_doc: &Value) -> Value {
     });
 
     let mut user_env = serde_json::Map::new();
-    if let Some(env_obj) = meta["env"].as_object() {
+    let env = meta["env"]
+        .as_object()
+        .or_else(|| meta["execution"]["env"].as_object());
+    if let Some(env_obj) = env {
         for (k, v) in env_obj {
             if matches!(
                 k.as_str(),
@@ -348,13 +353,13 @@ pub fn format_run_spec(spec: &Value) -> String {
     if let Some(env_obj) = spec["env"].as_object().filter(|m| !m.is_empty()) {
         let kvs: Vec<String> = env_obj
             .iter()
-            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+            .map(|(k, v)| clean_log_line(&format!("{k}={}", v.as_str().unwrap_or("?"))))
             .collect();
         lines.push(format!("Env:       {}", kvs.join("  ")));
     }
     if let Some(ovs) = spec["overrides"].as_array().filter(|a| !a.is_empty()) {
         let list: Vec<&str> = ovs.iter().filter_map(Value::as_str).collect();
-        lines.push(format!("Overrides: {}", list.join(" ")));
+        lines.push(format!("Overrides: {}", clean_log_line(&list.join(" "))));
     }
     if let Some(cmd) = spec["command"].as_array().filter(|a| !a.is_empty()) {
         let joined: Vec<String> = cmd
@@ -367,10 +372,20 @@ pub fn format_run_spec(spec: &Value) -> String {
         } else {
             ""
         };
-        lines.push(format!("Command:   {prefix}{}", joined.join(" ")));
+        lines.push(format!(
+            "Command:   {prefix}{}",
+            clean_log_line(&joined.join(" "))
+        ));
     }
     if let Some(repro) = spec["reproduce_command"].as_str() {
-        lines.push(format!("\nReproduce:\n  {repro}"));
+        // Another person wrote these values. A terminal obeys a control character in them, and
+        // without it the command would be another one.
+        let exact = |c: char| terminal_safe(c) || matches!(c, '\n' | '\t');
+        lines.push(if repro.chars().all(exact) {
+            format!("\nReproduce:\n  {repro}")
+        } else {
+            "\nReproduce: not shown, because a value holds control characters; `--json` has the exact command".into()
+        });
     }
     lines.join("\n")
 }

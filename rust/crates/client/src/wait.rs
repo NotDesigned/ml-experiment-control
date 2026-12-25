@@ -190,6 +190,19 @@ pub fn evaluate_run(val: &Value, until: WaitUntil) -> RunOutcome {
     }
 }
 
+/// As [`evaluate_run`], for a target that follows the current Attempt. The server sends the
+/// next Attempt of some ended Runs by itself, and such a Run goes on. A caller that chose the
+/// Attempt, or waits for its results, still learns of its end.
+fn evaluate_target(target: &WaitTarget, val: &Value, until: WaitUntil) -> RunOutcome {
+    let goes_on = val["continuation_pending"] == true
+        && target.attempt.is_none()
+        && until != WaitUntil::ResultsReady;
+    match evaluate_run(val, until) {
+        RunOutcome::FailedEarly if goes_on => RunOutcome::Pending,
+        outcome => outcome,
+    }
+}
+
 /// Decide `(done_ok, done_fail)` for the current batch of `RunOutcome`s.
 /// Under `--any --until terminal`, ANY terminal state (including `FAILED`, `CANCELLED`,
 /// `PREEMPTED`, or `TIMEOUT`) satisfies the "a watched Run became terminal" wakeup condition

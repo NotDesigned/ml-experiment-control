@@ -1,5 +1,6 @@
 use super::*;
 use ml_exp_core::records::{ActionKind, RunKind};
+use std::collections::BTreeSet;
 
 /// Normalize retained provider evidence to the shared status contract. A read
 /// cannot infer an observation time or worker/process completion from it.
@@ -201,6 +202,9 @@ impl Service {
                 value["evidence"]["scheduler"]["detail"]["run_state"] = json!(verdict);
             }
             if attempt.is_none() {
+                if self.sends_the_next(&prepared, &submission["cloud_observation"]) {
+                    value["native_submission"]["continuation_pending"] = json!(true);
+                }
                 value["scheduler_state"] = observation["state"].clone();
                 value["is_terminal"] = json!(
                     serde_json::from_value::<ml_exp_core::state::RunState>(
@@ -219,6 +223,24 @@ impl Service {
             value["evidence"]["scheduler"] = json!({"state":"UNKNOWN","attempt_id":selected,"diagnostic":"SUBMISSION_UNCERTAIN","source":"native-cloud-action","as_of":null,"stale":null,"freshness":"UNKNOWN"});
         }
         Ok(value)
+    }
+
+    /// Whether the observer is about to send the next Attempt after this ended one. This
+    /// asks for the lists that the observer itself works from. A job of an agent can stand
+    /// there too, but nothing ever follows it by itself.
+    fn sends_the_next(&self, prepared: &Prepared, state: &Value) -> bool {
+        let action = prepared.plan["action_id"].as_str().unwrap_or_default();
+        let listed = |found: cloud::Result<BTreeSet<String>>| {
+            found.is_ok_and(|actions| actions.contains(action))
+        };
+        has_ended(state)
+            && state["observation"]["state"] != "SUCCEEDED"
+            && !self.is_agent(prepared)
+            && (listed(self.pending_continuations()) || listed(self.pending_preempt_retries()))
+    }
+    fn is_agent(&self, prepared: &Prepared) -> bool {
+        self.try_backend(&prepared.execution.backend_id)
+            .is_some_and(|b| b.adapter.profile.is_agent())
     }
 
     /// Fast local-only metadata for project-wide Run listing (`ml-exp list`).
@@ -318,9 +340,8 @@ impl Service {
         let startup_failure = self
             .startup_failure(&prepared)?
             .and_then(|v| v["message"].as_str().map(str::to_owned));
-        let is_agent = self
-            .try_backend(&prepared.execution.backend_id)
-            .is_some_and(|b| b.adapter.profile.is_agent());
+        let is_agent = self.is_agent(&prepared);
+        let clock = self.clock(&prepared.execution.job);
         let allocation = if is_agent {
             "agent"
         } else {
@@ -339,6 +360,8 @@ impl Service {
             "startup_failure": startup_failure,
             "created_at": created_at,
             "started_at": exec_started,
+            "running_at": clock.running_at,
+            "finished_at": clock.finished_at,
             "worker_observed_at": worker_observed_at,
             "worker_phase": worker_phase,
         })))

@@ -18,6 +18,10 @@ refuses a variable in the source that no document names.
 
 A job can read these. Set only `ML_EXP_AGENT_REQUIREMENTS` yourself, with `--env`.
 
+On PAI and on agents the machine sets `CUDA_VISIBLE_DEVICES`, `NVIDIA_VISIBLE_DEVICES` and
+`NVIDIA_DRIVER_CAPABILITIES`, so `--env` refuses them. `--env LD_LIBRARY_PATH=...` replaces
+the value of the image.
+
 | Variable | Meaning |
 |---|---|
 | `ML_EXP_MOUNT_<ALIAS>` | Path of a Run mounted with `--mount-run` |

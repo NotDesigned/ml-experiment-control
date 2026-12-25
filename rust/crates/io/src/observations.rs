@@ -46,12 +46,18 @@ pub fn window(directory: &Directory, name: &str) -> Window {
             bytes.drain(..trim);
             offset += trim as u64;
         }
+        // A flush or a kill can end the file inside a character. The text before it is whole.
+        let half = std::str::from_utf8(&bytes)
+            .err()
+            .filter(|error| error.error_len().is_none())
+            .map(|error| error.valid_up_to());
+        bytes.truncate(half.unwrap_or(bytes.len()));
         match String::from_utf8(bytes) {
             Ok(text) => Ok(Window {
                 text,
                 offset_bytes: offset,
                 total_bytes: before.len(),
-                problem: (offset > 0).then_some(Problem::Truncated),
+                problem: (offset > 0 || half.is_some()).then_some(Problem::Truncated),
             }),
             Err(_) => Ok(Window::unavailable(Problem::InvalidUtf8)),
         }
@@ -136,6 +142,18 @@ pub fn history(
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn a_log_that_ends_inside_a_character_keeps_the_text_before_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = Directory::open(temp.path(), false).unwrap();
+        let log = "epoch 1\n训练进度".as_bytes();
+        fs::write(temp.path().join("stdout.log"), &log[..log.len() - 1]).unwrap();
+        let seen = window(&directory, "stdout.log");
+        assert_eq!(seen.text, "epoch 1\n训练进");
+        assert_eq!(seen.problem, Some(Problem::Truncated));
+        seen.validate().unwrap();
+    }
 
     #[test]
     fn a_cursor_continues_on_its_inode_and_refuses_a_replaced_file() {

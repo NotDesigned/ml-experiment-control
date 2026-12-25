@@ -226,6 +226,62 @@ fn results_ready_pins_the_first_attempt_and_only_reads_after_training() {
     assert_eq!(result["runs"][0]["publication"]["download_available"], true);
 }
 
+/// The server sends the next Attempt of a preempted Run a moment later. A failed `wait` in
+/// between makes a script submit the same work again.
+#[test]
+fn wait_follows_a_run_that_the_server_continues() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/ml-expd", listener.local_addr().unwrap());
+    let mut responses = vec![("/api/health".into(), json!({"ok":true,"capabilities":[]}))];
+    let mut attempts = Vec::new();
+    for (current, state, pending) in [
+        ("attempt-001", "PREEMPTED", true),
+        ("attempt-002", "SUCCEEDED", false),
+    ] {
+        let identity = format!("r::{current}");
+        attempts.push(json!({"attempt_id":current,"identity":identity,"state":state}));
+        responses.extend([
+            (
+                "/api/runs/p/r".into(),
+                json!({"project":"p","run_id":"r","current_attempt_id":current,
+                "native_submission":{"submission_id":"action-0123456789abcdef",
+                    "status":"VERIFIED","continuation_pending":pending},
+                "evidence":{"scheduler":{"attempt_id":current,"state":state}}}),
+            ),
+            (
+                "/api/runs/p/r/attempts".into(),
+                json!({"project":"p","run_id":"r","current_attempt_id":current,
+                "attempts":attempts}),
+            ),
+            (
+                format!("/api/runs/p/r/attempts/{current}/collection"),
+                json!({"project":"p","run_id":"r","attempt_id":current}),
+            ),
+        ]);
+    }
+    let server = serve_responses(listener, responses, "wait-secret");
+    let output = command(temp.path())
+        .current_dir(temp.path())
+        .env("ML_EXPD_API_TOKEN", "wait-secret")
+        .args(["--url", &base, "--json", "wait", "p/r"])
+        .args(["--until", "succeeded", "--interval", "2"])
+        .args(["--timeout", "20", "--tail", "0"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let progress = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{progress}");
+    assert!(
+        progress.contains("PREEMPTED; the server sends the next Attempt"),
+        "{progress}"
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["runs"][0]["attempt_id"], "attempt-002");
+}
+
 /// `--json` changes the output only. The executor of ml-exp.toml must not depend on it.
 #[test]
 fn exec_takes_its_executor_from_the_repository_with_and_without_json() {

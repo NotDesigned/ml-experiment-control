@@ -328,7 +328,7 @@ impl Service {
         Ok(result)
     }
     /// Ask the provider why one exact Attempt is in its current state. This
-    /// reads and redacts provider evidence; nothing is stored or mutated.
+    /// reads and redacts provider evidence, and keeps only the times of the job.
     pub fn provider_diagnostics(
         &self,
         project: &str,

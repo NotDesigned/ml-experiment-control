@@ -165,6 +165,10 @@ are supported; exit/preemption reasons remain unknown when the provider does not
 supply reliable evidence. A lost submission response is reconciled using the
 original exact identity, with no automatic create retry.
 
+The running time counts from the start that PAI gives for the job, so the time in the
+queue is shown apart. A job that ended before the server kept that time counts from its
+submission, or shows no running time when that would exceed its time limit.
+
 ### Approved CPFS personal workspace
 
 Configure this block in the backend's `profile` after the administrator approves the

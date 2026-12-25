@@ -244,6 +244,7 @@ mod authority;
 pub(super) mod authorship;
 pub(super) mod builds;
 mod checkpoint_archive;
+mod clock;
 mod derived;
 mod diagnostics;
 pub(super) mod exchange;

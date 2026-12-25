@@ -25,6 +25,13 @@ fn planning_error(error: ml_exp_core::cloud::Error) -> cloud::Error {
                 uncertain: false,
             };
         }
+        run::DEVICE_ENVIRONMENT => {
+            return cloud::Error {
+                code: "DEVICE_ENVIRONMENT_RESERVED".into(),
+                http_status: Some(422),
+                uncertain: false,
+            };
+        }
         "cloud checkpoint scope" => "CLOUD_CHECKPOINT_SCOPE_MISMATCH",
         "cloud restore evidence" => "CLOUD_CHECKPOINT_RESTORE_INVALID",
         "cloud dataset scope" => "CLOUD_DATASET_SCOPE_MISMATCH",
@@ -150,7 +157,7 @@ impl Service {
         if profile.digest()? != execution.profile_sha256 {
             return Err(cloud::Error::evidence());
         }
-        backend.adapter.with_profile_owned(profile)
+        self.timed(backend.adapter.with_profile_owned(profile)?, &execution.job)
     }
     /// The project lifecycle gate. An archived project takes no further effect.
     pub(super) fn require_active(&self, project: &str) -> cloud::Result<()> {

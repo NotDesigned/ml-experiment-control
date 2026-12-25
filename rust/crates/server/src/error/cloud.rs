@@ -46,6 +46,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "SHARED_DATASET_NAMES_COLLIDE",
                     "two --shared-data names give the same ML_EXP_SHARED_ variable, because only letters and digits count in it; use one of them",
                 ),
+                ("DEVICE_ENVIRONMENT_RESERVED", _) => (
+                    422,
+                    "DEVICE_ENVIRONMENT_RESERVED",
+                    "CUDA_VISIBLE_DEVICES, NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES are set by the machine that runs the job; remove that --env entry and submit again",
+                ),
                 ("OSS_LISTING_UNAVAILABLE", _) => (
                     503,
                     "OSS_LISTING_UNAVAILABLE",

@@ -2,11 +2,13 @@
 use super::*;
 
 impl Api {
-    pub(super) fn project_runs_with_reader(
+    /// `usage` also counts the matches that the page leaves out.
+    pub(super) fn project_page(
         &self,
         project: &str,
         query: &ProjectRunsQuery,
         now_unix: f64,
+        usage: &mut Usage,
         mut read: impl FnMut(&Snapshot, Option<&str>, MetricRead) -> Option<Vec<Value>>,
     ) -> Result<Value, Error> {
         let limit = query.limit;
@@ -132,6 +134,7 @@ impl Api {
         }
 
         let total_matched = candidates.len();
+        usage.count(&candidates);
         let selected_candidates = select_candidates(candidates, active_first, limit);
         let mut rows = Vec::new();
         let mut row_bytes = 2;
@@ -158,24 +161,21 @@ impl Api {
                 },
             };
             let kind = RunKind::of(&snapshot.run.metadata);
-            // For active/filtered rows that skipped SQLite `actions.observe` during the
-            // scan pass, enrich `started_at` now for the bounded `<= limit` rows only.
-            if has_post_filter
-                && kind == RunKind::Cloud
-                && row_meta.started_at.is_none()
-                && !row_meta.is_terminal
-                && self.cloud.is_some()
-            {
-                if let Some(cloud) = &self.cloud {
-                    if let Ok(Some(meta)) = cloud.run_list_meta(
-                        project,
-                        &reference.run_id,
-                        row_meta.attempt_id.as_deref(),
-                    ) {
-                        if let Some(s) = meta["started_at"].as_str() {
-                            row_meta.started_at = Some(s.to_owned());
-                        }
-                    }
+            // A scan with a filter skips SQLite `actions.observe`, so its rows have no
+            // `started_at`. Read it now for the bounded `<= limit` rows only.
+            if kind == RunKind::Cloud && row_meta.started_at.is_none() {
+                row_meta.started_at = self
+                    .cloud
+                    .as_ref()
+                    .and_then(|cloud| {
+                        let attempt = row_meta.attempt_id.as_deref();
+                        cloud
+                            .run_list_meta(project, &reference.run_id, attempt)
+                            .ok()?
+                    })
+                    .and_then(|meta| cloud_start(&meta));
+                if row_meta.is_terminal {
+                    self.keep_start(project, &reference.run_id, &row_meta);
                 }
             }
             let is_active = matches!(
@@ -238,6 +238,13 @@ impl Api {
                         parse_ts(row_meta.end_at.as_deref())?
                     };
                     (end >= start).then_some((end - start) as u64)
+                })
+                .and_then(|seconds| {
+                    let on_agent = row_meta.allocation.as_deref() == Some("agent");
+                    if kind != RunKind::Cloud || is_active || on_agent {
+                        return Some(seconds);
+                    }
+                    recent::possible_run_time(&snapshot.run.metadata, seconds)
                 })
             });
             let mut selected_metrics = serde_json::Map::new();

@@ -7,6 +7,9 @@ use crate::first_submission::native::{
     creation::{Documents, Request},
 };
 
+/// Why a Run that names its own GPUs is refused.
+pub const DEVICE_ENVIRONMENT: &str = "cloud device environment";
+
 mod execution;
 pub use execution::{execution, wrap_torchrun};
 
@@ -83,6 +86,9 @@ pub fn documents(
     request
         .validate(project)
         .map_err(|_| Error("Run request"))?;
+    if crate::environment::device_key(&request.env).is_some() {
+        return Err(Error(DEVICE_ENVIRONMENT));
+    }
     runtime.validate()?;
     time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
         .map_err(|_| Error("Run time"))?;

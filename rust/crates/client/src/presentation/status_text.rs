@@ -310,7 +310,7 @@ pub fn status_summary_for(value: &Value, named: bool) -> Result<String> {
 
 /// Provider text is shown as evidence, not as a conclusion about the training code.
 pub fn provider_diagnostics(value: &Value) -> String {
-    let word = |value: &Value| value.as_str().unwrap_or("not reported").to_owned();
+    let word = |value: &Value| clean_log_line(value.as_str().unwrap_or("not reported"));
     let mut lines = vec![format!(
         "{} · {}",
         heading(value, false),
@@ -329,13 +329,13 @@ pub fn provider_diagnostics(value: &Value) -> String {
         provider["sub_status"]
             .as_str()
             .filter(|sub| !sub.is_empty())
-            .map(|sub| format!(" ({sub})"))
+            .map(|sub| format!(" ({})", clean_log_line(sub)))
             .unwrap_or_default()
     ));
     lines.push(format!(
         "Reason: {} {}",
         word(&provider["reason_code"]),
-        provider["reason_message"].as_str().unwrap_or_default()
+        clean_log_line(provider["reason_message"].as_str().unwrap_or_default())
     ));
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     for pod in list(&provider["pods"]) {
@@ -346,20 +346,24 @@ pub fn provider_diagnostics(value: &Value) -> String {
             word(&pod["status"])
         ));
         if !pod["logs_error"].is_null() {
-            lines.push(format!("  logs unavailable: {}", pod["logs_error"]));
+            let error = clean_log_line(&pod["logs_error"].to_string());
+            lines.push(format!("  logs unavailable: {error}"));
         }
         for line in list(&pod["logs"]) {
-            lines.push(format!("  {}", line.as_str().unwrap_or_default()));
+            let line = clean_log_line(line.as_str().unwrap_or_default());
+            lines.push(format!("  {line}"));
         }
     }
     if provider["pods_total"].as_u64().unwrap_or(0) as usize > list(&provider["pods"]).len() {
         lines.push(format!("Pods shown: first of {}", provider["pods_total"]));
     }
     if !provider["events_error"].is_null() {
-        lines.push(format!("Events unavailable: {}", provider["events_error"]));
+        let error = clean_log_line(&provider["events_error"].to_string());
+        lines.push(format!("Events unavailable: {error}"));
     }
     for event in list(&provider["events"]) {
-        lines.push(format!("Event: {}", event.as_str().unwrap_or_default()));
+        let event = clean_log_line(event.as_str().unwrap_or_default());
+        lines.push(format!("Event: {event}"));
     }
     lines.join("\n")
 }

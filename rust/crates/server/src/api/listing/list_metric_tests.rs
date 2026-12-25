@@ -100,6 +100,28 @@ fn live_metrics_do_not_turn_slurm_wait_time_into_runtime() {
     }
 }
 
+/// `ps` and `ls -A` show a page of each Project, and say what all its Runs use. Only a Run
+/// that has not ended uses GPUs.
+#[test]
+fn totals_and_gpu_use_count_the_runs_beyond_the_page() {
+    for (state, active) in [(None, 3), (Some("SUCCEEDED"), 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = synthetic_list_with_slurm_state(temp.path(), state);
+        for (raw, total) in [("limit=1", active), ("limit=1&state=all", 3)] {
+            let query = super::active_runs_query(Some(raw)).unwrap();
+            let view = api.active_runs(&query, 1_793_059_440.0).unwrap();
+            assert_eq!(
+                view["runs"].as_array().unwrap().len(),
+                total.min(1),
+                "{raw}"
+            );
+            assert_eq!(view["total_matched"], total, "{raw}");
+            assert_eq!(view["summary"]["total_runs"], total, "{raw}");
+            assert_eq!(view["summary"]["total_gpus"], active, "{raw}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn active_project_list_avoids_duplicate_read_timeout_but_keeps_deadline() {
     use crate::http_effect::{OnTimeout, execute_timeout, tests::state};

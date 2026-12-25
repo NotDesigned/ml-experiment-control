@@ -36,9 +36,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
     let state = if !matches!(raw_sched, "" | "NOT_OBSERVED" | "NOT_SUBMITTED" | "UNKNOWN") {
         raw_sched.to_owned()
     } else if value["timing"]["confirmation_reason"] == "MISSING_SLURM_PREPARATION"
-        || value["reconcile_submission"]
-            .as_str()
-            .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
+        || value["submission_status"] != "EXECUTING"
+            && value["reconcile_submission"]
+                .as_str()
+                .is_some_and(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
     {
         "UNKNOWN".to_owned()
     } else if matches!(
@@ -155,6 +156,10 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         "SUBMITTING" => {
             if let Ok(phase)=serde_json::from_value::<ml_exp_core::slurm::delivery::DispatchPhase>(value["dispatch_phase"].clone()) {
                 lines.push(format!("{}. This submission is in progress.",phase.label()));
+            } else if let Some(id) = value["reconcile_submission"].as_str() {
+                lines.push(format!(
+                    "Submission unconfirmed. If this does not change within a few minutes, check `ml-exp run reconcile {id}` before resubmitting."
+                ));
             } else {
                 lines.push("Submission unconfirmed. Recheck this run before resubmitting.".into());
             }
@@ -166,6 +171,9 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
         "UNVERIFIED" => lines.push(
             "Scheduler completed. Training success could not be verified. Check logs before retrying."
                 .into(),
+        ),
+        _ if value["continuation_pending"] == true => lines.push(
+            "The server sends the next Attempt of this Run by itself. Do not resubmit it.".into(),
         ),
         _ => {}
     }
@@ -359,11 +367,7 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
                 lines.push(format!("Reason: {launch_err}"));
                 emitted_reason = true;
             } else {
-                for item in [
-                    get(scheduler, "reason"),
-                    get(progress, "diagnostic"),
-                    get(publication, "error"),
-                ] {
+                for item in [get(scheduler, "reason"), get(publication, "error")] {
                     let diag = diagnostic(item);
                     if !diag.is_empty() && !diag.contains("NOT_OBSERVED") {
                         lines.push(format!("Reason: {diag}"));
@@ -379,6 +383,16 @@ pub fn concise_status_for(value: &Value, named: bool) -> Result<String> {
                     lines.push(format!("Reason: process exited with code {code}"));
                 } else if let Some(reason) = slurm_exit_reason(scheduler) {
                     lines.push(format!("Reason: {reason}"));
+                } else {
+                    // The two exceptions say what was not found, not why the job ended.
+                    let diag = diagnostic(get(progress, "diagnostic"));
+                    if !matches!(
+                        diag.as_str(),
+                        "" | "NO_EXACT_SUBMISSION" | "AMBIGUOUS_SUBMISSIONS"
+                    ) && !diag.contains("NOT_OBSERVED")
+                    {
+                        lines.push(format!("Reason: {diag}"));
+                    }
                 }
             }
         }

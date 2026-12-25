@@ -41,6 +41,83 @@ impl Candidate<'_> {
     }
 }
 
+/// Runs and GPUs of each executor.
+#[derive(Default)]
+struct Usage {
+    gpus: u64,
+    by_executor: BTreeMap<String, (u64, u64, BTreeMap<String, u64>)>,
+}
+impl Usage {
+    /// A `Deferred` Run was not read, because nothing filtered it, so it adds nothing.
+    fn count(&mut self, candidates: &[Candidate<'_>]) {
+        for candidate in candidates {
+            match candidate {
+                Candidate::Cached(boxed, _) => {
+                    let row = &boxed.0;
+                    self.add(
+                        &row.state,
+                        row.executor.as_deref(),
+                        row.allocation.as_deref(),
+                        row.gpus,
+                    );
+                }
+                Candidate::PendingPrep(_, _, row) => self.add(
+                    row["state"].as_str().unwrap_or(""),
+                    row["executor"].as_str(),
+                    row["allocation"].as_str(),
+                    row["gpus"].as_u64(),
+                ),
+                Candidate::Deferred(..) => {}
+            }
+        }
+    }
+    fn add(
+        &mut self,
+        state: &str,
+        executor: Option<&str>,
+        allocation: Option<&str>,
+        gpus: Option<u64>,
+    ) {
+        let gpus = gpus.filter(|_| state != "UNCONFIRMED").unwrap_or(0);
+        self.gpus = self.gpus.saturating_add(gpus);
+        let entry = self
+            .by_executor
+            .entry(executor.unwrap_or("unknown").to_owned())
+            .or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(gpus);
+        if gpus > 0 {
+            *entry
+                .2
+                .entry(allocation.unwrap_or("default").to_owned())
+                .or_default() += gpus;
+        }
+    }
+    fn json(self, total_runs: u64) -> Value {
+        let by_executor: serde_json::Map<String, Value> = self
+            .by_executor
+            .into_iter()
+            .map(|(executor, (runs, gpus, by_allocation))| {
+                let row = serde_json::json!({
+                    "runs": runs, "gpus": gpus, "by_allocation": by_allocation,
+                });
+                (executor, row)
+            })
+            .collect();
+        serde_json::json!({
+            "total_runs": total_runs, "total_gpus": self.gpus, "by_executor": by_executor,
+        })
+    }
+}
+
+/// When a cloud job started, or when it was sent, if the provider gives no start.
+fn cloud_start(meta: &Value) -> Option<String> {
+    meta["running_at"]
+        .as_str()
+        .or_else(|| meta["started_at"].as_str())
+        .map(str::to_owned)
+}
+
 fn parse_ts(s: Option<&str>) -> Option<i64> {
     let s = s?;
     time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
@@ -121,6 +198,26 @@ impl Api {
         self.project_runs_with_reader(project, query, now_unix, |snapshot, attempt, mode| {
             self.journal_metrics(snapshot, attempt, mode).ok()
         })
+    }
+    fn project_runs_with_reader(
+        &self,
+        project: &str,
+        query: &ProjectRunsQuery,
+        now_unix: f64,
+        read: impl FnMut(&Snapshot, Option<&str>, MetricRead) -> Option<Vec<Value>>,
+    ) -> Result<Value, Error> {
+        self.project_page(project, query, now_unix, &mut Usage::default(), read)
+    }
+    /// The cached row of an ended Run came from a scan that does not read its start.
+    fn keep_start(&self, project: &str, run: &str, row: &CachedRunListRow) {
+        if let Ok(mut cache) = self.run_list_cache.write() {
+            if let Some(saved) = cache
+                .get_mut(&(project.to_owned(), run.to_owned()))
+                .filter(|saved| saved.fingerprint == row.fingerprint)
+            {
+                saved.started_at = row.started_at.clone();
+            }
+        }
     }
 }
 

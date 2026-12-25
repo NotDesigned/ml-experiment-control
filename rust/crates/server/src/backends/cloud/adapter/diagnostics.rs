@@ -1,9 +1,35 @@
 //! Read-only provider reads beside the effect path: quota and job diagnostics.
-//! Nothing here creates or stops a job, so it lies outside the no-replay pin.
-use super::{Adapter, Error, Handle, Result, Transport};
-use ml_exp_core::cloud::{Job, pai};
+//! Nothing here creates or stops a job by itself, so it lies outside the no-replay pin.
+//! `Watched` passes the requests of the effect path on, each of them once.
+use super::{Adapter, Error, Handle, Result, Shared, Transport};
+use ml_exp_core::cloud::{Job, Request, pai};
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
+
+/// Sends each request on unchanged and shows the reply to `seen`.
+struct Watched<F> {
+    transport: Shared,
+    seen: F,
+}
+impl<F: Fn(&Value) + Send + Sync> Transport for Watched<F> {
+    fn request(&self, request: &Request, cancelled: &AtomicBool) -> Result<Value> {
+        let reply = self.transport.request(request, cancelled)?;
+        (self.seen)(&reply);
+        Ok(reply)
+    }
+}
+impl Adapter<Shared> {
+    /// The same adapter. `seen` also gets each reply of the provider.
+    pub(crate) fn watched(self, seen: impl Fn(&Value) + Send + Sync + 'static) -> Self {
+        Self {
+            profile: self.profile,
+            transport: Arc::new(Watched {
+                transport: self.transport,
+                seen,
+            }),
+        }
+    }
+}
 
 impl<T: Transport> Adapter<T> {
     pub fn pai_quota(&self, cancelled: &AtomicBool) -> Result<Value> {

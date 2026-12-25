@@ -27,6 +27,9 @@ impl Flow {
                     self.record_preparation(value);
                     (*self).after_attempts()
                 }
+                // This failure can pass, and a caller that polls can try again. Any other one
+                // adds nothing to the first answer, which names a wrong Project or Run.
+                Err(error) if crate::transport::is_transient_poll_error(&error) => Err(error),
                 _ => Err(Error::Http(original_error)),
             },
             Phase::InitialProgress(id) => {
@@ -228,11 +231,19 @@ impl Flow {
 
     pub(super) fn after_attempts(self) -> Result<Step, Error> {
         if self.materialized && self.progress_enabled && !self.evidence.contains_key("progress") {
-            let path = format!(
+            let mut path = format!(
                 "/api/experiments/{}/{}/submissions",
                 observation::segment(&self.reference.project)?,
                 observation::segment(&self.reference.run_id)?
             );
+            // Without a name the server lists the current Attempt only.
+            if let Some(attempt) = self
+                .attempt
+                .as_deref()
+                .filter(|id| self.listing["current_attempt_id"] != *id)
+            {
+                path.push_str(&format!("?attempt={}", observation::segment(attempt)?));
+            }
             self.request(Phase::Discover, path)
         } else {
             self.collection()

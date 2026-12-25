@@ -45,3 +45,43 @@ fn extracts_and_formats_reproducible_submission_spec() {
         "{text}"
     );
 }
+
+/// A Slurm Run keeps its options in other places of the same document.
+#[test]
+fn the_repeat_command_of_a_slurm_run_has_all_its_options() {
+    let status = json!({"project":"demo","run_id":"r","run_state":"UNVERIFIED",
+        "scheduler":{"state":"SUCCEEDED","backend":"wyd-h200"}});
+    let run = json!({"manifest":{"metadata":{
+        "backend":{"kind":"slurm","time":"01:30:00"},
+        "resources":{"gpus":2,"cpus":16,"memory_gb":64},
+        "execution":{"env":{"PYTHONPATH":"src"}},
+        "native_creation":{"torchrun":true,"checkpoint_glob":"step_*","checkpoint_archive":"final"},
+        "command":["train.py"]}}});
+    let spec = run_spec_structured(&status, &run);
+    assert_eq!(spec["state"], "UNVERIFIED");
+    let command = spec["reproduce_command"].as_str().unwrap();
+    for option in [
+        "--time 90m",
+        "--torchrun",
+        "--checkpoint-glob 'step_*'",
+        "--checkpoint-archive final",
+        "--env PYTHONPATH=src",
+    ] {
+        assert!(command.contains(option), "{option}: {command}");
+    }
+}
+
+#[test]
+fn a_shown_command_is_exact_or_left_out() {
+    let shown = |argument: &str| {
+        let run = json!({"manifest":{"metadata":{"command":["bash","-c",argument],
+            "env":{"NOTE":argument}}}});
+        format_run_spec(&run_spec_structured(&json!({"run_id":"r"}), &run))
+    };
+    let lines = shown("cd src\n\tpython train.py");
+    assert!(lines.contains("Reproduce:\n"), "{lines:?}");
+    assert!(lines.contains("cd src\n\tpython train.py"), "{lines:?}");
+    let hidden = shown("python train.py \u{1b}[8m--lr 9");
+    assert!(!hidden.contains('\u{1b}'), "{hidden:?}");
+    assert!(hidden.contains("Reproduce: not shown"), "{hidden:?}");
+}

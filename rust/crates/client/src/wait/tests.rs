@@ -404,3 +404,40 @@ fn a_healthy_sibling_does_not_hide_a_run_that_never_recovers() {
     );
     assert!(retries[1].contains("(2/"), "{retries:?}");
 }
+
+#[test]
+fn the_end_of_an_attempt_that_the_server_continues_is_not_the_end_of_the_run() {
+    let mut target = WaitTarget {
+        project: "sample".into(),
+        run_id: "trial".into(),
+        attempt: None,
+    };
+    let mut seen = json!({"attempt_id":"attempt-001","scheduler":{"state":"PREEMPTED"},
+        "continuation_pending":true});
+    for until in [
+        WaitUntil::Running,
+        WaitUntil::Terminal,
+        WaitUntil::Succeeded,
+        WaitUntil::StepAtLeast(9),
+    ] {
+        assert_eq!(evaluate_target(&target, &seen, until), RunOutcome::Pending);
+    }
+    // The results of this Attempt will never come.
+    let ready = WaitUntil::ResultsReady;
+    assert_eq!(
+        evaluate_target(&target, &seen, ready),
+        RunOutcome::FailedEarly
+    );
+    target.attempt = Some("attempt-001".into());
+    let until = WaitUntil::Terminal;
+    assert_eq!(
+        evaluate_target(&target, &seen, until),
+        RunOutcome::FailedEarly
+    );
+    target.attempt = None;
+    seen["continuation_pending"] = Value::Null;
+    assert_eq!(
+        evaluate_target(&target, &seen, until),
+        RunOutcome::FailedEarly
+    );
+}

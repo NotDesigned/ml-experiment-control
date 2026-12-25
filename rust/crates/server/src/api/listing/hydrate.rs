@@ -120,8 +120,11 @@ impl Api {
                     if created_at.is_none() {
                         created_at = meta["created_at"].as_str().map(str::to_owned);
                     }
-                    started_at = meta["started_at"].as_str().map(str::to_owned);
-                    end_at = meta["worker_observed_at"].as_str().map(str::to_owned);
+                    started_at = cloud_start(&meta);
+                    end_at = meta["finished_at"]
+                        .as_str()
+                        .or_else(|| meta["worker_observed_at"].as_str())
+                        .map(str::to_owned);
                     note = meta["queue_reason"]
                         .as_str()
                         .or_else(|| meta["startup_failure"].as_str())

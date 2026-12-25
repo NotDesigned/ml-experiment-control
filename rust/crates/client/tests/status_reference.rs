@@ -21,7 +21,10 @@ fn begin(case: &Value) -> Result<Step, Error> {
         "https://example.test/ml-expd",
         &case["health"],
         case.get("saved"),
-        selection(),
+        Selection {
+            attempt: case["attempt"].as_str(),
+            ..selection()
+        },
         case["details"].as_bool().unwrap(),
     )
 }
@@ -57,6 +60,72 @@ fn drive(case: &Value) -> (Result<Value, Error>, Vec<String>) {
             Err(error) => return (Err(error), requests),
         };
     }
+}
+
+/// During an image build the Run answers 404 and its preparation answers instead. When that
+/// second read fails for a moment, the caller must be able to try again. A wrong Project or
+/// Run name makes it fail for good, and then the first answer is the one that says why.
+#[test]
+fn a_failed_read_during_an_image_build_does_not_say_that_the_run_is_absent() {
+    let failed = |status: u16, code: &str| json!({"$error":{"status":status,"error_code":code}});
+    for (second, status, code) in [
+        (failed(503, "API_ERROR"), 503, "API_ERROR"),
+        (failed(404, "NOT_FOUND"), 404, "PROJECT_INACTIVE"),
+        (
+            failed(409, "CLOUD_EVIDENCE_UNAVAILABLE"),
+            404,
+            "PROJECT_INACTIVE",
+        ),
+        (
+            failed(501, "SUBMISSION_NOT_CONFIGURED"),
+            404,
+            "PROJECT_INACTIVE",
+        ),
+        (
+            json!({"project":"p","run_id":"other","preparation_id":"x"}),
+            404,
+            "PROJECT_INACTIVE",
+        ),
+    ] {
+        let case = json!({"health":{"capabilities":["native-experiment-preparations.v1"]},
+            "details":false,"responses":{
+                "/api/runs/p/r":{"$error":{"status":404,"error_code":"PROJECT_INACTIVE"}},
+                "/api/runs/p/r/preparation":second}});
+        let (result, requests) = drive(&case);
+        assert_eq!(requests.len(), 2);
+        let Err(Error::Http(error)) = result else {
+            panic!("{second}");
+        };
+        assert_eq!((error.status, error.error_code.as_str()), (status, code));
+    }
+}
+
+/// The server lists the submission of the current Attempt unless it is asked for another.
+#[test]
+fn an_earlier_attempt_shows_why_it_failed() {
+    let case = json!({"health":{"capabilities":["execution-progress.v1"]},"details":false,
+        "attempt":"attempt-001","responses":{
+        "/api/runs/p/r":{"project":"p","run_id":"r",
+            "evidence":{"scheduler":{"attempt_id":"attempt-002","state":"RUNNING"}}},
+        "/api/runs/p/r/attempts":{"project":"p","run_id":"r","current_attempt_id":"attempt-002",
+            "attempts":[{"attempt_id":"attempt-001","identity":"r::attempt-001"},
+                {"attempt_id":"attempt-002","identity":"r::attempt-002"}]},
+        "/api/experiments/p/r/submissions?attempt=attempt-001":{"project":"p","run_id":"r",
+            "submissions":[{"project":"p","run_id":"r","attempt_id":"attempt-001",
+                "submission_id":"action-aaaaaaaaaaaaaaaa"}]},
+        "/api/submissions/action-aaaaaaaaaaaaaaaa/progress":{"project":"p","run_id":"r",
+            "submission_id":"action-aaaaaaaaaaaaaaaa","attempt_id":"attempt-001",
+            "availability":"NOT_REPORTED","startup_failure":{"message":"storage failed"}},
+        "/api/runs/p/r/attempts/attempt-001/collection":{"project":"p","run_id":"r",
+            "attempt_id":"attempt-001"},
+        "/api/attempts/p/r%3A%3Aattempt-001/show":{"run_id":"r",
+            "attempt":{"attempt_id":"attempt-001"},
+            "scope":{"project":"p","scope_type":"attempt","object_id":"r::attempt-001"},
+            "evidence":{"scheduler":{"attempt_id":"attempt-001","state":"FAILED"}}}}});
+    let status = drive(&case).0.unwrap();
+    let shown = ml_exp_client::presentation::concise_status_for(&status, true).unwrap();
+    assert!(shown.contains("State: FAILED"), "{shown}");
+    assert!(shown.contains("Startup failure: storage failed"), "{shown}");
 }
 
 #[test]

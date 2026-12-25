@@ -70,6 +70,7 @@ mod other_backend;
 mod purges;
 mod repeated_checkpoints;
 mod routing;
+mod run_views;
 mod slurm_preparations;
 mod sync_jobs;
 use builders::{DirectUpload, FakeOss};

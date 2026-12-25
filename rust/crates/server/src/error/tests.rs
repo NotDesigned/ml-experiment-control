@@ -33,6 +33,7 @@ fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
         ("OSS_LISTING_UNAVAILABLE", 503),
         ("SHARED_DATASET_NOT_FOUND", 409),
         ("SHARED_DATASET_NAMES_COLLIDE", 422),
+        ("DEVICE_ENVIRONMENT_RESERVED", 422),
         ("DERIVED_RUN_NOT_ENDED", 409),
         ("DERIVED_METRIC_NAME_CONFLICT", 409),
         ("DERIVED_BATCH_TOO_LARGE", 413),

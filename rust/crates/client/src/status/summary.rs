@@ -140,6 +140,11 @@ impl Flow {
             }
         }
         annotate_submission(&mut value, &self.run);
+        if self.run["native_submission"]["continuation_pending"] == true
+            && current_submission(&self.run, &value["attempt_id"]).is_some()
+        {
+            value["continuation_pending"] = json!(true);
+        }
         apply_delivery_failure(&self.run, &mut value);
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
@@ -274,12 +279,18 @@ pub(super) fn annotate_submission(value: &mut Value, run: &Value) {
         value["submission_status"] = json!("SUBMITTING");
     } else if let Some(id) = reconcile_submission(run, &value["attempt_id"]) {
         value["reconcile_submission"] = json!(id);
-    } else if native["source"] == "native-action-commit"
-        && current_submission(run, &value["attempt_id"]).is_some()
-        && (native["status"] == "EXECUTING"
-            || (native["status"] == "PREPARED" && native["next_action"] == "EXECUTE"))
-    {
-        value["submission_status"] = native["status"].clone();
+    } else if let Some(id) = current_submission(run, &value["attempt_id"]) {
+        if native["status"] == "EXECUTING" {
+            // The server may have stopped before it saved the reply. Then only a
+            // reconciliation finds the job.
+            value["submission_status"] = json!("EXECUTING");
+            value["reconcile_submission"] = json!(id);
+        } else if native["source"] == "native-action-commit"
+            && native["status"] == "PREPARED"
+            && native["next_action"] == "EXECUTE"
+        {
+            value["submission_status"] = json!("PREPARED");
+        }
     }
 }
 
@@ -334,7 +345,7 @@ fn ready_preparation_does_not_hide_slurm_submission_during_an_outage() {
         let shown = concise_status_for(&value, false).unwrap();
         assert!(shown.contains(&format!("State: {expected}")), "{shown}");
         assert!(shown.contains("before resubmitting"), "{shown}");
-        assert_eq!(shown.contains("reconcile"), status == "RECONCILE_REQUIRED");
+        assert_eq!(shown.contains("reconcile"), status != "PREPARED");
         value["scheduler"] = json!({"state":"SUCCEEDED","job_id":"42"});
         let done = concise_status_for(&value, false).unwrap();
         assert!(done.contains("State: SUCCEEDED"));
