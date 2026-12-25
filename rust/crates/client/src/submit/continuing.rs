@@ -23,6 +23,28 @@ pub fn continue_with_overrides(
             job_state(&current).unwrap_or("unknown"),
         )));
     }
+    let on = (&latest, parent.as_str(), &current);
+    let body = continuation(client, on, &overrides, &health, &mut hooks)?;
+    let allocation = overrides.allocation.as_deref();
+    continue_as(
+        client,
+        state_directory,
+        &latest,
+        &body,
+        allocation,
+        &health,
+        hooks,
+    )
+}
+
+/// The request that continues this Run, with its new code uploaded first.
+fn continuation(
+    client: &Client,
+    (latest, parent, current): (&Latest, &str, &Value),
+    overrides: &RetryOverrides,
+    health: &Value,
+    hooks: &mut Hooks<'_>,
+) -> Result<Value, Error> {
     let code_source_id = match &overrides.reupload_code_dir {
         Some(dir) => {
             let mut merged_ex = crate::repo_config::RepoConfig::discover(dir)
@@ -38,7 +60,7 @@ pub fn continue_with_overrides(
                 &latest.project,
                 dir,
                 &merged_ex,
-                &health,
+                health,
             )?;
             if let Some(warn) =
                 archive.large_bundle_warning(crate::sources::LARGE_BUNDLE_WARN_BYTES)
@@ -115,14 +137,52 @@ pub fn continue_with_overrides(
             obj.insert("new_wandb_run".into(), json!(true));
         }
     }
-    let created = client.post(
+    Ok(body)
+}
+
+fn post_continuation(client: &Client, latest: &Latest, body: &Value) -> Result<Value, Error> {
+    client.post(
         &format!(
             "/api/runs/{}/{}/continue-run",
             observation::segment(&latest.project)?,
             observation::segment(&latest.run_id)?
         ),
-        &body,
-    )?;
+        body,
+    )
+}
+
+/// Asks for the continuation while the job still runs. The server checks the whole
+/// request before it names the job as what stands in the way, so any other refusal comes
+/// in time to leave the job alone. Before 0.45.43 a server gave the job no name of its own.
+fn refused_before_stopping(
+    client: &Client,
+    latest: &Latest,
+    body: &Value,
+    health: &Value,
+) -> Result<(), Error> {
+    let server = health["server_version"].as_str();
+    let named = server.and_then(crate::update::parse_semver) >= Some((0, 45, 43));
+    match post_continuation(client, latest, body) {
+        Err(Error::Http(failure))
+            if failure.status == 409
+                && (!named || failure.error_code == "ATTEMPT_NOT_TERMINAL") =>
+        {
+            Ok(())
+        }
+        answer => answer.map(drop),
+    }
+}
+
+fn continue_as(
+    client: &Client,
+    state_directory: &Path,
+    latest: &Latest,
+    body: &Value,
+    allocation: Option<&str>,
+    health: &Value,
+    mut hooks: Hooks<'_>,
+) -> Result<Value, Error> {
+    let created = post_continuation(client, latest, body)?;
     let new_run = created["run_id"]
         .as_str()
         .ok_or(Error::Response)?
@@ -145,7 +205,7 @@ pub fn continue_with_overrides(
             },
             reason: "ml-exp retry continuation",
         })?,
-        &health,
+        health,
     )?;
     let id = prepared["submission_id"]
         .as_str()
@@ -172,7 +232,7 @@ pub fn continue_with_overrides(
     };
     remember(state_directory, &make_rec(true));
     let dispatched = if prepared["status"] == "PREPARED" {
-        send(client, &id, &health)?
+        send(client, &id, health)?
     } else {
         prepared
     };
@@ -183,9 +243,9 @@ pub fn continue_with_overrides(
         &latest.project,
         &new_run,
         &id,
-        overrides.allocation.as_deref(),
+        allocation,
         dispatched,
-        &health,
+        health,
         &mut hooks,
     );
     Ok(retried(&final_rec, &id, &watched, false))
@@ -268,7 +328,7 @@ pub fn rescale(
     chosen_directory: &Path,
     overrides: RetryOverrides,
     cancel_timeout: Duration,
-    hooks: Hooks<'_>,
+    mut hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
     let health = client.health()?;
     let latest_rec = latest(chosen_directory)?;
@@ -277,7 +337,7 @@ pub fn rescale(
     let current = observe(client, &parent, current, &health)?;
     let mut current = refreshed(client, &parent, current.clone(), &health).unwrap_or(current);
 
-    let mut cancelled_active = false;
+    let mut stopped_for = None;
     if !over(&current) {
         let state_label = job_state(&current).unwrap_or("ACTIVE");
         let question = format!(
@@ -287,6 +347,14 @@ pub fn rescale(
         if !(hooks.confirm)(&question)? {
             return Err(Error::Observation("not rescaled; nothing was changed"));
         }
+        let on = (&latest_rec, parent.as_str(), &current);
+        let body = continuation(client, on, &overrides, &health, &mut hooks)?;
+        refused_before_stopping(client, &latest_rec, &body, &health).inspect_err(|_| {
+            (hooks.progress)(&format!(
+                "{} was left alone: it could not be continued with these settings",
+                latest_rec.run_id
+            ));
+        })?;
         (hooks.progress)(&format!(
             "Cancelling {} ({state_label}) before rescaling...",
             latest_rec.run_id
@@ -296,7 +364,7 @@ pub fn rescale(
             confirmation: &format!("CANCEL {parent}"),
         })?;
         submissions::execute(client, &cancel_plan, &health)?;
-        cancelled_active = true;
+        stopped_for = Some(body);
 
         let deadline = Instant::now() + cancel_timeout;
         let poll_interval = Duration::from_secs(3);
@@ -326,7 +394,8 @@ pub fn rescale(
     }
 
     // If user already confirmed the rescale cancel step, don't prompt a second time.
-    let mut result = if cancelled_active {
+    let cancelled_active = stopped_for.is_some();
+    let mut result = if let Some(body) = stopped_for {
         let mut auto_confirm = |_: &str| Ok(true);
         let continue_hooks = Hooks {
             confirm: &mut auto_confirm,
@@ -337,11 +406,14 @@ pub fn rescale(
             follow: hooks.follow,
             follow_poll: hooks.follow_poll,
         };
-        continue_with_overrides(
+        let allocation = overrides.allocation.as_deref();
+        continue_as(
             client,
             state_directory,
-            chosen_directory,
-            overrides,
+            &latest_rec,
+            &body,
+            allocation,
+            &health,
             continue_hooks,
         )?
     } else {

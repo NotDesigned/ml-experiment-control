@@ -176,6 +176,7 @@ impl From<crate::backends::cloud::Error> for Error {
                     "OVERRIDE_NOT_READ",
                     crate::runs::continuation::INLINE_SCRIPT,
                 ),
+                ("ATTEMPT_NOT_TERMINAL", _) => (409, "ATTEMPT_NOT_TERMINAL", ATTEMPT_NOT_TERMINAL),
                 ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", _) => (
                     409,
                     "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED",

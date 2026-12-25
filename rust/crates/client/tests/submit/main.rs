@@ -34,6 +34,7 @@ const IMAGE: &str = "docker.io/library/python@sha256:111111111111111111111111111
 /// What the fake server knows. `None` as a reply closes the socket without answering.
 struct World {
     client_versions: Option<Value>,
+    server_version: &'static str,
     prepared: bool,
     continues: u32,
     continues_until_ready: u32,
@@ -45,6 +46,8 @@ struct World {
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
     execute_refused: bool,
+    /// The answer to a request to continue the Run.
+    continuation: Option<(u16, Value)>,
     /// Cloud reports through its observation; Slurm through the Submission's result.
     cloud: bool,
     /// Whether the server's background polling reports a Slurm job's later states.
@@ -85,6 +88,7 @@ impl World {
     fn new() -> Self {
         Self {
             client_versions: None,
+            server_version: env!("CARGO_PKG_VERSION"),
             prepared: false,
             continues: 0,
             continues_until_ready: 1,
@@ -94,6 +98,7 @@ impl World {
             lose_execute_reply: false,
             execute_never_arrives: false,
             execute_refused: false,
+            continuation: None,
             cloud: true,
             polling: true,
             restarted: false,

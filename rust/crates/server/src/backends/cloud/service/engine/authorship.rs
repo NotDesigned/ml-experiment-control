@@ -17,6 +17,23 @@ impl Service {
         overrides: ContinueRequest,
         now: &str,
     ) -> cloud::Result<Value> {
+        self.continued(project, parent_run, overrides, now)
+            .map_err(|mut error| {
+                // The settings were refused, which is not a matter of evidence.
+                if error.code == cloud::Error::configuration().code {
+                    error.http_status = Some(422);
+                }
+                error
+            })
+    }
+
+    fn continued(
+        &self,
+        project: &str,
+        parent_run: &str,
+        overrides: ContinueRequest,
+        now: &str,
+    ) -> cloud::Result<Value> {
         self.require_live(project, parent_run)?;
         let parent_attempt = self.current_attempt(project, parent_run)?;
         let parent_prep = self
@@ -27,13 +44,6 @@ impl Service {
             .as_ref()
             .and_then(|s| super::sync_jobs::proven_terminal(s).ok().flatten())
             .is_some();
-        if !terminal {
-            return Err(cloud::Error {
-                code: "ATTEMPT_NOT_TERMINAL".into(),
-                http_status: Some(409),
-                uncertain: false,
-            });
-        }
         let root = self.authority(project, parent_run)?;
         let parent_dir = root.child(OsStr::new(parent_run), false).map_err(io)?;
         let mut req: run::Create = serde_json::from_value(read(&parent_dir, "request.json")?)
@@ -331,6 +341,16 @@ impl Service {
             }
         };
         req.run_id = new_run_id;
+        // Last, because a client asks before it stops the job, and a request that can never
+        // be met must not cost that job.
+        if !terminal {
+            self.confirm_new_inputs(project, &req)?;
+            return Err(cloud::Error {
+                code: "ATTEMPT_NOT_TERMINAL".into(),
+                http_status: Some(409),
+                uncertain: false,
+            });
+        }
         self.create_run_with_note(project, req, now, Some(transition_note))
     }
 

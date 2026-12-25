@@ -40,6 +40,8 @@ pub enum Error {
         "remote worker history conflicts with its accepted sample; previous evidence is retained"
     )]
     ObservationConflict,
+    #[error("the job of this Run has not ended")]
+    NotTerminal,
     #[error("attempt has not ended and drained its metrics")]
     DerivedRunNotEnded,
     #[error("backend results cannot be verified, collected or streamed")]

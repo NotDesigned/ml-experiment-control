@@ -276,3 +276,19 @@ fn state_stays_while_the_next_attempt_that_reads_it_has_not_ended() {
     seen(&service, &second);
     assert_eq!(discard()["status"], "PURGING");
 }
+
+#[test]
+fn a_request_that_can_never_be_met_is_refused_while_the_job_still_runs() {
+    let f = Fixture::new(Kind::Pai);
+    let service = Arc::new(f.open());
+    let app = app(&f, &service);
+    f.ready(&service, "train");
+    let too_large = continued(&app, "train", json!({"new_run_id":"next","gpus":4000}));
+    assert_eq!(too_large.0, 422, "{}", too_large.1);
+    let (status, reply) = continued(&app, "train", json!({"new_run_id":"next"}));
+    assert_eq!(
+        (status, &reply["code"]),
+        (409, &json!("ATTEMPT_NOT_TERMINAL"))
+    );
+    assert!(!f.run_directory("next").exists());
+}

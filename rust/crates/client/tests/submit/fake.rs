@@ -23,7 +23,8 @@ impl World {
                     caps.push("project-lifecycle.v1");
                     caps.push("project-creation.v1");
                 }
-                let mut health = json!({"capabilities":caps,"scheduler_mutations":true});
+                let mut health = json!({"capabilities":caps,"scheduler_mutations":true,
+                    "server_version":self.server_version});
                 if let Some(range) = &self.client_versions {
                     health["client_versions"] = range.clone();
                 }
@@ -158,7 +159,14 @@ impl World {
             ("GET", r) if r.starts_with("/api/runs/") && r.ends_with("/submission") => {
                 (200, self.submission())
             }
-            ("POST", r) if r.ends_with("/cancel") => (200, self.submission()),
+            ("POST", r) if r.ends_with("/continue-run") => self.continuation.clone()?,
+            ("POST", r) if r.ends_with("/cancel") => {
+                if self.continuation.is_some() {
+                    self.job_states = vec![("CANCELLED", "Stopped")];
+                    self.continuation = Some((422, json!({"code":"AFTER_THE_JOB_STOPPED"})));
+                }
+                (200, self.submission())
+            }
             ("POST", r) if r.ends_with("/retry") => {
                 let (state, _) = self.job_states[0];
                 if !matches!(state, "SUCCEEDED" | "FAILED" | "CANCELLED") {
@@ -351,10 +359,14 @@ pub(super) fn serve(mut socket: TcpStream, world: &Mutex<World>, requests: &Requ
     let Some((status, value)) = world.lock().unwrap().reply(method, path, &body) else {
         return;
     };
+    let named = match value["code"].as_str() {
+        Some(code) if status >= 400 => format!("X-ML-Expd-Error-Code: {code}\r\n"),
+        _ => String::new(),
+    };
     let text = value.to_string();
     let _ = write!(
         socket,
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{named}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
 }

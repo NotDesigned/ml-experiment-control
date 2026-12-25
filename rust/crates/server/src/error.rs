@@ -121,6 +121,7 @@ impl From<read_model::Error> for Error {
         }
     }
 }
+const ATTEMPT_NOT_TERMINAL: &str = "the job of this Run has not ended, and nothing else stands in the way; stop it with `ml-exp cancel`, or let `ml-exp resume` do that";
 impl From<crate::backends::slurm::service::Error> for Error {
     fn from(error: crate::backends::slurm::service::Error) -> Self {
         use crate::backends::slurm::service::Error as E;
@@ -130,6 +131,7 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "SUBMISSION_NOT_FOUND",
                 "the original preparation is unavailable; no new identity was created",
             ),
+            E::NotTerminal => (409, "ATTEMPT_NOT_TERMINAL", ATTEMPT_NOT_TERMINAL),
             E::DerivedRunNotEnded => (
                 409,
                 "DERIVED_RUN_NOT_ENDED",

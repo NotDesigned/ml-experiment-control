@@ -358,6 +358,9 @@ reader = MultiFileReader([staging / p["name"] for p in parts])
 rules = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
 with tarfile.open(fileobj=reader, mode="r|") as tf:
     tf.extractall(path=extract_dir, **rules)
+# Shared storage keeps a directory while a file in it is open.
+if reader.cur is not None:
+    reader.cur.close()
 
 def set_modes(top, directory, file):
     for root, dirs, files in os.walk(top, topdown=False):

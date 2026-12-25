@@ -162,7 +162,8 @@ impl Service {
     }
 
     /// Record a removal before it starts, unless an exec reads the files. An exec counts
-    /// itself first, so one that is not counted here reads this record and refuses the mount.
+    /// itself first, so one that is not counted here reads this record. It refuses a mount
+    /// that a purge claimed; a prune names the few checkpoints that it takes.
     pub(super) fn claim_removal(
         &self,
         p: &Prepared,

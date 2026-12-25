@@ -128,13 +128,6 @@ impl Service {
         {
             return Err(Error::Conflict);
         }
-        let refreshed = self.refresh_scheduler(action, now, &AtomicBool::new(false))?;
-        let observed: ml_exp_core::slurm::StatusObservation =
-            serde_json::from_value(refreshed["scheduler_observation"].clone())
-                .map_err(why!(Error::Authority))?;
-        if observed.retained_previous || !observed.status.state.is_terminal() {
-            return Err(Error::Conflict);
-        }
         req.resources.gpus = changes.gpus.unwrap_or(req.resources.gpus);
         req.resources.cpus = changes.cpus.unwrap_or(req.resources.cpus);
         req.resources.memory_gb = changes.memory_gb.or(req.resources.memory_gb);
@@ -202,6 +195,15 @@ impl Service {
             }
         };
         req.validate(project)?;
+        // Last, because a client asks before it stops the job, and a request that can never
+        // be met must not cost that job.
+        let refreshed = self.refresh_scheduler(action, now, &AtomicBool::new(false))?;
+        let observed: ml_exp_core::slurm::StatusObservation =
+            serde_json::from_value(refreshed["scheduler_observation"].clone())
+                .map_err(why!(Error::Authority))?;
+        if observed.retained_previous || !observed.status.state.is_terminal() {
+            return Err(Error::NotTerminal);
+        }
         guard
             .require_observed_live(project, run)
             .map_err(why!(Error::Authority))?;

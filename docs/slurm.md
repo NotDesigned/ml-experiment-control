@@ -28,7 +28,7 @@ the job. Repeating the same request during delivery returns its progress.
 The per-executor queue survives restarts. An uncertain scheduler submission
 still requires reconciliation before another attempt.
 
-Job scripts carry `--no-requeue`, because an Attempt starts only once. After a
+Job scripts written since 0.45.43 carry `--no-requeue`, because an Attempt starts only once. After a
 node failure, a failed node boot or a preemption the job ends with that state,
 and `ml-exp retry` starts the next Attempt.
 

@@ -3,6 +3,43 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.43 (2026-12-25)
+
+PAI and agents:
+
+- A Run that went down to fewer GPUs (`--min-gpus`) can be retried again, by the server and with `ml-exp retry`, and keeps the smaller size. Every retry of such a Run used to be refused.
+- `--max-continuations` and `--total-time` continue a PAI Run that reaches its time limit, and its provider state reads `TimedOut`. PAI's `Stopped` used to be taken for a cancellation, and the Run ended there.
+- The server continues a PAI Run by itself only within 24 hours of the end of its job. There was no limit, so an old Run could start a GPU job weeks later. `ml-exp retry` still continues an older Run.
+- `ml-exp cancel` is final also in the minutes when the server has stopped a queued job to send a smaller one. The smaller job used to start anyway.
+- A smaller job, or one with another allocation, that replaces a queued job restores the same checkpoint. A program that reads only `RESUME_DIR` used to start from step 0.
+- A failed PAI read or a busy checkpoint registry only delays an automatic retry. When the reply to an automatic submission is lost, the server finds the job itself and never sends it twice.
+- `ml-exp resume`, `retry --gpus` and `submit --resume-from RUN` work after the Run's state/ was purged, from the verified copy of its checkpoint. They used to be refused with `STATE_SOURCE_PURGED`.
+- A Run continues from the newest Attempt that has a checkpoint. When the last Attempt ended before its first checkpoint, the new job used to start without `RESUME_DIR`, and nothing said so. On another executor the answer is now `NO_CHECKPOINT_TO_CONTINUE` when there is none at all.
+- A Run that continues with another GPU count keeps the CPUs and memory per GPU it asked for, up to the executor's limits. It used to get 8 CPUs and 32 GB per GPU.
+- `--auto-upscale` aims at the GPU count of the chosen executor. It used to aim at 8 or more everywhere, which could stop a job that nothing could replace.
+- The state/ of an ended Attempt stays until the next Attempt that reads it has ended. `--auto-purge-state` skips the delay only for a Run that succeeded.
+
+All executors:
+
+- `ml-exp resume` and `rescale` ask the server before they stop a running job. When the change is refused, the job runs on. They used to stop it first.
+- `--override KEY=VALUE` on a command like `bash -c 'SCRIPT'` is refused when the script cannot read it. It used to be recorded as applied while training kept the old value. Give the complete command after `--` instead.
+
+Slurm and bare metal:
+
+- Runs without a metrics file are followed to their end: receipt, results and last metrics are read, MLflow and W&B are closed, and `attach-eval` works. Failed reads during the job used to use up the tries for after its end. `ml-exp run history SUBMISSION` closes a Run that was given up earlier.
+- Checkpoints of running jobs are copied to OSS before those of ended jobs, which can take longer now. A running job could wait up to 97 minutes.
+- A pending heterogeneous job or a long job array of another cluster user no longer turns the gateway `OFFLINE` and stops `ml-exp submit`.
+- Jobs are submitted with `--no-requeue`: after a node failure or a preemption the Run ends with that state, and `ml-exp retry` starts the next Attempt. A requeued job was shown as RUNNING while it waited, then failed as soon as it got GPUs. BOOT_FAIL and DEADLINE read as FAILED.
+- `ml-exp exec --mount-run` and `attach-eval` keep the mounted state from being removed while they run.
+- An ended Run stays open to `ml-exp retry`, `resume`, `rescale` and `attach-eval` after an operator edits the SSH settings of its cluster.
+- `ml-exp retry` sets `RESUME_STATE_DIR` to the state/ of the last Attempt that ran, and keeps the checkpoint the Run was created with. Training used to begin again at step 0.
+- `--min-gpus` stops at the smallest size and then waits. The smaller job used to be cancelled and sent again at every timeout. A job that started or ended first is left alone.
+- A submission is sent only when the gateway helper answers, and on bare metal only when enough devices are free (`EXECUTOR_CAPACITY_FULL`). Otherwise it stays `PREPARED`. The Run used to stay in `RECONCILE_REQUIRED` for ever.
+- A `data_preparation` script no longer blocks status, cancel, retry and submit of other Runs. Two partitions that share a gateway can receive new code at the same time.
+- A Run creation can be repeated after its source checkpoint was copied to OSS, and a failed job can be retried when the answer of an earlier cleanup was lost.
+
+Rollback: 0.45.42 cannot prepare or retry an Attempt that replaced a queued PAI job with a checkpoint, and cannot read a Slurm job saved as BOOT_FAIL or DEADLINE.
+
 ## 0.45.42 (2026-12-25)
 
 - `ml-exp data sync` to PAI works in an image without `curl`. The download job needed that program, the image chosen for it had none, and so no sync from Slurm to PAI had ever succeeded. FB-2309449c32b3018b.

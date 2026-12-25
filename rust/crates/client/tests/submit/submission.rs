@@ -429,3 +429,46 @@ fn retry_creates_the_next_attempt_and_sends_exactly_one_new_job() {
         Some(SECOND)
     );
 }
+
+#[test]
+fn a_running_job_is_stopped_only_when_the_server_would_continue_it() {
+    let now = env!("CARGO_PKG_VERSION");
+    for (server, status, code, cancels) in [
+        (now, 422, "OVERRIDE_NOT_READ", 0),
+        (now, 409, "CLOUD_EVIDENCE_UNAVAILABLE", 0),
+        (now, 503, "CLOUD_RUN_BUSY", 0),
+        (now, 409, "ATTEMPT_NOT_TERMINAL", 1),
+        // This server had no name for the job.
+        ("0.45.42", 409, "CLOUD_EVIDENCE_UNAVAILABLE", 1),
+    ] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.job_states = vec![("RUNNING", "Running")];
+        world.server_version = server;
+        let fake = Fake::start(world);
+        submitted_train(&files, &fake);
+        fake.world.lock().unwrap().continuation = Some((status, json!({"code":code})));
+        let states = files.root.path().join("states");
+        let overrides = submit::RetryOverrides {
+            overrides: vec!["lr=2".into()],
+            ..Default::default()
+        };
+        let error = submit::resume_with_overrides(
+            &fake.client(),
+            &states,
+            &states,
+            overrides,
+            Duration::from_secs(5),
+            quiet(&mut |_| Ok(true)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fake.count("POST", "/cancel"), cancels, "{code}: {error}");
+        let expected = if cancels == 0 {
+            code
+        } else {
+            "AFTER_THE_JOB_STOPPED"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}
