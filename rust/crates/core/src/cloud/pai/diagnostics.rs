@@ -81,18 +81,6 @@ pub fn normalize(value: &str) -> RunState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pai_enqueue_statuses_remain_queued() {
-        for status in ["Enqueued", "Enqueuing"] {
-            assert_eq!(normalize(status), RunState::Queued, "{status}");
-        }
-    }
-}
-
 pub fn is_preempted(row: &Value) -> bool {
     let status = row["Status"].as_str().unwrap_or("");
     if matches!(status, "Preempted" | "Evicted") {
@@ -174,4 +162,16 @@ pub(super) fn log_tail(value: &Value, lines: usize, render: fn(&str) -> String) 
         .collect();
     kept.reverse();
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pai_enqueue_statuses_remain_queued() {
+        for status in ["Enqueued", "Enqueuing"] {
+            assert_eq!(normalize(status), RunState::Queued, "{status}");
+        }
+    }
 }
