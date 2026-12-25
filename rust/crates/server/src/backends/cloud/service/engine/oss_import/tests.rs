@@ -289,6 +289,15 @@ fn import_only_configuration_requires_a_pinned_image_and_a_cpu_collector() {
 
 #[test]
 fn exec_image_resolution_reads_backend_configuration_after_blank_explicit_value() {
+    let fallback_fixture = Fixture::new();
+    let fallback_service = fallback_fixture.open();
+    assert_eq!(
+        fallback_service
+            .resolve_exec_image("pai", Some(" \t "), &[])
+            .unwrap(),
+        format!("docker.io/library/python@sha256:{}", "1".repeat(64))
+    );
+
     let fixture = Fixture::new();
     let service = fixture.open();
     let slot = Service::attempt_slot("demo", "run-a", "attempt-001").unwrap();
@@ -314,11 +323,5 @@ fn exec_image_resolution_reads_backend_configuration_after_blank_explicit_value(
             )
             .unwrap(),
         "mounted@sha256:synthetic"
-    );
-    assert_eq!(
-        service
-            .resolve_exec_image("pai", Some(" \t "), &[])
-            .unwrap(),
-        format!("docker.io/library/python@sha256:{}", "1".repeat(64))
     );
 }
