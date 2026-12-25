@@ -116,6 +116,16 @@ pub fn periodic_plan(
     Ok(plan)
 }
 
+/// The most GPUs that one job of this executor may have.
+pub(super) fn gpu_limit(client: &Client, spec: &Spec) -> Result<u32, Error> {
+    let catalog = client.get("/api/executors")?;
+    let rows = catalog["executors"].as_array().ok_or(Error::Response)?;
+    choose(spec, rows)?["limits"]["gpus"]
+        .as_u64()
+        .and_then(|gpus| u32::try_from(gpus).ok())
+        .ok_or(Error::Response)
+}
+
 pub(super) fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec, Error> {
     if !spec.data.iter().any(|(_, v)| v.starts_with('@'))
         && !spec.extra.contains_key("_unresolved_resume_run")
@@ -152,62 +162,12 @@ pub(super) fn resolve_dynamic_spec(client: &Client, spec: &Spec) -> Result<Spec,
     }
     if let Some(src_val) = next.extra.remove("_unresolved_resume_run") {
         let src_run = src_val.as_str().ok_or(Error::Response)?;
-        let run_doc = client.get(&format!(
-            "/api/runs/{}/{}",
-            observation::segment(&spec.project)?,
-            observation::segment(src_run)?
-        ))?;
-        let src_att = run_doc["current_attempt_id"]
-            .as_str()
-            .ok_or_else(|| Error::Submit(format!("Run {src_run} has no Attempt to resume from")))?;
-        let ckpts_doc = client
-            .get(&format!(
-                "/api/runs/{}/{}/checkpoints",
-                observation::segment(&spec.project)?,
-                observation::segment(src_run)?
-            ))
-            .ok();
-        if let Some(ckpt) = ckpts_doc
-            .as_ref()
-            .and_then(|listing| ml_exp_core::checkpoints::latest(listing, true))
-        {
-            if let Some(cid) = ckpt["checkpoint_id"].as_str() {
-                let att = ckpt["attempt_id"].as_str().unwrap_or(src_att);
-                next.extra.insert(
-                    "resume_from".into(),
-                    json!({"run_id": src_run, "attempt_id": att, "checkpoint_id": cid}),
-                );
-            }
-        }
-        next.extra.insert(
-            "resume_state_from".into(),
-            json!({"run_id": src_run, "attempt_id": src_att}),
-        );
+        resume_run(client, &spec.project, src_run, &mut next.extra)?;
     }
     if next.extra.remove("_unresolved_auto_upscale").is_some() {
-        let exec_max = client
-            .get("/api/executors")
-            .ok()
-            .and_then(|doc| {
-                let list = doc
-                    .get("executors")
-                    .and_then(Value::as_array)
-                    .or_else(|| doc.as_array())?;
-                list.iter()
-                    .find(|e| {
-                        e.get("executor").and_then(Value::as_str) == Some(spec.executor.as_str())
-                            || e.get("id").and_then(Value::as_str) == Some(spec.executor.as_str())
-                    })
-                    .and_then(|e| {
-                        e.pointer("/max_resources/gpus")
-                            .or_else(|| e.get("max_gpus"))
-                            .and_then(Value::as_u64)
-                    })
-            })
-            .map(|g| g as u32)
-            .unwrap_or_else(|| spec.gpus.max(8));
-        if exec_max >= spec.gpus && exec_max > 0 {
-            next.extra.insert("target_gpus".into(), json!(exec_max));
+        let most = gpu_limit(client, spec)?;
+        if most >= spec.gpus {
+            next.extra.insert("target_gpus".into(), json!(most));
         }
     }
     if let Some(fork_val) = next.extra.remove("_unresolved_fork_state") {

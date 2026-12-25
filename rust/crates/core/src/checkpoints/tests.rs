@@ -279,4 +279,10 @@ fn a_continuation_takes_the_latest_step_that_is_sure_to_restore() {
     }
     assert!(latest(&json!({"checkpoints":[]}), true).is_none());
     assert!(latest(&json!({}), true).is_none());
+    // A purge removed the originals, so only the copy is left to start from.
+    let mut listing = json!({"checkpoints":[row(2, &weights), row(3, &weights)],
+        "archives":{"c2":{}},"state_purge":{"status":"PURGED"}});
+    assert_eq!(latest(&listing, true).unwrap()["step"], 2);
+    listing["archives"] = json!({});
+    assert!(latest(&listing, true).is_none());
 }

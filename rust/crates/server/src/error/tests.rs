@@ -44,6 +44,8 @@ fn public_failures_keep_actionable_types_and_never_echo_untrusted_codes() {
         ("OSS_DATASET_VERIFICATION_FAILED", 422),
         ("STATE_SOURCE_NOT_MOUNTABLE", 422),
         ("STATE_SOURCE_PURGED", 422),
+        ("NO_CHECKPOINT_TO_CONTINUE", 422),
+        ("OVERRIDE_NOT_READ", 422),
         ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", 409),
         ("RESUME_FROM_ARCHIVED_CHECKPOINT_NEEDS_ARCHIVE", 409),
         ("CLOUD_CHECKPOINT_SCOPE_MISMATCH", 409),

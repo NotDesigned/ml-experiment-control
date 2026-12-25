@@ -242,6 +242,20 @@ fn the_delay_starts_when_all_hold_and_restarts_after_a_condition_fails() {
 }
 
 #[test]
+fn only_a_run_that_succeeded_is_purged_without_the_delay() {
+    assert_eq!(purge_delay(true, Some(RunState::Succeeded), 900), 0);
+    for state in [
+        RunState::Failed,
+        RunState::Preempted,
+        RunState::Cancelled,
+        RunState::Running,
+    ] {
+        assert_eq!(purge_delay(true, Some(state), 900), 900, "{state:?}");
+    }
+    assert_eq!(purge_delay(false, Some(RunState::Succeeded), 900), 900);
+}
+
+#[test]
 fn a_purge_that_timed_out_on_an_agent_is_a_failed_job_and_is_tried_again() {
     let seen = |state: &str| ended(records::exec_observation("purge-0", state));
     assert_eq!(seen("TIMEOUT").unwrap(), Some(RunState::Failed));

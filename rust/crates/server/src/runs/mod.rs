@@ -101,14 +101,37 @@ pub(crate) mod continuation {
         format!("{base}-c{}", &digest[..6])
     }
 
+    /// Why an override of an inline shell script is refused.
+    pub(crate) const INLINE_SCRIPT: &str = "the command is a shell script given with `-c`, and that script never reads a KEY=VALUE added after it; give the complete command after `--`, or submit a new Run";
+
+    /// Where `bash -c SCRIPT` and its like hold their script.
+    fn inline_script(command: &[String]) -> Option<usize> {
+        let shell = command.first()?.rsplit('/').next()?;
+        if !matches!(shell, "bash" | "sh" | "zsh" | "dash") {
+            return None;
+        }
+        let (mut inline, mut at) = (false, 1);
+        while let Some(flags) = command.get(at)?.strip_prefix('-') {
+            if !flags.starts_with('-') {
+                inline |= flags.contains('c');
+                // `-o pipefail` takes the next word.
+                at += usize::from(flags.ends_with('o'));
+            }
+            at += 1;
+        }
+        inline.then_some(at)
+    }
+
     /// Apply `KEY=VALUE` training overrides to `command` (updating matching existing
     /// `KEY=...`, `--KEY=...`, `--override KEY=...`, or `--KEY VAL` tokens in place,
-    /// or appending cleanly when absent) and mirror them into `parameters`.
+    /// or appending cleanly when absent) and mirror them into `parameters`. An inline
+    /// script is refused unless it passes its arguments on.
     pub(crate) fn apply_command_overrides(
         command: &mut Vec<String>,
         parameters: &mut serde_json::Map<String, Value>,
         overrides: &[String],
     ) -> Result<(), &'static str> {
+        let script = inline_script(command);
         for item in overrides {
             let trimmed = item.trim();
             let Some((raw_key, val)) = trimmed.split_once('=') else {
@@ -125,6 +148,10 @@ pub(crate) mod continuation {
 
             let mut i = 0usize;
             while i < command.len() {
+                if Some(i) == script {
+                    i += 1;
+                    continue;
+                }
                 if matches!(command[i].as_str(), "--override" | "-o") && i + 1 < command.len() {
                     let next_tok = command[i + 1].trim_start_matches('-');
                     if next_tok.starts_with(&plain_prefix) {
@@ -153,6 +180,15 @@ pub(crate) mod continuation {
             }
 
             if !replaced {
+                let passes_on = |at: usize| {
+                    at + 1 < command.len()
+                        && ["$@", "$*", "${@", "${*"]
+                            .iter()
+                            .any(|all| command[at].contains(*all))
+                };
+                if script.is_some_and(|at| !passes_on(at)) {
+                    return Err(INLINE_SCRIPT);
+                }
                 let uses_override_flag = command
                     .windows(2)
                     .any(|w| matches!(w[0].as_str(), "--override" | "-o") && w[1].contains('='));

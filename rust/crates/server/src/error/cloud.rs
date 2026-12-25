@@ -166,6 +166,16 @@ impl From<crate::backends::cloud::Error> for Error {
                     "STATE_SOURCE_PURGED",
                     "the source state is purged or being purged. Use --resume-from RUN:CHECKPOINT with a verified OSS archive",
                 ),
+                ("NO_CHECKPOINT_TO_CONTINUE", _) => (
+                    422,
+                    "NO_CHECKPOINT_TO_CONTINUE",
+                    "no Attempt of this Run registered a checkpoint, and another executor cannot read its state/. Continue on the same executor, or start again with `ml-exp submit`",
+                ),
+                ("OVERRIDE_NOT_READ", _) => (
+                    422,
+                    "OVERRIDE_NOT_READ",
+                    crate::runs::continuation::INLINE_SCRIPT,
+                ),
                 ("CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED", _) => (
                     409,
                     "CROSS_EXECUTOR_CHECKPOINT_NOT_ARCHIVED",

@@ -4,6 +4,9 @@ use super::*;
 impl World {
     pub(super) fn reply(&mut self, method: &str, path: &str, body: &[u8]) -> Option<(u16, Value)> {
         let route = path.split('?').next().unwrap_or(path);
+        if let Some(page) = self.pages.get(route).filter(|_| method == "GET") {
+            return Some(page.clone());
+        }
         Some(match (method, route) {
             ("GET", "/api/health") => {
                 let mut caps = vec![

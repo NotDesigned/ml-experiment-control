@@ -1,5 +1,64 @@
-//! Check the checkpoint and mounts a job would resume from.
+//! Find and check the checkpoint and mounts a job would resume from.
 use super::*;
+use ml_exp_core::{checkpoints, first_submission::native::retry as attempts};
+
+/// Record what `--resume-from RUN` starts from. The newest Attempt may have ended before its
+/// first checkpoint, so this takes the newest one that has a checkpoint to start from.
+pub(super) fn resume_run(
+    client: &Client,
+    project: &str,
+    run: &str,
+    extra: &mut Map<String, Value>,
+) -> Result<(), Error> {
+    let path = format!(
+        "/api/runs/{}/{}",
+        observation::segment(project)?,
+        observation::segment(run)?
+    );
+    let doc = client.get(&path)?;
+    let current = doc["current_attempt_id"]
+        .as_str()
+        .ok_or_else(|| Error::Submit(format!("Run {run} has no Attempt to resume from")))?;
+    let newest = attempts::number(current).map_err(|_| Error::Response)?;
+    for number in (1..=newest).rev() {
+        let attempt = format!("attempt-{number:03}");
+        let listing = match client.get(&format!("{path}/attempts/{attempt}/checkpoints")) {
+            Ok(listing) => listing,
+            // It was never prepared, so it registered nothing.
+            Err(Error::Http(failure)) if failure.status == 404 => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(checkpoint) = checkpoints::latest(&listing, true) else {
+            continue;
+        };
+        let id = checkpoint["checkpoint_id"]
+            .as_str()
+            .ok_or(Error::Response)?;
+        extra.insert(
+            "resume_from".into(),
+            json!({"run_id": run, "attempt_id": attempt, "checkpoint_id": id}),
+        );
+        if checkpoints::purged(&listing) {
+            eprintln!(
+                "note: the state/ of Run {run} is purged, so the new Run starts from the stored copy of its checkpoint alone. Add --wandb-resume-from {run} to continue its W&B curve"
+            );
+        } else {
+            extra.insert(
+                "resume_state_from".into(),
+                json!({"run_id": run, "attempt_id": attempt}),
+            );
+        }
+        return Ok(());
+    }
+    eprintln!(
+        "warning: Run {run} has no registered checkpoint. The new Run gets its state/ as RESUME_STATE_DIR and no RESUME_DIR"
+    );
+    extra.insert(
+        "resume_state_from".into(),
+        json!({"run_id": run, "attempt_id": current}),
+    );
+    Ok(())
+}
 
 pub(super) fn check_mount_backend(
     source: &str,

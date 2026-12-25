@@ -26,7 +26,11 @@ impl Service {
             return Ok(false);
         };
         let cur_gpus = prepared.execution.job.gpus;
-        if cur_gpus >= target_gpus {
+        // A size the executor refuses would stop the job and start nothing in its place.
+        let largest = self
+            .try_backend(&prepared.execution.backend_id)
+            .map_or(0, |backend| backend.definition.profile.max_gpus());
+        if cur_gpus >= target_gpus || target_gpus > largest {
             return Ok(false);
         }
         let Some((marker_name, has_marker, state)) = self.marker(&prepared, steps::GPU_UPSCALE)?

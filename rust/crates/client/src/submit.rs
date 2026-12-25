@@ -67,9 +67,9 @@ pub use preflight::{preflight_with_seeds, run_seeds};
 #[cfg(test)]
 use resume_check::check_mount_backend;
 pub use resume_check::preflight;
-use resume_check::preflight_resume_check;
+use resume_check::{preflight_resume_check, resume_run};
 pub use retrying::{RetryOverrides, cancel, retry};
-use running::{backfill_hint, executor_offline_reason, resolve_dynamic_spec};
+use running::{backfill_hint, executor_offline_reason, gpu_limit, resolve_dynamic_spec};
 pub use running::{periodic_plan, report, run};
 #[cfg(test)]
 use saved::RUNS;

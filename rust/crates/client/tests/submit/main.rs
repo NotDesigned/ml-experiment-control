@@ -19,6 +19,7 @@ use std::{
 mod batches;
 mod code;
 mod fake;
+mod resuming;
 mod submission;
 mod watching;
 use code::{ARCHIVE, delivering};
@@ -77,6 +78,8 @@ struct World {
     created_projects: Vec<String>,
     /// The datasets that the executor lists. None once the list cannot be read.
     datasets: Option<Vec<Value>>,
+    /// Answers to further reads, by path.
+    pages: BTreeMap<String, (u16, Value)>,
 }
 impl World {
     fn new() -> Self {
@@ -114,6 +117,7 @@ impl World {
             project_creation: false,
             created_projects: vec!["demo".into()],
             datasets: None,
+            pages: BTreeMap::new(),
         }
     }
     fn submission(&self) -> Value {

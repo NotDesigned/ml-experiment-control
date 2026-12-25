@@ -231,6 +231,19 @@ continuations of a PAI or agent Run take the latest step that is sure to restore
 a step with a verified copy in object storage, or one whose weights lie alone on the same
 storage. When no step is sure, they take the latest one.
 
+When the newest Attempt registered no checkpoint, `submit --resume-from RUN` takes the
+newest earlier Attempt that has one. So do `resume` and `retry --gpus` on PAI and agents,
+which then fall back to the checkpoint that the Run itself started from. Once `state/` is
+purged only a verified copy counts, and the new Run gets `RESUME_DIR` without
+`RESUME_STATE_DIR`. `resume --executor OTHER` cannot take `state/` along. If training left
+state and no checkpoint exists, it answers `NO_CHECKPOINT_TO_CONTINUE` instead of starting
+at step 0.
+
+With another `--gpus`, a PAI or agent Run keeps the CPUs and memory per GPU that it asked
+for, up to the executor's limits. `--cpus` and `--memory` set them directly. `--override`
+cannot reach into `bash -c 'SCRIPT'` unless the script passes on `"$@"`, so there it answers
+`OVERRIDE_NOT_READ`. Give the complete command after `--` instead.
+
 ## Object-store copies on PAI DLC
 
 CPFS is a working area, not where checkpoints are kept. A new PAI Run freezes

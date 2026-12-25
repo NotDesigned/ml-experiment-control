@@ -55,11 +55,11 @@ impl Service {
             .and_then(|s| s.eligible_at.as_deref())
             .map(seconds)
             .transpose()?;
-        let effective_delay = if self.auto_purge_on_success_enabled(prepared) {
-            0
-        } else {
-            self.archive.purge_delay_seconds
-        };
+        let effective_delay = purge_delay(
+            self.auto_purge_on_success_enabled(prepared),
+            ended(self.outbox.optional_status(&prepared.execution.job)?)?,
+            self.archive.purge_delay_seconds,
+        );
         match automatic(
             !blocked.is_empty(),
             eligible_at,

@@ -1,9 +1,10 @@
 use super::*;
 
 pub use crate::runs::continuation::ContinueRequest;
-use crate::runs::continuation::apply_command_overrides;
+use crate::runs::continuation::{INLINE_SCRIPT, apply_command_overrides};
 
 mod creating;
+mod starting;
 
 impl Service {
     /// Author a cross-shape continuation Run from an ended Run's exact `request.json`,
@@ -47,6 +48,7 @@ impl Service {
             req.executor = dest_exec.to_owned();
         }
         let cross_executor = req.executor != parent_executor;
+        let asked = req.resources.clone();
         let backend = self.backend(&req.executor)?;
         let target_is_agent = backend.adapter.profile.is_agent();
         let max_gpus = backend.definition.profile.max_gpus();
@@ -115,13 +117,13 @@ impl Service {
             if (!target_is_agent && gpus == 0) || gpus > max_gpus {
                 return Err(cloud::Error::configuration());
             }
+            let change = (asked.gpus, gpus);
+            let memory = asked
+                .memory_gb
+                .unwrap_or_else(|| asked.gpus.saturating_mul(32));
             req.resources.gpus = gpus;
-            if overrides.cpus.is_none() {
-                req.resources.cpus = gpus.max(1).saturating_mul(8).clamp(1, max_cpus);
-            }
-            if overrides.memory_gb.is_none() {
-                req.resources.memory_gb = Some(gpus.max(1).saturating_mul(32).clamp(4, max_mem));
-            }
+            req.resources.cpus = Self::scaled(asked.cpus, change, 8, max_cpus);
+            req.resources.memory_gb = Some(Self::scaled(memory, change, 32, max_mem));
         }
         if let Some(cpus) = overrides.cpus {
             req.resources.cpus = cpus;
@@ -217,55 +219,31 @@ impl Service {
         }
         if !overrides.overrides.is_empty() {
             apply_command_overrides(&mut req.command, &mut req.parameters, &overrides.overrides)
-                .map_err(|_| cloud::Error::configuration())?;
+                .map_err(|reason| match reason {
+                    INLINE_SCRIPT => cloud::Error {
+                        code: "OVERRIDE_NOT_READ".into(),
+                        http_status: Some(422),
+                        uncertain: false,
+                    },
+                    _ => cloud::Error::configuration(),
+                })?;
         }
         for (k, v) in &overrides.env {
             req.env.insert(k.clone(), v.clone());
         }
 
-        let ckpt_id = match overrides.checkpoint_id.clone() {
-            Some(cid) => Some((String::new(), cid)),
-            None => self
-                .checkpoints(project, parent_run, &parent_attempt, None)
-                .ok()
-                .and_then(|v| {
-                    let last = ml_exp_core::checkpoints::latest(&v, !cross_executor)?;
-                    Some((
-                        last["attempt_id"]
-                            .as_str()
-                            .unwrap_or(&parent_attempt)
-                            .to_owned(),
-                        last["checkpoint_id"].as_str()?.to_owned(),
-                    ))
-                }),
-        };
+        (req.resume_from, req.resume_state_from) = self.continuation_start(
+            (project, parent_run, &parent_attempt),
+            overrides.checkpoint_id.clone(),
+            req.resume_from.take(),
+            !cross_executor,
+        )?;
         if let Some(new_code) = overrides.code_source_id.as_deref() {
             ml_exp_core::sources::validate_source_id(new_code)
                 .map_err(why!(cloud::Error::configuration()))?;
             self.check_code(project, new_code)?;
             req.code_source_id = Some(new_code.to_owned());
         }
-        req.resume_from = ckpt_id.map(|(att, cid)| ml_exp_core::checkpoints::Reference {
-            run_id: parent_run.into(),
-            attempt_id: att,
-            checkpoint_id: cid,
-        });
-        req.resume_state_from = if cross_executor {
-            // Different executors do not share CPFS/local state/; cross-executor resume
-            // restores the verified OSS archive via `resume_from`.
-            None
-        } else {
-            self.resolve_provenance_state_source(project, parent_run, &parent_attempt)
-                .or_else(|| {
-                    Some(
-                        ml_exp_core::first_submission::native::creation::StateSource {
-                            project: None,
-                            run_id: parent_run.into(),
-                            attempt_id: parent_attempt.clone(),
-                        },
-                    )
-                })
-        };
         let parent_wandb_enabled = read(&parent_dir, "manifest.json")
             .ok()
             .is_some_and(|m| m["tracking_route"]["enabled"] == true);

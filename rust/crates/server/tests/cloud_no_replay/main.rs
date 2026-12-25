@@ -53,6 +53,7 @@ use std::{
 mod automatic_retry;
 mod builders;
 mod claims;
+mod continuing;
 mod copies;
 mod direct_uploads;
 mod exec_cancel;

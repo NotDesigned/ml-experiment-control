@@ -108,6 +108,7 @@ pub(crate) struct ContinuationArgs {
     #[arg(long)]
     pub(crate) runtime: Option<String>,
     /// New GPU/TPU/NPU count. The Run continues as a new one with the same image and state/.
+    /// On PAI and agents its CPUs and memory change in proportion.
     #[arg(long, visible_aliases = ["npus", "tpus"])]
     pub(crate) gpus: Option<u32>,
     /// New CPU count.

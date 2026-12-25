@@ -133,7 +133,8 @@ struct Evidence {
     checkpoint_unarchived: bool,
     /// The Run or Attempt explicitly asked to keep `state/` until manual purge.
     keep_state: bool,
-    /// At least one currently non-terminal consumer Run mounts or forks this `state/`.
+    /// At least one currently non-terminal consumer Run mounts or forks this `state/`, or
+    /// the Run's own next Attempt continues from it.
     active_dependent: bool,
 }
 impl Evidence {
@@ -256,6 +257,15 @@ fn automatic(blocked: bool, eligible_at: Option<i64>, now: i64, delay: u64) -> A
         (false, Some(_)) => Automatic::Nothing,
     }
 }
+/// `--auto-purge-state` is for a Run that succeeded. Any other end keeps the usual delay,
+/// because the Run may still continue from this `state/`.
+fn purge_delay(on_success: bool, state: Option<RunState>, usual: u64) -> u64 {
+    if on_success && state == Some(RunState::Succeeded) {
+        0
+    } else {
+        usual
+    }
+}
 /// A new Run that reads a generation in place may not read one from a Run whose
 /// Attempts' state/ is purged once copied.
 pub(super) fn resume_refused(new_run: bool, copies: bool, source_copies: bool) -> bool {
@@ -298,22 +308,47 @@ impl Service {
         Ok(read(&dir, "manifest.json")?["native_cloud"]["keep_state"] == true)
     }
 
+    /// The Run's current Attempt, when its job was sent, has not ended and continues from
+    /// the `state/` of this earlier one. It may wait for a machine longer than a purge does.
+    fn next_attempt_reading(&self, prepared: &Prepared) -> cloud::Result<Option<String>> {
+        let job = &prepared.execution.job;
+        let Ok(Some(current)) = self.saved(&job.project, &job.run_id) else {
+            return Ok(None);
+        };
+        let next = &current.execution.job;
+        if next.attempt_id == job.attempt_id {
+            return Ok(None);
+        }
+        let package = |of: &Prepared| {
+            let package = of.execution.package();
+            package.map_err(why!(cloud::Error::evidence()))
+        };
+        let state = package(prepared)?.config.attempt_root.join("state");
+        let environment = package(&current)?.manifest.environment;
+        if environment.get("RESUME_STATE_DIR").map(Path::new) != Some(state.as_path()) {
+            return Ok(None);
+        }
+        let sent = self.outbox.optional_status(next)?;
+        let reading = sent.is_some() && ended(sent)?.is_none();
+        Ok(reading.then(|| format!("{}/{}/{}", next.project, next.run_id, next.attempt_id)))
+    }
+
     /// Return consumer runs listed in `*.mounted-by.json` that are currently non-terminal
     /// (still QUEUED/STARTING/RUNNING/UNKNOWN), so purging this `state/` cannot crash a
-    /// live downstream job.
+    /// live downstream job. The Run's own next Attempt counts too.
     fn active_mount_consumers(&self, prepared: &Prepared) -> cloud::Result<Vec<String>> {
+        let mut active = Vec::from_iter(self.next_attempt_reading(prepared)?);
         let job = &prepared.execution.job;
         let name = format!(
             "{}.mounted-by.json",
             Self::attempt_slot(&job.project, &job.run_id, &job.attempt_id)?
         );
         if !self.slots.entry_exists(OsStr::new(&name)).map_err(io)? {
-            return Ok(Vec::new());
+            return Ok(active);
         }
         let consumers: Vec<String> =
             serde_json::from_value(read(&self.slots, &name)?["consumers"].clone())
                 .unwrap_or_default();
-        let mut active = Vec::new();
         for entry in consumers {
             let (c_proj, c_run) = match entry.split_once('/') {
                 Some((p, r)) => (p, r),

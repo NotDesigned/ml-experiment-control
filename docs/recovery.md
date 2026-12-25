@@ -400,6 +400,7 @@ An ended Attempt's `state/` is removed from CPFS when all of these hold:
 | The Run copies checkpoints | `CHECKPOINT_ARCHIVE_NOT_ENABLED` |
 | The scheduler job is proven to have ended | `ATTEMPT_NOT_TERMINAL` |
 | No sync job of the Attempt is still running or unobserved | `SYNC_IN_PROGRESS` |
+| No job that reads this `state/` is unfinished: a Run that mounts or forks it, or the Run's own next Attempt | `MOUNTED_BY_ACTIVE_RUN` |
 | Its worker reported its end | `WORKER_NOT_FINISHED` |
 | With `PURGE UNFINISHED` only: a sync delivered the state after training ended | `SYNC_REQUIRED` |
 | The last ready marker verified | `LAST_CHECKPOINT_UNVERIFIED` |
@@ -408,7 +409,7 @@ An ended Attempt's `state/` is removed from CPFS when all of these hold:
 
 The server checks these about once a minute and starts the purge
 `purge_delay_seconds` (default 900) after it first saw all of them hold; 0 starts it at
-once. When one stops holding before then, the delay starts again when it holds. The
+once, and so does `--auto-purge-state` for a Run that succeeded. When one stops holding before then, the delay starts again when it holds. The
 automatic purge is on by default and removes everything in `state/`, including files
 that are not registered checkpoints, such as snapshots. The purge is the reviewed `state` maintenance plan run as a zero-GPU CPU job on the
 backend's `collector`, with the Attempt's own worker and capability; it is bounded to

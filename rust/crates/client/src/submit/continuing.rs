@@ -65,7 +65,15 @@ pub fn continue_with_overrides(
     };
     let effective_target_gpus = match overrides.target_gpus {
         Some(tg) => Some(tg),
-        None if overrides.auto_upscale => Some(overrides.gpus.unwrap_or(8).max(8)),
+        None if overrides.auto_upscale => {
+            let parents = current["preflight_summary"]["backend"].as_str();
+            let executor = overrides.executor.as_deref().or(parents);
+            let on = Spec {
+                executor: executor.ok_or(Error::Response)?.to_owned(),
+                ..Spec::default()
+            };
+            Some(gpu_limit(client, &on)?)
+        }
         None => None,
     };
     let mut body = json!({

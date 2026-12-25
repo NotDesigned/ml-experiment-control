@@ -178,9 +178,10 @@ pub fn order(document: &Value) -> (u64, Option<OffsetDateTime>) {
 /// The checkpoint to continue from, out of a checkpoint listing: the latest step that is
 /// sure to restore. A verified copy is. So are the originals on the same storage, unless
 /// a text file beside the weights may have changed since. Without a sure one it is the
-/// latest step.
+/// latest step. A purged `state/` has no originals, so there only a copy counts.
 pub fn latest(listing: &Value, same_storage: bool) -> Option<&Value> {
     let rows = listing["checkpoints"].as_array()?;
+    let purged = purged(listing);
     let unchanging = |row: &Value| {
         row["files"].as_array().is_some_and(|files| {
             let mut paths = files.iter().map(|file| file["path"].as_str().unwrap_or(""));
@@ -189,10 +190,16 @@ pub fn latest(listing: &Value, same_storage: bool) -> Option<&Value> {
     };
     let sure = |row: &&Value| {
         let id = row["checkpoint_id"].as_str().unwrap_or("");
-        listing["archives"].get(id).is_some() || (same_storage && unchanging(row))
+        listing["archives"].get(id).is_some() || (same_storage && !purged && unchanging(row))
     };
-    rows.iter()
-        .filter(sure)
-        .max_by_key(|row| order(row))
-        .or_else(|| rows.iter().max_by_key(|row| order(row)))
+    let newest = rows.iter().filter(sure).max_by_key(|row| order(row));
+    newest.or_else(|| rows.iter().filter(|_| !purged).max_by_key(|row| order(row)))
+}
+
+/// Whether the listed Attempt's `state/` is gone, or may go at any moment.
+pub fn purged(listing: &Value) -> bool {
+    matches!(
+        listing["state_purge"]["status"].as_str(),
+        Some("PURGING" | "PURGED")
+    )
 }

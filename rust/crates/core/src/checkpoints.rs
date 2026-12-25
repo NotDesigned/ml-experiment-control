@@ -14,8 +14,8 @@ pub mod archive;
 
 mod documents;
 pub use documents::{
-    document, ensure_generation_compatible, is_companion, latest, order, register, restore_plan,
-    same_weights, validate_checkpoint_id, validate_document,
+    document, ensure_generation_compatible, is_companion, latest, order, purged, register,
+    restore_plan, same_weights, validate_checkpoint_id, validate_document,
 };
 
 pub const MANIFEST_LIMIT: usize = 256 * 1024;
