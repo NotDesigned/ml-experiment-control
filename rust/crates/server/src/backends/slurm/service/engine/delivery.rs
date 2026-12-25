@@ -18,6 +18,14 @@ fn gateway_failure(stderr: &[u8]) -> Error {
     )
 }
 
+pub(super) fn gateway_preflight(health: &health::GatewayHealth) -> Result<()> {
+    if health.is_offline() {
+        Err(Error::DeliveryGateway(DeliveryFailure::ConnectionFailed))
+    } else {
+        Ok(())
+    }
+}
+
 fn incomplete_delivery(outcome: &process::Outcome) -> Error {
     if outcome.cancelled {
         Error::DeliveryUnavailable

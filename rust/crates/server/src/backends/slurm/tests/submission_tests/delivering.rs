@@ -2,6 +2,66 @@
 use super::*;
 
 #[test]
+fn offline_execute_persists_one_delivery_diagnostic_for_repeated_reconcile() {
+    let d = Delivering::new();
+    let service = d.service();
+    let id = service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap()["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.mark_backend_offline_for_test("slurm-test", NOW);
+
+    let execute_error = service
+        .execute(
+            &id,
+            &format!("EXECUTE {id}"),
+            "",
+            context(3),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        &execute_error,
+        ServiceError::DeliveryGateway(
+            ml_exp_core::slurm::delivery::DeliveryFailure::ConnectionFailed
+        )
+    ));
+    let public = crate::error::Error::from(execute_error);
+    assert_eq!(public.status, 503);
+    assert_eq!(public.code, "SLURM_DELIVERY_UNCONFIRMED");
+    assert!(d.deliveries().is_empty());
+    assert_eq!(d.sent(), 0);
+    assert_eq!(d.sbatch_calls(), 0);
+    let status = service.get(&id, NOW).unwrap();
+    assert_eq!(status["status"], "PREPARED");
+    assert!(status.get("dispatch_phase").is_none());
+    assert_eq!(status["delivery_failure"], "CONNECTION_FAILED");
+
+    for _ in 0..2 {
+        let reconcile_error = service
+            .reconcile(&id, NOW, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(
+            &reconcile_error,
+            ServiceError::DeliveryGateway(
+                ml_exp_core::slurm::delivery::DeliveryFailure::ConnectionFailed
+            )
+        ));
+        let public = crate::error::Error::from(reconcile_error);
+        assert_eq!(public.status, 503);
+        assert_eq!(public.code, "SLURM_DELIVERY_UNCONFIRMED");
+        assert!(d.deliveries().is_empty());
+        assert_eq!(d.sbatch_calls(), 0);
+    }
+    assert_eq!(
+        service.get(&id, NOW).unwrap()["delivery_failure"],
+        "CONNECTION_FAILED"
+    );
+}
+
+#[test]
 fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them() {
     let d = Delivering::new();
     let service = d.service();
@@ -90,6 +150,18 @@ fn delivered_worker_and_code_go_once_by_content_and_every_later_run_reuses_them(
     );
     assert_eq!(pending["evidence"]["scheduler"]["state"], "NOT_SUBMITTED");
     assert_eq!(d.sbatch_calls(), 0);
+    for _ in 0..2 {
+        let reconcile_error = service
+            .reconcile(&id, NOW, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(
+            &reconcile_error,
+            ServiceError::DeliveryUnavailable
+        ));
+        let public = crate::error::Error::from(reconcile_error);
+        assert_eq!(public.status, 503);
+        assert_eq!(public.code, "SLURM_DELIVERY_UNCONFIRMED");
+    }
     fs::remove_dir(&log).unwrap();
 
     let done = service

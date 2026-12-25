@@ -18,6 +18,21 @@ fn code_receipt_must_be_unique_and_final() {
 }
 
 #[test]
+fn offline_gateway_is_rejected_before_any_delivery_effect() {
+    let mut offline = health::GatewayHealth::default();
+    offline.record_failure("2026-12-23T00:00:00Z", "synthetic offline".into(), true);
+    let error = gateway_preflight(&offline).unwrap_err();
+    let response = crate::error::Error::from(error);
+    assert_eq!(response.status, 503);
+    assert_eq!(response.code, "SLURM_DELIVERY_UNCONFIRMED");
+
+    assert!(gateway_preflight(&health::GatewayHealth::default()).is_ok());
+    let mut online = health::GatewayHealth::default();
+    online.record_success("2026-12-23T00:01:00Z");
+    assert!(gateway_preflight(&online).is_ok());
+}
+
+#[test]
 fn incomplete_delivery_keeps_fixed_reasons_in_http_and_attempt_records() {
     let mut outcome = process::Outcome {
         spawned: true,
