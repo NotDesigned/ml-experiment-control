@@ -159,6 +159,13 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_backend_offline_for_test(&self, backend_id: &str, now: &str) {
+        if let Some(backend) = self.backends.get(backend_id) {
+            self.record_backend_probe_fail(backend, now, "synthetic gateway offline".into(), true);
+        }
+    }
+
     /// Run one deduplicated probe pass across all configured Slurm/bare-metal gateways.
     pub fn probe_all_gateways_once(&self, immediate_offline: bool) {
         let mut seen = std::collections::BTreeSet::new();

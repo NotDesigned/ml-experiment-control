@@ -210,11 +210,16 @@ impl Service {
             let lock = self.delivery_lock(delivery_root(backend));
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
-                self.set_phase(
-                    action,
-                    ml_exp_core::slurm::delivery::DispatchPhase::DeliveringWorker,
-                );
-                let delivery = self.deliver(backend, &prepared, cancelled);
+                let delivery = match delivery::gateway_preflight(&self.backend_health(backend)) {
+                    Ok(()) => {
+                        self.set_phase(
+                            action,
+                            ml_exp_core::slurm::delivery::DispatchPhase::DeliveringWorker,
+                        );
+                        self.deliver(backend, &prepared, cancelled)
+                    }
+                    Err(error) => Err(error),
+                };
                 drop(_delivery_guard);
                 let delivery = delivery.and_then(|_| {
                     if facts
@@ -336,15 +341,29 @@ impl Service {
     pub fn reconcile(&self, action: &str, now: &str, cancelled: &AtomicBool) -> Result<Value> {
         let _execution_lock = self.lock()?;
         let prepared = self.load(action)?;
+        let snapshot = self.actions.observe(action)?;
+        if snapshot["execution"]["status"] == "PREPARED" {
+            if let Some(reason) = self.delivery_failure(&prepared) {
+                return Err(match reason {
+                    ml_exp_core::slurm::delivery::DeliveryFailure::Refused => {
+                        Error::DeliveryRefused
+                    }
+                    ml_exp_core::slurm::delivery::DeliveryFailure::WorkerUnavailable => {
+                        Error::WorkerUnavailable
+                    }
+                    ml_exp_core::slurm::delivery::DeliveryFailure::CheckpointRestore
+                    | ml_exp_core::slurm::delivery::DeliveryFailure::Unconfirmed => {
+                        Error::DeliveryUnavailable
+                    }
+                    reason => Error::DeliveryGateway(reason),
+                });
+            }
+            return self.get(action, now);
+        }
         if self.dispatch_phase(action).is_some() {
             return self.get(action, now);
         }
-        let status = self.actions.observe(action)?["execution"]["status"].clone();
-        // Never claimed, so no request to the scheduler was ever sent.
-        if status == "PREPARED" {
-            return self.get(action, now);
-        }
-        if status == "EXECUTING" {
+        if snapshot["execution"]["status"] == "EXECUTING" {
             let _idle = self.idle_script(action)?;
             let mut identity = [0u8; 16];
             getrandom::fill(&mut identity).map_err(why!(Error::Configuration))?;
