@@ -327,7 +327,8 @@ impl Service {
                     ml_exp_core::slurm::delivery::DeliveryFailure::WorkerUnavailable => {
                         Error::WorkerUnavailable
                     }
-                    ml_exp_core::slurm::delivery::DeliveryFailure::CheckpointRestore => {
+                    ml_exp_core::slurm::delivery::DeliveryFailure::CheckpointRestore
+                    | ml_exp_core::slurm::delivery::DeliveryFailure::Unconfirmed => {
                         Error::DeliveryUnavailable
                     }
                     reason => Error::DeliveryGateway(reason),
