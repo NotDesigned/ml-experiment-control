@@ -164,6 +164,14 @@ fn verified_receipt(
     Receipt::new(doc, &now, part_crc64).map_err(|_| Error::CheckpointConflict)
 }
 
+/// A registry that another writer holds for a moment says nothing about a checkpoint.
+fn refused(error: crate::checkpoints::Error) -> Error {
+    match error {
+        crate::checkpoints::Error::Busy => Error::Busy,
+        _ => Error::CheckpointConflict,
+    }
+}
+
 // Training can delete an older weight before it is uploaded. The registry refuses
 // to withdraw the newest step, so a lost final checkpoint stays an error.
 fn withdraw_vanished(
@@ -174,7 +182,7 @@ fn withdraw_vanished(
 ) -> Result<Progress> {
     if registry
         .withdraw_vanished(context, id, now)
-        .map_err(|_| Error::CheckpointConflict)?
+        .map_err(refused)?
     {
         Ok(Progress::More)
     } else {

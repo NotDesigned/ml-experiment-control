@@ -75,6 +75,25 @@ fn a_refused_deletion_is_not_sent_again_until_somebody_asks() {
         assert_eq!(Service::debug_view(&saved)["state"], "DELETING");
     }
 }
+/// A machine that DSW does not know may still appear while its create is on its way. After
+/// that it holds one of the few places for nothing.
+#[test]
+fn a_create_without_a_machine_can_be_deleted_only_long_after_its_lease() {
+    let mut saved = stopped_receipt();
+    saved.terminal = false;
+    saved.provider_id = None;
+    let lease_ends = saved.recipe.expires_at;
+    assert!(!saved.never_created(lease_ends));
+    assert!(!saved.never_created(lease_ends + 4 * 3600 - 1));
+    assert!(saved.never_created(lease_ends + 4 * 3600));
+    // A known machine that cannot be found is another matter, and so is one that was never
+    // asked for.
+    saved.provider_id = Some("dsw-owned".into());
+    assert!(!saved.never_created(lease_ends + 4 * 3600));
+    saved.provider_id = None;
+    saved.claims.clear();
+    assert!(!saved.never_created(lease_ends + 4 * 3600));
+}
 #[test]
 fn only_positive_dsw_validation_rejection_is_terminal_without_a_provider_handle() {
     for (status, code, expected) in [

@@ -249,6 +249,7 @@ pub(crate) struct Held {
 mod runtime_path_tests;
 
 mod holding;
+mod jit_cache;
 mod running;
 mod search_path;
 pub(crate) use holding::{hold_unstarted, sample_with_storage};

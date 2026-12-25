@@ -93,59 +93,65 @@ impl Service {
     fn observer_candidates(&self) -> crate::backends::cloud::Result<BTreeSet<String>> {
         let mut result = BTreeSet::new();
         for name in self.slots.entry_names().map_err(super::engine::io)? {
-            let Some(name) = name.to_str() else {
+            let Some(name) = name.to_str().filter(|name| preparation_slot(name)) else {
                 continue;
             };
-            if !preparation_slot(name) {
-                continue;
-            }
-            if self
-                .settled_slots
-                .lock()
-                .is_ok_and(|guard| guard.contains(name))
-            {
-                continue;
-            }
-            let prepared: Prepared =
-                serde_json::from_value(super::engine::read(&self.slots, name)?)
-                    .map_err(why!(crate::backends::cloud::Error::evidence()))?;
-            // A slot holds only the Attempt its name was derived from.
-            let binding = &prepared.execution.binding;
-            if ml_exp_core::first_submission::native::attempt_slot(
-                &binding.project,
-                &binding.run_id,
-                &binding.attempt_id,
-            )
-            .ok()
-            .is_none_or(|slot| format!("{slot}.json") != name)
-            {
-                continue;
-            }
-            // Check the local outbox BEFORE opening SQLite via actions.observe:
-            // hundreds of historical terminal slots are retired immediately without
-            // acquiring the global actions lock or reading the actions WAL.
-            let state = self.outbox.optional_status(&prepared.execution.job)?;
-            let terminal = state.as_ref().is_some_and(super::engine::has_ended);
-            let cancel_unverified = state.as_ref().is_some_and(|s| {
-                s["cancellation_started"] == true && s["termination_verified"] != true
-            });
-            if terminal && !cancel_unverified {
-                if let Ok(mut guard) = self.settled_slots.lock() {
-                    guard.insert(name.to_owned());
+            // One broken record says nothing about the jobs of all the others.
+            match self.observer_candidate(name) {
+                Ok(action) => result.extend(action),
+                // The outbox is busy for every slot. The jobs known so far stay watched.
+                Err(error) if error.http_status == Some(503) => return Err(error),
+                Err(error) => {
+                    let cause = format!("the job in {name} is not watched: {}", error.code);
+                    crate::why::record(file!(), line!(), &cause);
                 }
-                continue;
             }
-            let action = prepared.plan["action_id"]
-                .as_str()
-                .ok_or_else(crate::backends::cloud::Error::evidence)?;
-            if self.actions.observe(action).map_err(super::engine::op)?["execution"]["status"]
-                != "VERIFIED"
-            {
-                continue;
-            }
-            result.insert(action.into());
         }
         Ok(result)
+    }
+
+    /// The Action of this slot, while its job needs a look.
+    fn observer_candidate(&self, name: &str) -> crate::backends::cloud::Result<Option<String>> {
+        if self
+            .settled_slots
+            .lock()
+            .is_ok_and(|guard| guard.contains(name))
+        {
+            return Ok(None);
+        }
+        let prepared: Prepared = serde_json::from_value(super::engine::read(&self.slots, name)?)
+            .map_err(why!(crate::backends::cloud::Error::evidence()))?;
+        // A slot holds only the Attempt its name was derived from.
+        let binding = &prepared.execution.binding;
+        if ml_exp_core::first_submission::native::attempt_slot(
+            &binding.project,
+            &binding.run_id,
+            &binding.attempt_id,
+        )
+        .ok()
+        .is_none_or(|slot| format!("{slot}.json") != name)
+        {
+            return Ok(None);
+        }
+        // Check the local outbox BEFORE opening SQLite via actions.observe:
+        // hundreds of historical terminal slots are retired immediately without
+        // acquiring the global actions lock or reading the actions WAL.
+        let state = self.outbox.optional_status(&prepared.execution.job)?;
+        let terminal = state.as_ref().is_some_and(super::engine::has_ended);
+        let cancel_unverified = state.as_ref().is_some_and(|s| {
+            s["cancellation_started"] == true && s["termination_verified"] != true
+        });
+        if terminal && !cancel_unverified {
+            if let Ok(mut guard) = self.settled_slots.lock() {
+                guard.insert(name.to_owned());
+            }
+            return Ok(None);
+        }
+        let action = prepared.plan["action_id"]
+            .as_str()
+            .ok_or_else(crate::backends::cloud::Error::evidence)?;
+        let snapshot = self.actions.observe(action).map_err(super::engine::op)?;
+        Ok((snapshot["execution"]["status"] == "VERIFIED").then(|| action.into()))
     }
 }
 /// A first Attempt's preparation is a raw SHA256 plus `.json`; a retry's adds its

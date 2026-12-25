@@ -9,8 +9,7 @@ impl Service {
         now: &str,
         parent: Option<&Binding>,
     ) -> Result<Value> {
-        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
-            .map_err(why!(Error::Authority))?;
+        let _admission = self.authorship()?;
         request.validate(project)?;
         // The Run freezes the reference with its Attempt, whether or not it was given.
         self.resolve_checkpoint_owner(project, &mut request)?;

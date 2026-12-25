@@ -56,7 +56,7 @@ impl Service {
         Ok(saved.complete)
     }
     pub fn ingest_history(&self, action: &str, cancelled: &AtomicBool) -> Result<Value> {
-        self.ingest_history_with_limit(action, cancelled, None)
+        self.ingest_history_with_limit(action, cancelled, Some(super::preparation::READ_WAIT))
     }
     pub(super) fn ingest_history_with_limit(
         &self,

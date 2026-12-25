@@ -149,3 +149,18 @@ fn model_completion_receipt_order() {
         }
     }
 }
+
+/// What a deletion removes, a running job may still write.
+#[test]
+fn a_running_job_takes_no_deletion_plan() {
+    use ml_exp_core::maintenance::Selection;
+    let attempt = ModelAttempt::new("exit 0");
+    let service = attempt.reopen();
+    let plan =
+        |selection| service.maintenance_plan(attempt.action(), selection, "a".repeat(32), NOW);
+    for selection in [Selection::State, Selection::Outputs] {
+        assert!(matches!(plan(selection), Err(ServiceError::Authority)));
+    }
+    attempt.end_job(&service, "COMPLETED");
+    plan(Selection::State).unwrap();
+}

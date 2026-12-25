@@ -25,6 +25,7 @@ pub(super) async fn artifact(
     Path(of): Path<Attempt>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = Error {
@@ -57,6 +58,7 @@ pub(super) async fn checkpoint_archive(
     Path(of): Path<Attempt>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = Error {
@@ -87,6 +89,7 @@ pub(super) async fn receive(
     Path(of): Path<Attempt>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = Error {
@@ -111,6 +114,7 @@ pub(super) async fn startup_failure(
     Path(of): Path<Attempt>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = Error {
@@ -136,6 +140,7 @@ pub(super) async fn dataset(
     Path((project, run, attempt, asset, part)): Path<(String, String, String, String, u64)>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = || Error {
@@ -163,6 +168,7 @@ pub(super) async fn exec_output(
     Path((project, run, attempt)): Path<(String, String, String)>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     let invalid = || Error {

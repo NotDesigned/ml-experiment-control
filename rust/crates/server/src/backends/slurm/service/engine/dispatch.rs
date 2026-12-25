@@ -15,6 +15,8 @@ use std::{
 
 const LIMIT: usize = 64;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// The pause before a queue file that could not be written is written again.
+const WRITE_AGAIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,9 +149,15 @@ impl Service {
                         let Some(s) = service.upgrade() else { return };
                         if let Some(item) = s.front(&id) {
                             s.process_dispatch(&id, &item);
-                            if let Err(error) = s.retire_dispatch(&id, &item.action) {
+                            // Only the entry is left to remove. Ending here would leave every
+                            // later submission of this executor in the queue.
+                            let mut s = Some(s);
+                            while let Some(Err(error)) =
+                                s.take().map(|s| s.retire_dispatch(&id, &item.action))
+                            {
                                 eprintln!("Slurm dispatch {id} could not retire entry: {error}");
-                                return;
+                                std::thread::sleep(WRITE_AGAIN);
+                                s = service.upgrade();
                             }
                         } else {
                             drop(s);
@@ -300,10 +308,22 @@ impl Service {
 
     fn process_dispatch(&self, id: &str, item: &Pending) {
         let action = &item.action;
-        for n in 0..4 {
+        let mut tries = 0;
+        loop {
             match self.try_dispatch(id, item) {
                 Ok(()) => return,
-                Err(Error::Busy) if n < 3 => std::thread::sleep(Duration::from_secs(1)),
+                // A call for some other submission holds the service lock, perhaps to a gateway
+                // that does not answer. This one was accepted, so it stays until its approval
+                // ends.
+                Err(Error::Busy)
+                    if self.dispatch_phase(action) == Some(DispatchPhase::Submitting) =>
+                {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(Error::Busy) if tries < 3 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 Err(error) => {
                     // Never reissue an uncertain claim. Persist a diagnostic
                     // only while the original action is still unclaimed.

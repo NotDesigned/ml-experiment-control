@@ -368,3 +368,6 @@ impl Service {
 
 #[cfg(test)]
 mod terminal_settle_tests;
+
+#[cfg(test)]
+mod unconfirmed_tests;

@@ -201,7 +201,8 @@ logs, missing files or a 404 are not proof that backend storage is empty.
 Provider diagnostics are bound to the original job; refreshing submits no training.
 For incomplete archives, repair and other recovery options see [recovery](recovery.md).
 Internal launch/data/checkpoint/record transfer routes use narrow worker
-capabilities, not the administrative client token. A cloud worker whose launch fails
+capabilities, not the administrative client token. The server checks the capability before
+it reads the body, and answers 401 without it. A cloud worker whose launch fails
 posts one `{"message": "..."}` (at most 4 KiB, else 413) to
 `POST /api/worker-exchange/{project}/{run}/{attempt}/startup-failure` with its Attempt
 capability. The server redacts the text, makes it one line of at most 1000 characters

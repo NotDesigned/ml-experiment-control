@@ -24,6 +24,13 @@ fn invalid() -> Error {
         detail: "administrative identity, terminal evidence, checkpoint dependencies or original plan cannot be verified",
     }
 }
+fn busy() -> Error {
+    Error {
+        status: 503,
+        code: "ADMINISTRATION_BUSY",
+        detail: "a Run is being written or an administrative deletion is starting; nothing was changed, try again",
+    }
+}
 type Result<T> = std::result::Result<T, Error>;
 /// Run authorship and retirement share this admission lock. This is separate
 /// from the read-only Run fence so dependency scans can retain normal guards.
@@ -44,8 +51,9 @@ fn admission(root: &Path, exclusive: bool) -> Result<Option<Admission>> {
             },
         )
         .map(Some)
-        .map_err(why_lock!(invalid()))
+        .map_err(why_lock!(busy(), invalid()))
 }
+/// Busy (503) while a deletion looks for the Runs that still need its checkpoints.
 pub(crate) fn authorship_guard(root: &Path) -> Result<Option<Admission>> {
     admission(root, false)
 }

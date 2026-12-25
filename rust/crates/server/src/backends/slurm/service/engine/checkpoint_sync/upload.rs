@@ -56,7 +56,7 @@ impl Service {
                 failures = prev
                     .and_then(|v| v["failures"].as_u64())
                     .unwrap_or_default()
-                    .saturating_add(1);
+                    .saturating_add(u64::from(!matches!(error, Error::Busy)));
                 eprintln!("Slurm checkpoint {action} {phase}: {error}");
                 ("RETRY_PENDING", Some(15 << failures.min(5)))
             }
@@ -120,9 +120,7 @@ impl Service {
             .is_some_and(|s| s.observation.status.state.is_terminal());
         let registry = Store::open_existing(&self.settings.registry_root)
             .map_err(|_| Error::CheckpointConflict)?;
-        let mut rows = registry
-            .list_archived(&context)
-            .map_err(|_| Error::CheckpointConflict)?;
+        let mut rows = registry.list_archived(&context).map_err(refused)?;
         let mut registered = BTreeSet::new();
         let mut next_step = 1;
         for (doc, _) in &rows {
@@ -180,9 +178,7 @@ impl Service {
                 guard
                     .require_observed_live(project, run)
                     .map_err(|_| Error::Authority)?;
-                let record = registry
-                    .register(&context, &ready, &now)
-                    .map_err(|_| Error::CheckpointConflict)?;
+                let record = registry.register(&context, &ready, &now).map_err(refused)?;
                 rows.push((record, None));
                 true
             }
@@ -203,7 +199,7 @@ impl Service {
                     .map_err(|_| Error::Authority)?;
                 let row = registry
                     .archived(&context, id)
-                    .map_err(|_| Error::CheckpointConflict)?
+                    .map_err(refused)?
                     .ok_or(Error::CheckpointMissing)?;
                 if row.0 != *doc {
                     return Err(Error::CheckpointConflict);
@@ -264,7 +260,7 @@ impl Service {
             }
             registry
                 .record_archive(&context, &receipt)
-                .map_err(|_| Error::CheckpointConflict)?;
+                .map_err(refused)?;
             return Ok(Progress::More);
         }
         if found {

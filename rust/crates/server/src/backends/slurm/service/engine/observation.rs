@@ -225,7 +225,7 @@ impl Service {
                 return self.get(action, now);
             }
         }
-        self.refresh_with_limit(action, now, cancelled, None)
+        self.refresh_with_limit(action, now, cancelled, Some(super::preparation::READ_WAIT))
     }
     pub(super) fn refresh_with_limit(
         &self,

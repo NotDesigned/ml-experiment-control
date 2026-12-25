@@ -189,6 +189,30 @@ fn an_action_awaiting_reconcile_is_not_sampled_at_all() {
     }
 }
 
+/// A crash leaves a slot without its Action, and a newer release may have written one that
+/// this release cannot read. That is no reason to leave every other job alone.
+#[test]
+fn a_broken_slot_leaves_all_other_jobs_watched() {
+    for unreadable in [false, true] {
+        let f = Fixture::new(Kind::Pai);
+        let service = f.open();
+        let (broken, _) = f.ready(&service, "broken");
+        let (action, _) = f.ready(&service, "train");
+        f.execute(&service, &action).unwrap();
+        let registry = &f.settings.registry_root;
+        if unreadable {
+            let slot = native::attempt_slot("demo", "broken", "attempt-001").unwrap();
+            let slots = registry.join("cloud-submissions/slots");
+            fs::write(slots.join(format!("{slot}.json")), b"{\"later\":1}").unwrap();
+        } else {
+            fs::remove_dir_all(registry.join("actions").join(broken)).unwrap();
+        }
+        let reads = f.provider.reads();
+        observer(Arc::new(f.open())).walk(0..3);
+        assert_eq!(f.provider.reads(), reads + 1, "unreadable: {unreadable}");
+    }
+}
+
 #[test]
 fn a_terminal_job_leaves_the_observer_at_the_next_discovery() {
     for kind in KINDS {

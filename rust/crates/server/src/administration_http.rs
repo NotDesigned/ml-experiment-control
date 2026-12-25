@@ -1,5 +1,6 @@
 use crate::{
     AppState, api,
+    backends::cloud::service::Admitted,
     error::Error,
     http_effect::{self, OnTimeout},
 };
@@ -130,6 +131,7 @@ async fn receive(
     Path((project, run, attempt)): Path<(String, String, String)>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
+    _: Admitted,
     body: Bytes,
 ) -> http_effect::Reply {
     if api::no_parameters(query.as_deref()).is_err() {

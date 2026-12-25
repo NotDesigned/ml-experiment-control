@@ -1,7 +1,60 @@
 //! What an authenticated worker may read.
 use super::*;
 
+fn same(expected: &str, token: &str) -> bool {
+    bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
+}
+
 impl Service {
+    /// Whether this token was issued to the worker of this Attempt, or with `output` to the
+    /// diagnostic command that sends its output there. This decides only who may send a body.
+    /// The operation that receives it checks the token and everything else again.
+    pub fn holds_worker_token(
+        &self,
+        (project, run, attempt): (&str, &str, &str),
+        output: bool,
+        token: &str,
+    ) -> cloud::Result<bool> {
+        let named = ml_exp_core::identity::validate_id(project).is_ok()
+            && ml_exp_core::identity::validate_id(run).is_ok()
+            && ml_exp_core::identity::validate_attempt(attempt).is_ok();
+        let Some(exchange) = self.exchange.as_ref().filter(|_| named) else {
+            return Ok(false);
+        };
+        let expected = if output {
+            let Some(exec_id) = run.strip_prefix("exec-") else {
+                return Ok(false);
+            };
+            exchange.exec_output_channel(&self.workspace, project, exec_id)?
+        } else {
+            let Some(prepared) = self.saved_attempt(project, run, attempt)? else {
+                return Ok(false);
+            };
+            exchange.channel(&self.workspace, &prepared.execution)?
+        };
+        Ok(same(&expected.token, token))
+    }
+
+    /// The same for the jobs that move one dataset. Each operation has a token of its own.
+    pub fn holds_dataset_token(
+        &self,
+        (project, executor, asset): (&str, &str, &str),
+        operation: &str,
+        token: &str,
+    ) -> cloud::Result<bool> {
+        let Some(exchange) = &self.exchange else {
+            return Ok(false);
+        };
+        let access = match operation {
+            "ready" => "ready",
+            other if other.starts_with("oss-") => "oss-import.v2",
+            _ => "download",
+        };
+        let channel =
+            exchange.dataset_channel(&self.workspace, project, executor, asset, access)?;
+        Ok(same(&channel.token, token))
+    }
+
     /// Exactly the Attempt this token was issued for, while its Run exists.
     pub(in super::super) fn worker_attempt(
         &self,

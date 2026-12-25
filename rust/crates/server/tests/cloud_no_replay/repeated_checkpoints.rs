@@ -3,7 +3,7 @@
 use super::*;
 
 /// The marker of step 4: its weights, and the metrics file that training goes on writing.
-fn named(g: &MetricGap, weights: &str, metrics: &str) -> Option<Value> {
+pub(super) fn named(g: &MetricGap, weights: &str, metrics: &str) -> Option<Value> {
     let context = g.package.checkpoint_context.as_ref().unwrap();
     let ready = json!({"step":4,"files":[
         {"path":"work/step-4.pt","bytes":17,"sha256":weights.repeat(64)},

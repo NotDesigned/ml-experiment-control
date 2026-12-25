@@ -243,6 +243,21 @@ impl Service {
         }
     }
 
+    /// Held while a Run or an Attempt is written. An administrative deletion that looks for
+    /// the Runs that still need a checkpoint says nothing about this one, so it only delays it.
+    pub(super) fn authorship(&self) -> cloud::Result<Option<FileLock>> {
+        crate::administration::authorship_guard(&self.settings.registry_root).map_err(|error| {
+            if error.status == 503 {
+                return cloud::Error {
+                    code: "CLOUD_RUN_BUSY".into(),
+                    http_status: Some(503),
+                    uncertain: false,
+                };
+            }
+            cloud::Error::evidence()
+        })
+    }
+
     /// The name of the file that holds an Attempt, with its `.json`.
     pub(super) fn attempt_slot(project: &str, run: &str, attempt: &str) -> cloud::Result<String> {
         Ok(format!(

@@ -35,8 +35,7 @@ impl Service {
         now: &str,
         transition_note: Option<String>,
     ) -> cloud::Result<Value> {
-        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
-            .map_err(why!(cloud::Error::evidence()))?;
+        let _admission = self.authorship()?;
         // The Run freezes the reference with its Attempt, whether or not it was given.
         let resolved = match request.resume_from.as_mut() {
             Some(reference) => {

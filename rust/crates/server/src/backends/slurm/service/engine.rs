@@ -129,6 +129,7 @@ pub struct Service {
     settings: read_config::Settings,
     workspace: String,
     directory: Directory,
+    lock_wait: std::time::Duration,
     slots: Directory,
     evidence: experiments::Store,
     fence: RunFence,

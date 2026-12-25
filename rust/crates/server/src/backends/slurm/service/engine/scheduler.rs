@@ -68,7 +68,12 @@ impl Service {
         _now: &str,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        self.refresh_scheduler_with_limit(action, _now, cancelled, None)
+        self.refresh_scheduler_with_limit(
+            action,
+            _now,
+            cancelled,
+            Some(super::preparation::READ_WAIT),
+        )
     }
     pub(super) fn refresh_scheduler_with_limit(
         &self,

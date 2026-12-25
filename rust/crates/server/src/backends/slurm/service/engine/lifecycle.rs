@@ -86,6 +86,7 @@ impl Service {
             settings,
             workspace,
             directory,
+            lock_wait: super::preparation::LOCK_WAIT,
             slots,
             evidence,
             fence,
@@ -334,6 +335,16 @@ impl Service {
 
     /// Read original ledger/owned scheduler evidence only. This never submits.
     pub fn reconcile(&self, action: &str, now: &str, cancelled: &AtomicBool) -> Result<Value> {
+        self.reconcile_with_limit(action, now, cancelled, None)
+    }
+
+    pub(super) fn reconcile_with_limit(
+        &self,
+        action: &str,
+        now: &str,
+        cancelled: &AtomicBool,
+        limit: Option<std::time::Duration>,
+    ) -> Result<Value> {
         let _execution_lock = self.lock()?;
         let prepared = self.load(action)?;
         if self.dispatch_phase(action).is_some() {
@@ -369,7 +380,7 @@ impl Service {
         };
         let snapshot = Runner {
             actions: &self.actions,
-            ssh: &backend.ssh,
+            ssh: &Self::observation_ssh(backend, limit),
         }
         .reconcile(action, &check, cancelled)?;
         self.public(snapshot, now)

@@ -30,8 +30,7 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
-            .map_err(why!(Error::Authority))?;
+        let _admission = self.authorship()?;
         request.validate_received(action)?;
         let _lock = self.lock()?;
         let parent = self.load(action)?;

@@ -69,6 +69,8 @@ response is lost, `RECONCILE_REQUIRED` retains ownership and consumes capacity;
 refresh queries the original name/identity and **never repeats that create**.
 A definitive rejected create is `REJECTED`, with a sanitized provider code.
 Do not start replacements while the original allocation is uncertain.
+If DSW still knows no machine of that name four hours after the lease has ended,
+`debug delete` closes the record as `DELETED`, and it no longer counts for `max_active`.
 
 ## HTTP API
 

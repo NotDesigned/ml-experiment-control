@@ -33,8 +33,7 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
-        let _admission = crate::administration::authorship_guard(&self.settings.registry_root)
-            .map_err(why!(cloud::Error::evidence()))?;
+        let _admission = self.authorship()?;
         request
             .validate_received(action)
             .map_err(why!(cloud::Error::configuration()))?;

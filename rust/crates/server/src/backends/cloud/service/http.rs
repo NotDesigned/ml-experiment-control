@@ -27,6 +27,8 @@ const TRANSFER_WAIT: Duration = Duration::from_secs(20);
 type Cloud = crate::backends::cloud::service::Service;
 use super::engine::startup_failure as startup;
 
+mod admission;
+pub(crate) use admission::Admitted;
 mod handlers;
 use handlers::{artifact, checkpoint_archive, dataset, exec_output, receive, startup_failure};
 

@@ -64,6 +64,10 @@ impl Service {
                     saved.connection = None;
                     return Ok(());
                 }
+                if saved.delete_requested && saved.never_created(timestamp) {
+                    saved.deleted = true;
+                    return Ok(());
+                }
                 if saved.provider_id.is_some() || saved.claims.contains("create") {
                     return Err(cloud::Error {
                         code: "DEBUG_CREATE_UNCERTAIN".into(),

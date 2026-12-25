@@ -67,19 +67,22 @@ pub fn run_supervised(
     // Isolate Triton/TorchInductor JIT caches on local `/tmp` by default so tens of
     // thousands of tiny JIT files never exhaust shared CPFS inode/directory quotas.
     // Explicit user-supplied values always win.
-    let local_cache_root = format!(
-        "/tmp/ml-exp-cache/{}-{}-{}",
-        target.identity.project, target.identity.run_id, target.identity.attempt_id
-    );
+    let uid = ml_exp_io::directory::effective_uid();
+    let local_cache_root = jit_cache::directory(Path::new("/tmp"), uid).map(|root| {
+        let of = &target.identity;
+        format!("{root}/{}-{}-{}", of.project, of.run_id, of.attempt_id)
+    });
     for (var, sub) in [
         ("TRITON_CACHE_DIR", "triton"),
         ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
     ] {
-        let dir = environment
-            .entry(var.into())
-            .or_insert_with(|| format!("{local_cache_root}/{sub}"));
-        if !dir.is_empty() {
-            let _ = std::fs::create_dir_all(dir.as_str());
+        if let Some(root) = &local_cache_root {
+            environment
+                .entry(var.into())
+                .or_insert_with(|| format!("{root}/{sub}"));
+        }
+        if let Some(dir) = environment.get(var).filter(|dir| !dir.is_empty()) {
+            let _ = std::fs::create_dir_all(dir);
         }
     }
     if let Some(cache_dir) = environment.get("PROJECT_CACHE_DIR") {

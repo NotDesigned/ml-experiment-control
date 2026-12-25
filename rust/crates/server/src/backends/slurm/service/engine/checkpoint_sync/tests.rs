@@ -116,6 +116,16 @@ fn deleted_older_weights_leave_the_queue_but_the_newest_never_does() {
         let doc = pending(&rows(), Mode::All, true).unwrap().clone();
         assert_eq!(doc["step"], step);
         let id = doc["checkpoint_id"].as_str().unwrap();
+        // Somebody else writes to the registry just now. That is no conflict.
+        let held = Directory::open(&dir.path().join("persistent-checkpoints"), false)
+            .unwrap()
+            .lock(OsStr::new(".checkpoints.lock"), LockOptions::default())
+            .unwrap();
+        assert!(matches!(
+            withdraw_vanished(&store, &context, id, now),
+            Err(Error::Busy)
+        ));
+        drop(held);
         assert!(matches!(
             withdraw_vanished(&store, &context, id, now),
             Ok(Progress::More)

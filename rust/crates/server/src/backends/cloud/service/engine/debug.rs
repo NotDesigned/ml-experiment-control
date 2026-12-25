@@ -99,6 +99,13 @@ impl Saved {
                 && !ml_exp_core::retry::may_pass(status)
         })
     }
+    /// DSW knows no machine of this name, four hours after the lease of a create whose reply
+    /// was lost or refused. No request is on its way for that long, so none can still appear.
+    fn never_created(&self, timestamp: i64) -> bool {
+        self.provider_id.is_none()
+            && self.claims.contains("create")
+            && timestamp >= self.recipe.expires_at.saturating_add(4 * 3600)
+    }
     fn needs_refresh(&self, timestamp: i64) -> bool {
         if self.deleted || self.delete_refused() {
             return false;

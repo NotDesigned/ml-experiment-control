@@ -11,12 +11,16 @@ fn running(f: &Fixture, service: &Service, created: &str) -> String {
 }
 /// The same, with this time limit in seconds.
 fn running_for(f: &Fixture, service: &Service, created: &str, limit: u64) -> String {
+    running_times(f, service, created, limit, 5)
+}
+/// The same, when it goes on at most this many times.
+fn running_times(f: &Fixture, service: &Service, created: &str, limit: u64, times: u32) -> String {
     let mut request = f.run_request("train");
     request.walltime_seconds = limit;
     request.resources.gpus = 2;
     request.min_gpus = Some(1);
-    request.retry_on_preempt = 5;
-    request.max_continuations = 5;
+    request.retry_on_preempt = times;
+    request.max_continuations = times;
     service.create_run("demo", request, created).unwrap();
     let approval = Approval {
         max_gpu_hours: 100.,
@@ -217,42 +221,93 @@ fn a_job_that_ran_to_its_time_limit_goes_on_and_a_stopped_one_does_not() {
     }
 }
 
-/// A failed read says nothing about the job, and a busy registry nothing about its
-/// checkpoints. The Run goes on from its checkpoint once both answer.
+/// A failed read says nothing about the job, a busy registry nothing about its checkpoints,
+/// and an administrative deletion that looks for dependents nothing about this Run. The Run
+/// goes on from its checkpoint once all of them answer.
 #[test]
-fn a_failed_read_or_a_busy_registry_only_delays_the_next_attempt() {
-    for busy in [false, true] {
+fn a_failed_read_or_a_busy_lock_only_delays_the_next_attempt() {
+    for lock in [
+        None,
+        Some(("persistent-checkpoints", ".checkpoints.lock")),
+        Some(("administration", ".admission.lock")),
+    ] {
         let f = Fixture::new(Kind::Pai);
+        administration::Service::initialize(&f.settings).unwrap();
         let service = Arc::new(f.open());
         running(&f, &service, &now(0));
         let checkpoint = registered(&f);
         f.provider.world().status_override = Some("Preempted".into());
-        let registry = busy.then(|| {
-            let path = f.settings.registry_root.join("persistent-checkpoints");
-            Directory::open(&path, false)
+        let held = lock.map(|(directory, name)| {
+            Directory::open(&f.settings.registry_root.join(directory), false)
                 .unwrap()
-                .lock(
-                    std::ffi::OsStr::new(".checkpoints.lock"),
-                    LockOptions::default(),
-                )
+                .lock(std::ffi::OsStr::new(name), LockOptions::default())
                 .unwrap()
         });
-        if !busy {
+        if held.is_none() {
             // The observer sees the preemption, and the next read of the job fails.
             f.provider.world().gets_left = Some(1);
         }
+        // Longer than the observer keeps a list of jobs, so it looks for this one again.
         let mut observer = observer(service);
-        observer.walk(0..1);
+        observer.walk(0..31);
         assert_eq!(f.provider.creates(), 1);
 
-        drop(registry);
+        drop(held);
         f.provider.world().gets_left = None;
-        observer.walk(1..60);
-        assert_eq!(f.provider.creates(), 2, "registry was busy: {busy}");
+        observer.walk(31..200);
+        assert_eq!(f.provider.creates(), 2, "{lock:?}");
         assert_eq!(
             attempt(&f, "attempt-002")["resume_from"]["checkpoint_id"],
             checkpoint["checkpoint_id"]
         );
+    }
+}
+
+/// `--retry-on-preempt 1` asks for one more job. Neither a second preemption nor a new
+/// daemon adds another.
+#[test]
+fn a_run_goes_on_only_as_often_as_it_asked() {
+    let c = CopyFixture::new(Kind::Pai, 1);
+    let service = c.open();
+    running_times(&c.f, &service, &now(0), 300, 1);
+    set(&c, "Preempted");
+    observer(service).walk(0..60);
+    assert_eq!(c.provider.creates(), 2);
+    observer(c.open()).walk(0..60);
+    assert_eq!(c.provider.creates(), 2, "sent again after a restart");
+
+    set(&c, "Preempted");
+    observer(c.open()).walk(0..60);
+    assert_eq!(c.provider.creates(), 2, "more than one retry");
+}
+
+/// Training ended with exit 0. What became of its job after that asks for nothing more.
+#[test]
+fn a_run_that_did_its_work_is_not_sent_again() {
+    for status in ["Preempted", "Stopped"] {
+        let f = Fixture::new(Kind::Pai);
+        let service = f.open();
+        let action = running(&f, &service, &now(0));
+        {
+            // PAI ends a job at its time limit also when only its shutdown hangs.
+            let mut world = f.provider.world();
+            world.row["GmtRunningTime"] = json!("2026-12-25T08:00:00Z");
+            world.row["GmtFinishTime"] = json!("2026-12-25T08:05:00Z");
+        }
+        let package = f.saved("train", "attempt-001").package().unwrap();
+        let g = MetricGap {
+            f,
+            oss: Arc::default(),
+            origin: String::new(),
+            service,
+            action,
+            package,
+            metrics: training_metrics(),
+        };
+        g.stream();
+        g.f.provider.world().status_override = Some(status.into());
+        observer(Arc::new(g.service)).walk(0..60);
+        assert_eq!(g.f.provider.creates(), 1, "{status}");
     }
 }
 

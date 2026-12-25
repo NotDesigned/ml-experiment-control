@@ -261,3 +261,64 @@ fn lost_create_and_stop_replies_restart_absence_and_foreign_identity_never_repla
     assert_eq!(state.lock().unwrap().creates, 1);
     assert_eq!(state.lock().unwrap().stops, 1);
 }
+
+/// What the record on disk says at the moment of each request.
+struct Reading {
+    entry: std::path::PathBuf,
+    row: Value,
+    seen: Mutex<Vec<(String, Value)>>,
+}
+impl Transport for Reading {
+    fn request(&self, request: &Request, _: &AtomicBool) -> Result<Value> {
+        let saved = serde_json::from_slice(&std::fs::read(&self.entry).unwrap()).unwrap();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.action.clone(), saved));
+        Ok(match request.action.as_str() {
+            "CreateJob" => json!({"JobId":"dlc1"}),
+            "GetJob" => self.row.clone(),
+            "ListQuotaWorkloads" => json!({"TotalCount":0,"Workloads":[]}),
+            _ => json!({}),
+        })
+    }
+}
+
+/// The server can stop at any moment of a request. What forbids to send it twice must be on
+/// disk before it is sent.
+#[test]
+fn the_record_forbids_a_second_request_before_the_first_one_is_sent() {
+    let temp = tempfile::tempdir().unwrap();
+    Outbox::initialize(temp.path()).unwrap();
+    let outbox = Outbox::open(temp.path()).unwrap();
+    let (job, profile, row) = setup();
+    let transport = Arc::new(Reading {
+        entry: temp.path().join(Outbox::slot(&job).unwrap()),
+        row,
+        seen: Mutex::default(),
+    });
+    let shared: crate::backends::cloud::adapter::Shared = transport.clone();
+    let adapter = Adapter::new(profile.clone(), shared).unwrap();
+    let (flag, allocation) = (AtomicBool::new(false), Allocation::Guaranteed);
+    let guard = || Ok(());
+    outbox.prepare(&profile, &job, allocation, &guard).unwrap();
+    outbox
+        .execute(&adapter, &job, allocation, &guard, &flag)
+        .unwrap();
+    outbox
+        .stop(&adapter, &job, allocation, &guard, &flag)
+        .unwrap();
+    let seen = transport.seen.lock().unwrap();
+    let at = |action: &str| {
+        let mut entries = seen.iter().filter(|(name, _)| name == action);
+        let (_, saved) = entries.next().unwrap();
+        assert!(entries.next().is_none(), "{action} was sent twice");
+        saved.clone()
+    };
+    let create = at("CreateJob");
+    assert_eq!(
+        (&create["started"], &create["handle"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(at("StopJob")["cancellation_started"], true);
+}

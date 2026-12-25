@@ -25,8 +25,13 @@ daemon delivers the worker and source, restores any checkpoints and calls
 `sbatch`. Use `ml-exp status PROJECT/RUN` to see the phase. A scheduler job
 ID confirms that Slurm accepted the job. `--wait` follows both delivery and
 the job. Repeating the same request during delivery returns its progress.
-The per-executor queue survives restarts. An uncertain scheduler submission
-still requires reconciliation before another attempt.
+The per-executor queue survives restarts. While the server waits for the gateway of
+another cluster, an accepted submission stays in the queue until its approval expires.
+
+When the server stops during `sbatch`, or the gateway's answer is lost, nobody knows
+whether the job exists. For 24 hours the server asks the gateway about that exact
+submission, less often each time, and never sends it again. An uncertain scheduler
+submission still requires reconciliation before another attempt.
 
 Job scripts written since 0.45.43 carry `--no-requeue`, because an Attempt starts only once. After a
 node failure, a failed node boot or a preemption the job ends with that state,

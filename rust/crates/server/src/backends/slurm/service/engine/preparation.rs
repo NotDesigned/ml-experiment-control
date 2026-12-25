@@ -1,6 +1,12 @@
 //! Bounded immutable preparation slots and at-most-once admission publication.
 use super::*;
 
+/// How long a call waits for the service lock.
+pub(super) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// How long a read that somebody asked for waits for its gateway. It holds the service lock,
+/// so it ends before the calls for the other clusters give up.
+pub(super) const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl Service {
     pub fn submissions_for_attempt(
         &self,
@@ -27,13 +33,18 @@ impl Service {
                 OsStr::new(LOCK),
                 LockOptions {
                     wait: ml_exp_io::directory::Wait::Until {
-                        deadline: std::time::Instant::now() + std::time::Duration::from_secs(25),
+                        deadline: std::time::Instant::now() + self.lock_wait,
                         cancelled,
                     },
                     ..Default::default()
                 },
             )
             .map_err(why_lock!(Error::Busy, Error::Authority))
+    }
+    #[cfg(test)]
+    pub(crate) fn with_lock_wait(mut self, wait: std::time::Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
     pub(super) fn slot_name(project: &str, run: &str, attempt: &str) -> Result<String> {
         Ok(format!(
