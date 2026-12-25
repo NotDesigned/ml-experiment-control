@@ -233,7 +233,25 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
-            Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Submit(s) => {
+                let label = if command == "cat" {
+                    let label = if s.starts_with("invalid relative path for cat:") {
+                        "CAT_PATH_INVALID"
+                    } else if s.starts_with("results are not archived on the server yet;") {
+                        "CAT_RESULTS_NOT_ARCHIVED"
+                    } else if s.starts_with("file '")
+                        && s.contains(" not found in verified archive.")
+                    {
+                        "CAT_FILE_NOT_FOUND"
+                    } else {
+                        "CAT_ERROR"
+                    };
+                    label.to_owned()
+                } else {
+                    validation_label(command, s)
+                };
+                ("friction", label)
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),

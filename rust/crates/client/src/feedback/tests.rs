@@ -26,7 +26,21 @@ fn cat_errors_hide_paths_and_preserve_prior_events() {
     let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
     assert_eq!(
         classify("cat", None, Some(&invalid)),
-        Some(("friction", "RESULT_PATH_INVALID".into()))
+        Some(("friction", "CAT_PATH_INVALID".into()))
+    );
+
+    let archived = Error::Submit(
+        "results are not archived on the server yet; synthetic advice for the pending run".into(),
+    );
+    assert_eq!(
+        classify("cat", None, Some(&archived)),
+        Some(("friction", "CAT_RESULTS_NOT_ARCHIVED".into()))
+    );
+
+    let generic = Error::Submit("unexpected archive failure".into());
+    assert_eq!(
+        classify("cat", None, Some(&generic)),
+        Some(("friction", "CAT_ERROR".into()))
     );
 
     let missing = Error::Submit(
@@ -36,8 +50,42 @@ fn cat_errors_hide_paths_and_preserve_prior_events() {
         classify("cat", Some("HTTP 503 API_ERROR".into()), Some(&missing)),
         Some((
             "friction",
-            "RESULT_FILE_NOT_FOUND after HTTP 503 API_ERROR".into()
+            "CAT_FILE_NOT_FOUND after HTTP 503 API_ERROR".into()
         ))
+    );
+}
+
+#[test]
+fn cat_categories_are_stable_and_redacted_for_synthetic_details() {
+    for (detail, label) in [
+        (
+            "invalid relative path for cat: synthetic/private/input.txt",
+            "CAT_PATH_INVALID",
+        ),
+        (
+            "results are not archived on the server yet; synthetic advice",
+            "CAT_RESULTS_NOT_ARCHIVED",
+        ),
+        (
+            "file 'synthetic/private/missing.txt' not found in verified archive. Available: synthetic.txt",
+            "CAT_FILE_NOT_FOUND",
+        ),
+    ] {
+        let classified = classify("cat", None, Some(&Error::Submit(detail.into()))).unwrap();
+        assert_eq!(classified.0, "friction");
+        assert_eq!(classified.1, label);
+        assert!(!classified.1.contains("synthetic"));
+    }
+
+    let unknown = classify(
+        "cat",
+        Some("HTTP 503 API_ERROR".into()),
+        Some(&Error::Submit("synthetic archive failure".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        unknown,
+        ("friction", "CAT_ERROR after HTTP 503 API_ERROR".into())
     );
     let unpublished = "results are not archived on the server yet; wait for completion";
     for (command, label) in [
