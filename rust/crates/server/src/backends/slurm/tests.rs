@@ -263,6 +263,10 @@ fn fake_ssh_child() {
             diagnostic = b"Host key verification failed".to_vec();
             exit = 255;
         }
+        "gateway-timeout" => {
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
         "remote-unknown" => {
             response = helper::encode_reply(
                 &helper::Reply::for_request(

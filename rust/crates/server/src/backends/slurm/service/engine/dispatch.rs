@@ -310,9 +310,7 @@ impl Service {
                     eprintln!("Slurm dispatch {id} {action} stopped: {error}");
                     if let Ok(prepared) = self.load(action) {
                         if self.delivery_failure(&prepared).is_none() {
-                            if let Err(e) =
-                                self.note_delivery(&prepared, &Err(Error::DeliveryUnavailable))
-                            {
+                            if let Err(e) = self.note_delivery(&prepared, &Err(error)) {
                                 eprintln!("Slurm dispatch {id} diagnostic unavailable: {e}");
                             }
                         }

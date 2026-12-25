@@ -136,34 +136,41 @@ impl Service {
         prepared: &Prepared,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        self.refresh_helper(backend, cancelled)?;
-        let (manifest, _) = prepared
-            .request
-            .prepared_content()
-            .ok_or(Error::Authority)?;
-        let document = Value::Object(
-            ml_exp_core::json::mapping(manifest.as_bytes()).map_err(why!(Error::Authority))?,
-        );
-        let Some(frozen) = Frozen::from_document(&document).map_err(why!(Error::Authority))? else {
-            return Ok(());
-        };
-        let current = self
-            .delivery_offer(backend)
-            .and_then(|(settings, worker)| settings.freeze(&worker, None).ok());
-        if current.as_ref().is_none_or(|current| {
-            current.root != frozen.root || current.worker_sha256 != frozen.worker_sha256
-        }) {
-            self.ensure_worker(backend, &frozen, false, cancelled)?;
-        }
-        if frozen.code_source_id.is_some() {
-            self.set_phase(
-                prepared.plan["action_id"]
-                    .as_str()
-                    .ok_or(Error::Authority)?,
-                delivery::DispatchPhase::DeliveringCode,
+        let previous = DELIVERY_DEADLINE
+            .with(|cell| cell.replace(Some(Instant::now() + super::delivery_limit())));
+        let result = (|| {
+            self.refresh_helper(backend, cancelled)?;
+            let (manifest, _) = prepared
+                .request
+                .prepared_content()
+                .ok_or(Error::Authority)?;
+            let document = Value::Object(
+                ml_exp_core::json::mapping(manifest.as_bytes()).map_err(why!(Error::Authority))?,
             );
-            self.ensure_code(backend, &prepared.binding.project, &frozen, cancelled)?;
-        }
-        Ok(())
+            let Some(frozen) = Frozen::from_document(&document).map_err(why!(Error::Authority))?
+            else {
+                return Ok(());
+            };
+            let current = self
+                .delivery_offer(backend)
+                .and_then(|(settings, worker)| settings.freeze(&worker, None).ok());
+            if current.as_ref().is_none_or(|current| {
+                current.root != frozen.root || current.worker_sha256 != frozen.worker_sha256
+            }) {
+                self.ensure_worker(backend, &frozen, false, cancelled)?;
+            }
+            if frozen.code_source_id.is_some() {
+                self.set_phase(
+                    prepared.plan["action_id"]
+                        .as_str()
+                        .ok_or(Error::Authority)?,
+                    delivery::DispatchPhase::DeliveringCode,
+                );
+                self.ensure_code(backend, &prepared.binding.project, &frozen, cancelled)?;
+            }
+            Ok(())
+        })();
+        DELIVERY_DEADLINE.with(|cell| cell.set(previous));
+        result
     }
 }

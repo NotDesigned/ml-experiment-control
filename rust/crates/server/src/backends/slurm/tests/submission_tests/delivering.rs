@@ -313,6 +313,183 @@ fn without_a_delivery_root_or_a_worker_store_code_stays_in_the_image() {
     );
 }
 
+#[test]
+fn cancel_busy_preserves_delivering_worker_queue_entry() {
+    let d = Delivering::new();
+    let service = Arc::new(d.service());
+    let mut request = creation_request(&d.f);
+    request.run_id = "cancel-busy".into();
+    request.code_source_id = Some(d.f.runtime.source_id.clone());
+    service.create_run("demo", request, NOW).unwrap();
+    let value = service
+        .prepare("demo", "cancel-busy", approval(), context(1))
+        .unwrap();
+    let id = value["submission_id"].as_str().unwrap();
+    let prepared = d.slot("cancel-busy");
+    d.f.tools(&prepared);
+    d.observed(&prepared, "24827");
+
+    let hold = d.f.root.path().join("cancel-busy-hold");
+    fs::write(&hold, "").unwrap();
+    let script = d.f.root.path().join("fake-ssh");
+    let original = fs::read_to_string(&script).unwrap();
+    fs::write(
+        &script,
+        original.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\nwhile test -f {}; do sleep 0.02; done\n",
+                quote(&hold)
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    service.start_dispatchers().unwrap();
+    let send = || {
+        service
+            .dispatch(
+                id,
+                &format!("EXECUTE {id}"),
+                "",
+                context(1),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let view = send();
+        if view["dispatch_phase"] == "DELIVERING_WORKER" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let queue =
+        d.f.settings
+            .registry_root
+            .join("submissions/slots")
+            .join(format!(
+                "dispatch-{}.json",
+                prepared.request.intent().target.backend_id
+            ));
+    let queued = fs::read(&queue).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&queued).unwrap()[0]["action"],
+        id
+    );
+    let flag = AtomicBool::new(false);
+    assert!(matches!(
+        service.cancel(id, &format!("CANCEL {id}"), NOW, &flag),
+        Err(ServiceError::Busy)
+    ));
+    assert_eq!(fs::read(&queue).unwrap(), queued);
+    assert!(service.get(id, NOW).unwrap().get("cancellation").is_none());
+
+    fs::remove_file(hold).unwrap();
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(d.sbatch_calls(), 1);
+}
+
+#[test]
+fn dispatcher_records_gateway_503_and_retries_after_queue_recovery() {
+    let d = Delivering::new();
+    let service = Arc::new(d.service());
+    let (now, transition_id) = crate::projects::transition_context().unwrap();
+    let expires = crate::renewal::expiry(&now).unwrap();
+    let clock = || Context {
+        now: &now,
+        expires: &expires,
+        transition_id: &transition_id,
+    };
+    let mut request = creation_request(&d.f);
+    request.run_id = "gateway-503".into();
+    request.code_source_id = Some(d.f.runtime.source_id.clone());
+    service.create_run("demo", request, &now).unwrap();
+    let id = service
+        .prepare("demo", "gateway-503", approval(), clock())
+        .unwrap()["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prepared = d.slot("gateway-503");
+    d.f.tools(&prepared);
+    d.observed(&prepared, "24827");
+
+    let mode = d.f.root.path().join("mode");
+    fs::write(&mode, "normal").unwrap();
+    service.start_dispatchers().unwrap();
+    let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !d.f.root.path().join("started").exists() {
+        assert!(std::time::Instant::now() < started_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    crate::backends::slurm::service::set_delivery_limit_for_test(Some(
+        std::time::Duration::from_millis(100),
+    ));
+    fs::write(&mode, "gateway-timeout").unwrap();
+
+    let send = || {
+        service
+            .dispatch(
+                &id,
+                &format!("EXECUTE {id}"),
+                "",
+                clock(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+    };
+    let queue =
+        d.f.settings
+            .registry_root
+            .join("submissions/slots")
+            .join(format!(
+                "dispatch-{}.json",
+                prepared.request.intent().target.backend_id
+            ));
+    let _ = send();
+    let failure_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(std::time::Instant::now() < failure_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let failed = service.get(&id, &now).unwrap();
+    assert_eq!(failed["status"], "PREPARED");
+    assert_eq!(failed["delivery_failure"], "GATEWAY_TIMED_OUT");
+    let http = crate::error::Error::from(ServiceError::DeliveryGateway(
+        ml_exp_core::slurm::delivery::DeliveryFailure::GatewayTimedOut,
+    ));
+    assert_eq!(
+        (http.status, http.code),
+        (503, "SLURM_DELIVERY_UNCONFIRMED")
+    );
+    assert_eq!(d.sbatch_calls(), 0);
+
+    crate::backends::slurm::service::set_delivery_limit_for_test(None);
+    fs::write(&mode, "normal").unwrap();
+    let _ = send();
+    let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while fs::read(&queue).unwrap() != b"[]" {
+        assert!(std::time::Instant::now() < retry_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(service.get(&id, &now).unwrap()["status"], "VERIFIED");
+    assert!(
+        service
+            .get(&id, &now)
+            .unwrap()
+            .get("delivery_failure")
+            .is_none()
+    );
+    assert_eq!(d.sbatch_calls(), 1);
+}
+
 /// Real persisted attempt and worker. Only SSH and the scheduler are local doubles.
 pub(crate) struct ModelAttempt {
     pub(super) fixture: Fixture,

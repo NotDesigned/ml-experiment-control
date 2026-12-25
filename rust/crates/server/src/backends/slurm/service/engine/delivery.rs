@@ -64,16 +64,55 @@ fn decode_failure(bytes: &[u8], slot: &str, action: &str) -> Option<DeliveryFail
 use ml_exp_core::slurm::delivery::{self, Frozen, Settings};
 use ml_exp_io::process::{self, Input};
 use std::{
+    cell::Cell,
     io::{Seek, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod code;
 
 /// Hashing a worker or a code source on shared storage takes longer than a metadata call.
-const CHECK: Duration = Duration::from_secs(600);
+// Delivery must relinquish its lane within the configured SSH budget. A stuck
+// gateway therefore cannot keep a queued Action in DELIVERING_WORKER indefinitely.
+const CHECK: Duration = Duration::from_secs(90);
 /// Up to 64 MiB of code, or a worker, through the gateway.
-const TRANSFER: Duration = Duration::from_secs(1200);
+const TRANSFER: Duration = Duration::from_secs(90);
+const DELIVERY_LIMIT: Duration = Duration::from_secs(90);
+
+#[cfg(test)]
+static TEST_DELIVERY_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_delivery_limit_for_test(limit: Option<Duration>) {
+    TEST_DELIVERY_LIMIT_MS.store(
+        limit.map_or(0, |value| value.as_millis().try_into().unwrap_or(u64::MAX)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn delivery_limit() -> Duration {
+    #[cfg(test)]
+    {
+        let millis = TEST_DELIVERY_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if millis != 0 {
+            return Duration::from_millis(millis);
+        }
+    }
+    DELIVERY_LIMIT
+}
+
+thread_local! {
+    static DELIVERY_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn bounded_timeout(requested: Duration, now: Instant) -> Option<Duration> {
+    DELIVERY_DEADLINE.with(|cell| match cell.get() {
+        Some(deadline) => deadline
+            .checked_duration_since(now)
+            .map(|remaining| remaining.min(requested)),
+        None => Some(requested),
+    })
+}
 
 /// What one delivery to a cluster locks. Partitions, and gateways, may share one root, and
 /// two transfers of the same code there would remove each other's files.
@@ -238,7 +277,8 @@ impl Service {
     ) -> Result<Answer> {
         let mut ssh = backend.ssh.clone();
         ssh.validate().map_err(why!(Error::Configuration))?;
-        ssh.budget.timeout = timeout;
+        ssh.budget.timeout =
+            bounded_timeout(timeout, Instant::now()).ok_or(Error::DeliveryUnavailable)?;
         let stdout = if tail
             .last()
             .is_some_and(|arg| arg == ml_exp_core::slurm::staging::CHECKPOINT_SYNC)

@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn delivery_budgets_are_bounded_for_queue_recovery() {
+    assert!(CHECK <= Duration::from_secs(90));
+    assert!(TRANSFER <= Duration::from_secs(90));
+}
+
+#[test]
+fn delivery_budget_clamps_each_gateway_call_and_expires() {
+    let now = Instant::now();
+    DELIVERY_DEADLINE.with(|cell| cell.set(Some(now + Duration::from_secs(3))));
+    assert_eq!(
+        bounded_timeout(Duration::from_secs(90), now),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(
+        bounded_timeout(Duration::from_secs(1), now),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        bounded_timeout(Duration::from_secs(1), now + Duration::from_secs(4)),
+        None
+    );
+    DELIVERY_DEADLINE.with(|cell| cell.set(None));
+    assert_eq!(
+        bounded_timeout(Duration::from_secs(7), now),
+        Some(Duration::from_secs(7))
+    );
+}
+
+#[test]
 fn code_receipt_must_be_unique_and_final() {
     use delivery::{CODE_ABSENT, CODE_READY, CODE_REFUSED, CODE_REUSED};
     for reply in [CODE_ABSENT, CODE_READY, CODE_REFUSED, CODE_REUSED] {

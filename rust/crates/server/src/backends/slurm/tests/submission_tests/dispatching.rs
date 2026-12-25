@@ -355,9 +355,31 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
             )
             .unwrap()
     };
-    let view = send();
+    let phase_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let view = loop {
+        let view = send();
+        if view["dispatch_phase"] == "DELIVERING_WORKER" {
+            break view;
+        }
+        assert!(
+            std::time::Instant::now() < phase_deadline,
+            "delivery did not enter worker phase"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert_eq!(view["status"], "PREPARED");
-    assert!(view["dispatch_phase"].is_string());
+
+    let queue =
+        d.f.settings
+            .registry_root
+            .join("submissions/slots")
+            .join(format!(
+                "dispatch-{}.json",
+                prepared.request.intent().target.backend_id
+            ));
+    let queued: Vec<Value> = serde_json::from_slice(&fs::read(&queue).unwrap()).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["action"], id);
 
     let flag = AtomicBool::new(false);
     assert!(matches!(
@@ -368,16 +390,9 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
     assert_eq!(busy.status, 503);
     assert_eq!(busy.code, "SUBMISSION_BUSY");
     assert!(!d.f.root.path().join("cancel-calls").exists());
+    assert!(!service.get(id, &now).unwrap().get("cancellation").is_some());
 
     fs::remove_file(hold).unwrap();
-    let queue =
-        d.f.settings
-            .registry_root
-            .join("submissions/slots")
-            .join(format!(
-                "dispatch-{}.json",
-                prepared.request.intent().target.backend_id
-            ));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while fs::read(&queue).unwrap() != b"[]" {
         assert!(
@@ -399,6 +414,7 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
         .cancel(id, &format!("CANCEL {id}"), &now, &flag)
         .unwrap();
     assert_eq!(cancelled["cancellation"]["job_id"], "24827");
+    assert_eq!(cancelled["cancellation"]["termination_verified"], true);
     let calls = d.f.root.path().join("cancel-calls");
     assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
 
