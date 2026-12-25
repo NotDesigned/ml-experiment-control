@@ -1,7 +1,7 @@
 //! A durable, bounded FIFO per Slurm executor. Only an explicit execute request
 //! creates an entry. Preparing a run (including a dry run) never schedules it.
 //! The action ledger remains the only authority for crossing the sbatch boundary.
-use super::*;
+use super::{delivery::delivery_root, *};
 use ml_exp_core::slurm::delivery::DispatchPhase;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -172,7 +172,7 @@ impl Service {
         let Ok(frozen) = settings.freeze(&hash, None) else {
             return;
         };
-        let lock = self.delivery_lock(id);
+        let lock = self.delivery_lock(delivery_root(backend));
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let start = std::time::Instant::now();
         match self.ensure_worker(backend, &frozen, false, &AtomicBool::new(false)) {

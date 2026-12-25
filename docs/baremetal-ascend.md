@@ -19,7 +19,9 @@ node) without requiring Slurm, Kubernetes, or Apptainer.
      ignore the ~4.8 GB idle firmware reservation on Ascend 950DT).
    - Maintains durable flock-protected NPU leases in `baremetal.state_root`.
    - Reconciles leases against `docker inspect` before allocating NPUs, rejecting
-     with `CapacityFull` before `START` if insufficient NPUs are free.
+     with `CapacityFull` before `START` if insufficient NPUs are free. The server asks for
+     the free NPUs before it claims a submission: with too few it answers HTTP 503
+     `EXECUTOR_CAPACITY_FULL`, and the Submission stays `PREPARED` and can be sent later.
    - Launches detached containers (`docker run -d`) with explicit ownership labels,
      `ASCEND_RT_VISIBLE_DEVICES`, host Ascend mounts, and runs
      `ml-exp-worker-rs managed-launch` inside the container.

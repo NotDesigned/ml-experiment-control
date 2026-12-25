@@ -3,6 +3,17 @@
 use super::*;
 use crate::backends::slurm::{CallOutcome, call};
 use ml_exp_core::slurm::cancellation::State;
+
+/// Who asks for a cancellation. It decides whether a smaller job may follow.
+pub(super) enum Asked<'a> {
+    /// A person. The Run stays cancelled.
+    User,
+    /// This service, which sends a smaller job next. It keeps this marker until then.
+    StepDown(&'a Value),
+    /// This service again, because the job of that marker is still queued.
+    Again,
+}
+
 impl Service {
     /// Delivery holds a queued Action for a while before the scheduler knows it.
     /// Wait briefly, then answer busy. Nothing has been cancelled at that point.
@@ -82,6 +93,15 @@ impl Service {
         if confirmation != format!("CANCEL {action}") {
             return Err(Error::Conflict);
         }
+        self.cancel_job(action, Asked::User, now, cancelled)
+    }
+    pub(super) fn cancel_job(
+        &self,
+        action: &str,
+        asked: Asked<'_>,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
         self.wait_for_dispatch(action)?;
         let _lock = self.lock()?;
         let prepared = self.load(action)?;
@@ -90,8 +110,15 @@ impl Service {
             .existing_observation_guard(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
         let request = self.cancellation_request(&prepared)?;
-        let state = self
-            .cancellation_state(&prepared)?
+        let saved = self.cancellation_state(&prepared)?;
+        match asked {
+            Asked::User => self.forget_step_down(&prepared)?,
+            // A person was faster, and that cancellation stays final.
+            Asked::StepDown(_) if saved.is_some() => return self.get(action, now),
+            Asked::StepDown(marker) => self.save_step_down(&prepared, marker)?,
+            Asked::Again => {}
+        }
+        let state = saved
             .map(Ok)
             .unwrap_or_else(|| State::new(&request, now).map_err(why!(Error::Authority)))?;
         if state.termination_verified {

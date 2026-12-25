@@ -359,7 +359,7 @@ pub fn prepare(
         "run_id":binding.run_id,"attempt_id":binding.attempt_id,"execution_campaign_sha256":binding.run_sha256,
         "execution_manifest_sha256":request.intent().manifest_sha256,"ready":true,"gates":[],"created_at":now,"gate_expires_at":expires,
         "native_admission":{"format":FORMAT,"definition_sha256":definition_sha256,"binding":binding,"approval":approval},
-        "preflight_summary":{"backend":profile.target.backend_id,"resources":run["resources"],"time":run["backend"]["time"],"max_gpu_hours":approval.max_gpu_hours},
+        "preflight_summary":{"backend":profile.target.backend_id,"resources":attempt["resources"],"time":run["backend"]["time"],"max_gpu_hours":approval.max_gpu_hours},
     }),&request).map_err(|_|Error("Action"))?;
     Ok(Prepared {
         format: FORMAT.into(),

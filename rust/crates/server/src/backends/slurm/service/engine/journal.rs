@@ -6,7 +6,7 @@ impl Service {
         let prepared = self
             .saved_attempt(&binding.project, &binding.run_id, &binding.attempt_id)?
             .ok_or(Error::Missing)?;
-        if prepared.binding != *binding {
+        if !self.same_attempt(facts, &prepared) {
             return Err(Error::ObservationConflict);
         }
         if !matches!(
@@ -181,7 +181,7 @@ impl Service {
         {
             return Err(Error::Conflict);
         }
-        if existing_only && facts.binding != prepared.binding {
+        if existing_only && !self.same_attempt(&facts, prepared) {
             return Err(Error::ObservationConflict);
         }
         if !existing_only

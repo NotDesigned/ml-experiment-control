@@ -57,6 +57,17 @@ impl Service {
         self.require_live(&binding.project, &binding.run_id)
     }
 
+    /// Whether a saved Attempt is still the one in the Run's documents, on the same storage.
+    /// The SSH settings of its cluster may have changed since. They say how the cluster is
+    /// reached, so they do not close an Attempt that ended to later work.
+    pub(super) fn same_attempt(&self, facts: &Facts, prepared: &Prepared) -> bool {
+        let mut saved = prepared.binding.clone();
+        saved.backend_config_sha256 = facts.binding.backend_config_sha256.clone();
+        saved == facts.binding
+            && prepared.request.intent().target.storage_scope
+                == self.backends[&facts.backend].profile.target.storage_scope
+    }
+
     pub(super) fn resolve(&self, project: &str, run: &str) -> Result<RunRef> {
         let approved = self
             .settings
@@ -249,7 +260,7 @@ impl Service {
                 Some(&receipt.parent_binding.attempt_id),
             )?;
             if parent.binding != receipt.parent_binding
-                || parent_facts.binding != parent.binding
+                || !self.same_attempt(&parent_facts, &parent)
                 || parent.plan["action_id"] != receipt.parent_action
             {
                 return Err(Error::Authority);

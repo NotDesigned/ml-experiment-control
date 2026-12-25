@@ -136,6 +136,16 @@ impl Service {
                 Ok((published, manifest))
             })
             .transpose()?;
+        // The upload of the source checkpoint may have ended since the Run was created.
+        let archive = match &existing {
+            Some((_, manifest)) => manifest
+                .get(ml_exp_core::slurm::staging::ARCHIVE)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(why!(Error::Authority))?,
+            None => archive,
+        };
         // A repeat keeps what the Run froze, even after an upgrade changed the worker.
         let (route, offer, project_cache, retention) = if let Some((_, manifest)) = &existing {
             let frozen = ml_exp_core::slurm::delivery::Frozen::from_document(manifest)

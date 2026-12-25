@@ -244,7 +244,7 @@ pub fn check_worker(frozen: &Frozen, helper: Option<&str>) -> Result<Vec<String>
             return Err(invalid());
         }
         script.push_str(&format!(
-            "h={helper}; if test -f \"$h\" && {current}; then :; else t=\"$h.ml-expd-incoming\"; rm -f \"$t\"; \
+            "h={helper}; if test -f \"$h\" && {current}; then :; else t=\"$h.ml-expd-incoming-$$\"; rm -f \"$t\"; \
              cp \"$f\" \"$t\"; chmod 0755 \"$t\"; if {copied}; then mv -f \"$t\" \"$h\"; echo ML_EXPD_HELPER=REFRESHED; \
              else rm -f \"$t\"; echo {CORRUPT}; exit 0; fi; fi; ",
             current = check("$h", hex),

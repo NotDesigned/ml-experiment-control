@@ -13,7 +13,7 @@ use ml_exp_core::{
 use ml_exp_server::{
     backends::slurm::{
         Budget, SshConfig,
-        service::{Backend, Context, Service},
+        service::{Backend, Context, Error, Service},
     },
     read_config::{Project, Settings},
     sources,
@@ -28,6 +28,7 @@ use std::{
     time::Duration,
 };
 
+mod busy;
 mod lifecycle;
 
 fn write_exec(path: &Path, body: &str) {

@@ -456,6 +456,10 @@ exec "$@"
     assert_eq!(cap_running["data"]["resources"]["gpus"]["unallocated"], 1);
     assert_eq!(cap_running["data"]["ascend"]["free_npu_ids"], json!([2]));
 
+    // A job that needs two NPUs is refused before anything is claimed.
+    let pair = busy::prepare_pair(&service, &runtime_id, &code_source_id);
+    busy::assert_refused(&service, &pair);
+
     // 8. Cancel job -> stops container, verifies CANCELLED, and releases NPU 0!
     let cancel_res = service
         .cancel(
@@ -476,4 +480,6 @@ exec "$@"
         .unwrap();
     assert_eq!(cap_after["data"]["resources"]["gpus"]["unallocated"], 2);
     assert_eq!(cap_after["data"]["ascend"]["free_npu_ids"], json!([0, 2]));
+    let sent = busy::send(&service, &pair, "00000000000000000000000000000005");
+    assert_eq!(sent.unwrap()["status"], "VERIFIED");
 }

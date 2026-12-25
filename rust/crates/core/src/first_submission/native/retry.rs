@@ -1,12 +1,14 @@
 //! Explicit same-Run continuation. No clock, checkpoint selection or scheduler
 //! effect is hidden in this module. Resource estimates do not gate retries.
-use super::{Binding, Error, Result, field};
+use super::{Binding, Error, Result, creation::StateSource, decode, field};
 use crate::{canonical, checkpoints, identity, slurm};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const CONTRACT: &str = "native-attempt-retry.v1";
+/// The checkpoint an Attempt begins with, and its archive.
+const START: [&str; 3] = ["resume_from", "native_checkpoint", slurm::staging::ARCHIVE];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartFrom {
@@ -22,7 +24,8 @@ pub struct Request {
     pub confirmation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<checkpoints::Reference>,
-    /// Explicit restart from the beginning after the parent job is terminal.
+    /// Explicit restart after the parent job is terminal. It begins as the Run did, with
+    /// the checkpoint that the Run was frozen with, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_from: Option<StartFrom>,
     /// Optional cost metadata; this value does not gate submission.
@@ -204,27 +207,28 @@ pub fn validate_attempt(run: &Value, attempt: &Value, binding: &Binding) -> Resu
     let receipt: Receipt = serde_json::from_value(attempt["native_retry"].clone())
         .map_err(|_| Error("retry receipt"))?;
     receipt.validate(run, &binding.attempt_id)?;
-    if attempt.get(slurm::staging::ARCHIVE).is_some()
+    // Earlier servers left the Run's own checkpoint out of a restart.
+    let requested = attempt.get(slurm::staging::ARCHIVE).is_none()
+        && attempt["resume_from"] == json!(receipt.request.resume_from);
+    let frozen = receipt.request.resume_from.is_none()
+        && START.iter().all(|key| attempt.get(key) == run.get(key));
+    // An operator may edit the SSH settings between two Attempts, so the parent's hash of
+    // them is not compared.
+    if !(requested || frozen)
         || receipt.parent_binding.run_sha256 != binding.run_sha256
         || receipt.parent_binding.project_sha256 != binding.project_sha256
         || receipt.parent_binding.source_receipt_sha256 != binding.source_receipt_sha256
-        || receipt.parent_binding.backend_config_sha256 != binding.backend_config_sha256
-        || attempt["resume_from"] != json!(receipt.request.resume_from)
         || attempt["attempt_created_at"] != receipt.created_at
     {
         return Err(Error("retry authority binding"));
     }
     let strip = |v: &Value| -> Result<Value> {
         let mut value = v.as_object().cloned().ok_or(Error("retry manifest"))?;
-        for key in [
-            "attempt_id",
-            "attempt_created_at",
-            "native_retry",
-            "resume_from",
-            "native_checkpoint",
-            slurm::staging::ARCHIVE,
-        ] {
-            value.remove(key);
+        for key in ["attempt_id", "attempt_created_at", "native_retry"]
+            .iter()
+            .chain(&START)
+        {
+            value.remove(*key);
         }
         Ok(Value::Object(value))
     };
@@ -234,6 +238,17 @@ pub fn validate_attempt(run: &Value, attempt: &Value, binding: &Binding) -> Resu
             slurm::parse_gres(field(&run["backend"], "gres")?).map_err(|_| Error("GPU request"))?;
         expected_run["resources"] = json!(fb);
         expected_run["backend"]["gres"] = json!(format!("gpu:{}:{}", gpu.gpu_type, fb.gpus));
+    }
+    let state = &attempt["native_creation"]["resume_state_from"];
+    if *state != run["native_creation"]["resume_state_from"] {
+        let source: StateSource = decode(state)?;
+        if source.project.is_some()
+            || source.run_id != binding.run_id
+            || number(&source.attempt_id)? >= number(&binding.attempt_id)?
+        {
+            return Err(Error("retry state source"));
+        }
+        expected_run["native_creation"]["resume_state_from"] = state.clone();
     }
     if strip(&expected_run)? != strip(attempt)? {
         return Err(Error("retry changed scientific manifest"));
@@ -247,6 +262,9 @@ pub struct Authority<'a> {
     pub job: &'a str,
     pub termination: slurm::StatusObservation,
     pub checkpoint: &'a Value,
+    /// The earlier Attempt of this Run whose `state/` the next one reads. None keeps what
+    /// the Run was frozen with.
+    pub resume_state_from: Option<StateSource>,
 }
 pub fn plan(run: &Value, request: Request, authority: Authority<'_>, now: &str) -> Result<Value> {
     plan_with_resources(run, request, authority, None, now)
@@ -265,6 +283,7 @@ pub fn plan_with_resources(
         job,
         termination,
         checkpoint,
+        resume_state_from,
     } = authority;
     let attempt_id = next(&parent.attempt_id)?;
     let reserved_gpu_seconds = match &fallback_resources {
@@ -301,10 +320,6 @@ pub fn plan_with_resources(
         return Err(Error("restart checkpoint"));
     }
     let mut attempt = run.clone();
-    attempt
-        .as_object_mut()
-        .ok_or(Error("retry manifest"))?
-        .remove(slurm::staging::ARCHIVE);
     if let Some(fb) = &fallback_resources {
         let gpu =
             slurm::parse_gres(field(&run["backend"], "gres")?).map_err(|_| Error("GPU request"))?;
@@ -314,14 +329,15 @@ pub fn plan_with_resources(
     attempt["attempt_id"] = json!(attempt_id);
     attempt["attempt_created_at"] = json!(now);
     if let Some(reference) = &request.resume_from {
+        attempt
+            .as_object_mut()
+            .ok_or(Error("retry manifest"))?
+            .remove(slurm::staging::ARCHIVE);
         attempt["resume_from"] = json!(reference);
         attempt["native_checkpoint"] = checkpoint.clone();
-    } else {
-        // A restart must drop inherited evidence. Admission and staging distinguish
-        // an absent checkpoint from a present but invalid null document.
-        let fields = attempt.as_object_mut().ok_or(Error("retry manifest"))?;
-        fields.remove("resume_from");
-        fields.remove("native_checkpoint");
+    }
+    if let Some(source) = resume_state_from {
+        attempt["native_creation"]["resume_state_from"] = json!(source);
     }
     attempt["native_retry"] = json!(receipt);
     Ok(attempt)

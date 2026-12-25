@@ -365,11 +365,16 @@ pub(super) struct Workers {
     pub(super) store: PathBuf,
     pub(super) current: String,
     pub(super) sent: std::sync::atomic::AtomicUsize,
+    /// Whether a job may restore a checkpoint from its copy in the object store.
+    pub(super) archives: AtomicBool,
 }
 
 impl crate::backends::slurm::service::RuntimeBuilder for Workers {
     fn slurm_runtime(&self, _: &str, _: &str, _: &str) -> Result<Runtime, ServiceError> {
         Err(ServiceError::Authority)
+    }
+    fn supports_archive_restore(&self) -> bool {
+        self.archives.load(Ordering::SeqCst)
     }
     fn current_worker(&self) -> Option<String> {
         Some(self.current.clone())

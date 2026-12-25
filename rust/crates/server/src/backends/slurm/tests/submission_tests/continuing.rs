@@ -26,6 +26,7 @@ impl Delivering {
                 store,
                 current,
                 sent: Default::default(),
+                archives: Default::default(),
             }),
             bytes,
             root,
@@ -34,6 +35,9 @@ impl Delivering {
         }
     }
     pub(super) fn service(&self) -> Service {
+        self.service_with(vec![self.backend()])
+    }
+    pub(super) fn backend(&self) -> Backend {
         let mut ssh = config(self.f.root.path(), "ledger");
         ssh.helper_path = self.helper.to_str().unwrap().into();
         for name in ["ssh-config", "known-hosts"] {
@@ -43,32 +47,32 @@ impl Delivering {
             )
             .unwrap();
         }
+        Backend {
+            profile: self.f.profile.clone(),
+            ssh,
+            runtimes: BTreeMap::from([(self.f.runtime.runtime_id.clone(), self.f.runtime.clone())]),
+            data_helper_config: None,
+            script_preparation: false,
+            delivery: Some(ml_exp_core::slurm::delivery::Settings {
+                root: self.root.clone(),
+            }),
+            worker_binary: None,
+            worker_sha256: None,
+            platform: None,
+            accelerator: None,
+            device_model: None,
+            default_runtime: None,
+            shared_datasets: Vec::new(),
+        }
+    }
+    pub(super) fn service_with(&self, backends: Vec<Backend>) -> Service {
         let builder: Arc<dyn crate::backends::slurm::service::RuntimeBuilder> =
             self.workers.clone();
         Service::open(
             self.f.settings.clone(),
             self.f.source.clone(),
             None,
-            vec![Backend {
-                profile: self.f.profile.clone(),
-                ssh,
-                runtimes: BTreeMap::from([(
-                    self.f.runtime.runtime_id.clone(),
-                    self.f.runtime.clone(),
-                )]),
-                data_helper_config: None,
-                script_preparation: false,
-                delivery: Some(ml_exp_core::slurm::delivery::Settings {
-                    root: self.root.clone(),
-                }),
-                worker_binary: None,
-                worker_sha256: None,
-                platform: None,
-                accelerator: None,
-                device_model: None,
-                default_runtime: None,
-                shared_datasets: Vec::new(),
-            }],
+            backends,
             true,
         )
         .unwrap()

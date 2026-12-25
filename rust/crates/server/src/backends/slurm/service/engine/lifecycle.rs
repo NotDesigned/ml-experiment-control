@@ -1,5 +1,7 @@
 //! Open the service, execute an Action and reconcile it.
-use super::*;
+use super::{delivery::delivery_root, *};
+
+mod readiness;
 
 impl Service {
     /// Explicit offline bootstrap only. Existing namespaces are never repaired
@@ -106,13 +108,13 @@ impl Service {
         })
     }
 
-    pub(super) fn delivery_lock(&self, backend_id: &str) -> Arc<std::sync::Mutex<()>> {
+    pub(super) fn delivery_lock(&self, name: &str) -> Arc<std::sync::Mutex<()>> {
         let mut map = self
             .delivery_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(
-            map.entry(backend_id.to_owned())
+            map.entry(name.to_owned())
                 .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
         )
     }
@@ -176,8 +178,8 @@ impl Service {
         let _restore_guard;
         // Idempotent preparation, before acquiring the global submission lock or reaching
         // the scheduler: the worker and code this Attempt froze, placed and proven on shared
-        // storage. Serialized per backend so slow SSH transfers on one cluster never cause
-        // 503 SUBMISSION_BUSY on other clusters or concurrent polling/prep requests.
+        // storage. Serialized per delivery root so slow SSH transfers on one cluster never
+        // cause 503 SUBMISSION_BUSY on other clusters or concurrent polling/prep requests.
         if confirmation == format!("EXECUTE {action}")
             && self.actions.observe(action)?["execution"]["status"] == "PREPARED"
         {
@@ -205,7 +207,7 @@ impl Service {
                     self.delivery_lock(&format!("restore/{}", backend.profile.target.backend_id));
                 _restore_guard = restore_lock.try_lock().map_err(|_| Error::Busy)?;
             }
-            let lock = self.delivery_lock(&backend.profile.target.backend_id);
+            let lock = self.delivery_lock(delivery_root(backend));
             let _delivery_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.actions.observe(action)?["execution"]["status"] == "PREPARED" {
                 self.set_phase(
@@ -236,6 +238,18 @@ impl Service {
                     );
                 }
                 delivery?;
+                // The claim itself refuses an expired or altered request, without a call.
+                let snapshot = self.actions.observe(action)?;
+                if ml_exp_core::operations::check_request(
+                    &snapshot,
+                    confirmation,
+                    reason,
+                    context.now,
+                )
+                .is_ok()
+                {
+                    self.check_ready(backend, &prepared, context.now, cancelled)?;
+                }
             }
         }
         self.set_phase(
@@ -244,7 +258,7 @@ impl Service {
         );
         // Held through the provider call and durable finish. A later explicit
         // reconcile can distinguish a dead claimant from an executor in flight.
-        let _execution_lock = self.lock()?;
+        let execution_lock = self.lock()?;
         let prepared = self.load(action)?;
         let guard = self
             .fence
@@ -269,6 +283,15 @@ impl Service {
             execution_manifest_sha256: Some(prepared.request.intent().manifest_sha256.clone()),
         };
         self.check(&prepared)?;
+        // A data preparation script may run for a day. It keeps only its own Action locked,
+        // so that every other Run can still be sent, observed and cancelled.
+        let _execution_lock = if readiness::prepares_data(&prepared) {
+            let own = self.script_lock(action)?;
+            drop(execution_lock);
+            own
+        } else {
+            execution_lock
+        };
         let check = || {
             self.still_live(&guard, &prepared.binding.project, &prepared.binding.run_id)
                 .map_err(why!(crate::backends::slurm::action::Error::Guard))
@@ -317,6 +340,7 @@ impl Service {
             return self.get(action, now);
         }
         if self.actions.observe(action)?["execution"]["status"] == "EXECUTING" {
+            let _idle = self.idle_script(action)?;
             let mut identity = [0u8; 16];
             getrandom::fill(&mut identity).map_err(why!(Error::Configuration))?;
             self.recover_interrupted(

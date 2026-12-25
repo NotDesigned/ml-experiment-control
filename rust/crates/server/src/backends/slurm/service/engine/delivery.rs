@@ -75,6 +75,17 @@ const CHECK: Duration = Duration::from_secs(600);
 /// Up to 64 MiB of code, or a worker, through the gateway.
 const TRANSFER: Duration = Duration::from_secs(1200);
 
+/// What one delivery to a cluster locks. Partitions, and gateways, may share one root, and
+/// two transfers of the same code there would remove each other's files.
+pub(super) fn delivery_root(backend: &Backend) -> &str {
+    backend
+        .delivery
+        .as_ref()
+        .map_or(&backend.profile.target.backend_id, |settings| {
+            &settings.root
+        })
+}
+
 /// What one gateway command did. A transport failure is never an answer.
 struct Answer {
     succeeded: bool,
@@ -352,7 +363,7 @@ impl Service {
         self.sources
             .code_manifest(project, code)
             .map_err(why!(Error::Authority))?;
-        let lock = self.delivery_lock(&backend.profile.target.backend_id);
+        let lock = self.delivery_lock(delivery_root(backend));
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.ensure_worker(backend, &frozen, false, cancelled)?;
         self.ensure_code(backend, project, &frozen, cancelled)?;

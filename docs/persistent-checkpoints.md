@@ -16,7 +16,7 @@ These variables are the same on Slurm and PAI DLC:
 | `PROJECT_CACHE_DIR` | Persistent shared writable cache directory for this Project (`<mount_root>/project-cache/<project>`) across Runs on both PAI CPFS and Slurm shared storage |
 | `MOUNTED_RUNS_JSON` | Read-only map of upstream Runs mounted via `--mount-run` (also symlinked at `./mounted_runs/<alias>`) |
 | `STATE_DIR` | This Attempt's persistent complete recovery generations |
-| `RESUME_STATE_DIR` | Previous Attempt's `state/` directory when continuing after preemption or `ml-exp retry` |
+| `RESUME_STATE_DIR` | The `state/` directory of the last Attempt that ran, when continuing after preemption or `ml-exp retry`. An Attempt that only waited in the queue is skipped. Not set when no Attempt ran, unless the Run itself was forked from another one |
 | `OUTPUT_DIR` | Results. Everything below it (plus small text/JSON summaries in top-level `STATE_DIR`) is archived on collection |
 | `ml_exp.log()` | [Metric records](metrics.md), at `OUTPUT_DIR/metrics.jsonl` |
 | `RESUME_DIR` | Exact verified prior generation. Set only on a restoring Attempt |

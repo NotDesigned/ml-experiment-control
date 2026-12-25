@@ -234,6 +234,11 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "WORKER_BINARY_UNAVAILABLE",
                 "this server does not hold the worker this Run froze, or its copy differs; check builds.worker_store",
             ),
+            E::CapacityFull => (
+                503,
+                "EXECUTOR_CAPACITY_FULL",
+                "the host has fewer free devices than the Run asks for; nothing was submitted; execute again when devices are free",
+            ),
             E::Authority | E::Conflict | E::Configuration => (
                 409,
                 "SUBMISSION_EVIDENCE_UNAVAILABLE",

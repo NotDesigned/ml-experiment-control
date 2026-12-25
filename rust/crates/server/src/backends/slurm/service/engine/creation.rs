@@ -88,7 +88,7 @@ impl Service {
         let parent = self
             .saved_attempt(project, run, &binding.attempt_id)?
             .ok_or(Error::Missing)?;
-        if parent.binding != *binding {
+        if !self.same_attempt(&facts, &parent) {
             return Err(Error::Conflict);
         }
         let directory = root

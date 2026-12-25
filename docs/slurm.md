@@ -171,6 +171,9 @@ ml-exp backend wyd-h200 --refresh
   monitors queued Slurm Attempts and automatically cancels + re-dispatches the next Attempt at
   half GPUs (`>= min_gpus`, accelerating to 20s when cached partition data already proves single-node
   GPU fragmentation), dynamically adjusting `--nproc_per_node` when `--torchrun` is enabled.
+  CPUs and memory shrink in proportion. It stops at `min_gpus`. A job that started or ended
+  before the cancellation arrived is left alone, `ml-exp cancel` stays final, and a step that
+  could not be finished within 24 hours is dropped.
 
 ## Delivered worker and code
 

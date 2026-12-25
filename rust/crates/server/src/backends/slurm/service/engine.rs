@@ -94,6 +94,8 @@ pub enum Error {
     DeliveryRefused,
     #[error("this server does not keep the worker this Run froze")]
     WorkerUnavailable,
+    #[error("the host has fewer free devices than the Run asks for; nothing was submitted")]
+    CapacityFull,
     #[error(transparent)]
     Admission(#[from] native::Error),
     #[error(transparent)]
@@ -145,6 +147,7 @@ pub struct Service {
     exec_readers: retention::ExecReaders,
     /// Per-backend delivery mutexes so idempotent SSH worker/code transfers serialize
     /// per cluster without holding the global `.submissions.lock` across slow transfers.
+    /// Backends with the same delivery root share one.
     delivery_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     dispatchers: std::sync::OnceLock<BTreeMap<String, dispatch::Lane>>,
     /// Deduplicated SSH gateway health state (`ONLINE` / `OFFLINE` / `UNKNOWN`).

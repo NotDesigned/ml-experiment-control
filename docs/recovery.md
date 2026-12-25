@@ -192,8 +192,9 @@ with `RETRY_SOURCE_NOT_THIS_ATTEMPT`. The new Attempt uses this explicit checkpo
 it need not reuse the original Run's initial `resume_from`. No latest-checkpoint
 selection is performed.
 
-To restart without a checkpoint, replace `--checkpoint ...` with `--from-start`.
-The Run's other scientific configuration remains fixed. Changed source, image,
+To restart without naming a checkpoint, replace `--checkpoint ...` with `--from-start`.
+The new Attempt then begins as the Run did, on Slurm also with the checkpoint in the Run's
+own `resume_from`, and `RESUME_STATE_DIR` names the last Attempt that ran. The Run's other scientific configuration remains fixed. Changed source, image,
 parameters or resources require a new Run.
 
 Review the created Attempt, then prepare and submit it explicitly:
@@ -203,6 +204,10 @@ ml-exp run prepare --project PROJECT --run RUN --max-gpu-hours 0.5
 # Use the NEW_ACTION and exact confirmation returned by preparation.
 ml-exp run execute NEW_ACTION --confirmation 'EXECUTE NEW_ACTION' --reason 'Resume reviewed Attempt'
 ```
+
+An operator may change the SSH settings of a Slurm cluster at any time. An Attempt that has
+ended stays open to retry, resume and `attach-eval`, as long as its storage is the same.
+Only a Submission that was prepared before the change and not yet sent is refused.
 
 A timeout does not establish that submission failed. Read/reconcile the same
 Action before another request. Repeating the same retry request reuses the
