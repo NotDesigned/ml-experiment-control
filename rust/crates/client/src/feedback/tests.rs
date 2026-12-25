@@ -47,13 +47,38 @@ fn non_submit_validation_keeps_the_originating_command() {
     for (command, label) in [
         ("reconcile", "RECONCILE_ERROR"),
         ("attach-eval", "ATTACH_EVAL_ERROR"),
-        ("data", "DATA_ERROR"),
+        ("data", "DATA_VALIDATION"),
     ] {
         let err = Error::Submit("private path /tmp/data/--resume-from".into());
         assert_eq!(
             classify(command, None, Some(&err)),
             Some(("friction", label.into()))
         );
+    }
+}
+
+#[test]
+fn data_errors_keep_a_safe_cause_without_user_values() {
+    for (detail, label) in [
+        (
+            "dataset training (asset.deadbeef) was not found; available: none",
+            "DATA_NOT_FOUND",
+        ),
+        (
+            "dataset private (asset.deadbeef) is UPLOADING, but submit requires a usable archive; available: asset.deadbeef (UPLOADING)",
+            "DATA_NOT_READY",
+        ),
+        (
+            "--oss names another bucket; this server lists configured-bucket",
+            "DATA_BUCKET_MISMATCH",
+        ),
+        ("dataset /private/user/path failed", "DATA_VALIDATION"),
+    ] {
+        let error = Error::Submit(detail.into());
+        let message = classify("data", None, Some(&error)).unwrap().1;
+        assert_eq!(message, label);
+        assert!(!message.contains("deadbeef"));
+        assert!(!message.contains("/private/user/path"));
     }
 }
 
