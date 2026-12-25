@@ -124,6 +124,7 @@ impl Service {
         }
         let mut mounted_runs = BTreeMap::new();
         let mut env_aliases = BTreeMap::new();
+        let mut mounted = Vec::new();
         for (raw_alias, run_ref) in &req.mount_runs {
             let (proj, run_id) = match run_ref.split_once('/') {
                 Some((p, r)) => (p.to_owned(), r.to_owned()),
@@ -173,7 +174,9 @@ impl Service {
             }
             env_aliases.insert(alias.clone(), key);
             mounted_runs.insert(alias, state_path);
+            mounted.push(prepared);
         }
+        let _held = self.hold_mounted_state(&mounted)?;
 
         let (_, nonce) =
             crate::projects::transition_context().map_err(why!(Error::Configuration))?;

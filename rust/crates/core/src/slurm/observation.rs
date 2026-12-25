@@ -62,10 +62,21 @@ pub fn normalize_state(raw: &str, exit_code: Option<&str>) -> RunState {
             }
         }
         "PREEMPTED" => RunState::Preempted,
-        "FAILED" | "NODE_FAIL" | "OUT_OF_MEMORY" | "TIMEOUT" => RunState::Failed,
+        "FAILED" | "NODE_FAIL" | "BOOT_FAIL" | "OUT_OF_MEMORY" | "TIMEOUT" | "DEADLINE" => {
+            RunState::Failed
+        }
         "CANCELLED" => RunState::Cancelled,
         _ => RunState::Unknown,
     }
+}
+/// One row of `squeue -o %i`: a job, an array (`124_[1-9%2]`, whose list Slurm cuts with
+/// `...` when it is long) or one component of a heterogeneous job (`123+0`).
+pub(super) fn queue_entry(id: &str) -> bool {
+    id.len() <= 256
+        && id.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || b"_[],-%:+.".contains(&c))
 }
 pub fn failure_class(raw: &str) -> Option<FailureClass> {
     match raw {

@@ -334,6 +334,48 @@ fn concurrent_capacity_refresh_only_reads_the_matching_snapshot() {
 }
 
 #[test]
+fn an_unreadable_queue_leaves_the_gateway_online() {
+    let fixture = Fixture::new();
+    let service = fixture.service("ledger", true);
+    let executor = service.executors().into_keys().next().unwrap();
+    let [answer, code] =
+        ["capacity-answer", "capacity-exit"].map(|name| fixture.root.path().join(name));
+    fs::write(
+        fixture.root.path().join("fake-ssh"),
+        format!(
+            "#!/bin/sh\ncat {}\nexit \"$(cat {})\"\n",
+            quote(&answer),
+            quote(&code)
+        ),
+    )
+    .unwrap();
+    let capacity = |queue: &str, exit: &str| {
+        fs::write(&code, exit).unwrap();
+        fs::write(
+            &answer,
+            format!(
+                "NodeName=n1 Partitions=h100 CfgTRES=cpu=64,gres/gpu=8 AllocTRES=cpu=32,gres/gpu=4 CPUTot=64 CPUAlloc=32 RealMemory=512000 AllocMem=256000 State=MIXED\n\nML_EXPD_QUEUE\n{queue}\n"
+            ),
+        )
+        .unwrap();
+        service.capacity(&executor, true, NOW).unwrap()
+    };
+    let read = capacity("123+0\n124_[1,3,5,...]", "0");
+    assert_eq!(read["status"], "OBSERVED", "{read}");
+    assert_eq!(read["data"]["queue_summary"]["queued_workloads"], 2);
+
+    let unreadable = capacity("another format", "0");
+    assert_eq!(unreadable["status"], "STALE", "{unreadable}");
+    assert_eq!(unreadable["diagnostic"], "SCHEDULER_OUTPUT_UNREADABLE");
+    assert_eq!(unreadable["gateway_health"]["status"], "ONLINE");
+    assert_eq!(unreadable["data"], read["data"]);
+
+    let failed = capacity("", "1");
+    assert_eq!(failed["status"], "OFFLINE", "{failed}");
+    assert_eq!(failed["diagnostic"], "BACKEND_OFFLINE");
+}
+
+#[test]
 fn slurm_derived_metrics_wait_for_drain_and_reuse_the_accepted_batch() {
     use sha2::{Digest, Sha256};
 

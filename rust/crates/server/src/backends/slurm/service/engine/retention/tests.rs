@@ -1,5 +1,7 @@
 use super::*;
+use crate::backends::slurm::tests::ModelAttempt;
 use ml_exp_core::checkpoints;
+
 #[test]
 fn live_inventory_supersedes_stale_empty_scan_without_overriding_holds() {
     let mut state = State {
@@ -72,4 +74,60 @@ fn no_implicit_upgrade_or_unverified_pruning() {
     assert!(!state.local_available(None));
     rows[1].1 = None;
     assert!(state.preview(&rows).is_err());
+}
+
+#[test]
+fn an_unconfirmed_prune_holds_only_the_checkpoints_that_it_named() {
+    let set = |id: &str| BTreeSet::from([id.to_owned()]);
+    let state = State {
+        status: "TRAINING_NOT_SUCCESSFUL".into(),
+        pruning: true,
+        candidates: set("named"),
+        pruned: set("gone"),
+        ..State::default()
+    };
+    assert!(state.local_available(None));
+    assert!(state.local_available(Some("latest")));
+    assert!(!state.local_available(Some("named")));
+    assert!(!state.local_available(Some("gone")));
+}
+
+#[test]
+fn an_exec_keeps_the_state_it_mounts_and_refuses_state_that_is_being_removed() {
+    let attempt = ModelAttempt::with_options(
+        "exit 0",
+        &json!({"checkpoint_glob":"*.pt","checkpoint_archive":"all",
+            "state_retention":{"keep_latest":KEEP,"delay_seconds":DAY}}),
+    );
+    let service = attempt.reopen();
+    let p = &attempt.prepared;
+    let mounted = std::slice::from_ref(p);
+    let mut state = service.retention_state(p).unwrap();
+
+    let first = service.hold_mounted_state(mounted).unwrap();
+    let second = service.hold_mounted_state(mounted).unwrap();
+    drop(first);
+    assert!(!service.claim_removal(p, &mut state, true).unwrap());
+    assert!(!service.retention_state(p).unwrap().purging);
+    drop(second);
+    assert!(service.claim_removal(p, &mut state, true).unwrap());
+
+    let exec = SlurmExecRequest {
+        executor: p.request.intent().target.backend_id.clone(),
+        project: Some("demo".into()),
+        mount_runs: vec![("base".into(), "train".into())],
+        command: vec!["true".into()],
+        script: None,
+        max_time_seconds: 10,
+        env: BTreeMap::new(),
+        code_source_id: None,
+    };
+    for status in ["PURGING", "PURGED"] {
+        state.status = status.into();
+        state.purging = status == "PURGING";
+        service.save_retention(p, &state).unwrap();
+        let refused = service.run_ephemeral_exec(exec.clone(), &AtomicBool::new(false));
+        assert!(matches!(refused, Err(Error::Admission(_))), "{status}");
+    }
+    assert!(service.exec_readers.lock().unwrap().is_empty());
 }

@@ -171,13 +171,16 @@ each generation. Publish unique immutable step paths.
   Outputs, worker evidence, source, registry and OSS copies remain available.
 - Local dependencies including mounts, forks and local retries hold cleanup
   until their scheduler state is terminal. Missing reader evidence also
-  holds cleanup. After a purge, use `--resume-from` on a new Run with the
-  selected archive. In-place retry requires the local checkpoint.
+  holds cleanup. `exec --mount-run` and `attach-eval` hold it while their
+  command runs, and refuse a `state/` that was removed. After a purge, use
+  `--resume-from` on a new Run with the selected archive. In-place retry
+  requires the local checkpoint.
 - Inspect `ml-exp run checkpoints PROJECT/RUN --json` without changing
   anything. `state_purge` reports the policy, protected steps, candidates,
   pruned IDs, pruning bytes, active readers, due time and status. A completed
   checkpoint scan can still have pending cleanup. `UNARCHIVED_FILES` keeps
-  local state and `OSS_RECHECK_FAILED` retries verification.
+  local state and looks at it again once a day. `OSS_RECHECK_FAILED` retries
+  verification.
 
 ### Restore a cloud checkpoint on Slurm
 

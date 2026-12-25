@@ -26,6 +26,8 @@ mod upload;
 pub(super) struct Queues {
     automatic: BTreeSet<String>,
     backfill: BTreeSet<String>,
+    /// Attempts whose job still runs, as the last discovery saw it.
+    live: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +41,26 @@ impl Queues {
         match kind {
             Kind::Automatic => &mut self.automatic,
             Kind::Backfill => &mut self.backfill,
+        }
+    }
+
+    fn waiting(&self, kind: Kind, live: bool) -> Vec<String> {
+        let actions = match kind {
+            Kind::Automatic => &self.automatic,
+            Kind::Backfill => &self.backfill,
+        };
+        actions
+            .iter()
+            .filter(|action| self.live.contains(*action) == live)
+            .cloned()
+            .collect()
+    }
+
+    fn mark(&mut self, action: &str, live: bool) {
+        if live {
+            self.live.insert(action.to_owned());
+        } else {
+            self.live.remove(action);
         }
     }
 
@@ -255,11 +277,11 @@ impl Service {
                 }),
             )?;
         }
-        self.schedule_checkpoint_sync(prepared);
+        self.schedule_checkpoint_sync(prepared, false);
         Ok(())
     }
 
-    pub(super) fn schedule_checkpoint_sync(&self, prepared: &Prepared) {
+    pub(super) fn schedule_checkpoint_sync(&self, prepared: &Prepared, live: bool) {
         if !self.checkpoint_polling.load(Ordering::Relaxed) {
             return;
         }
@@ -278,6 +300,7 @@ impl Service {
                 status.as_ref(),
                 manifest.contains("\"checkpoint_glob\""),
             );
+            queues.mark(action, live);
         }
     }
 
@@ -305,34 +328,43 @@ impl Service {
         let service = Arc::clone(self);
         Worker::spawn(name, move |stop| {
             let mut next = BTreeMap::<String, Instant>::new();
-            while !stop.requested() {
-                let Ok(actions) = service
-                    .checkpoint_queue
-                    .lock()
-                    .map(|mut q| q.actions(kind).clone())
-                else {
-                    break;
-                };
-                for action in actions {
-                    if stop.requested() {
-                        return;
-                    }
-                    if next.get(&action).is_some_and(|due| *due > Instant::now()) {
-                        continue;
-                    }
-                    let result = tick(&service, &action, stop.flag());
-                    let delay = match result {
-                        Ok(Some(delay)) => delay,
-                        Ok(None) | Err(Error::Missing) => {
-                            if let Ok(mut queue) = service.checkpoint_queue.lock() {
-                                queue.actions(kind).remove(&action);
-                            }
-                            next.remove(&action);
-                            continue;
+            // Whether the Attempt was due. One tick can take minutes.
+            let mut serve = |action: &str| {
+                if stop.requested() || next.get(action).is_some_and(|due| *due > Instant::now()) {
+                    return false;
+                }
+                let delay = match tick(&service, action, stop.flag()) {
+                    Ok(Some(delay)) => delay,
+                    Ok(None) | Err(Error::Missing) => {
+                        if let Ok(mut queue) = service.checkpoint_queue.lock() {
+                            queue.actions(kind).remove(action);
                         }
-                        Err(_) => 60,
-                    };
-                    next.insert(action, Instant::now() + Duration::from_secs(delay));
+                        next.remove(action);
+                        return true;
+                    }
+                    Err(_) => 60,
+                };
+                let due = Instant::now() + Duration::from_secs(delay);
+                next.insert(action.to_owned(), due);
+                true
+            };
+            let waiting = |live| {
+                let queue = service.checkpoint_queue.lock();
+                queue.map_or_else(|_| Vec::new(), |q| q.waiting(kind, live))
+            };
+            // A running trainer may delete a checkpoint before its copy exists, and an ended
+            // Attempt loses nothing by waiting. So the live ones go first, and again after
+            // each ended one. An ended Attempt still gets its turn in every round.
+            while !stop.requested() {
+                for live in waiting(true) {
+                    serve(&live);
+                }
+                for ended in waiting(false) {
+                    if serve(&ended) {
+                        for live in waiting(true) {
+                            serve(&live);
+                        }
+                    }
                 }
                 if !stop.pause() {
                     break;

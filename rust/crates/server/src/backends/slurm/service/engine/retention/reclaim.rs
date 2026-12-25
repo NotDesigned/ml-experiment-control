@@ -135,10 +135,9 @@ impl Service {
         if !self.enabled || read()? != rows || stop.load(Ordering::Relaxed) {
             return Err(Error::Authority);
         }
-        state.purging = purge;
-        state.pruning = !purge;
-        state.status = if purge { "PURGING" } else { "PRUNING" }.into();
-        self.save_retention(p, &state)?;
+        if !self.claim_removal(p, &mut state, purge)? {
+            return wait(&mut state, "IN_USE", Some(120));
+        }
         let result = self.sync_gateway(backend, &frozen.worker_path(), request, stop);
         match result {
             Ok(SyncResult::Reclaimed {
@@ -156,10 +155,29 @@ impl Service {
             }
             Ok(SyncResult::Protected) if purge => {
                 state.purging = false;
-                wait(&mut state, "UNARCHIVED_FILES", Some(3600))
+                wait(&mut state, UNARCHIVED_FILES, Some(DAY as u64))
             }
             _ => wait(&mut state, "RECLAIM_UNCONFIRMED", Some(120)),
         }
+    }
+
+    /// Record a removal before it starts, unless an exec reads the files. An exec counts
+    /// itself first, so one that is not counted here reads this record and refuses the mount.
+    pub(super) fn claim_removal(
+        &self,
+        p: &Prepared,
+        state: &mut State,
+        purge: bool,
+    ) -> Result<bool> {
+        let readers = self.exec_readers.lock().map_err(|_| Error::Busy)?;
+        if readers.contains_key(&slot(p)?) {
+            return Ok(false);
+        }
+        state.purging = purge;
+        state.pruning = !purge;
+        state.status = if purge { "PURGING" } else { "PRUNING" }.into();
+        self.save_retention(p, state)?;
+        Ok(true)
     }
 }
 

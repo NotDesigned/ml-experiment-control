@@ -10,6 +10,11 @@ impl Service {
         if complete && prev.as_ref().is_none_or(|v| v["retention_pending"] != true) {
             return Ok(None);
         }
+        if let Some(saved) = prev.as_ref().filter(|_| complete) {
+            if let Some(pause) = self.retention_pause(&prepared, &saved["updated_at"])? {
+                return Ok(Some(pause));
+            }
+        }
         if self.actions.observe(action)?["execution"]["status"] != "VERIFIED" {
             return Ok(None);
         }

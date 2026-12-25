@@ -246,12 +246,7 @@ pub fn parse_allocation(output: &str, partition: &str) -> Result<AllocationSnaps
     let mut pending_queue_entries = 0;
     for row in queue.lines().filter(|line| !line.trim().is_empty()) {
         // Validate the limited ID/compressed-array output without exposing IDs.
-        if !row.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            || row.len() > 256
-            || !row
-                .bytes()
-                .all(|c| c.is_ascii_digit() || b"_[],-%:".contains(&c))
-        {
+        if !super::observation::queue_entry(row) {
             return Err(Error::Evidence("pending queue row"));
         }
         pending_queue_entries += 1;

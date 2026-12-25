@@ -231,11 +231,17 @@ impl Service {
             let prepared = self.load(action)?;
             let name = Self::polling_name(&prepared)?;
             let mut samples = self.polling_samples(&prepared)?;
+            let reads_worker = matches!(phase, "Worker" | "History");
+            let ended = if reads_worker {
+                self.scheduler_observation(&prepared)?
+                    .map(|saved| saved.observation.status.state)
+                    .filter(|state| state.is_terminal())
+            } else {
+                None
+            };
             if phase == "Worker"
                 && !matches!(result, Err(Error::Busy))
-                && self.scheduler_observation(&prepared)?.is_some_and(|s| {
-                    s.observation.status.state == ml_exp_core::state::RunState::Succeeded
-                })
+                && ended == Some(RunState::Succeeded)
             {
                 let finished = self.observation(&prepared)?.is_some_and(|s| {
                     s.evidence.worker.phase == ml_exp_core::managed::evidence::Phase::Finished
@@ -247,7 +253,9 @@ impl Service {
                 };
             }
             let previous = samples.phases.get(phase);
-            let failures = if code.is_none() {
+            // These failures settle an ended Attempt. While the job runs they are normal: it may
+            // write no metrics at all, and the read after its end is the one that counts.
+            let failures = if code.is_none() || (reads_worker && ended.is_none()) {
                 0
             } else if matches!(result, Err(Error::Busy)) {
                 previous.map_or(0, |sample| sample.failures)

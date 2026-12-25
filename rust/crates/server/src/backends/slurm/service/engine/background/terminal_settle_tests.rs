@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::slurm::tests::ModelAttempt;
 
 #[test]
 fn pending_skips_both_reads_until_dispatch_or_direct_completion() {
@@ -152,4 +153,50 @@ fn terminal_attempt_with_repeated_history_or_worker_failures_settles() {
     let mut w = Samples::default();
     w.phases.insert("Worker".into(), sample(5));
     assert!(w.stop_without_receipt(false));
+}
+
+#[test]
+fn reads_that_fail_while_a_job_runs_leave_every_try_for_after_its_end() {
+    let attempt = ModelAttempt::new("exit 7");
+    let service = attempt.reopen();
+    let fail = |phase: &str| {
+        service
+            .background_report(
+                Some(attempt.action()),
+                Some(phase),
+                Err(&Error::ObservationUnavailable),
+            )
+            .unwrap();
+    };
+    let watched = || {
+        service
+            .background_candidates()
+            .unwrap()
+            .contains(attempt.action())
+    };
+    for _ in 0..20 {
+        fail("Worker");
+        fail("History");
+    }
+    attempt.end_job(&service, "FAILED");
+    assert!(watched(), "abandoned before its receipt was read");
+
+    attempt.receive(&service);
+    for _ in 0..COLLECT_TRIES {
+        fail("Collection");
+    }
+    for _ in 0..7 {
+        fail("History");
+    }
+    assert!(watched(), "abandoned before its last history read");
+    fail("History");
+    assert!(!watched(), "polled for ever");
+
+    // `ml-exp run history` still closes an Attempt that was given up.
+    assert!(!service.journal_terminal_recorded(&attempt.prepared));
+    let read = service
+        .ingest_history(attempt.action(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(read["metrics_file"], "NOT_PRODUCED");
+    assert!(service.journal_terminal_recorded(&attempt.prepared));
 }

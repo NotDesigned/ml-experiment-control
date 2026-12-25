@@ -99,6 +99,7 @@ impl Service {
             checkpoint_polling: AtomicBool::new(false),
             checkpoint_queue: Default::default(),
             settled_attempts: Default::default(),
+            exec_readers: Default::default(),
             delivery_locks: Default::default(),
             dispatchers: Default::default(),
             gateway_health: Default::default(),

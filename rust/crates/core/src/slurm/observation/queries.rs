@@ -288,12 +288,7 @@ pub fn parse_partition_queue_position(output: &str, job_id: &JobId) -> Option<(u
         if id.is_empty() {
             continue;
         }
-        if !id.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            || id.len() > 256
-            || !id
-                .bytes()
-                .all(|c| c.is_ascii_digit() || b"_[],-%:".contains(&c))
-        {
+        if !queue_entry(id) {
             return None;
         }
         total = total.saturating_add(1);

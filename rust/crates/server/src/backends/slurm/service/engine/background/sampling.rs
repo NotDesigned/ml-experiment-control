@@ -73,7 +73,7 @@ impl Service {
                         })
                         || finished
                     {
-                        self.schedule_checkpoint_sync(&prepared);
+                        self.schedule_checkpoint_sync(&prepared, !terminal);
                     }
                     if terminal
                         && if finished {

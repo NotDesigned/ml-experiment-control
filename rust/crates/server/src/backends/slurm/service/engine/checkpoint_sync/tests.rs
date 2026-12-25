@@ -1,4 +1,7 @@
 use super::*;
+use crate::backends::slurm::tests::ModelAttempt;
+use std::sync::mpsc;
+
 #[test]
 fn independent_queues_restore_only_requested_backfills_and_never_double_dispatch() {
     let mut queues = Queues::default();
@@ -120,4 +123,69 @@ fn deleted_older_weights_leave_the_queue_but_the_newest_never_does() {
     }
     assert!(pending(&rows(), Mode::All, true).is_none());
     assert_eq!(rows().len(), 1);
+}
+
+#[test]
+fn a_running_attempt_gets_a_turn_between_the_ended_ones() {
+    let attempt = ModelAttempt::new("exit 0");
+    let service = Arc::new(attempt.reopen());
+    {
+        let mut queues = service.checkpoint_queue.lock().unwrap();
+        for (action, live) in [("a-ended", false), ("b-ended", false), ("c-running", true)] {
+            queues.schedule(action, None, true);
+            queues.mark(action, live);
+        }
+    }
+    let (sender, served) = mpsc::channel();
+    let workers = service
+        .start_checkpoint_workers(move |_, action, _| {
+            let _ = sender.send(action.to_owned());
+            // The running one always has another checkpoint to copy.
+            Ok((action == "c-running").then_some(0))
+        })
+        .unwrap();
+    let order: Vec<_> = (0..5)
+        .map(|_| served.recv_timeout(Duration::from_secs(15)).unwrap())
+        .collect();
+    let live = "c-running";
+    assert_eq!(order, [live, "a-ended", live, "b-ended", live]);
+    drop(served);
+    drop(workers);
+}
+
+#[test]
+fn state_with_unarchived_files_is_looked_at_once_a_day_across_restarts() {
+    let attempt = ModelAttempt::new("exit 0");
+    let service = attempt.reopen();
+    let binding = &attempt.prepared.binding;
+    let slot =
+        native::attempt_slot(&binding.project, &binding.run_id, &binding.attempt_id).unwrap();
+    let state = json!({"attempt_sha256":binding.attempt_sha256,"status":"UNARCHIVED_FILES",
+        "readers":[],"keep_steps":[],"pruned":[],"candidates":[],"removed_bytes":0,
+        "purge_after":null,"purging":false,"pruning":false});
+    service
+        .slots
+        .replace_regular(
+            OsStr::new(&format!("{slot}.retention.json")),
+            state.to_string().as_bytes(),
+        )
+        .unwrap();
+    let next = |hours: i64| {
+        let looked_at = time::OffsetDateTime::now_utc() - time::Duration::hours(hours);
+        let looked_at = looked_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let status = json!({"status":"COMPLETE","complete":true,"retention_pending":true,
+            "updated_at":looked_at,"attempt_sha256":binding.attempt_sha256});
+        service
+            .save_checkpoint_status(&attempt.prepared, &status)
+            .unwrap();
+        service
+            .checkpoint_tick(attempt.action(), &AtomicBool::new(false))
+            .unwrap()
+    };
+    let wait = next(2).expect("looked again after two hours");
+    assert!((21 * 3600..=22 * 3600).contains(&wait), "{wait}");
+    // This Run froze no retention policy, so the look itself ends its queue entry.
+    assert_eq!(next(25), None);
 }

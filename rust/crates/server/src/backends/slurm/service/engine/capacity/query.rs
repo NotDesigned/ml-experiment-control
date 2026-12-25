@@ -119,19 +119,12 @@ impl Service {
             }
             Ok(result.stdout.bytes)
         };
-        let data = if backend.profile.kind.is_baremetal() {
-            (|| {
-                let output = query(
-                    backend.ssh.helper(&["slurm-helper", "--capacity"]),
-                    baremetal_budget,
-                )?;
-                let value: Value =
-                    serde_json::from_slice(&output).map_err(why!(Error::Authority))?;
-                if !value.is_object() {
-                    return Err(Error::Authority);
-                }
-                Ok(value)
-            })()
+        let baremetal = backend.profile.kind.is_baremetal();
+        let answer = if baremetal {
+            query(
+                backend.ssh.helper(&["slurm-helper", "--capacity"]),
+                baremetal_budget,
+            )
         } else {
             (|| {
                 let mut plan = ml_exp_core::slurm::allocation_plan(
@@ -145,16 +138,29 @@ impl Service {
                 )
                 .map_err(why!(Error::Configuration))?;
                 let remote = plan.argv.pop().ok_or(Error::Configuration)?;
-                let output = query(vec![remote], u64::from(plan.timeout_seconds))?;
-                let output = std::str::from_utf8(&output).map_err(why!(Error::Authority))?;
-                ml_exp_core::slurm::parse_capacity(output, &backend.profile.partition)
-                    .map_err(why!(Error::Authority))
+                query(vec![remote], u64::from(plan.timeout_seconds))
             })()
         };
-        let refresh_ok = data.is_ok();
-        let next = capacity::refresh(old, data.map_err(|_: Error| "unavailable"), now)
+        // The gateway that answered is online, even when nobody can read the answer. Another
+        // user's job must not stop submissions.
+        let answered = answer.is_ok();
+        let data = answer.and_then(|output| {
+            if baremetal {
+                let value: Value =
+                    serde_json::from_slice(&output).map_err(why!(Error::Authority))?;
+                return value.is_object().then_some(value).ok_or(Error::Authority);
+            }
+            let output = std::str::from_utf8(&output).map_err(why!(Error::Authority))?;
+            ml_exp_core::slurm::parse_capacity(output, &backend.profile.partition)
+                .map_err(why!(Error::Authority))
+        });
+        let unreadable = answered && data.is_err();
+        let mut next = capacity::refresh(old, data.map_err(|_: Error| "unavailable"), now)
             .map_err(why!(Error::Authority))?;
-        if refresh_ok {
+        if unreadable {
+            next.diagnostic = Some("SCHEDULER_OUTPUT_UNREADABLE".into());
+        }
+        if answered {
             self.record_backend_probe_ok(backend, now);
         } else {
             self.record_backend_probe_fail(

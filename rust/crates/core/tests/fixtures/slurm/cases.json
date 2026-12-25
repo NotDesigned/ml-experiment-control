@@ -328,52 +328,52 @@
     {
       "raw": "BOOT_FAIL",
       "exit_code": null,
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "BOOT_FAIL",
       "exit_code": "",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "BOOT_FAIL",
       "exit_code": "0:0",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "BOOT_FAIL",
       "exit_code": "1:0",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "BOOT_FAIL",
       "exit_code": "0:9",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "DEADLINE",
       "exit_code": null,
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "DEADLINE",
       "exit_code": "",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "DEADLINE",
       "exit_code": "0:0",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "DEADLINE",
       "exit_code": "1:0",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "DEADLINE",
       "exit_code": "0:9",
-      "expected": "UNKNOWN"
+      "expected": "FAILED"
     },
     {
       "raw": "SUSPENDED",
@@ -668,7 +668,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "basic-intent",
@@ -707,7 +707,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "memory-dry",
@@ -747,7 +747,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --mem=128G\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --mem=128G\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "memory-intent",
@@ -787,7 +787,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --mem=128G\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --mem=128G\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "managed-dry",
@@ -826,7 +826,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "managed-intent",
@@ -865,7 +865,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "oci-dry",
@@ -905,7 +905,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "oci-intent",
@@ -945,7 +945,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "unsquash-dry",
@@ -987,7 +987,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/cache\nexport APPTAINER_TMPDIR=/tmp/native-reference\nmkdir -p /shared/project/runs/native-reference /shared/cache /tmp/native-reference\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv --unsquash \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/cache\nexport APPTAINER_TMPDIR=/tmp/native-reference\nmkdir -p /shared/project/runs/native-reference /shared/cache /tmp/native-reference\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv --unsquash \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "unsquash-intent",
@@ -1029,7 +1029,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/cache\nexport APPTAINER_TMPDIR=/tmp/native-reference\nmkdir -p /shared/project/runs/native-reference /shared/cache /tmp/native-reference\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv --unsquash \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/cache\nexport APPTAINER_TMPDIR=/tmp/native-reference\nmkdir -p /shared/project/runs/native-reference /shared/cache /tmp/native-reference\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv --unsquash \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "spaces-dry",
@@ -1068,7 +1068,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.out'\n#SBATCH --error='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.err'\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p '/shared/project space/runs/native-reference' /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir='/shared/project space/runs/native-reference/attempts/attempt-001'\nmkdir -p \"$attempt_log_dir\"\ntest -d '/shared/project space/sources/source-fixed'\ntest -s '/shared/project space/images/test.sif'\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind '/shared/project space/sources/source-fixed':/app \\\n  --pwd /app \\\n  '/shared/project space/images/test.sif' \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.out'\n#SBATCH --error='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.err'\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p '/shared/project space/runs/native-reference' /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir='/shared/project space/runs/native-reference/attempts/attempt-001'\nmkdir -p \"$attempt_log_dir\"\ntest -d '/shared/project space/sources/source-fixed'\ntest -s '/shared/project space/images/test.sif'\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind '/shared/project space/sources/source-fixed':/app \\\n  --pwd /app \\\n  '/shared/project space/images/test.sif' \\\n  python train.py\n"
     },
     {
       "id": "spaces-intent",
@@ -1107,7 +1107,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.out'\n#SBATCH --error='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.err'\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p '/shared/project space/runs/native-reference' /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir='/shared/project space/runs/native-reference/attempts/attempt-001'\nmkdir -p \"$attempt_log_dir\"\ntest -d '/shared/project space/sources/source-fixed'\ntest -s '/shared/project space/images/test.sif'\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind '/shared/project space/sources/source-fixed':/app \\\n  --pwd /app \\\n  '/shared/project space/images/test.sif' \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.out'\n#SBATCH --error='/shared/project space/runs/native-reference/attempts/attempt-001/slurm-%j.err'\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p '/shared/project space/runs/native-reference' /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir='/shared/project space/runs/native-reference/attempts/attempt-001'\nmkdir -p \"$attempt_log_dir\"\ntest -d '/shared/project space/sources/source-fixed'\ntest -s '/shared/project space/images/test.sif'\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind '/shared/project space/sources/source-fixed':/app \\\n  --pwd /app \\\n  '/shared/project space/images/test.sif' \\\n  python train.py\n"
     },
     {
       "id": "quoting-dry",
@@ -1150,7 +1150,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python 'script with space.py' 'a'\"'\"'b' '$(not-executed)' '中文' 'line\nbreak'\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python 'script with space.py' 'a'\"'\"'b' '$(not-executed)' '中文' 'line\nbreak'\n"
     },
     {
       "id": "quoting-intent",
@@ -1193,7 +1193,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python 'script with space.py' 'a'\"'\"'b' '$(not-executed)' '中文' 'line\nbreak'\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=native-reference--attempt-001\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python 'script with space.py' 'a'\"'\"'b' '$(not-executed)' '中文' 'line\nbreak'\n"
     },
     {
       "id": "long_name-dry",
@@ -1232,7 +1232,7 @@
         }
       },
       "token": null,
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr--7aade965de39\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr--7aade965de39\n#SBATCH --comment=ml-exp-dry-run\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     },
     {
       "id": "long_name-intent",
@@ -1271,7 +1271,7 @@
         }
       },
       "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --job-name=rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr--7aade965de39\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
+      "expected": "#!/usr/bin/env bash\n#SBATCH --partition=accelerator\n#SBATCH --account=lab\n#SBATCH --qos=normal\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n#SBATCH --cpus-per-task=8\n#SBATCH --gres=gpu:accelerator:1\n#SBATCH --time=00:10:00\n#SBATCH --no-requeue\n#SBATCH --job-name=rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr--7aade965de39\n#SBATCH --comment=ml-exp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n#SBATCH --output=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.out\n#SBATCH --error=/shared/project/runs/native-reference/attempts/attempt-001/slurm-%j.err\n\nset -euo pipefail\nexport APPTAINER_CACHEDIR=/shared/project/apptainer/cache\nexport APPTAINER_TMPDIR=/shared/project/apptainer/tmp\nmkdir -p /shared/project/runs/native-reference /shared/project/apptainer/cache /shared/project/apptainer/tmp\nattempt_log_dir=/shared/project/runs/native-reference/attempts/attempt-001\nmkdir -p \"$attempt_log_dir\"\ntest -d /shared/project/sources/source-fixed\ntest -s /shared/project/images/test.sif\nsrun apptainer exec --nv \\\n  --bind /shared:/shared \\\n  --bind /shared/project/sources/source-fixed:/app \\\n  --pwd /app \\\n  /shared/project/images/test.sif \\\n  python train.py\n"
     }
   ],
   "config_cases": [
@@ -2323,7 +2323,7 @@
         "run_id": "native-reference",
         "backend": "slurm",
         "backend_job_id": "1234",
-        "state": "UNKNOWN",
+        "state": "FAILED",
         "raw_state": "BOOT_FAIL",
         "partition": "accelerator",
         "elapsed": "00:01:00",
@@ -2702,6 +2702,55 @@
       "partition": "gpu",
       "valid": false,
       "expected": null
+    },
+    {
+      "id": "mixed_queue",
+      "output": "NodeName=n1 Partitions=gpu,gpu-debug CfgTRES=cpu=16,gres/gpu=8 AllocTRES=cpu=4,gres/gpu=3 CPUTot=16 CPUAlloc=4 RealMemory=1024 AllocMem=256 State=MIXED\nML_EXPD_QUEUE\n123+0\n123+1\n124_[1,3,5,7,9,11,13,...]\n125_[1-9%2]\n",
+      "partition": "gpu",
+      "valid": true,
+      "expected": {
+        "resources": {
+          "gpus": {
+            "total": 8,
+            "allocated": 3,
+            "unallocated": 5
+          },
+          "cpus": {
+            "total": 16,
+            "allocated": 4,
+            "unallocated": 12
+          },
+          "memory_bytes": {
+            "total": 1073741824,
+            "allocated": 268435456,
+            "unallocated": 805306368
+          }
+        },
+        "nodes": [
+          {
+            "node": "n1",
+            "state": "MIXED",
+            "resources": {
+              "gpus": {
+                "total": 8,
+                "allocated": 3,
+                "unallocated": 5
+              },
+              "cpus": {
+                "total": 16,
+                "allocated": 4,
+                "unallocated": 12
+              },
+              "memory_bytes": {
+                "total": 1073741824,
+                "allocated": 268435456,
+                "unallocated": 805306368
+              }
+            }
+          }
+        ],
+        "pending_queue_entries": 4
+      }
     }
   ]
 }

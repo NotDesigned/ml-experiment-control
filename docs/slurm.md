@@ -28,6 +28,10 @@ the job. Repeating the same request during delivery returns its progress.
 The per-executor queue survives restarts. An uncertain scheduler submission
 still requires reconciliation before another attempt.
 
+Job scripts carry `--no-requeue`, because an Attempt starts only once. After a
+node failure, a failed node boot or a preemption the job ends with that state,
+and `ml-exp retry` starts the next Attempt.
+
 When a capacity probe observes `SchedulerType=sched/backfill`, `ml-exp backend`
 shows the policy and `submit` and `submit --preflight` report the requested
 time limit. Short jobs with fewer GPUs can fit gaps in the schedule.
@@ -48,6 +52,11 @@ then 60 seconds. A successful scheduler read resets that delay. The cap
 respects a configured interval longer than 60 seconds. Worker and metric
 reads can run during the wait without extending it. A busy observer or a
 slow SSH call can delay the actual query. Polling never resubmits the job.
+
+When a job has ended, the observer still reads the worker receipt, the results
+and the rest of the metrics. It gives up after several failed reads, and only
+reads made after the end count. `ml-exp run history SUBMISSION` repeats the
+last metrics read of such an Attempt.
 
 ## Host environment with ht-run
 

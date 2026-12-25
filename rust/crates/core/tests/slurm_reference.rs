@@ -393,7 +393,7 @@ fn parsable_submit_response_and_read_only_query_plans_are_bounded() {
 #[test]
 fn allocation_fixtures_preserve_units_filtering_down_nodes_and_unknown_failures() {
     let f = fixture();
-    assert_eq!(f["allocation_cases"].as_array().unwrap().len(), 14);
+    assert_eq!(f["allocation_cases"].as_array().unwrap().len(), 15);
     for c in f["allocation_cases"].as_array().unwrap() {
         let result = parse_allocation(
             c["output"].as_str().unwrap(),

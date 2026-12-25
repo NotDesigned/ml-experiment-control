@@ -158,8 +158,10 @@ pub(crate) fn render_checked_job(
         "{run_dir}/attempts/{}/slurm-%j.err",
         spec.attempt_id
     ))?;
+    // An Attempt starts once: its worker refuses a second start. A job that the cluster put
+    // back in the queue would wait for GPUs only to fail on them.
     let header = format!(
-        "#!/usr/bin/env bash\n#SBATCH --partition={}\n#SBATCH --account={}\n#SBATCH --qos={}\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n{placement}#SBATCH --cpus-per-task={}\n{memory}{gpu_request}\n#SBATCH --time={}\n#SBATCH --job-name={name}\n#SBATCH --comment={}\n#SBATCH --output={out}\n#SBATCH --error={err}\n\nset -euo pipefail\n{verification}",
+        "#!/usr/bin/env bash\n#SBATCH --partition={}\n#SBATCH --account={}\n#SBATCH --qos={}\n#SBATCH --nodes=1\n#SBATCH --ntasks=1\n{placement}#SBATCH --cpus-per-task={}\n{memory}{gpu_request}\n#SBATCH --time={}\n#SBATCH --no-requeue\n#SBATCH --job-name={name}\n#SBATCH --comment={}\n#SBATCH --output={out}\n#SBATCH --error={err}\n\nset -euo pipefail\n{verification}",
         backend.partition,
         backend.account,
         backend.qos,

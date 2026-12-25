@@ -21,6 +21,7 @@ mod reclaim;
 
 const DAY: i64 = 86400;
 const KEEP: usize = 2;
+const UNARCHIVED_FILES: &str = "UNARCHIVED_FILES";
 type Rows = Vec<(Value, Option<Receipt>)>;
 type Reader = (String, String, String);
 
@@ -126,11 +127,28 @@ impl State {
         }
     }
 
+    // `pruning` stays set when the answer of a prune was lost and its job then failed. That
+    // prune may still delete what it named, and nothing else.
     fn local_available(&self, id: Option<&str>) -> bool {
         !self.purging
-            && !self.pruning
             && self.status != "PURGED"
-            && id.is_none_or(|id| !self.pruned.contains(id))
+            && id.is_none_or(|id| {
+                !(self.pruned.contains(id) || self.pruning && self.candidates.contains(id))
+            })
+    }
+
+    /// Seconds until state/ with files outside every archive is worth another look. Only a
+    /// person removes such files, and each look reads all its objects in OSS. Counted from
+    /// the last look, so that a restart does not repeat it for every ended Attempt.
+    fn protected_for(&self, looked_at: &str, now: OffsetDateTime) -> Option<u64> {
+        if self.status != UNARCHIVED_FILES {
+            return None;
+        }
+        let looked_at =
+            OffsetDateTime::parse(looked_at, &time::format_description::well_known::Rfc3339)
+                .ok()?;
+        let age = (now - looked_at).whole_seconds();
+        (0..DAY).contains(&age).then_some((DAY - age) as u64)
     }
 
     fn remaining(&mut self, now: i64, seconds: i64) -> i64 {
@@ -173,6 +191,40 @@ fn document(p: &Prepared) -> Result<Value> {
     serde_json::from_str(raw).map_err(|_| Error::Authority)
 }
 
+/// How many commands on a gateway read each Attempt's state/. Kept in memory: a restart of
+/// this server ends their SSH calls.
+pub(super) type ExecReaders = std::sync::Mutex<BTreeMap<String, usize>>;
+
+pub(super) struct Held<'a> {
+    readers: &'a ExecReaders,
+    slots: Vec<String>,
+}
+
+impl Held<'_> {
+    fn add(&mut self, slot: String) -> Result<()> {
+        let mut readers = self.readers.lock().map_err(|_| Error::Busy)?;
+        *readers.entry(slot.clone()).or_default() += 1;
+        self.slots.push(slot);
+        Ok(())
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let Ok(mut readers) = self.readers.lock() else {
+            return;
+        };
+        for slot in &self.slots {
+            if let Some(count) = readers.get_mut(slot) {
+                *count -= 1;
+                if *count == 0 {
+                    readers.remove(slot);
+                }
+            }
+        }
+    }
+}
+
 impl Service {
     fn retention_lock(&self, p: &Prepared) -> Result<FileLock> {
         self.slots
@@ -205,6 +257,35 @@ impl Service {
             }),
             Err(_) => Err(Error::Authority),
         }
+    }
+
+    /// Keep the state/ that a command on the gateway mounts until the guard is dropped.
+    pub(super) fn hold_mounted_state(&self, mounted: &[Prepared]) -> Result<Held<'_>> {
+        let mut held = Held {
+            readers: &self.exec_readers,
+            slots: Vec::new(),
+        };
+        for p in mounted {
+            if delay(&document(p)?)?.is_none() {
+                continue;
+            }
+            held.add(slot(p)?)?;
+            // Counted first: a removal that was claimed earlier shows in the saved state now.
+            if !self.retention_state(p)?.local_available(None) {
+                return Err(Error::Admission(native::Error(
+                    "the state/ of a mounted Slurm Run was reclaimed or is being reclaimed; submit a new Run with --resume-from to read its verified OSS copy",
+                )));
+            }
+        }
+        Ok(held)
+    }
+
+    pub(super) fn retention_pause(&self, p: &Prepared, looked_at: &Value) -> Result<Option<u64>> {
+        let Some(looked_at) = looked_at.as_str() else {
+            return Ok(None);
+        };
+        let state = self.retention_state(p)?;
+        Ok(state.protected_for(looked_at, OffsetDateTime::now_utc()))
     }
 
     fn save_retention(&self, p: &Prepared, state: &State) -> Result<()> {

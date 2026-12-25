@@ -3,7 +3,24 @@ use super::*;
 
 impl ModelAttempt {
     pub(crate) fn new(command: &str) -> Self {
+        Self::with_options(command, &json!({}))
+    }
+
+    /// The options are entries of the Run's `native_creation`.
+    pub(crate) fn with_options(command: &str, options: &Value) -> Self {
         let fixture = managed_fixture(command);
+        for filename in ["manifest.json", "attempts/attempt-001/attempt.json"] {
+            let path = fixture
+                .root
+                .path()
+                .join("project/runs/train")
+                .join(filename);
+            let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for (name, option) in options.as_object().unwrap() {
+                value["native_creation"][name] = option.clone();
+            }
+            write(&path, &value);
+        }
         let service = fixture.service("ledger", true);
         let initial = service
             .prepare("demo", "train", approval(), context(1))
@@ -35,10 +52,14 @@ impl ModelAttempt {
     }
 
     pub(crate) fn complete_job(&self, service: &Service) {
+        self.end_job(service, "COMPLETED");
+    }
+
+    pub(crate) fn end_job(&self, service: &Service, state: &str) {
         let file = self.fixture.root.path().join("evidence");
         let job = fs::read_to_string(&file)
             .unwrap()
-            .replace("|RUNNING|0:01|", "|COMPLETED|00:00:54|");
+            .replace("|RUNNING|0:01|", &format!("|{state}|00:00:54|"));
         fs::write(file, job).unwrap();
         service
             .refresh_scheduler(self.action(), NOW, &AtomicBool::new(false))
