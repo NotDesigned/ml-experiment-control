@@ -260,7 +260,7 @@ print(json.dumps({"ok": True, "parts": len(up.parts), "total_bytes": up.total_by
 /// with retries and SHA256 verification), extracts atomically into `dst_path`, and
 /// sets read-only permissions (`0444`/`0555`).
 const DOWNLOAD_TAR_CHUNKS_PY: &str = r#"
-import concurrent.futures, hashlib, json, os, pathlib, shutil, socket, subprocess, sys, tarfile, time, urllib.parse
+import atexit, concurrent.futures, hashlib, json, os, pathlib, shutil, socket, sys, tarfile, time, urllib.parse, urllib.request
 
 cfg = json.loads(sys.argv[1]) if len(sys.argv) > 1 else json.load(sys.stdin)
 dst = pathlib.Path(cfg["dst_path"])
@@ -271,6 +271,7 @@ if cfg.get("check_only"):
     sys.exit(0)
 staging = dst.parent / (".staging-" + dst.name + "-" + cfg["sync_id"][:8])
 staging.mkdir(parents=True, exist_ok=True)
+atexit.register(shutil.rmtree, staging, ignore_errors=True)
 
 use_internal = False
 sample_host = urllib.parse.urlsplit(get_urls["manifest.json"]).netloc
@@ -301,33 +302,25 @@ def sha256_file(p):
 def fetch(name, exp_bytes=None, exp_sha=None):
     out = staging / name
     url = resolve(get_urls[name])
-    for attempt in range(1, 5):
-        if out.exists() and exp_bytes is not None and out.stat().st_size == exp_bytes:
-            if exp_sha is None or sha256_file(out) == exp_sha:
-                return out
-            out.unlink()
-        proc = subprocess.run(
-            ["curl", "-sSLf", "--retry", "5", "--retry-all-errors", "--connect-timeout", "30", "--max-time", "3600", "-C", "-", "-o", str(out), "-K", "-"],
-            input='url = "' + url + '"\n',
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode != 0:
-            if attempt == 4:
-                raise RuntimeError(f"curl failed for {name}: {proc.stderr[:200]}")
+    for attempt in range(1, 7):
+        try:
+            have = out.stat().st_size if exp_bytes is not None and out.exists() else 0
+            if exp_bytes is None or have < exp_bytes:
+                headers = {"Range": f"bytes={have}-"} if have else {}
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as resp:
+                    with open(out, "ab" if resp.status == 206 else "wb") as f:
+                        shutil.copyfileobj(resp, f, 8 * 1024 * 1024)
+            size = out.stat().st_size
+            if exp_bytes is not None and size < exp_bytes:
+                raise RuntimeError(f"{size} of {exp_bytes} bytes arrived")
+            if exp_sha is not None and sha256_file(out) != exp_sha:
+                out.unlink()
+                raise RuntimeError("the bytes do not match their SHA-256")
+            return out
+        except Exception as error:
+            if attempt == 6:
+                sys.exit(f"cannot download {name}: {error}")
             time.sleep(3 * attempt)
-            continue
-        if exp_bytes is not None and out.stat().st_size != exp_bytes:
-            out.unlink(missing_ok=True)
-            if attempt == 4:
-                raise RuntimeError(f"size mismatch for {name}")
-            continue
-        if exp_sha is not None and sha256_file(out) != exp_sha:
-            out.unlink(missing_ok=True)
-            if attempt == 4:
-                raise RuntimeError(f"sha256 mismatch for {name}")
-            continue
-        return out
 
 m_path = fetch("manifest.json")
 manifest = json.loads(m_path.read_text())
@@ -361,23 +354,27 @@ class MultiFileReader:
         return bytes(out)
 
 reader = MultiFileReader([staging / p["name"] for p in parts])
+# Python 3.14 refuses links to absolute paths unless told which rules apply.
+rules = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
 with tarfile.open(fileobj=reader, mode="r|") as tf:
-    tf.extractall(path=extract_dir)
+    tf.extractall(path=extract_dir, **rules)
+
+def set_modes(top, directory, file):
+    for root, dirs, files in os.walk(top, topdown=False):
+        for fn in files:
+            path = os.path.join(root, fn)
+            # A link may point to a file that only its own cluster has.
+            if not os.path.islink(path):
+                os.chmod(path, file)
+        os.chmod(root, directory)
 
 if dst.exists():
     for root, dirs, files in os.walk(dst):
         os.chmod(root, 0o755)
-        for fn in files:
-            os.chmod(os.path.join(root, fn), 0o644)
     shutil.rmtree(dst)
 dst.parent.mkdir(parents=True, exist_ok=True)
 extract_dir.rename(dst)
 shutil.rmtree(staging, ignore_errors=True)
-for root, dirs, files in os.walk(dst):
-    for fn in files:
-        os.chmod(os.path.join(root, fn), 0o444)
-    for dn in dirs:
-        os.chmod(os.path.join(root, dn), 0o555)
-os.chmod(dst, 0o555)
+set_modes(dst, 0o555, 0o444)
 print(json.dumps({"ok": True, "dst_path": str(dst), "parts": len(parts)}), flush=True)
 "#;

@@ -40,6 +40,20 @@ fn a_job_that_never_ran_is_explained_by_the_provider() {
 }
 
 #[test]
+fn a_failed_sync_job_says_its_last_line_without_a_signed_address() {
+    let logs = json!({"pods":[{"logs":["Traceback","cannot download part_000: HTTP Error 403",
+        "GET https://bucket.example/part_000?Signature=synthetic", ""]}]});
+    let said = super::jobs::last_words(&logs);
+    assert_eq!(said, ": cannot download part_000: HTTP Error 403");
+    let silent = json!({"reason_code":"DatasetMountFailed","events":[],"pods":[]});
+    assert_eq!(
+        super::jobs::last_words(&silent),
+        ": [provider] DatasetMountFailed"
+    );
+    assert_eq!(super::jobs::last_words(&json!({"pods":[]})), "");
+}
+
+#[test]
 fn exec_provider_fallback_keeps_complete_rows_within_tail_budget() {
     let line = json!({"data": "y".repeat(8192)}).to_string();
     let marker = format!("{EXIT_MARKER}0");

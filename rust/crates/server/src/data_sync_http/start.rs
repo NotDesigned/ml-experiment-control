@@ -316,9 +316,9 @@ pub(super) async fn start_sync(
                         &upload_cfg,
                         &cancelled,
                     ) {
-                        Ok((_, state)) if state == "SUCCEEDED" => Ok(()),
-                        Ok((jid, state)) => {
-                            Err(format!("PAI upload job {jid} ended with state {state}"))
+                        Ok((_, state, _)) if state == "SUCCEEDED" => Ok(()),
+                        Ok((jid, state, said)) => {
+                            Err(format!("PAI upload job {jid} ended with state {state}{said}"))
                         }
                         Err(e) => Err(format!("PAI upload job failed: {}", e.code)),
                     }
@@ -377,9 +377,9 @@ pub(super) async fn start_sync(
                         &dl_cfg,
                         &cancelled,
                     ) {
-                        Ok((_, state)) if state == "SUCCEEDED" => Ok(()),
-                        Ok((jid, state)) => {
-                            Err(format!("PAI download job {jid} ended with state {state}"))
+                        Ok((_, state, _)) if state == "SUCCEEDED" => Ok(()),
+                        Ok((jid, state, said)) => {
+                            Err(format!("PAI download job {jid} ended with state {state}{said}"))
                         }
                         Err(e) => Err(format!("PAI download job failed: {}", e.code)),
                     }

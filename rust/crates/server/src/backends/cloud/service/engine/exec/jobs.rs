@@ -1,6 +1,29 @@
 //! Data sync jobs and the image of a diagnostic.
 use super::*;
 
+/// The last line of a failed job, or what the provider says about one that wrote none.
+/// A line with an address is left out, because the addresses given to a job are signed.
+pub(super) fn last_words(diag: &Value) -> String {
+    let plain = |line: &&String| !line.trim().is_empty() && !line.contains("://");
+    let (logs, _) = extract_exec_logs_and_exit(diag);
+    let said = match logs.iter().rfind(plain) {
+        Some(line) => line.trim().to_owned(),
+        None => {
+            let reason = provider_reason(diag);
+            reason
+                .iter()
+                .filter(plain)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+    };
+    if said.is_empty() {
+        return said;
+    }
+    format!(": {}", said.chars().take(400).collect::<String>())
+}
+
 impl Service {
     pub(crate) fn slots_dir(&self) -> &Directory {
         &self.slots
@@ -14,6 +37,7 @@ impl Service {
     }
 
     /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download.
+    /// Returns the job, its state, and why it failed as far as anyone says.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_data_sync_job(
         &self,
@@ -24,7 +48,7 @@ impl Service {
         python_script: &str,
         config_json: &str,
         cancelled: &AtomicBool,
-    ) -> cloud::Result<(String, String)> {
+    ) -> cloud::Result<(String, String, String)> {
         let backend = self.backend(executor)?;
         let image = self.resolve_exec_image(executor, None, &[])?;
         let token = canonical::digest(&json!(["data-sync-job.v1", sync_id, stage_tag]))
@@ -81,7 +105,17 @@ impl Service {
             .as_str()
             .unwrap_or("QUEUED")
             .to_owned();
-        Ok((job_id, state))
+        let handle = serde_json::from_value(status["handle"].clone()).ok();
+        let said = handle
+            .filter(|_| state == "FAILED")
+            .and_then(|handle| {
+                adapter
+                    .pai_exec_diagnostics(&job, &handle, 100, cancelled)
+                    .ok()
+            })
+            .map(|diag| last_words(&diag))
+            .unwrap_or_default();
+        Ok((job_id, state, said))
     }
 
     /// Pick a pinned `@sha256:...` container image for an ephemeral 0-GPU job on `executor`:

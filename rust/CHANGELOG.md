@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.42 (2026-12-25)
+
+- `ml-exp data sync` to PAI works in an image without `curl`. The download job needed that program, the image chosen for it had none, and so no sync from Slurm to PAI had ever succeeded. FB-2309449c32b3018b.
+- A failed `ml-exp data sync` says why: the last line of its PAI job, or the provider's reason. FB-2309449c32b3018b.
+- `ml-exp data sync` copies a directory that holds a link to a file outside it, continues a part that broke off, and leaves no staging directory behind when it fails.
+
 ## 0.45.41 (2026-12-25)
 
 - A Run on PAI or an agent continues from its latest checkpoint. The server listed checkpoints by their hash, so `ml-exp resume`, `ml-exp submit --resume-from RUN` and automatic continuations took an arbitrary older step. A step that is not copied to OSS yet is left out when its restore could fail and an earlier one is safe.
