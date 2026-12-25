@@ -177,8 +177,9 @@ pub fn order(document: &Value) -> (u64, Option<OffsetDateTime>) {
 
 /// The checkpoint to continue from, out of a checkpoint listing: the latest step that is
 /// sure to restore. A verified copy is. So are the originals on the same storage, unless
-/// a text file beside the weights may have changed since. Without a sure one it is the
-/// latest step. A purged `state/` has no originals, so there only a copy counts.
+/// a text file beside the weights may have changed since: its snapshot can be gone, and an
+/// older frozen worker does not read it. A purged `state/` has no originals, so there only a
+/// copy counts. Without a sure one it is the latest step.
 pub fn latest(listing: &Value, same_storage: bool) -> Option<&Value> {
     let rows = listing["checkpoints"].as_array()?;
     let purged = purged(listing);

@@ -32,16 +32,21 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 mod download;
+mod register;
 mod restore;
 mod upload;
 use download::{ReadTickets, copy_local, download, seal_tree};
 pub use download::{beside_training, receive_slurm};
+pub use register::register_rest;
+#[cfg(test)]
+pub(crate) use register::register_rest_over;
+pub(crate) use restore::copy_in_place;
 pub use restore::restore;
 use upload::pass;
 pub use upload::{archive, archive_serialized, has_pending, report_synced};

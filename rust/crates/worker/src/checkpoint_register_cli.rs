@@ -73,7 +73,9 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             eprintln!("checkpoint-register failed: {err}");
             return ExitCode::FAILURE;
         }
-        if scanner.poll(&state_dir, None, true) {
+        if scanner.poll(&state_dir, None, false) {
+            // The marker stands for the request from here on.
+            scanner.free(|| ml_exp_worker::cloud_exchange::Marker::Sent);
             ExitCode::SUCCESS
         } else {
             eprintln!("checkpoint-register could not verify the specified checkpoint files");

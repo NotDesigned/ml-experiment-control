@@ -232,6 +232,15 @@ fn flexible_state_dir_paths_and_glob_validation() {
     ] {
         assert!(validate_glob(bad_glob).is_err(), "{bad_glob}");
     }
+    for (glob, loose) in [
+        ("checkpoints/step_*.pt", true),
+        ("checkpoints/*", false),
+        ("checkpoints/step-1.5*", false),
+        ("checkpoints/*/model.pt", false),
+        ("work/checkpoints/step_*.pt", false),
+    ] {
+        assert_eq!(glob_names_loose_files(glob), loose, "{glob}");
+    }
 }
 
 #[test]

@@ -23,9 +23,13 @@ use std::{
 mod scanner;
 mod staging;
 pub use scanner::{Scanner, enqueue_async, scan_final};
-use staging::discover_companions;
-pub use staging::{cleanup_staging, publish_checkpoint};
-pub(crate) use staging::{matches_record, scan_slurm};
+pub use staging::cleanup_staging;
+use staging::{HashOutcome, Outcome, discover_companions, hash_stable_file, publish_checkpoint};
+pub(crate) use staging::{matches_record, remove_readonly_tree, scan_slurm};
+
+/// In `$STATE_DIR` while files that should be registered are not, with the reason. The
+/// exchange then reports a checkpoint problem, and the server keeps `state/`.
+pub(crate) const UNREGISTERED: &str = ".checkpoint-unregistered";
 
 /// Maximum single companion metadata file size copied into `.checkpoint-staging/`.
 const MAX_COMPANION_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -58,12 +62,31 @@ struct Fingerprint {
     max_mtime_sec: i64,
     max_mtime_nsec: i64,
 }
+impl Fingerprint {
+    const EMPTY: Self = Self {
+        file_count: 0,
+        total_bytes: 0,
+        max_mtime_sec: i64::MIN,
+        max_mtime_nsec: i64::MIN,
+    };
+    fn add(&mut self, meta: &fs::Metadata) {
+        self.file_count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(meta.len());
+        (self.max_mtime_sec, self.max_mtime_nsec) =
+            (self.max_mtime_sec, self.max_mtime_nsec).max((meta.mtime(), meta.mtime_nsec()));
+    }
+}
+
+/// The files of one checkpoint, or why it can never be registered as it lies there.
+type Primary = Result<Vec<String>, String>;
 
 #[derive(Clone, Debug)]
 struct Candidate {
     rel_path: String,
+    step: Option<u64>,
     is_dir: bool,
     fingerprint: Fingerprint,
+    files: Primary,
 }
 
 /// Pure segment-aware glob matcher supporting `*`, `?`, and `**`.
@@ -118,7 +141,16 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 /// Reject hidden files and common in-progress/temporary suffixes.
 pub fn is_temp_or_hidden(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('.') || name.ends_with('~') {
+    name.starts_with('.') || is_temp(name)
+}
+
+/// An unfinished file, or what a filesystem or this worker keeps of a removed one.
+fn is_temp(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with('~')
+        || name.starts_with(".nfs")
+        || name.starts_with(".ml-exp")
+    {
         return true;
     }
     let lower = name.to_ascii_lowercase();
@@ -144,15 +176,41 @@ fn is_companion_metadata_file(name: &str) -> bool {
     ml_exp_core::checkpoints::is_companion(name)
 }
 
-/// Extract a training step number from a relative checkpoint path, falling back to
-/// `fallback` if no step/number token is present.
-pub fn infer_step(rel_path: &str, fallback: u64) -> u64 {
-    let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
+/// The step of a match, from its own name, else from the directory that the only wildcard
+/// of the glob stands for, as in `checkpoint-*/model.pt`. Other globs can find several files
+/// in one such directory. Each of them is a checkpoint, so each needs a number of its own.
+fn step_of(pattern: &str, rel_path: &str) -> Option<u64> {
+    let leaf = rel_path.rsplit('/').next()?;
     let stem = Path::new(leaf)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(leaf);
-    let lower = stem.to_ascii_lowercase();
+    let mut wild = pattern
+        .rsplit('/')
+        .enumerate()
+        .filter(|(_, part)| part.contains(['*', '?']));
+    let only = match (wild.next(), wild.next()) {
+        (Some((place, part)), None) if part != "**" => rel_path.rsplit('/').nth(place),
+        _ => None,
+    };
+    step_in_name(stem).or_else(|| step_in_directory(only?))
+}
+
+/// `checkpoint-500` and `iter_0001000` name a step. `seed42` and `0` do not say what they
+/// count.
+fn step_in_directory(name: &str) -> Option<u64> {
+    let lower = name.to_ascii_lowercase();
+    let word = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &lower[word.len()..];
+    let word = word.trim_end_matches(['_', '-', '=']);
+    let names_step = ["step", "checkpoint", "ckpt", "epoch", "iter", "iteration"]
+        .iter()
+        .any(|unit| word.ends_with(unit));
+    number.parse().ok().filter(|_| names_step)
+}
+
+fn step_in_name(name: &str) -> Option<u64> {
+    let lower = name.to_ascii_lowercase();
     // Prefer an explicit `step[_-]?<digits>` token.
     let bytes = lower.as_bytes();
     let mut i = 0;
@@ -177,10 +235,10 @@ pub fn infer_step(rel_path: &str, fallback: u64) -> u64 {
             i += 1;
         }
     }
-    if let Some(step) = best_step {
-        return step;
+    if best_step.is_some() {
+        return best_step;
     }
-    // Otherwise use the last contiguous digit group in the stem.
+    // Otherwise use the last contiguous digit group.
     let mut last_num = None;
     let mut j = 0;
     while j < bytes.len() {
@@ -196,60 +254,111 @@ pub fn infer_step(rel_path: &str, fallback: u64) -> u64 {
             j += 1;
         }
     }
-    last_num.unwrap_or(fallback)
+    last_num
 }
 
-fn dir_fingerprint(dir: &Path, depth: usize, budget: &mut usize) -> Option<Fingerprint> {
-    if depth > MAX_WALK_DEPTH || *budget > MAX_WALK_ENTRIES {
-        return None;
+/// The next match to register. A step in the name comes first, the highest before all
+/// others, so the latest weights never wait. Files without a number get rising steps,
+/// so there the oldest file comes first.
+fn next_match(waiting: &[Candidate]) -> Option<usize> {
+    let age = |c: &Candidate| {
+        let print = &c.fingerprint;
+        (
+            print.max_mtime_sec,
+            print.max_mtime_nsec,
+            c.rel_path.clone(),
+        )
+    };
+    let numbered = waiting
+        .iter()
+        .enumerate()
+        .filter_map(|(index, c)| Some((c.step?, age(c), index)))
+        .max();
+    match numbered {
+        Some((_, _, index)) => Some(index),
+        None => (0..waiting.len()).min_by_key(|index| age(&waiting[*index])),
     }
-    let entries = fs::read_dir(dir).ok()?;
-    let mut file_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut max_mtime_sec = i64::MIN;
-    let mut max_mtime_nsec = i64::MIN;
-    for entry in entries.flatten() {
-        *budget += 1;
-        if *budget > MAX_WALK_ENTRIES {
-            return None;
-        }
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        if is_temp_or_hidden(name) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            if let Some(sub) = dir_fingerprint(&entry.path(), depth + 1, budget) {
-                file_count = file_count.saturating_add(sub.file_count);
-                total_bytes = total_bytes.saturating_add(sub.total_bytes);
-                if (sub.max_mtime_sec, sub.max_mtime_nsec) > (max_mtime_sec, max_mtime_nsec) {
-                    max_mtime_sec = sub.max_mtime_sec;
-                    max_mtime_nsec = sub.max_mtime_nsec;
+}
+
+/// Whether a registered file is this match, or lies in this matched directory.
+fn is_registered(registered: &BTreeSet<String>, rel_path: &str) -> bool {
+    let inside = format!("{rel_path}/");
+    registered.contains(rel_path)
+        || registered
+            .range(inside.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&inside))
+}
+
+/// Every regular file below one directory. A checkpoint without one of its files looks
+/// whole and cannot be loaded, so a file that the list cannot name refuses all of it.
+fn list_directory(
+    base: &Path,
+    rel_dir: &str,
+    budget: &mut usize,
+) -> io::Result<(Fingerprint, Primary)> {
+    fn walk(
+        base: &Path,
+        cur: &Path,
+        depth: usize,
+        budget: &mut usize,
+        print: &mut Fingerprint,
+        files: &mut Vec<String>,
+    ) -> io::Result<Option<String>> {
+        let mut refused = None;
+        for entry in fs::read_dir(cur)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_temp(&name) || name == "checkpoint.ready.json" {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !meta.is_dir() && !meta.is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(base).unwrap_or(&path);
+            *budget += 1;
+            if depth > MAX_WALK_DEPTH
+                || *budget > MAX_WALK_ENTRIES
+                || files.len() >= checkpoints::MAX_FILES
+            {
+                return Ok(Some(format!(
+                    "it has too many files or directories, at {}",
+                    rel.display()
+                )));
+            }
+            if meta.is_dir() && !name.starts_with('.') {
+                let below = walk(base, &path, depth + 1, budget, print, files)?;
+                refused = refused.or(below);
+                continue;
+            }
+            print.add(&meta);
+            match rel.to_str() {
+                Some(rel) if meta.is_file() && checkpoints::safe_relative_path(rel).is_ok() => {
+                    files.push(rel.to_owned());
                 }
-            }
-        } else if meta.is_file() {
-            file_count += 1;
-            total_bytes = total_bytes.saturating_add(meta.len());
-            if (meta.mtime(), meta.mtime_nsec()) > (max_mtime_sec, max_mtime_nsec) {
-                max_mtime_sec = meta.mtime();
-                max_mtime_nsec = meta.mtime_nsec();
+                _ if refused.is_none() => {
+                    refused = Some(format!(
+                        "it holds the hidden or unsupported name {}",
+                        rel.display()
+                    ));
+                }
+                _ => {}
             }
         }
+        Ok(refused)
     }
-    (file_count > 0 && total_bytes > 0).then_some(Fingerprint {
-        file_count,
-        total_bytes,
-        max_mtime_sec,
-        max_mtime_nsec,
-    })
+    let mut print = Fingerprint::EMPTY;
+    let mut files = Vec::new();
+    let refused = walk(base, &base.join(rel_dir), 0, budget, &mut print, &mut files)?;
+    files.sort();
+    Ok((print, refused.map_or(Ok(files), Err)))
 }
 
 fn discover_candidates(state_dir: &Path, pattern: &str) -> Vec<Candidate> {
@@ -294,24 +403,36 @@ fn discover_candidates(state_dir: &Path, pattern: &str) -> Vec<Candidate> {
             };
             if meta.is_file() {
                 if meta.len() > 0 && glob_matches(pattern, rel) {
+                    let mut fingerprint = Fingerprint::EMPTY;
+                    fingerprint.add(&meta);
+                    let files = match checkpoints::safe_relative_path(rel) {
+                        Ok(_) => Ok(vec![rel.to_owned()]),
+                        Err(_) => Err("a file here needs its own directory, as in \
+                                       checkpoints/GENERATION/FILE"
+                            .into()),
+                    };
                     out.push(Candidate {
                         rel_path: rel.to_owned(),
+                        step: step_of(pattern, rel),
                         is_dir: false,
-                        fingerprint: Fingerprint {
-                            file_count: 1,
-                            total_bytes: meta.len(),
-                            max_mtime_sec: meta.mtime(),
-                            max_mtime_nsec: meta.mtime_nsec(),
-                        },
+                        fingerprint,
+                        files,
                     });
                 }
             } else if meta.is_dir() {
                 if glob_matches(pattern, rel) {
-                    if let Some(fp) = dir_fingerprint(&path, depth + 1, budget) {
+                    let (fingerprint, files) = match list_directory(base, rel, budget) {
+                        Ok(listed) => listed,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => (Fingerprint::EMPTY, Err(error.to_string())),
+                    };
+                    if fingerprint.total_bytes > 0 || files.is_err() {
                         out.push(Candidate {
                             rel_path: rel.to_owned(),
+                            step: step_of(pattern, rel),
                             is_dir: true,
-                            fingerprint: fp,
+                            fingerprint,
+                            files,
                         });
                     }
                 } else {
@@ -324,54 +445,6 @@ fn discover_candidates(state_dir: &Path, pattern: &str) -> Vec<Candidate> {
     let mut budget = 0usize;
     walk(state_dir, state_dir, pattern, 0, &mut budget, &mut out);
     out
-}
-
-fn collect_regular_files_under(base: &Path, rel_dir: &str) -> io::Result<Vec<String>> {
-    fn walk(
-        base: &Path,
-        cur: &Path,
-        depth: usize,
-        budget: &mut usize,
-        out: &mut Vec<String>,
-    ) -> io::Result<()> {
-        if depth > MAX_WALK_DEPTH || *budget > checkpoints::MAX_FILES {
-            return Ok(());
-        }
-        for entry in fs::read_dir(cur)? {
-            let entry = entry?;
-            *budget += 1;
-            if *budget > checkpoints::MAX_FILES {
-                return Ok(());
-            }
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                continue;
-            };
-            if is_temp_or_hidden(name) || name == "checkpoint.ready.json" {
-                continue;
-            }
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                walk(base, &path, depth + 1, budget, out)?;
-            } else if meta.is_file() {
-                if let Some(rel) = path.strip_prefix(base).ok().and_then(|p| p.to_str()) {
-                    if checkpoints::safe_relative_path(rel).is_ok() {
-                        out.push(rel.to_owned());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    let mut budget = 0usize;
-    walk(base, &base.join(rel_dir), 0, &mut budget, &mut out)?;
-    out.sort();
-    Ok(out)
 }
 
 #[cfg(test)]

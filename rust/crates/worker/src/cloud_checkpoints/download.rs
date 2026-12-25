@@ -3,13 +3,14 @@ use super::*;
 
 /// The copy beside training: watches `checkpoint_glob` and `.checkpoint-register-queue/`
 /// off the training thread every few seconds, wakes the metadata sender when a new
-/// checkpoint is ready, and uploads pending checkpoints to OSS.
+/// checkpoint is ready, and uploads pending checkpoints to OSS. Returns the scanner, which
+/// knows what the scans after training may skip.
 pub fn beside_training(
     package: &Package,
     stop: &AtomicBool,
     cancelled: &AtomicBool,
     wake: &(std::sync::Mutex<()>, std::sync::Condvar),
-) {
+) -> crate::checkpoint_scanner::Scanner {
     let mut given_up = BTreeSet::new();
     let mut scanner = crate::checkpoint_scanner::Scanner::default();
     let state_dir = package
@@ -19,7 +20,9 @@ pub fn beside_training(
     let mut seconds_since_pass = PASS_SECONDS;
     while !stop.load(Ordering::Relaxed) && !cancelled.load(Ordering::Relaxed) {
         if let Some(dir) = state_dir {
-            if scanner.poll(dir, package.checkpoint_glob.as_deref(), false) {
+            if scanner.free(|| crate::cloud_exchange::marker(package))
+                && scanner.poll(dir, package.checkpoint_glob.as_deref(), false)
+            {
                 if let Ok(_guard) = wake.0.lock() {
                     wake.1.notify_all();
                 }
@@ -27,7 +30,7 @@ pub fn beside_training(
                 // before kicking off the OSS upload pass immediately.
                 for _ in 0..12 {
                     if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
-                        return;
+                        return scanner;
                     }
                     std::thread::sleep(Duration::from_millis(250));
                 }
@@ -45,12 +48,13 @@ pub fn beside_training(
         }
         for _ in 0..SCAN_SECONDS {
             if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
-                return;
+                return scanner;
             }
             std::thread::sleep(Duration::from_secs(1));
             seconds_since_pass = seconds_since_pass.saturating_add(1);
         }
     }
+    scanner
 }
 
 pub(super) enum ReadTickets<'a> {

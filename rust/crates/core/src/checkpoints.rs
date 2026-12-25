@@ -243,6 +243,18 @@ pub fn validate_glob(pattern: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a glob names files that lie directly in `checkpoints/`. Everything in there
+/// belongs to one `checkpoints/GENERATION/`, so such a file is never registered.
+pub fn glob_names_loose_files(pattern: &str) -> bool {
+    let Some(name) = pattern.strip_prefix("checkpoints/") else {
+        return false;
+    };
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    extension.starts_with(|c: char| c.is_ascii_alphabetic())
+        && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !name.contains('/')
+}
+
 /// Validate a safe `$STATE_DIR`-relative file path. Returns `Some(generation)` if it is
 /// under the legacy `checkpoints/<generation>/...` directory convention, or `None` for
 /// arbitrary safe `$STATE_DIR`-relative paths (such as `work/train/checkpoints/step_1000.pt`).

@@ -4,6 +4,9 @@ use ml_exp_core::{
     managed::evidence::Phase,
 };
 use std::{collections::BTreeMap, sync::Mutex};
+
+mod delivery;
+
 fn storage(mount: &Path, runs: &Path) -> launch::StorageLayout {
     launch::StorageLayout {
         mount: mount.into(),
@@ -106,12 +109,7 @@ fn a_log_that_dropped_output_reports_its_end_and_no_hash_mismatch() {
     );
     let mut state = State {
         package_sha256: crate::cloud::package_sha(&package).unwrap(),
-        sequence: 0,
-        packet_sha256: None,
-        cursor: None,
-        complete: false,
-        pending: None,
-        verified_ready_sha256: None,
+        ..State::default()
     };
     let sent = packet(&package, &mut state).unwrap();
     assert_eq!(sent.evidence.stdout.problem, Some(Problem::Truncated));

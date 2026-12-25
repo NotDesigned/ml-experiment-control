@@ -217,7 +217,7 @@ pub fn cleanup_staging(state_dir: &Path, generation: &str) {
     }
 }
 
-pub(super) fn remove_readonly_tree(dir: &Path) -> io::Result<()> {
+pub(crate) fn remove_readonly_tree(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     for entry in fs::read_dir(dir)? {
@@ -232,16 +232,27 @@ pub(super) fn remove_readonly_tree(dir: &Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
+/// What became of a checkpoint that was found.
+pub(super) enum Outcome<T> {
+    Ready(T),
+    /// A primary file vanished or was still changing.
+    Later,
+    /// It can never be registered as it lies there, and why.
+    Never(String),
+}
+
 /// Hash, stage companions, and atomically publish `$STATE_DIR/checkpoint.ready.json`.
-/// Returns `Ok(true)` if published, `Ok(false)` if a primary file vanished or was still changing.
-pub fn publish_checkpoint(
+/// `Ready` holds the step that the marker names now.
+pub(super) fn publish_checkpoint(
     state_dir: &Path,
     step: u64,
     primary_paths: &[String],
     companion_paths: &[String],
-) -> io::Result<bool> {
-    let Some(ready) = build_manifest(state_dir, step, primary_paths, companion_paths)? else {
-        return Ok(false);
+) -> io::Result<Outcome<u64>> {
+    let ready = match build_manifest(state_dir, step, primary_paths, companion_paths)? {
+        Outcome::Ready(ready) => ready,
+        Outcome::Later => return Ok(Outcome::Later),
+        Outcome::Never(why) => return Ok(Outcome::Never(why)),
     };
     let state_root = Directory::open(state_dir, false)?;
     let bytes = serde_json::to_vec(&ready)
@@ -252,7 +263,7 @@ pub fn publish_checkpoint(
         ready["files"].as_array().map_or(0, Vec::len),
         primary_paths[0]
     );
-    Ok(true)
+    Ok(Outcome::Ready(step))
 }
 
 pub(super) fn build_manifest(
@@ -260,15 +271,16 @@ pub(super) fn build_manifest(
     step: u64,
     primary_paths: &[String],
     companion_paths: &[String],
-) -> io::Result<Option<serde_json::Value>> {
-    if primary_paths.is_empty() {
-        return Ok(None);
-    }
+) -> io::Result<Outcome<serde_json::Value>> {
+    let unsupported = |path: &str| Outcome::Never(format!("{path} is not a path to register"));
+    let Some(first) = primary_paths.first() else {
+        return Ok(Outcome::Never("it holds no file".into()));
+    };
     let is_legacy = primary_paths.iter().all(|p| p.starts_with("checkpoints/"));
     let generation = if is_legacy {
-        match checkpoints::safe_relative_path(&primary_paths[0]) {
+        match checkpoints::safe_relative_path(first) {
             Ok(Some(gen_name)) => gen_name.to_owned(),
-            _ => return Ok(None),
+            _ => return Ok(unsupported(first)),
         }
     } else {
         format!("step-{step}")
@@ -280,7 +292,7 @@ pub(super) fn build_manifest(
     // Hash primary checkpoint files directly in `$STATE_DIR` (never copy multi-GB weights).
     for rel in primary_paths {
         if checkpoints::safe_relative_path(rel).is_err() {
-            return Ok(None);
+            return Ok(unsupported(rel));
         }
         match hash_stable_file(&state_root, rel)? {
             HashOutcome::Stable { bytes, sha256 } => {
@@ -288,10 +300,10 @@ pub(super) fn build_manifest(
             }
             HashOutcome::Vanished => {
                 eprintln!("ML_EXPD_CHECKPOINT_SCAN=SKIPPED_VANISHED step={step} path={rel}");
-                return Ok(None);
+                return Ok(Outcome::Later);
             }
             HashOutcome::Changed => {
-                return Ok(None);
+                return Ok(Outcome::Later);
             }
         }
     }
@@ -321,9 +333,11 @@ pub(super) fn build_manifest(
     });
     if checkpoints::manifest(&ready).is_err() {
         cleanup_staging(state_dir, &generation);
-        return Ok(None);
+        return Ok(Outcome::Never(
+            "it holds more than one generation, or more files than one checkpoint may name".into(),
+        ));
     }
-    Ok(Some(ready))
+    Ok(Outcome::Ready(ready))
 }
 
 /// A gateway process lasts one request. The server supplies the durable cursor
@@ -336,28 +350,48 @@ pub(crate) fn scan_slurm(
     next_step: u64,
 ) -> io::Result<Option<serde_json::Value>> {
     let root = state.path();
-    let known = |path: &str| {
-        registered.contains(path) || {
-            let prefix = format!("{path}/");
-            registered
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|p| p.starts_with(&prefix))
-        }
-    };
-    let Some(candidate) = discover_candidates(&root, pattern)
-        .into_iter()
-        .filter(|c| !known(&c.rel_path))
-        .max_by_key(|c| {
-            (
-                infer_step(&c.rel_path, next_step),
-                c.fingerprint.max_mtime_sec,
-                c.rel_path.clone(),
-            )
+    // One step is one checkpoint, except below checkpoints/, where the directory names it.
+    let taken: BTreeSet<u64> = registered
+        .iter()
+        .filter(|path| !path.starts_with("checkpoints/"))
+        .filter_map(|path| {
+            let mut prefixes = Path::new(path).ancestors().filter_map(Path::to_str);
+            let found = prefixes.find(|p| !p.is_empty() && glob_matches(pattern, p))?;
+            step_of(pattern, found)
         })
-    else {
-        return Ok(None);
+        .collect();
+    let (mut usable, mut unread) = (Vec::new(), None);
+    for c in discover_candidates(&root, pattern) {
+        if is_registered(registered, &c.rel_path) {
+            continue;
+        }
+        let doubled = !c.rel_path.starts_with("checkpoints/")
+            && c.step.is_some_and(|step| taken.contains(&step));
+        let why = match &c.files {
+            // It could not be listed, which can pass.
+            Err(why) if c.fingerprint == Fingerprint::EMPTY => {
+                unread = Some(why.clone());
+                continue;
+            }
+            Err(why) => why.clone(),
+            Ok(_) if doubled => "its step is registered already".to_owned(),
+            Ok(_) => {
+                usable.push(c);
+                continue;
+            }
+        };
+        // It can never be registered. An error would come back on every scan and hold back
+        // all others and their copies. The file stays: retention does not know it.
+        eprintln!(
+            "ML_EXPD_CHECKPOINT_SCAN=NOT_REGISTERED {}: {why}",
+            c.rel_path
+        );
+    }
+    let Some(index) = next_match(&usable) else {
+        // An answer without a checkpoint ends the scans of an ended job.
+        return unread.map_or(Ok(None), |why| Err(io::Error::other(why)));
     };
+    let candidate = usable.swap_remove(index);
     // Require a second independent observation, then hash stable handles.
     std::thread::sleep(DEFAULT_SETTLE_WINDOW);
     let unchanged = || {
@@ -370,20 +404,19 @@ pub(crate) fn scan_slurm(
     if !unchanged() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    let step = infer_step(&candidate.rel_path, next_step);
-    let primary = if candidate.is_dir {
-        collect_regular_files_under(&root, &candidate.rel_path)?
-    } else {
-        vec![candidate.rel_path.clone()]
-    };
+    let step = candidate.step.unwrap_or(next_step);
+    let primary = candidate.files.clone().map_err(io::Error::other)?;
     let legacy = primary.iter().all(|p| p.starts_with("checkpoints/"));
     let companions = if legacy {
         Vec::new()
     } else {
         discover_companions(&root, &primary, Some(pattern))
     };
-    let ready =
-        build_manifest(&root, step, &primary, &companions)?.ok_or(io::ErrorKind::WouldBlock)?;
+    let ready = match build_manifest(&root, step, &primary, &companions)? {
+        Outcome::Ready(ready) => ready,
+        Outcome::Later => return Err(io::ErrorKind::WouldBlock.into()),
+        Outcome::Never(why) => return Err(io::Error::other(why)),
+    };
     if !unchanged() {
         return Err(io::ErrorKind::WouldBlock.into());
     }

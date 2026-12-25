@@ -90,10 +90,42 @@ a given `attempt_id` must be that one.
 The worker rehashes the
 actual generation before training and exposes it through RESUME_DIR. On PAI DLC,
 in a Run that copies checkpoints, RESUME_DIR is the new Attempt's own copy below its
-`STATE_DIR/.restore/`; see below. Your code
+`STATE_DIR/.restore/`; see below. On every executor the same holds for a checkpoint that
+a glob found, because its trainer may still write in the original directory. Your code
 restores all scientific state. Missing/corrupt files block training without a
 latest/older fallback. References stay within one Project. In-place restores require the same storage
 scope. DLC scope also binds the approved user and storage endpoint.
+
+### What a glob registers
+
+These rules apply to `--checkpoint-glob` on every executor. A Run keeps the worker it was
+created with, so a Run from an earlier release can follow older ones.
+
+- A match is one file, or one directory with every file below it. Files with a temporary
+  suffix such as `.tmp` are left out.
+- The step is the number in the file name, `step_N` before any other number. A file name
+  without a number takes the step of its directory when that directory is the only wildcard
+  of the glob, as in `checkpoint-*/model.safetensors` or `iter_*/model.pt`, and its name
+  says what it counts: `step`, `checkpoint`, `ckpt`, `epoch`, `iter` or `iteration`.
+- All other matches are numbered in the order of their age. On PAI DLC and agents a file
+  such as `last.pt` is a new checkpoint with the next number each time it is written. On
+  Slurm a name is registered once.
+- One step is one checkpoint. When the names of several files hold the same step, as in
+  `step_100_model.pt` and `step_100_optim.pt`, only one of them is registered. PAI DLC and
+  agents then report `CHECKPOINT_STEP_REPLACED`. Match the directory that holds them.
+- `checkpoints/` holds one directory per generation. A file directly in it, as with
+  `checkpoints/step_*.pt`, is never registered. Use `checkpoints/step-*/model.pt`, or
+  another directory such as `work/checkpoints/step_*.pt`.
+- A directory with a hidden file, such as the `.metadata` of a PyTorch distributed
+  checkpoint, is not registered. Its copy could not be loaded without that file.
+  On Slurm the other checkpoints are still copied, and retention keeps the whole `state/`
+  while such a file is there (`UNARCHIVED_FILES`).
+
+On PAI DLC and agents the job log names a match that cannot be registered
+(`ML_EXPD_CHECKPOINT_SCAN=NOT_REGISTERED`), and the automatic purge leaves `state/` alone
+while such a file is there. When training ends, the worker registers every match that this
+training wrote and every queued `checkpoint-register --async` request before it exits. The
+highest step of the matches comes first.
 
 ### Automatic Slurm checkpoints
 
@@ -219,6 +251,10 @@ ml-exp retry training --gpus 4 --time 6h
 ml-exp submit eval-training --gpus 1 --mount-run base=training -- python eval.py
 ```
 
+On Slurm the retried Run needs a worker that can copy a checkpoint which a glob found. A
+Run created before this release has an older one, and its retry stops before training. Use
+`ml-exp submit NEW_RUN --resume-from training:CHECKPOINT_ID` for it.
+
 This continues the same Run from that checkpoint as a new
 [Attempt](recovery.md#cancel-or-retry-an-exact-attempt), leaving what was already
 recorded unchanged. It does not submit training or choose the
@@ -280,7 +316,9 @@ because it would read that generation in place from a `state/` that is purged.
   SHA256; where the filesystem refuses the link, a copy on backend storage hashed as it
   is written (the job log names the errno); otherwise a download of the verified copy,
   each part's CRC-64 checked against the receipt and each file hashed before it is
-  sealed. Then the usual check hashes the whole generation. No copy,
+  sealed. A checkpoint that a glob found is never linked: its weights are copied, and of
+  each text file beside them the snapshot that registration took. Then the usual check
+  hashes the whole generation. No copy,
   or a copy that does not verify, stops the start; no older checkpoint is chosen.
 - **Purge.** An ended Attempt's `state/` is removed once every condition in
   [recovery](recovery.md#checkpoint-copies-and-the-state-purge) holds, by default 15

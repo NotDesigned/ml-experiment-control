@@ -9,7 +9,7 @@ use ml_exp_core::{
     managed::{
         evidence::Phase,
         history::Cursor,
-        remote::{Evidence, OBSERVATION_CONTRACT, Problem},
+        remote::{Evidence, OBSERVATION_CONTRACT, Problem, Window},
     },
 };
 use ml_exp_io::{
@@ -25,25 +25,98 @@ use std::{
     time::{Duration, Instant},
 };
 const STATE: &str = ".cloud-exchange.json";
+/// Beside [`STATE`], where the worker of the last release refuses a field it does not know.
+const REPORTED: &str = ".cloud-exchange-checkpoints.json";
 /// Unit tests reach no server, so they do not wait out the production budget.
 const DRAIN_BUDGET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 #[cfg(test)]
 mod tests;
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     package_sha256: String,
     sequence: u64,
     packet_sha256: Option<String>,
     cursor: Option<Cursor>,
+    /// No more of the metric history will be sent.
     complete: bool,
     pending: Option<Packet>,
     /// The ready marker this attempt has verified and sealed. The same marker
     /// is not hashed again; a restore still hashes what it uses.
     verified_ready_sha256: Option<String>,
+    #[serde(skip)]
+    reported: Reported,
+}
+/// What the last built packet said about checkpoints.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Reported {
+    /// [`checkpoints_now`] as that packet saw it.
+    seen: Option<String>,
+    /// It named no checkpoint, because the marked files did not verify.
+    failed: bool,
+}
+/// What became of the current ready marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marker {
+    Unsent,
+    Sent,
+    Failed,
+}
+fn load(root: &Directory) -> Result<Option<State>> {
+    // Written after the state, so read before it. Without it one packet more goes out.
+    let reported: Reported = root
+        .read_regular(OsStr::new(REPORTED), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if !root
+        .entry_exists(OsStr::new(STATE))
+        .map_err(crate::managed::storage_failure!())?
+    {
+        return Ok(None);
+    }
+    let bytes = root
+        .read_regular(
+            OsStr::new(STATE),
+            (exchange::MAX_BYTES + 1024 * 1024) as u64,
+        )
+        .map_err(crate::managed::storage_failure!())?;
+    let mut state: State = serde_json::from_value(serde_json::Value::Object(
+        ml_exp_core::json::mapping(&bytes).map_err(|_| Error::Binding)?,
+    ))
+    .map_err(|_| Error::Binding)?;
+    state.reported = reported;
+    Ok(Some(state))
+}
+/// Whether the scanner left files that should be registered. Only a package with a
+/// scanner keeps that note up to date.
+fn unregistered(package: &Package) -> bool {
+    (package.checkpoint_archive || package.checkpoint_glob.is_some())
+        && package.checkpoint_context.as_ref().is_some_and(|context| {
+            Path::new(&context.state_root)
+                .join(crate::checkpoint_scanner::UNREGISTERED)
+                .exists()
+        })
+}
+/// A digest of what storage says about checkpoints: the ready marker and the scanner's
+/// note. The server has it once a packet that was built after it is acknowledged.
+fn checkpoints_now(package: &Package) -> Option<String> {
+    let context = package.checkpoint_context.as_ref()?;
+    let root = Directory::open(Path::new(&context.state_root), false).ok()?;
+    let mut seen = root
+        .read_regular(
+            OsStr::new("checkpoint.ready.json"),
+            ml_exp_core::checkpoints::MANIFEST_LIMIT as u64,
+        )
+        .unwrap_or_default();
+    if unregistered(package) {
+        seen.extend(b"\nunregistered");
+    }
+    (!seen.is_empty()).then(|| ml_exp_core::slurm::helper::sha256_bytes(&seen))
 }
 fn packet(package: &Package, state: &mut State) -> Result<Packet> {
     let config = &package.config;
+    let seen = checkpoints_now(package);
     let worker = managed::sample(config)?;
     let binding = config.binding()?;
     let config_sha256 = ml_exp_core::slurm::helper::sha256_bytes(
@@ -52,12 +125,12 @@ fn packet(package: &Package, state: &mut State) -> Result<Packet> {
     let outputs =
         Directory::open(&config.output_path(), false).map_err(crate::managed::storage_failure!());
     let (mut stdout, mut stderr, metrics, history) = match outputs {
-        Ok(outputs) => (
-            observations::window(&outputs, "stdout.log"),
-            observations::window(&outputs, "stderr.log"),
-            observations::window(&outputs, "metrics.jsonl"),
-            if state.complete {
-                None
+        Ok(outputs) => {
+            let stdout = observations::window(&outputs, "stdout.log");
+            let stderr = observations::window(&outputs, "stderr.log");
+            let metrics = observations::window(&outputs, "metrics.jsonl");
+            let history = if state.complete {
+                Ok(None)
             } else {
                 observations::history(
                     &outputs,
@@ -65,13 +138,23 @@ fn packet(package: &Package, state: &mut State) -> Result<Packet> {
                     worker.phase == Phase::Finished,
                     &config_sha256,
                 )
-                .map_err(crate::managed::storage_failure!())?
-            },
-        ),
+            };
+            match history {
+                Ok(history) => (stdout, stderr, metrics, history),
+                // The file is not the one whose start was sent, so nothing can follow that
+                // start. The rest of the packet still goes out, with the reason.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    (stdout, stderr, Window::unavailable(Problem::Changed), None)
+                }
+                Err(error) => {
+                    return Err(Error::storage(concat!(file!(), ":", line!()), &error));
+                }
+            }
+        }
         Err(_) if worker.phase == Phase::Prepared && state.cursor.is_none() => (
-            ml_exp_core::managed::remote::Window::unavailable(Problem::Missing),
-            ml_exp_core::managed::remote::Window::unavailable(Problem::Missing),
-            ml_exp_core::managed::remote::Window::unavailable(Problem::Missing),
+            Window::unavailable(Problem::Missing),
+            Window::unavailable(Problem::Missing),
+            Window::unavailable(Problem::Missing),
             None,
         ),
         Err(error) => return Err(error),
@@ -151,11 +234,14 @@ fn packet(package: &Package, state: &mut State) -> Result<Packet> {
             }
         })
     })();
-    let (checkpoint, checkpoint_error) = match checkpoint_result {
-        Ok(value) => (value, None),
-        Err(_) => (None, Some("CHECKPOINT_VERIFICATION_FAILED".into())),
+    let (checkpoint, failed) = match checkpoint_result {
+        Ok(value) => (value, false),
+        Err(_) => (None, true),
     };
-    if managed::sample(config)? != worker {
+    let checkpoint_error =
+        (failed || unregistered(package)).then(|| "CHECKPOINT_VERIFICATION_FAILED".to_owned());
+    // The storage figures of a walk with a time limit differ from one sample to the next.
+    if !managed::sample(config)?.same_terminal_evidence(&worker) {
         return Err(Error::Uncertain);
     }
     let packet = Packet {
@@ -180,6 +266,7 @@ fn packet(package: &Package, state: &mut State) -> Result<Packet> {
     packet
         .validate(config, &state.package_sha256)
         .map_err(|_| Error::Binding)?;
+    state.reported = Reported { seen, failed };
     Ok(packet)
 }
 fn save(root: &Directory, state: &State) -> Result<()> {
@@ -269,38 +356,19 @@ pub fn once(package: &Package, transport: &impl Transport) -> Result<bool> {
             }
         })?;
     let sha = crate::cloud::package_sha(package)?;
-    let mut state: State = if root
-        .entry_exists(OsStr::new(STATE))
-        .map_err(crate::managed::storage_failure!())?
-    {
-        let bytes = root
-            .read_regular(
-                OsStr::new(STATE),
-                (exchange::MAX_BYTES + 1024 * 1024) as u64,
-            )
-            .map_err(crate::managed::storage_failure!())?;
-        serde_json::from_value(serde_json::Value::Object(
-            ml_exp_core::json::mapping(&bytes).map_err(|_| Error::Binding)?,
-        ))
-        .map_err(|_| Error::Binding)?
-    } else {
-        State {
-            package_sha256: sha.clone(),
-            sequence: 0,
-            packet_sha256: None,
-            cursor: None,
-            complete: false,
-            pending: None,
-            verified_ready_sha256: None,
-        }
-    };
+    let mut state = load(&root)?.unwrap_or_else(|| State {
+        package_sha256: sha.clone(),
+        ..State::default()
+    });
     if state.package_sha256 != sha || (state.sequence == 0) != state.packet_sha256.is_none() {
         return Err(Error::Binding);
     }
-    if state.complete && state.pending.is_none() {
+    if state.complete && state.pending.is_none() && state.reported.seen == checkpoints_now(package)
+    {
         return Ok(true);
     }
     if state.pending.is_none() {
+        let before = state.reported.clone();
         let built = packet(package, &mut state);
         // Hashing a large checkpoint outlasts a change of the worker's phase, and
         // that abandons the packet. The verified marker must outlive it.
@@ -309,6 +377,12 @@ pub fn once(package: &Package, transport: &impl Transport) -> Result<bool> {
         }
         state.pending = Some(built?);
         save(&root, &state)?;
+        // After the packet, so a stop between the two never claims one that was not built.
+        if state.reported != before {
+            let bytes = serde_json::to_vec(&state.reported).map_err(|_| Error::Configuration)?;
+            root.replace_regular(OsStr::new(REPORTED), &bytes)
+                .map_err(crate::managed::storage_failure!())?;
+        }
     }
     let pending = state.pending.as_ref().ok_or(Error::Binding)?;
     pending
@@ -324,15 +398,58 @@ pub fn once(package: &Package, transport: &impl Transport) -> Result<bool> {
         .map_err(|_| Error::Binding)?;
     let ack = transport.send(&package.channel, pending)?;
     ack.validate(pending).map_err(|_| Error::Binding)?;
-    if let Some(history) = &pending.history {
-        state.cursor = Some(history.next.clone());
-        state.complete = history.complete();
+    match &pending.history {
+        Some(history) => {
+            state.cursor = Some(history.next.clone());
+            state.complete = history.complete();
+        }
+        // The metrics file was rewritten, and nothing writes it any more.
+        None => state.complete |= pending.evidence.worker.phase == Phase::Finished,
     }
     state.sequence = ack.sequence;
     state.packet_sha256 = Some(ack.packet_sha256);
     state.pending = None;
     save(&root, &state)?;
     Ok(state.complete)
+}
+/// Whether the server has what storage says about checkpoints now.
+pub fn marker(package: &Package) -> Marker {
+    let state = Directory::open(&package.config.attempt_root, false)
+        .map_err(crate::managed::storage_failure!())
+        .and_then(|root| load(&root));
+    match state {
+        Ok(Some(state))
+            if state.pending.is_none() && state.reported.seen == checkpoints_now(package) =>
+        {
+            if state.reported.failed {
+                Marker::Failed
+            } else {
+                Marker::Sent
+            }
+        }
+        _ => Marker::Unsent,
+    }
+}
+/// Send packets until the server has what storage says about checkpoints now.
+pub fn report_checkpoints(
+    package: &Package,
+    transport: &impl Transport,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    let deadline = Instant::now() + DRAIN_BUDGET;
+    loop {
+        if marker(package) != Marker::Unsent {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline || cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match once(package, transport) {
+            Ok(_) => {}
+            Err(Error::Binding | Error::Configuration) => return Err(Error::Binding),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
 }
 /// Whether two packets were acknowledged in turn. Any packet left pending from before
 /// goes first, so the second was built from storage as it is now, including its

@@ -92,7 +92,8 @@ thread_local! {
     static FILES_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn staging_root(root: &Directory, generation: &str) -> Option<Directory> {
+/// The snapshots of the text files beside the weights of one flexible generation.
+pub fn staging_root(root: &Directory, generation: &str) -> Option<Directory> {
     root.child(OsStr::new(checkpoints::STAGING_DIRECTORY), false)
         .ok()?
         .child(OsStr::new(generation), false)

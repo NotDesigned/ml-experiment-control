@@ -211,6 +211,46 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_with_a_hidden_file_does_not_hold_back_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["work/step_1", "work/step_2"] {
+            fs::create_dir_all(dir.path().join(step)).unwrap();
+            fs::write(dir.path().join(step).join("__0_0.distcp"), b"weights").unwrap();
+        }
+        fs::write(dir.path().join("work/step_2/.metadata"), b"index").unwrap();
+        let root = Directory::open(dir.path(), false).unwrap();
+        let scan = |registered: &BTreeSet<String>| {
+            crate::checkpoint_scanner::scan_slurm(&root, "work/step_*", registered, 1)
+        };
+        let ready = scan(&BTreeSet::new()).unwrap().unwrap();
+        assert_eq!(ready["step"], 1);
+        // Only a scan that ends without an error lets the server copy what is registered.
+        let registered = BTreeSet::from(["work/step_1/__0_0.distcp".to_owned()]);
+        assert_eq!(scan(&registered).unwrap(), None);
+    }
+
+    #[test]
+    fn a_second_file_of_one_step_does_not_hold_back_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("work")).unwrap();
+        for name in ["step_20_model.pt", "step_20_optim.pt", "step_10_model.pt"] {
+            fs::write(dir.path().join("work").join(name), b"weights").unwrap();
+        }
+        let root = Directory::open(dir.path(), false).unwrap();
+        let mut registered = BTreeSet::new();
+        let mut steps = Vec::new();
+        while let Some(ready) =
+            crate::checkpoint_scanner::scan_slurm(&root, "work/*.pt", &registered, 1).unwrap()
+        {
+            let manifest = checkpoints::manifest(&ready).unwrap();
+            steps.push(manifest.step);
+            assert!(steps.len() < 4, "{steps:?}");
+            registered.extend(manifest.files.into_iter().map(|file| file.path));
+        }
+        assert_eq!(steps, [20, 10]);
+    }
+
+    #[test]
     fn gateway_scans_each_stable_file_once_without_overwriting_an_explicit_marker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

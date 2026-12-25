@@ -80,6 +80,7 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         }
         std::fs::create_dir_all(cache_path).map_err(crate::managed::storage_failure!())?;
     }
+    let mut own_copy = None;
     if let Some(document) = &config.checkpoint_restore {
         let (_, manifest) = ml_exp_core::checkpoints::validate_document(document, None, None)
             .map_err(|_| Error::Binding)?;
@@ -87,12 +88,22 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
         // original's. `environment` was checked against both just above.
         let plan =
             ml_exp_core::checkpoints::restore_plan(document, None).map_err(|_| Error::Binding)?;
-        let state_root = ml_exp_core::checkpoints::archive::resume_state_root(
+        let mut state_root = ml_exp_core::checkpoints::archive::resume_state_root(
             &plan,
             config.checkpoint_attempt_root(),
             environment.get("RESUME_DIR").ok_or(Error::Binding)?,
         )
         .map_err(|_| Error::Binding)?;
+        if !plan.is_legacy() && state_root == plan.state_root {
+            let copy = crate::cloud_checkpoints::copy_in_place(
+                config.checkpoint_attempt_root(),
+                document,
+                cancelled,
+            )?;
+            state_root = copy.to_str().ok_or(Error::Binding)?.to_owned();
+            environment.insert("RESUME_DIR".into(), plan.resume_dir(&state_root));
+            own_copy = Some(copy);
+        }
         let root = Directory::open(std::path::Path::new(&state_root), false)
             .map_err(crate::managed::storage_failure!())?;
         ml_exp_io::checkpoints::verify_sealed(&root, &manifest).map_err(|_| Error::Binding)?;
@@ -186,6 +197,10 @@ pub fn run(config: &Config, cancelled: &AtomicBool) -> Result<Observation> {
     let finished = held.observe(frozen_config)?;
     if finished.phase != Phase::Finished {
         return Err(Error::Uncertain);
+    }
+    // Only this start read the copy, and on Slurm nothing else removes it.
+    if let Some(copy) = own_copy {
+        let _ = crate::checkpoint_scanner::remove_readonly_tree(&copy);
     }
     Ok(finished)
 }

@@ -282,7 +282,9 @@ The whole file is in the result archive, and the server imports the rest from th
   worker sends nothing again and no job is started.
 - The archived file's bytes before that point must hash to what the stream
   delivered. If they differ, for example because the file was rewritten, nothing
-  is imported and the fill is refused with `METRICS_PREFIX_MISMATCH`.
+  is imported and the fill is refused with `METRICS_PREFIX_MISMATCH`. A rewritten
+  file also ends the live stream, while logs, checkpoints and the end of the Run
+  still arrive.
 - Records are validated against the frozen schema and deduplicated as live ones
   are, so a record already delivered is not added again, and a repeat after a
   restart adds nothing.

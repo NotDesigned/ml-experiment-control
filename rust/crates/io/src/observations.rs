@@ -58,6 +58,11 @@ pub fn window(directory: &Directory, name: &str) -> Window {
     };
     read().unwrap_or_else(|_| Window::unavailable(Problem::Unavailable))
 }
+/// The file no longer starts with what was read before, so reading again cannot help.
+fn rewritten(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+/// The next page after `start`. `InvalidData` means that no page can follow it any more.
 pub fn history(
     directory: &Directory,
     start: Option<&Cursor>,
@@ -66,7 +71,7 @@ pub fn history(
 ) -> io::Result<Option<Page>> {
     if !directory.entry_exists(OsStr::new("metrics.jsonl"))? {
         if start.is_some() {
-            return Err(io::Error::other("metrics file disappeared"));
+            return Err(rewritten("metrics file disappeared"));
         }
         return Ok(finished.then(|| Page {
             contract: history::CONTRACT.into(),
@@ -87,7 +92,7 @@ pub fn history(
     let before = file.metadata()?;
     let offset = start.map_or(0, |c| c.offset_bytes);
     if offset > before.len() || start.is_some_and(|c| c.inode != before.ino()) {
-        return Err(io::Error::other("metrics file identity changed"));
+        return Err(rewritten("metrics file identity changed"));
     }
     let mut hash = Sha256::new();
     let mut remaining = offset;
@@ -99,7 +104,7 @@ pub fn history(
         remaining -= count as u64;
     }
     if start.is_some_and(|c| format!("sha256:{:x}", hash.clone().finalize()) != c.prefix_sha256) {
-        return Err(io::Error::other("metrics prefix changed"));
+        return Err(rewritten("metrics prefix changed"));
     }
     let count = (before.len() - offset).min(history::PAGE_BYTES as u64) as usize;
     let mut bytes = vec![0; count];
@@ -155,6 +160,7 @@ mod tests {
         let copy = temp.path().join("copy");
         fs::copy(&path, &copy).unwrap();
         fs::rename(&copy, &path).unwrap();
-        assert!(history(&directory, Some(&second.next), false, &config).is_err());
+        let error = history(&directory, Some(&second.next), false, &config).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

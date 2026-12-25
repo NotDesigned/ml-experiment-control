@@ -130,13 +130,17 @@ pub(crate) fn main_from(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     fs_total_bytes: None,
                 });
             }
+            let mut scanner = ml_exp_worker::checkpoint_scanner::Scanner::after_restart(
+                package.checkpoint_archive_final_only,
+            );
             if package.checkpoint_archive {
-                ml_exp_worker::checkpoint_scanner::scan_final(&package);
+                ml_exp_worker::checkpoint_scanner::scan_final(&package, &mut scanner);
             }
             let drained = ml_exp_worker::cloud_exchange::drain(&package, &cancelled)?;
             // A preempted worker's registered checkpoints are copied here too: the drain
             // above has registered its last ready generation, if it had one.
             if package.checkpoint_archive {
+                ml_exp_worker::cloud_checkpoints::register_rest(&package, &mut scanner, &cancelled);
                 match ml_exp_worker::cloud_checkpoints::archive(&package, &cancelled) {
                     Ok(true) => {}
                     Ok(false) => eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=INCOMPLETE"),

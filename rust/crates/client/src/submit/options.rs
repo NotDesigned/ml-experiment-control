@@ -252,6 +252,11 @@ pub fn spec(
                     "--checkpoint-glob must be a safe $STATE_DIR-relative pattern (e.g. work/train/checkpoints/step_*.pt)".into(),
                 )
             })?;
+            if ml_exp_core::checkpoints::glob_names_loose_files(trimmed) {
+                eprintln!(
+                    "note: a file directly in checkpoints/ is never registered or copied; save to a directory of its own as in checkpoints/step-100/model.pt, or use another place such as work/checkpoints/step_*.pt"
+                );
+            }
             extra.insert("checkpoint_glob".into(), json!(trimmed));
         }
     }

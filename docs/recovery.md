@@ -403,7 +403,7 @@ An ended Attempt's `state/` is removed from CPFS when all of these hold:
 | No job that reads this `state/` is unfinished: a Run that mounts or forks it, or the Run's own next Attempt | `MOUNTED_BY_ACTIVE_RUN` |
 | Its worker reported its end | `WORKER_NOT_FINISHED` |
 | With `PURGE UNFINISHED` only: a sync delivered the state after training ended | `SYNC_REQUIRED` |
-| The last ready marker verified | `LAST_CHECKPOINT_UNVERIFIED` |
+| The last ready marker verified, and every match of the checkpoint glob and every queued registration is registered | `LAST_CHECKPOINT_UNVERIFIED` |
 | A completed training's results are published | `RESULTS_NOT_PUBLISHED` |
 | Every registered checkpoint has a verified OSS copy | `CHECKPOINT_NOT_ARCHIVED` |
 

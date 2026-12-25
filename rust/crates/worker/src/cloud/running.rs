@@ -1,5 +1,6 @@
 //! Run the job, then deliver its evidence.
 use super::*;
+use crate::checkpoint_scanner::Scanner;
 
 pub fn run_with_options(
     package: &Package,
@@ -10,23 +11,27 @@ pub fn run_with_options(
     prepare(package, runtime)?;
     let original = managed::inspect(&package.config)?;
     if original.phase == managed::Phase::Finished {
+        let mut scanner = Scanner::after_restart(package.checkpoint_archive_final_only);
         if package.checkpoint_archive {
-            crate::checkpoint_scanner::scan_final(package);
+            crate::checkpoint_scanner::scan_final(package, &mut scanner);
         }
         if package.result_upload {
             collect_lightweight_results(package);
         }
         prune_transient_state_dirs(package);
-        let _ = crate::cloud_exchange::drain(package, cancelled);
+        let delivered = crate::cloud_exchange::drain(package, cancelled).unwrap_or(false);
         if package.result_upload {
             report_deferred(crate::cloud_artifacts::publish(package));
+        }
+        if delivered && package.checkpoint_archive {
+            crate::cloud_checkpoints::register_rest(package, &mut scanner, cancelled);
         }
         report_archive(crate::cloud_checkpoints::archive(package, cancelled));
         return Ok(original);
     }
     let stop = std::sync::atomic::AtomicBool::new(false);
     let wake = (std::sync::Mutex::new(()), std::sync::Condvar::new());
-    let result = std::thread::scope(|scope| {
+    let (result, scanner) = std::thread::scope(|scope| {
         let stop_ref = &stop;
         let wake_ref = &wake;
         let sender = scope.spawn(move || {
@@ -79,20 +84,26 @@ pub fn run_with_options(
             wake.1.notify_all();
         }
         // A copy that failed never changes what training did.
-        if archiver.is_some_and(|archiver| archiver.join().is_err()) {
-            eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED; the copy beside training stopped");
-        }
+        let scanner = archiver.and_then(|archiver| {
+            let scanner = archiver.join().ok();
+            if scanner.is_none() {
+                eprintln!("ML_EXPD_CHECKPOINT_ARCHIVE=DEFERRED; the copy beside training stopped");
+            }
+            scanner
+        });
         if sender.join().is_err() {
-            return Err(managed::Error::Uncertain);
+            return (Err(managed::Error::Uncertain), scanner);
         }
-        result
+        (result, scanner)
     });
+    let mut scanner =
+        scanner.unwrap_or_else(|| Scanner::after_restart(package.checkpoint_archive_final_only));
     // Final off-thread scan after training exits (whether normally or via SIGTERM)
     // so the latest checkpoint written right before exit is registered and flushed.
     if (package.checkpoint_archive || package.checkpoint_glob.is_some())
         && !matches!(result, Err(managed::Error::Cancelled))
     {
-        crate::checkpoint_scanner::scan_final(package);
+        crate::checkpoint_scanner::scan_final(package, &mut scanner);
     }
     if result.is_ok() && package.result_upload {
         collect_lightweight_results(package);
@@ -120,6 +131,21 @@ pub fn run_with_options(
     }
     if result.is_ok() && package.result_upload {
         report_deferred(crate::cloud_artifacts::publish(package));
+    }
+    // The latest checkpoint went out with the end of the Run. Copy it before the others are
+    // hashed: a preempted machine can go away meanwhile.
+    if should_flush_checkpoints
+        && delivered
+        && detach_checkpoint_archive.is_none()
+        && !scanner.is_complete()
+    {
+        report_archive(crate::cloud_checkpoints::archive(package, &flush_cancel));
+    }
+    if result.is_ok()
+        && delivered
+        && (package.checkpoint_archive || package.checkpoint_glob.is_some())
+    {
+        crate::cloud_checkpoints::register_rest(package, &mut scanner, &flush_cancel);
     }
     // At the latest when the Attempt ends: on ephemeral containers/VMs, block until the
     // latest registered checkpoint finishes uploading to OSS and becomes VERIFIED. On
@@ -179,6 +205,7 @@ pub(super) fn seed_resume_state(package: &Package, cancelled: &AtomicBool) -> ma
                 || name == ".restore"
                 || name == "cache"
                 || name == ".cache"
+                || name == crate::checkpoint_scanner::UNREGISTERED
             {
                 continue;
             }
