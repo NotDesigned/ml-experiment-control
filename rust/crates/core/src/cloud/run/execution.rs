@@ -252,6 +252,17 @@ pub fn execution(
     {
         return Err(Error("frozen scheduling priority"));
     }
+    let oss_mounts: BTreeMap<String, String> = match run["native_cloud"].get("oss_mounts") {
+        None => BTreeMap::new(),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| Error("frozen object store mounts"))?,
+    };
+    // The program finds a mount only through the shared dataset of the same name.
+    if oss_mounts.keys().any(|name| {
+        package.config.shared_datasets.get(name) != Some(&crate::datasets::oss::mount_path(name))
+    }) {
+        return Err(Error("frozen object store mounts"));
+    }
     let command = package.download_command(&runtime.worker_path)?;
     let job = Job {
         project: project.clone(),
@@ -267,6 +278,7 @@ pub fn execution(
         max_time_seconds: request.walltime_seconds,
         priority: policy.as_ref().map(|p| p.priority).unwrap_or(5),
         read_only_storage: false,
+        oss_mounts,
     };
     let result = action::Execution {
         backend_id: request.executor,

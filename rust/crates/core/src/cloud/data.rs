@@ -121,6 +121,7 @@ pub fn materialization_job(
         max_time_seconds: 3600,
         priority: 5,
         read_only_storage: false,
+        oss_mounts: BTreeMap::new(),
     };
     job.validate()?;
     Ok(job)

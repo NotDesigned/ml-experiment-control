@@ -239,6 +239,7 @@ pub use state_purge::PurgeMode;
 mod synchronization;
 
 mod datasets;
+mod oss_datasets;
 mod oss_import;
 
 pub(super) mod debug;

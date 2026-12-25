@@ -302,6 +302,9 @@ async fn health(State(state): State<Arc<AppState>>) -> crate::http_effect::Reply
                     enabled.push("native-oss-dataset-import.v2");
                 }
             }
+            if cloud.lists_oss() {
+                enabled.push("oss-listing.v1");
+            }
             if cloud.has_exchange() {
                 enabled.extend([
                     "native-worker-observation.v1",

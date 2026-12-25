@@ -162,7 +162,7 @@ pub(crate) enum Data {
         #[arg(long)]
         alias: Option<String>,
     },
-    /// List retained dataset identities and delivery readiness; `--shared` lists pre-staged shared datasets across executors.
+    /// List retained dataset identities and delivery readiness; `--shared` lists shared datasets across executors and `--oss` the directories of the OSS bucket.
     #[command(visible_alias = "ls")]
     List {
         #[arg(long, short = 'p')]
@@ -172,6 +172,12 @@ pub(crate) enum Data {
         /// List operator-registered read-only shared datasets available across executors (zero backend query).
         #[arg(long)]
         shared: bool,
+        /// List one OSS directory with sizes, e.g. `--oss public/datasets/DIR/` or its full `oss://BUCKET/...` address (default `public/datasets/`).
+        #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["shared", "project", "executor"])]
+        oss: Option<String>,
+        /// Continue a long OSS listing with the token that it printed.
+        #[arg(long, value_name = "TOKEN", requires = "oss")]
+        page: Option<String>,
     },
     /// Bind or delete a project-scoped dataset short alias (`--data name=@ALIAS`).
     Alias {

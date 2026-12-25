@@ -86,6 +86,13 @@ impl Client {
     }
 
     pub fn start_exec(&self, body: &serde_json::Value) -> Result<serde_json::Value, Error> {
+        if !body["shared_data"].is_null() {
+            crate::session::require(
+                &self.health()?,
+                "oss-listing.v1",
+                "this server's exec cannot open --shared-data; upgrade the server",
+            )?;
+        }
         self.start_exec_with_sleep(body, std::thread::sleep)
     }
 

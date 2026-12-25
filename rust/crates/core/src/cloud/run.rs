@@ -53,6 +53,7 @@ impl Runtime {
             max_time_seconds: 1,
             priority: 5,
             read_only_storage: false,
+            oss_mounts: BTreeMap::new(),
         }
         .validate()
     }

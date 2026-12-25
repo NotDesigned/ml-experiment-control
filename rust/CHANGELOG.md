@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.37 (2026-12-25)
+
+- `ml-exp data ls --oss [DIR]` lists a directory of the OSS bucket with file sizes, below `public/datasets/` or the operator's own `datasets/`. FB-686e316a02809ae7.
+- `ml-exp exec --shared-data NAME` opens a shared dataset by name. On PAI it can also mount a directory below `public/datasets/` in OSS, read-only and without a copy. This mount is on trial, and Runs do not use it yet.
+
 ## 0.45.36 (2026-12-24)
 
 - `PROJECT_INACTIVE` tells a paused or archived Project from a name that does not exist. A name with the wrong case, such as `R-GDN` for `r-gdn`, used to read as an inactive Project. FB-51cf61dd11d70ba8, FB-195c2387a0451458, FB-92de005a7116d200, FB-a49e79ea2ff9252b.

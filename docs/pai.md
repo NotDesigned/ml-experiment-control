@@ -181,7 +181,7 @@ endpoint. Direct personal storage identities bind the endpoint and approved
 user, so identical container paths do not make another user's state reusable.
 
 DLC injects the approved personal role through `EnableCredentialInject` and
-`CredentialConfigItems`. A job's mounts are exactly the three above: the profile has
+`CredentialConfigItems`. A Run's mounts are exactly the three above: the profile has
 no other mount setting and refuses unknown fields. A declared `storage` is
 configuration, not proof that the remote mount works.
 
@@ -197,12 +197,16 @@ bytes. An alternative is an experiment-authored
 download script writing to persistent `DATA_DIR` before training. Successful
 image pulls do not prove general Internet connectivity for that script.
 
-Native OSS filesystem mounts remain **blocked and disabled** because provider
-mount authorization fails before user code starts. Neither the backend profile nor
-the DSW builder has a setting for one. Do not add OSS `Datasets` mounts by hand as a
-workaround, change the role, or make the bucket public. CPFS mounts and OSS object
-transfers are independent and remain the supported paths. No native-mount acceptance
-is claimed.
+Native OSS filesystem mounts remain **blocked and disabled** for Runs and DSW machines,
+because provider mount authorization failed on DSW before user code started. Neither the
+backend profile nor the DSW builder has a setting for one. Do not add OSS `Datasets`
+mounts by hand as a workaround, change the role, or make the bucket public. CPFS mounts
+and OSS object transfers are independent and remain the supported paths. No native-mount
+acceptance is claimed.
+
+One DLC path is on trial: `ml-exp exec --shared-data NAME` asks for a fourth, read-only
+source, `public/datasets/NAME/` at `/mnt/oss/NAME`, with the job's own personal role. No
+Run uses it.
 
 A Run created with `artifacts` and `exchange` configured copies every registered
 checkpoint to OSS while it trains, and the verified copy is the checkpoint's authority;

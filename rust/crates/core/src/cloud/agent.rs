@@ -151,6 +151,9 @@ impl Profile {
         {
             return Err(Error("agent resource limits"));
         }
+        if !job.oss_mounts.is_empty() {
+            return Err(Error("object store mounts need PAI"));
+        }
         request(
             self.endpoint(),
             Method::Post,

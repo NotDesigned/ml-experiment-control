@@ -21,6 +21,16 @@ impl From<crate::backends::cloud::Error> for Error {
                     "OSS_DATASET_SCOPE_DENIED",
                     "dataset object is outside the configured personal or public dataset prefixes",
                 ),
+                ("OSS_LISTING_UNSUPPORTED", _) => (
+                    501,
+                    "OSS_LISTING_UNSUPPORTED",
+                    "this server has no Alibaba Cloud OSS bucket configured, so there is nothing to list",
+                ),
+                ("OSS_LISTING_UNAVAILABLE", _) => (
+                    503,
+                    "OSS_LISTING_UNAVAILABLE",
+                    "the OSS bucket did not answer a directory listing; nothing was changed, try again",
+                ),
                 ("OSS_DATASET_READ_FAILED", _) => (
                     503,
                     "OSS_DATASET_READ_FAILED",
@@ -249,7 +259,7 @@ impl From<crate::backends::cloud::Error> for Error {
                 ("SHARED_DATASET_NOT_FOUND", _) => (
                     409,
                     "SHARED_DATASET_NOT_FOUND",
-                    "one or more requested --shared-data names are not registered on the target executor; inspect `ml-exp data ls --shared`",
+                    "a --shared-data name is neither registered on the executor nor a public OSS directory that it can mount; see `ml-exp data ls --shared` and `ml-exp data ls --oss`",
                 ),
                 ("RUN_ALREADY_EXISTS", _) => (
                     409,

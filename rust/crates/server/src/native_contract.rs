@@ -201,6 +201,12 @@ pub(crate) fn extend(document: &mut Value) {
         None,
     );
     insert(
+        "/api/oss-datasets",
+        "get",
+        "List one level of a directory of the configured OSS bucket: names, sizes and the next page. Optional prefix (default public/datasets/, and otherwise below one of the returned roots) and page (the previous reply's next). Reads no object and changes nothing.",
+        None,
+    );
+    insert(
         "/api/executors",
         "get",
         "Configured backend capabilities; no credentials, private paths or implicit provider query",

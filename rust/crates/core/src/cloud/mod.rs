@@ -226,6 +226,10 @@ pub struct Job {
     pub priority: u8,
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only_storage: bool,
+    /// Directories of the object store that PAI mounts read-only, by dataset name.
+    /// Absent, the job keeps the identity it had before mounts existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oss_mounts: BTreeMap<String, String>,
 }
 #[cfg(test)]
 mod tests;
@@ -277,6 +281,14 @@ impl Job {
         }
         if shell_join(&self.command)?.len() > MAX_GPU_COMMAND_BYTES && self.gpus > 0 {
             return Err(Error("command length"));
+        }
+        if self.oss_mounts.len() > 32
+            || self
+                .oss_mounts
+                .keys()
+                .any(|name| identity::validate_id(name).is_err())
+        {
+            return Err(Error("object store mounts"));
         }
         Ok(())
     }

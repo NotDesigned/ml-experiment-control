@@ -21,6 +21,7 @@ use std::{
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/api/oss-datasets", get(list_oss))
         .route(
             "/api/projects/{project}/dataset-aliases",
             get(aliases).post(set_alias),
@@ -74,6 +75,33 @@ async fn import_oss(
                 .map_err(Into::into)
         },
     )
+    .await
+}
+async fn list_oss(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+) -> http_effect::Reply {
+    let (mut prefix, mut page) = (None, None);
+    for (name, value) in api::parameters(raw.as_deref())? {
+        let slot = match name.as_str() {
+            "prefix" => &mut prefix,
+            "page" => &mut page,
+            _ => return Err(invalid()),
+        };
+        if slot.replace(value).is_some() {
+            return Err(invalid());
+        }
+    }
+    http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
+        api.cloud()
+            .ok_or_else(|| crate::backends::cloud::Error {
+                code: "OSS_LISTING_UNSUPPORTED".into(),
+                http_status: Some(501),
+                uncertain: false,
+            })?
+            .oss_listing(prefix.as_deref(), page.as_deref())
+            .map_err(Into::into)
+    })
     .await
 }
 fn invalid() -> Error {

@@ -65,6 +65,7 @@ fn safe_component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         && !matches!(s, "." | "..")
 }
+pub mod listing;
 mod oss_import;
 pub use oss_import::ObjectIdentity;
 

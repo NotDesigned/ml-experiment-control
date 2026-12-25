@@ -58,6 +58,7 @@ mod execute_once;
 mod gap_fills;
 mod metric_gap;
 mod observers;
+mod oss_mounts;
 mod other_backend;
 mod purges;
 mod routing;
@@ -98,6 +99,8 @@ const KINDS: [Kind; 1] = [Kind::Pai];
 struct World {
     row: Value,
     calls: Vec<String>,
+    /// The body of the last create request.
+    created: Option<Value>,
     lose_create_reply: bool,
     exists: bool,
     foreign: bool,
@@ -172,6 +175,7 @@ impl Transport for FakeProvider {
         world.calls.push(request.action.clone());
         let action = request.action.as_str();
         if matches!(action, "CreateJob" | "CreateTrainingJob") {
+            world.created = request.body.clone();
             if world.lose_create_reply {
                 return Err(cloud::Error {
                     code: "REPLY_LOST".into(),

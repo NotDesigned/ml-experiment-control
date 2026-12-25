@@ -30,8 +30,8 @@ PAI DLC is an opt-in single-node adapter; see [PAI configuration and limits](pai
 It supports quota queries, approved persistent Dataset mounts and worker
 transfers. Uploaded assets require configured personal OSS storage plus CPFS
 caching; an optional CPU collector supports data preparation and result sync.
-Native OSS filesystem mounts
-are provider-blocked and stay disabled.
+Native OSS filesystem mounts stay disabled for Runs, see
+[PAI data limits](pai.md#data-and-recovery-limits).
 
 The existing adapters declare:
 

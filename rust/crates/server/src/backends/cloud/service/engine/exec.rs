@@ -39,6 +39,9 @@ pub struct EphemeralExecRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub code_source_id: Option<String>,
+    /// Shared datasets, or public OSS directories that PAI mounts read-only.
+    #[serde(default)]
+    pub shared_data: Vec<String>,
 }
 
 fn default_cpus() -> u32 {

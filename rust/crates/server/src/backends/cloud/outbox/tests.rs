@@ -72,6 +72,7 @@ fn setup() -> (Job, Profile, Value) {
         max_time_seconds: 300,
         priority: 5,
         read_only_storage: false,
+        oss_mounts: Default::default(),
     };
     let profile = pai::Profile {
         region: "us-southeast-1".into(),

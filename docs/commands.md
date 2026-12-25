@@ -115,7 +115,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 |---|---|
 | `ml-exp data diagnose` | Inspect an existing PAI data copy with one read-only, zero-GPU diagnostic |
 | `ml-exp data import-oss` | Import a complete plain tar already in an approved OSS dataset prefix |
-| `ml-exp data list` | List retained dataset identities and delivery readiness |
+| `ml-exp data list` | List dataset identities and delivery readiness, shared datasets (`--shared`) or a directory of the OSS bucket (`--oss`) |
 | `ml-exp data alias` | Bind or delete a project-scoped dataset short alias |
 | `ml-exp data aliases` | List project-scoped dataset aliases |
 | `ml-exp data sync` | Copy or link a shared dataset to another executor |

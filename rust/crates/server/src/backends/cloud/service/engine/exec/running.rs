@@ -6,7 +6,7 @@ impl Service {
     /// the main Run registry.
     pub fn start_ephemeral_exec(
         &self,
-        req: EphemeralExecRequest,
+        mut req: EphemeralExecRequest,
         now: &str,
         cancelled: &AtomicBool,
     ) -> cloud::Result<Value> {
@@ -24,9 +24,12 @@ impl Service {
         {
             return Err(cloud::Error::configuration());
         }
-        if req.mount_runs.len() > 16 {
+        if req.mount_runs.len() > 16 || req.shared_data.len() > 32 {
             return Err(cloud::Error::configuration());
         }
+        let shared = self.shared_inputs(&req.executor, &req.shared_data)?;
+        ml_exp_core::environment::inject_shared_dataset_env(&mut req.env, &shared.paths)
+            .map_err(why!(cloud::Error::configuration()))?;
 
         let mut mounted_runs = BTreeMap::new();
         let mut env_aliases = BTreeMap::new();
@@ -213,6 +216,7 @@ impl Service {
             max_time_seconds: req.max_time_seconds.clamp(30, 14_400),
             priority: 5,
             read_only_storage: true,
+            oss_mounts: shared.mounts,
         };
         job.validate()
             .map_err(why!(cloud::Error::configuration()))?;
@@ -248,6 +252,7 @@ impl Service {
             "job_id": job_id,
             "image": image,
             "mounted_runs": mounted_runs,
+            "shared_datasets": shared.paths,
             "logs": [],
             "exit_code": Value::Null,
         }))

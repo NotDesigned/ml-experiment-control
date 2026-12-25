@@ -33,6 +33,7 @@ fn agent_profile_validates_and_compiles_requests() {
         max_time_seconds: 3600,
         priority: 5,
         read_only_storage: false,
+        oss_mounts: BTreeMap::new(),
     };
     let req = profile.create_request(&job).unwrap();
     assert_eq!(req.action, "CreateAgentJob");

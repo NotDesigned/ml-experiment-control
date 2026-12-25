@@ -14,7 +14,7 @@ tree live there, and it is the only storage training reads and writes.
 On cloud backends, objects in OSS carry dataset parts and result archives between the
 client and primary storage. The platform and the client move those objects through
 signed part URLs, so a dataset's bytes do not pass through the API host.
-Training code never reads or writes there, and no OSS path is mounted. Slurm uses no
+Training code never reads or writes there, and a Run mounts no OSS path. Slurm uses no
 object store: parts arrive over SSH and its archive stays on shared storage.
 
 On PAI, OSS is also where registered checkpoints are kept. In a Run that copies
@@ -312,11 +312,41 @@ Downloads obtain object-part tickets, verify the archive and every file, and pub
 one tar file at `--output`, which must not already exist. They do not unpack it.
 Dataset downloads send no result ACK and never delete the dataset or the original
 object. Bucket, endpoint, prefix and credentials are
-operator configuration; credentials are not sent to clients. Native OSS
-filesystem mounts remain disabled; CPFS supplies the training filesystem.
+operator configuration; credentials are not sent to clients. A Run mounts no OSS
+path; CPFS supplies the training filesystem.
+
+## Directories of the OSS bucket
+
+`ml-exp data ls --oss` lists one level of a directory in the configured bucket, with
+the size of each file. It reads no object. Two directories are open: `public/datasets/`,
+which is the default, and `users/USER/datasets/` of the operator's own OSS prefix.
+
+```bash
+ml-exp data ls --oss
+ml-exp data ls --oss public/datasets/fineweb-edu/
+ml-exp data ls --oss oss://BUCKET/public/datasets/fineweb-edu/sample/
+```
+
+One reply holds at most 1000 names. A longer directory prints the command for the next
+page. Every client of the server sees the same names, because all of them use one API
+token.
+
+A zero-GPU `exec` on PAI can open one directory below `public/datasets/` without a copy.
+PAI mounts it read-only at `/mnt/oss/NAME` with the personal role that the job already
+holds, and `ML_EXP_SHARED_<NAME>` holds the path:
+
+```bash
+ml-exp exec --executor pai-h200 --shared-data fineweb-edu -- ls /mnt/oss/fineweb-edu
+```
+
+The mount is on trial and only `exec` asks for one, see
+[PAI data limits](pai.md#data-and-recovery-limits). A mounted directory has no hash: its
+files can change between two jobs. Use `--data` when a Run must name its exact bytes.
 
 ## Native HTTP endpoints
 
+- `GET /api/oss-datasets`: one level of a bucket directory; optional `prefix` and `page`,
+  the previous reply's `next`. Health lists `oss-listing.v1`.
 - `GET/POST /api/projects/P/datasets/E`: list assets or begin a definition.
 - `GET /api/projects/P/datasets/E/A`: retained state.
 - `PUT /api/projects/P/datasets/E/A/parts/NUMBER/SHA256`: exact raw part bytes, through

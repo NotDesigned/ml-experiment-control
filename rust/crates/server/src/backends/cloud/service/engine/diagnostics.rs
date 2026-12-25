@@ -60,6 +60,7 @@ fn compiled(parent: &Job, lineage: &Value, config: &Value, script: &str) -> clou
     job.memory_gb = 4;
     job.max_time_seconds = 300;
     job.read_only_storage = true;
+    job.oss_mounts.clear();
     job.command = vec![
         "python3".into(),
         "-c".into(),

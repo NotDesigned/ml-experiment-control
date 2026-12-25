@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod browse;
 mod transfer;
+pub use browse::list_oss;
 pub use transfer::{download, list, upload, upload_with};
 
 /// v2: each part is sent with its CRC-64/XZ, which the server compares with the object

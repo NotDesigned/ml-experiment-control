@@ -1,5 +1,5 @@
 //! The table of several backends and shared datasets.
-use super::*;
+use super::{compact_status::shell_quote_arg, *};
 
 /// Format compact `STEP / LATEST_METRIC` cell for `list` and `ps`, appending
 /// `/total_steps (pct%, ~ETA)` and `tok/s` when available on active Runs.
@@ -301,6 +301,60 @@ pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str
         rows.len(),
         fmt_table(&headers, &rows)
     )
+}
+
+/// One directory of the OSS bucket: its directories, its files and where to go on.
+pub fn oss_listing(value: &Value) -> String {
+    let bucket = text(get(value, "bucket"), "unknown");
+    let here = format!("oss://{bucket}/{}", text(get(value, "prefix"), ""));
+    let list = |name: &str| {
+        get(value, name)
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
+    let (directories, files) = (list("directories"), list("files"));
+    let mut out = format!(
+        "{here} ({} directories, {} files)",
+        directories.len(),
+        files.len()
+    );
+    let mut rows: Vec<Vec<String>> = directories
+        .iter()
+        .map(|name| vec![text(name, "-"), "-".to_owned(), "-".to_owned()])
+        .collect();
+    rows.extend(files.iter().map(|file| {
+        vec![
+            text(get(file, "name"), "-"),
+            bytes(get(file, "bytes")).unwrap_or_else(|_| "-".to_owned()),
+            text(get(file, "modified"), "-"),
+        ]
+    }));
+    if !rows.is_empty() {
+        let headers = ["NAME", "SIZE", "MODIFIED"].map(str::to_owned);
+        out.push_str(&format!("\n{}", fmt_table(&headers, &rows)));
+    }
+    // Whoever fills the bucket chose these names, and a reader may paste the command.
+    let command = |place: &str| format!("ml-exp data ls --oss {}", shell_quote_arg(place));
+    if let Some(name) = directories.first() {
+        let inside = format!("{here}{}", text(name, "DIR/"));
+        out.push_str(&format!("\nLook inside: {}", command(&inside)));
+    }
+    let next = text(get(value, "next"), "");
+    if !next.is_empty() {
+        out.push_str(&format!(
+            "\nMore names follow: {} --page {}",
+            command(&here),
+            shell_quote_arg(&next)
+        ));
+    }
+    let prefix = get(value, "prefix").as_str().unwrap_or_default();
+    for root in list("roots") {
+        if root.as_str().is_some_and(|root| !prefix.starts_with(root)) {
+            out.push_str(&format!("\nAlso: oss://{bucket}/{}", text(root, "")));
+        }
+    }
+    out
 }
 
 pub fn dataset_aliases(value: &Value) -> String {

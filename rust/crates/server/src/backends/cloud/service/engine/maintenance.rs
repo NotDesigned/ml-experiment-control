@@ -212,6 +212,8 @@ impl Service {
         }
         job.gpus = 0;
         job.priority = 5;
+        // Only the program reads a dataset. A mount that fails must not stop this job.
+        job.oss_mounts.clear();
         let plan_json = String::from_utf8(encode(plan)?).map_err(why!(cloud::Error::evidence()))?;
         let channel_json =
             String::from_utf8(encode(&channel)?).map_err(why!(cloud::Error::evidence()))?;

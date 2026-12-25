@@ -128,6 +128,7 @@ impl Service {
                 max_time_seconds: run.walltime_seconds,
                 priority: run.scheduling.as_ref().map(|s| s.priority).unwrap_or(5),
                 read_only_storage: false,
+                oss_mounts: BTreeMap::new(),
             };
             backend
                 .adapter

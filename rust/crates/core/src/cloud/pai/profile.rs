@@ -1,5 +1,10 @@
 //! The approved PAI profile and the requests it permits.
 use super::*;
+use crate::datasets::oss;
+
+/// The mount options that PAI documents for public data that nobody changes meanwhile:
+/// <https://help.aliyun.com/zh/pai/use-oss>.
+const OSS_READ_ONLY: &str = r#"{"fs.jindo.args":"-oro -oattr_timeout=7200 -oentry_timeout=7200 -onegative_timeout=7200 -okernel_cache -ono_symlink"}"#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +182,16 @@ impl Profile {
             for mount in &mut mounts {
                 mount["MountAccess"] = json!("RO");
             }
+        }
+        for (name, uri) in &job.oss_mounts {
+            // The role is the one that the job already holds, so a mount grants it nothing.
+            let role = self
+                .storage
+                .as_ref()
+                .map(|storage| &storage.role_arn)
+                .filter(|_| oss::is_mount_uri(uri, &self.region, name))
+                .ok_or(Error("object store mounts"))?;
+            mounts.push(json!({"Uri":uri,"MountPath":oss::mount_path(name),"MountAccess":"RO","RoleArn":role,"Options":OSS_READ_ONLY}));
         }
         let mut document = json!({"WorkspaceId":self.workspace_id,"ResourceId":self.quota_id,"DisplayName":job.name()?,"JobType":"PyTorchJob","Accessibility":"PRIVATE",
             "UserCommand":shell_join(&job.command)?,"JobMaxRunningTimeMinutes":job.max_time_seconds.div_ceil(60),"Priority":job.priority,

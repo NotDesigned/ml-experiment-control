@@ -9,6 +9,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
         executor,
         project,
         mount_runs,
+        shared_data,
         script,
         with_code,
         exclude,
@@ -94,7 +95,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
         .into_iter()
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "executor": resolved_executor,
         "project": resolved_project,
         "mount_runs": mount_runs,
@@ -108,6 +109,10 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
         "env": env_map,
         "code_source_id": code_source_id,
     });
+    // Absent unless used, because an older server refuses a field that it does not know.
+    if !shared_data.is_empty() {
+        body["shared_data"] = serde_json::json!(shared_data);
+    }
     let mut doc = client.start_exec(&body)?;
     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();
     let kind = doc["kind"].as_str().unwrap_or("pai-dlc").to_owned();

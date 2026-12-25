@@ -2,6 +2,7 @@ use super::*;
 
 mod compilation;
 mod contracts;
+mod oss_mounts;
 mod quota;
 mod shared_data;
 use compilation::compiled_with_worker;
@@ -25,6 +26,7 @@ fn job() -> Job {
         max_time_seconds: 86400,
         priority: 5,
         read_only_storage: false,
+        oss_mounts: BTreeMap::new(),
     }
 }
 fn pai() -> pai::Profile {

@@ -63,7 +63,11 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                             )?)?;
                             ctx.show(value, presentation::dataset_upload)
                         }
-                        Data::List { project, executor, shared } => {
+                        Data::List { oss: Some(directory), page, .. } => ctx.show(
+                            datasets::list_oss(client, &directory, page.as_deref(), &health)?,
+                            presentation::oss_listing,
+                        ),
+                        Data::List { project, executor, shared, .. } => {
                             if shared {
                                 let execs = client.get("/api/executors")?;
                                 if let Some(ref ex) = executor {

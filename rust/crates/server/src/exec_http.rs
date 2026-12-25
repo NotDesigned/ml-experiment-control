@@ -52,6 +52,8 @@ struct ExecBody {
     env: BTreeMap<String, String>,
     #[serde(default)]
     code_source_id: Option<String>,
+    #[serde(default)]
+    shared_data: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +293,7 @@ async fn start_exec(
                 image: req.image,
                 env: req.env,
                 code_source_id: req.code_source_id,
+                shared_data: req.shared_data,
             };
             return cloud
                 .start_ephemeral_exec(creq, &now, &cancelled)
@@ -303,6 +306,13 @@ async fn start_exec(
                     422,
                     "EXEC_GPUS_UNSUPPORTED",
                     "exec and attach-eval run on the Slurm login node, which has no GPU. Use `ml-exp submit --gpus N` for GPU work, or pass `--gpus 0` to run on CPU",
+                ));
+            }
+            if !req.shared_data.is_empty() {
+                return Err(error(
+                    422,
+                    "EXEC_SHARED_DATA_UNSUPPORTED",
+                    "exec --shared-data needs a PAI or agent executor. On Slurm, read the path that `ml-exp data ls --shared` shows",
                 ));
             }
             let sreq = SlurmExecRequest {

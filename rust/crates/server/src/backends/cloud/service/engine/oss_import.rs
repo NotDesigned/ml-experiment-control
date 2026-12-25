@@ -244,6 +244,7 @@ impl Service {
                     max_time_seconds: 3600,
                     priority: 5,
                     read_only_storage: true,
+                    oss_mounts: BTreeMap::new(),
                 };
                 job.validate()
                     .map_err(why!(cloud::Error::configuration()))?;

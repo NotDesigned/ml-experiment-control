@@ -21,7 +21,7 @@ mod step_table;
 mod tables;
 use backend_parts::{agent_lines, placement_lines, self_quota_lines};
 use backend_table::format_progress_metric_cell;
-pub use backend_table::{backend_multi_table, dataset_aliases, shared_datasets_table};
+pub use backend_table::{backend_multi_table, dataset_aliases, oss_listing, shared_datasets_table};
 use backend_text::backend_details;
 pub use compact_status::{
     compact_status_json, compact_status_table, compact_status_table_with_options, glob_match,

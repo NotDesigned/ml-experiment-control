@@ -96,6 +96,8 @@ impl Sync {
         .map_err(|_| Error("sync identity"))?[..32]
             .into();
         job.gpus = 0;
+        // Only the program reads a dataset. A mount that fails must not stop this job.
+        job.oss_mounts.clear();
         ResultJobLimits::default().apply(&mut job);
         job.command.push("--sync".into());
         job.validate()?;
@@ -176,6 +178,7 @@ mod sync_retry_tests {
             max_time_seconds: 86400,
             priority: 5,
             read_only_storage: false,
+            oss_mounts: BTreeMap::new(),
         };
         let request = SyncRetry {
             expected_failed_job_id: "dlc-original".into(),

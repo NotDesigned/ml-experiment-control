@@ -287,6 +287,9 @@ pub(crate) struct ExecArgs {
         value_delimiter = ','
     )]
     pub(crate) mount_runs: Vec<String>,
+    /// Read-only dataset by name (repeatable): a shared dataset of the executor or, on PAI, a directory below `public/datasets/` in OSS, mounted at `/mnt/oss/<NAME>` (sets `ML_EXP_SHARED_<NAME>`, `SHARED_DATASETS_JSON`).
+    #[arg(long = "shared-data", value_name = "NAME")]
+    pub(crate) shared_data: Vec<String>,
     /// Optional local script file to upload inline (up to 512 KiB) and run (`$ML_EXP_SCRIPT`).
     /// For PAI DLC, ml-exp limits the full shell-quoted UserCommand to 32 KiB,
     /// including the launcher, compressed or plain script, environment and code delivery metadata.
