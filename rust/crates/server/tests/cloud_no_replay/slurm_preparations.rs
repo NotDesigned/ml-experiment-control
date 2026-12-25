@@ -331,6 +331,46 @@ async fn a_slurm_preparation_submits_through_slurm_and_repeats_from_saved_state(
     }
 }
 
+#[tokio::test]
+async fn a_cloud_404_preparation_falls_back_to_slurm_with_http_claimed_advance() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let side = slurm_preparation_side(&f, true);
+        let app = routing_app(
+            &f,
+            routing_api(&f, Some(side.slurm.clone()), Some(side.cloud.clone())),
+        );
+        let request = slurm_preparation(&side.runtime_id, REQUEST_A, "cloud-404-fallback");
+        let id = preparation_request(request.clone()).id("demo").unwrap();
+        let prepared = side
+            .slurm
+            .experiment_prepare("demo", preparation_request(request))
+            .unwrap();
+        assert_eq!(prepared["preparation_id"], id);
+
+        let show = format!("{PREPARATIONS}/{id}");
+        let (status, shown) = routed(&app, "GET", &show, "").await;
+        assert_eq!(status, 200, "{shown}");
+        assert_eq!(shown["status"], "PREPARED");
+        assert_eq!(shown["preparation_id"], id);
+
+        let advance = format!("{show}/continue");
+        let body = json!({"confirmation":format!("PREPARE {id}")}).to_string();
+        let (status, ready) = routed(&app, "POST", &advance, &body).await;
+        assert_eq!(status, 200, "{ready}");
+        assert_eq!(ready["status"], "READY");
+        assert_eq!(ready["submission"]["status"], "PREPARED");
+        assert_eq!(ready["scheduler_submitted"], false);
+        assert!(
+            f.run_directory("cloud-404-fallback")
+                .join("manifest.json")
+                .exists()
+        );
+        assert!(f.provider.calls().is_empty());
+        assert!(!side.ssh_calls.exists());
+    }
+}
+
 #[test]
 fn a_slurm_preparation_that_lost_its_finish_reaches_the_same_action() {
     let f = Fixture::new(Kind::Pai);
