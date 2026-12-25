@@ -170,6 +170,24 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
 }
 
 #[test]
+fn transient_results_unavailability_is_friction_without_server_detail() {
+    for code in ["API_ERROR", "SERVICE_UNAVAILABLE", "GATEWAY_UNAVAILABLE"] {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            503,
+            Some(code),
+            None,
+            br#"{"detail":"private synthetic detail"}"#,
+            "",
+            0,
+        );
+        assert_eq!(
+            classify("results", None, Some(&Error::Http(Box::new(failure)))),
+            Some(("friction", format!("HTTP 503 {code}")))
+        );
+    }
+}
+
+#[test]
 fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
     for (detail, label) in [
         (

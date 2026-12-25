@@ -147,8 +147,18 @@ fn classify(
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
                 let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                // These server errors are bounded, retryable availability failures.
+                let unavailable = f.status == 503
+                    && matches!(
+                        f.error_code.as_str(),
+                        "API_ERROR" | "SERVICE_UNAVAILABLE" | "GATEWAY_UNAVAILABLE" | ""
+                    );
                 (
-                    if waits { "friction" } else { "bug" },
+                    if waits || unavailable {
+                        "friction"
+                    } else {
+                        "bug"
+                    },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
