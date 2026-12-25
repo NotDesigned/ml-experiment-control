@@ -147,9 +147,27 @@ fn classify(
                 // A result that is not published yet is an ordinary wait.
                 let waits = ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"];
                 let waits = f.status == 409 && waits.contains(&f.error_code.as_str());
+                let unavailable = command == "wait"
+                    && f.status == 503
+                    && matches!(
+                        f.error_code.as_str(),
+                        "API_ERROR" | "SERVICE_UNAVAILABLE" | "GATEWAY_UNAVAILABLE" | ""
+                    );
                 (
-                    if waits { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
+                    if waits || unavailable {
+                        "friction"
+                    } else {
+                        "bug"
+                    },
+                    if unavailable {
+                        format!(
+                            "WAIT_API_UNAVAILABLE: HTTP {} {}",
+                            f.status,
+                            code(&f.error_code)
+                        )
+                    } else {
+                        format!("HTTP {} {}", f.status, code(&f.error_code))
+                    },
                 )
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),

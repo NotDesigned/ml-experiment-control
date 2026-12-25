@@ -116,6 +116,25 @@ fn submit_validation_names_the_option_and_hides_its_value() {
 }
 
 #[test]
+fn wait_503_is_reported_as_service_unavailable_with_safe_cause() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("API_ERROR"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("wait", None, Some(&Error::Http(Box::new(failure)))),
+        Some((
+            "friction",
+            "WAIT_API_UNAVAILABLE: HTTP 503 API_ERROR".into()
+        ))
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(
