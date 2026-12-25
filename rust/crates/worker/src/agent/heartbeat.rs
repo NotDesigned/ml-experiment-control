@@ -160,6 +160,9 @@ impl Heartbeat {
                         pid_alive: pid_is_alive(job.pid),
                     });
                 }
+                for (exec_id, gpus) in &st.execs {
+                    leased_gpu_to_job.extend(gpus.iter().map(|gpu| (*gpu, exec_id.clone())));
+                }
 
                 let gpu_hbs: Vec<GpuHeartbeat> = gpu_samples
                     .iter()
@@ -294,12 +297,39 @@ pub(super) fn stop_children(shared: &Mutex<SharedState>, work_root: &Path, ephem
     }
 }
 
-/// Replace this process with the upgraded binary. Returns only on failure.
-pub(super) fn exec_in_place(self_exe: &Path, saved_argv: &[OsString]) -> String {
+/// When this machine goes. An upgrade restarts the agent but not the session: `inherited` is
+/// what the agent before it left in its environment.
+pub(super) fn session_deadline(
+    hours: Option<f64>,
+    now_unix: i64,
+    inherited: Option<&str>,
+) -> Option<i64> {
+    let hours = hours.filter(|h| *h > 0.0 && h.is_finite())?;
+    inherited
+        .and_then(|deadline| deadline.parse().ok())
+        .or(Some(now_unix + (hours * 3600.0) as i64))
+}
+
+/// The upgraded binary in the place of this process.
+pub(super) fn upgraded(
+    self_exe: &Path,
+    saved_argv: &[OsString],
+    deadline_unix: Option<i64>,
+) -> Command {
     let mut cmd = Command::new(self_exe);
-    if saved_argv.len() > 1 {
-        cmd.args(&saved_argv[1..]);
+    cmd.args(saved_argv.iter().skip(1));
+    if let Some(deadline) = deadline_unix {
+        cmd.env(DEADLINE_ENV, deadline.to_string());
     }
-    let err = cmd.exec();
+    cmd
+}
+
+/// Replace this process with the upgraded binary. Returns only on failure.
+pub(super) fn exec_in_place(
+    self_exe: &Path,
+    saved_argv: &[OsString],
+    deadline_unix: Option<i64>,
+) -> String {
+    let err = upgraded(self_exe, saved_argv, deadline_unix).exec();
     format!("in-place exec() of {} failed: {err}", self_exe.display())
 }

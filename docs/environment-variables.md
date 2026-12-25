@@ -60,6 +60,7 @@ The programs set these for each other. Do not set them.
 | `ML_EXPD_UPLOAD_TOKEN`, `ML_EXPD_BOOTSTRAP_TOKEN`, `ML_EXPD_WORKER_BOOTSTRAPPED` | Start of a cloud worker |
 | `ML_EXP_PACKAGE_TOKEN`, `ML_EXP_AGENT_PACKAGE_TOKEN` | A worker process that fetches a package |
 | `ML_EXP_USE_PROXY` | Workers that an agent starts with its proxy setting |
+| `ML_EXP_AGENT_DEADLINE_UNIX` | An upgraded agent, which keeps the end of the session of its machine |
 | `ML_EXP_AGENT_EPHEMERAL` | A job on an agent whose machine does not persist |
 | `ML_EXPD_BAREMETAL_CONFIG` | The bare-metal scheduler commands |
 | `ML_EXPD_BACKFILL` | A marker in the output of the Slurm queue query |

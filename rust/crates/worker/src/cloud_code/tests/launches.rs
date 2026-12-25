@@ -102,6 +102,55 @@ fn the_real_launch_starts_in_the_delivered_tree_with_its_environment() {
 }
 
 #[test]
+fn a_file_is_read_from_the_code_before_its_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("runs");
+    let (manifest, content) = source(&[
+        ("a.py", &b"1\n"[..], false),
+        ("requirements-agent.txt", &b"einops\n"[..], false),
+        ("train.py", &b"2\n"[..], false),
+    ]);
+    let mut package = launch::compile(launch::Input {
+        root: root.to_str().unwrap(),
+        project: "demo",
+        run: "train",
+        attempt: "attempt-001",
+        workdir: "/workspace",
+        argv: &["/bin/true".into()],
+        timeout_seconds: 30,
+        worker_sha256: &format!("sha256:{}", "a".repeat(64)),
+        storage: StorageLayout {
+            mount: temp.path().into(),
+            runs: root.clone(),
+            datasets: temp.path().join("datasets"),
+        },
+        channel: Channel {
+            url: "https://127.0.0.1:1/api/worker-exchange/demo/train/attempt-001".into(),
+            token: "b".repeat(64),
+        },
+    })
+    .unwrap();
+    package.code_source_id = Some(manifest.source_id.clone());
+    let listing = serde_json::to_vec(&manifest).unwrap();
+    let mut changed = content.clone();
+    changed["1\n".len()] ^= 1;
+    let mut read = |content: Vec<u8>| {
+        let (url, thread) = server(vec![(200, listing.clone()), (200, content)]);
+        package.channel = Channel {
+            url,
+            token: "fixture-token".into(),
+        };
+        let path = "requirements-agent.txt";
+        let read = read_package_code_file(&package, path, 1024, &AtomicBool::new(false));
+        assert_eq!(thread.join().unwrap(), ["/code", "/code-content"]);
+        read
+    };
+    assert_eq!(read(content).unwrap().unwrap(), b"einops\n");
+    let refused = message(read(changed).unwrap_err());
+    assert!(refused.contains("SHA-256 mismatch"), "{refused}");
+}
+
+#[test]
 fn delivered_code_with_datasets_and_mounted_runs_links_inputs_after_verification() {
     use ml_exp_core::{
         artifacts::FileReceipt,

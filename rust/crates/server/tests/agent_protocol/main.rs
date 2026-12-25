@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Cursor, os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 
+mod enrolment;
 mod execution;
 mod persistence;
 mod standby;

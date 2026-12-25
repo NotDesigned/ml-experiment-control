@@ -4,7 +4,8 @@
 //! (or sets `ML_EXP_AGENT_REQUIREMENTS=<rel_path>`), the worker builds a
 //! `--system-site-packages` venv under `<work_root>/.venvs/<sha256[:16]>` that
 //! inherits the host's preinstalled PyTorch/CUDA stack (e.g. Google Colab) and
-//! installs only the delta requirements via `uv` (falling back to `pip`).
+//! installs only the delta requirements. `pip` does that, because `uv` does not count
+//! inherited packages and would install PyTorch again.
 use crate::managed::{Error, Result};
 use ml_exp_core::cloud::{
     agent::{AGENT_REQUIREMENTS_ENV, DEFAULT_AGENT_REQUIREMENTS_FILE, validate_requirements_path},
@@ -23,6 +24,15 @@ use std::{
 
 const MAX_REQUIREMENTS_BYTES: u64 = 256 * 1024;
 const READY_MARKER: &str = ".ready";
+/// A venv made from another venv inherits only from the interpreter behind both. This adds
+/// the packages of the one that runs it.
+const INHERIT: &str = r#"
+import pathlib, sys, sysconfig
+own = sysconfig.get_path("purelib", vars={"base": sys.argv[1]})
+paths = dict.fromkeys(sysconfig.get_path(name) for name in ("purelib", "platlib"))
+lines = [f"import site; site.addsitedir({path!r})\n" for path in paths]
+pathlib.Path(own, "ml-exp-base.pth").write_text("".join(lines))
+"#;
 
 fn has_meaningful_requirements(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).ok().is_some_and(|text| {
@@ -59,10 +69,10 @@ fn probe_python_version(python: &Path) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-pub fn venv_cache_key(base_python_real: &str, py_version: &str, req_bytes: &[u8]) -> String {
+pub fn venv_cache_key(base_python: &str, py_version: &str, req_bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"ml-exp-agent-venv.v1\0");
-    hasher.update(base_python_real.as_bytes());
+    hasher.update(b"ml-exp-agent-venv.v2\0");
+    hasher.update(base_python.as_bytes());
     hasher.update(b"\0");
     hasher.update(py_version.as_bytes());
     hasher.update(b"\0");
@@ -160,9 +170,8 @@ pub fn prepare_delta_venv(
         .ok_or_else(|| {
             Error::Bootstrap("cannot build agent delta venv: no python3 found in PATH".into())
         })?;
-    let base_real = fs::canonicalize(&base_python).unwrap_or_else(|_| base_python.clone());
     let py_ver = probe_python_version(&base_python);
-    let key = venv_cache_key(&base_real.to_string_lossy(), &py_ver, &req_bytes);
+    let key = venv_cache_key(&base_python.to_string_lossy(), &py_ver, &req_bytes);
 
     let venvs_root = package.storage.mount.join(".venvs");
     fs::create_dir_all(&venvs_root).map_err(|e| {
@@ -191,101 +200,25 @@ pub fn prepare_delta_venv(
         );
     } else {
         let started = Instant::now();
-        let pid = std::process::id();
-        let staging_dir = venvs_root.join(format!(".tmp-{key}-{pid}"));
-        let staging_req = venvs_root.join(format!(".req-{key}-{pid}.txt"));
-        let _ = fs::remove_dir_all(&staging_dir);
-        fs::write(&staging_req, &req_bytes).map_err(|e| {
+        let requirements = venvs_root.join(format!(".req-{key}-{}.txt", std::process::id()));
+        fs::write(&requirements, &req_bytes).map_err(|e| {
             Error::Bootstrap(format!(
                 "failed to stage requirements file '{rel_path}': {e}"
             ))
         })?;
-
-        let uv_bin = find_in_path("uv", &current_path);
-        let tool = if uv_bin.is_some() { "uv" } else { "pip" };
-        eprintln!(
-            "ML_EXPD_AGENT_VENV=BUILDING key={key} tool={tool} python={py_ver} file={rel_path}"
-        );
-
-        let build_res: std::result::Result<(), String> = (|| {
-            if let Some(uv) = &uv_bin {
-                let st_create = Command::new(uv)
-                    .args(["venv", "--system-site-packages", "--python"])
-                    .arg(&base_python)
-                    .arg(&staging_dir)
-                    .env("PATH", &current_path)
-                    .output()
-                    .map_err(|e| format!("failed to spawn uv venv: {e}"))?;
-                if !st_create.status.success() {
-                    return Err(format!(
-                        "uv venv failed: {}",
-                        summarize_output(&st_create.stderr, &st_create.stdout)
-                    ));
-                }
-                let st_install = Command::new(uv)
-                    .args(["pip", "install", "--python"])
-                    .arg(staging_dir.join("bin/python"))
-                    .arg("-r")
-                    .arg(&staging_req)
-                    .env("PATH", &current_path)
-                    .output()
-                    .map_err(|e| format!("failed to spawn uv pip install: {e}"))?;
-                if !st_install.status.success() {
-                    return Err(format!(
-                        "uv pip install -r {rel_path} failed: {}",
-                        summarize_output(&st_install.stderr, &st_install.stdout)
-                    ));
-                }
-            } else {
-                let st_create = Command::new(&base_python)
-                    .args(["-m", "venv", "--system-site-packages"])
-                    .arg(&staging_dir)
-                    .env("PATH", &current_path)
-                    .output()
-                    .map_err(|e| format!("failed to spawn python -m venv: {e}"))?;
-                if !st_create.status.success() {
-                    return Err(format!(
-                        "python -m venv --system-site-packages failed: {}",
-                        summarize_output(&st_create.stderr, &st_create.stdout)
-                    ));
-                }
-                let st_install = Command::new(staging_dir.join("bin/python"))
-                    .args([
-                        "-m",
-                        "pip",
-                        "install",
-                        "--disable-pip-version-check",
-                        "--no-input",
-                        "-r",
-                    ])
-                    .arg(&staging_req)
-                    .env("PATH", &current_path)
-                    .output()
-                    .map_err(|e| format!("failed to spawn pip install: {e}"))?;
-                if !st_install.status.success() {
-                    return Err(format!(
-                        "pip install -r {rel_path} failed: {}",
-                        summarize_output(&st_install.stderr, &st_install.stdout)
-                    ));
-                }
-            }
-            if venv_dir.exists() {
-                let _ = fs::remove_dir_all(&venv_dir);
-            }
-            fs::rename(&staging_dir, &venv_dir)
-                .map_err(|e| format!("failed to publish agent venv: {e}"))?;
-            fs::write(&ready_file, format!("{key}\n{py_ver}\n{tool}\n"))
-                .map_err(|e| format!("failed to write venv ready marker: {e}"))?;
-            Ok(())
-        })();
-
-        let _ = fs::remove_file(&staging_req);
-        if let Err(msg) = build_res {
-            let _ = fs::remove_dir_all(&staging_dir);
+        eprintln!("ML_EXPD_AGENT_VENV=BUILDING key={key} python={py_ver} file={rel_path}");
+        let built =
+            build_venv(&base_python, &current_path, &venv_dir, &requirements).and_then(|()| {
+                fs::write(&ready_file, format!("{key}\n{py_ver}\n"))
+                    .map_err(|e| format!("failed to write venv ready marker: {e}"))
+            });
+        let _ = fs::remove_file(&requirements);
+        if let Err(msg) = built {
+            let _ = fs::remove_dir_all(&venv_dir);
             return Err(Error::Bootstrap(msg));
         }
         eprintln!(
-            "ML_EXPD_AGENT_VENV=READY key={key} tool={tool} elapsed_ms={}",
+            "ML_EXPD_AGENT_VENV=READY key={key} elapsed_ms={}",
             started.elapsed().as_millis()
         );
     }
@@ -314,6 +247,57 @@ pub fn prepare_delta_venv(
     Ok(())
 }
 
+/// Build the environment at its final path, which the installer writes into every command.
+/// The caller holds its lock, and nobody uses it without the ready marker.
+fn build_venv(
+    base_python: &Path,
+    path_env: &str,
+    venv: &Path,
+    requirements: &Path,
+) -> std::result::Result<(), String> {
+    let _ = fs::remove_dir_all(venv);
+    let run = |step: &str, command: &mut Command| -> std::result::Result<(), String> {
+        let output = command
+            .env("PATH", path_env)
+            .output()
+            .map_err(|e| format!("failed to spawn {step}: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let said = summarize_output(&output.stderr, &output.stdout);
+        Err(format!("{step} failed: {said}"))
+    };
+    if let Some(uv) = find_in_path("uv", path_env) {
+        let options = ["venv", "--seed", "--system-site-packages", "--python"];
+        let mut create = Command::new(uv);
+        run("uv venv", create.args(options).arg(base_python).arg(venv))?;
+    } else {
+        let mut create = Command::new(base_python);
+        run(
+            "python -m venv",
+            create
+                .args(["-m", "venv", "--system-site-packages"])
+                .arg(venv),
+        )?;
+    }
+    let base = base_python.parent().and_then(Path::parent);
+    if base.is_some_and(|base| base.join("pyvenv.cfg").is_file()) {
+        let mut inherit = Command::new(base_python);
+        run(
+            "adding the packages of the runtime",
+            inherit.args(["-c", INHERIT]).arg(venv),
+        )?;
+    }
+    let mut install = Command::new(venv.join("bin/python"));
+    run(
+        "pip install",
+        install
+            .args(["-m", "pip", "install", "--disable-pip-version-check"])
+            .args(["--no-input", "-r"])
+            .arg(requirements),
+    )
+}
+
 fn summarize_output(stderr: &[u8], stdout: &[u8]) -> String {
     let raw = if !stderr.is_empty() { stderr } else { stdout };
     let text = String::from_utf8_lossy(raw);
@@ -339,5 +323,55 @@ mod tests {
         assert_ne!(k1, k4);
         assert!(!has_meaningful_requirements(b"# just a comment\n   \n"));
         assert!(has_meaningful_requirements(b"# comment\neinops\n"));
+    }
+
+    fn python(program: &Path, arguments: &[&std::ffi::OsStr]) -> String {
+        let output = Command::new(program).args(arguments).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}: {said}", program.display());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn an_installed_command_starts_and_sees_the_packages_of_a_venv_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        // The runtime of the agent is a venv with a package that its interpreter lacks.
+        let runtime = root.path().join("runtime");
+        python(
+            Path::new("/usr/bin/python3"),
+            &["-m".as_ref(), "venv".as_ref(), runtime.as_ref()],
+        );
+        let base_python = runtime.join("bin/python3");
+        let site = "import sysconfig; print(sysconfig.get_path('purelib'))";
+        let site = python(&base_python, &["-c".as_ref(), site.as_ref()]);
+        fs::write(
+            Path::new(&site).join("only_here.py"),
+            "VALUE = 'inherited'\n",
+        )
+        .unwrap();
+        // The requirements add a package with a command.
+        let wheel = root.path().join("tool-1.0-py3-none-any.whl");
+        let pack = r#"
+import sys, zipfile
+files = {
+    "tool.py": "import only_here\ndef main(): print(only_here.VALUE)\n",
+    "tool-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: tool\nVersion: 1.0\n",
+    "tool-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    "tool-1.0.dist-info/entry_points.txt": "[console_scripts]\nrun-tool = tool:main\n",
+}
+with zipfile.ZipFile(sys.argv[1], "w") as wheel:
+    record = "".join(f"{name},,\n" for name in files) + "tool-1.0.dist-info/RECORD,,\n"
+    for name, text in [*files.items(), ("tool-1.0.dist-info/RECORD", record)]:
+        wheel.writestr(name, text)
+"#;
+        python(
+            &base_python,
+            &["-c".as_ref(), pack.as_ref(), wheel.as_ref()],
+        );
+        let requirements = root.path().join("requirements.txt");
+        fs::write(&requirements, format!("--no-index\n{}\n", wheel.display())).unwrap();
+        let venv = root.path().join("venv");
+        build_venv(&base_python, "/usr/bin:/bin", &venv, &requirements).unwrap();
+        assert_eq!(python(&venv.join("bin/run-tool"), &[]), "inherited");
     }
 }

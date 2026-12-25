@@ -3,6 +3,17 @@ use super::*;
 
 const AGENT_RESTARTED_REASON: &str = "AGENT_RESTARTED";
 
+/// Whether the machine of this session registers again. Cloned machines can share a hostname,
+/// but no GPU.
+fn same_machine(session: &LiveSession, req: &RegisterRequest) -> bool {
+    let shares_a_gpu = || {
+        let mut uuids = session.gpus.iter().map(|gpu| &gpu.uuid);
+        uuids.any(|uuid| req.gpus.iter().any(|gpu| gpu.uuid == *uuid))
+    };
+    session.hostname == req.hostname
+        && (session.gpus.is_empty() || req.gpus.is_empty() || shares_a_gpu())
+}
+
 impl AgentBroker {
     // ---- Agent Data Plane (`/api/agent/v1/*`) ----
 
@@ -12,7 +23,7 @@ impl AgentBroker {
         req: RegisterRequest,
         expected_worker_sha256: Option<String>,
         existing_non_agent_executor: impl Fn(&str) -> bool,
-    ) -> cloud::Result<(RegisterResponse, Option<agent::Profile>)> {
+    ) -> cloud::Result<(RegisterResponse, agent::Profile)> {
         let resolved_executor = match (&auth.executor, &auth.executor_prefix) {
             (Some(bound), None) => {
                 if req.executor_id == "auto" || req.executor_id == *bound {
@@ -46,25 +57,18 @@ impl AgentBroker {
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
 
-        let mut newly_created = None;
-        if !guard.executors.contains_key(&resolved_executor) {
-            if existing_non_agent_executor(&resolved_executor) {
+        let known = guard.executors.get(&resolved_executor).cloned();
+        let new = known.is_none();
+        let saved_exec = match known {
+            Some(saved) => saved,
+            None if existing_non_agent_executor(&resolved_executor) => {
                 return Err(agent_err(409, "EXECUTOR_ALREADY_EXISTS"));
             }
-            let profile = auth.template.to_profile(&resolved_executor)?;
-            guard.executors.insert(
-                resolved_executor.clone(),
-                SavedAgentExecutor::new(profile.clone(), now_rfc.clone()),
-            );
-            self.save_executors_locked(&guard)?;
-            newly_created = Some(profile);
-        }
-
-        let saved_exec = guard
-            .executors
-            .get(&resolved_executor)
-            .ok_or_else(cloud::Error::configuration)?
-            .clone();
+            None => SavedAgentExecutor::new(
+                auth.template.to_profile(&resolved_executor)?,
+                now_rfc.clone(),
+            ),
+        };
         let profile = &saved_exec.profile;
 
         if req.work_root != profile.work_root {
@@ -80,12 +84,18 @@ impl AgentBroker {
                 return Err(agent_err(409, "AGENT_GPU_MODEL_MISMATCH"));
             }
         }
+        if new {
+            guard
+                .executors
+                .insert(resolved_executor.clone(), saved_exec.clone());
+            self.save_executors_locked(&guard)?;
+        }
 
         // Enforce pool size (`max_sessions`) before mutating sessions or jobs:
         let same_host_ids: Vec<String> = guard
             .sessions
             .values()
-            .filter(|s| s.executor_id == resolved_executor && s.hostname == req.hostname)
+            .filter(|s| s.executor_id == resolved_executor && same_machine(s, &req))
             .map(|s| s.session_id.clone())
             .collect();
         let other_active_sids: Vec<String> = guard
@@ -144,7 +154,7 @@ impl AgentBroker {
             }
         }
 
-        // Replace any prior session from the exact same hostname, reconciling any remaining
+        // Replace any prior session of the same machine, reconciling any remaining
         // non-adopted jobs against finished worker receipts before falling back to Preempted.
         for old_sid in same_host_ids {
             guard.sessions.remove(&old_sid);
@@ -152,6 +162,11 @@ impl AgentBroker {
                 if !job.is_terminal() && job.session_id.as_deref() == Some(old_sid.as_str()) {
                     self.end_lost_job(job, Some(AGENT_RESTARTED_REASON.into()), &now_rfc, now_unix);
                     jobs_dirty = true;
+                }
+            }
+            for ex in guard.execs.values_mut() {
+                if !ex.is_terminal() && ex.session_id.as_deref() == Some(old_sid.as_str()) {
+                    ex.give_up("the agent restarted", now_unix);
                 }
             }
         }
@@ -253,7 +268,7 @@ impl AgentBroker {
             work_root: profile.work_root.clone(),
             draining: saved_exec.draining,
         };
-        Ok((resp, newly_created))
+        Ok((resp, saved_exec.profile))
     }
 }
 

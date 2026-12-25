@@ -55,9 +55,9 @@ tries every Run and names each one that failed.
 `--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
 job may wait for a machine for about as long, and is stopped when none came. A job that
 outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
-reads its output. The server keeps the last 4000 lines, on PAI at most 2 MiB. On a
-Slurm executor a command runs over SSH for at most 30 minutes, and the middle of an output
-over 960 KiB is left out.
+reads its output. The server keeps the last 4000 lines, at most 2 MiB on PAI and
+512 KiB on an agent. On a Slurm executor a command runs over SSH for at most 30 minutes,
+and the middle of an output over 960 KiB is left out.
 
 `attach-eval` evaluates the Attempt that gets the scores. `--checkpoint` takes a path or a
 name in its `state/`, and stops before the evaluation when nothing has that name. A score
@@ -78,8 +78,8 @@ that is NaN or infinite is named and left out.
 | `ml-exp agent token create` | Create a scoped agent token bound to one executor |
 | `ml-exp agent token ls` | List agent tokens |
 | `ml-exp agent token revoke` | Revoke an agent token and disconnect any live sessions using it |
-| `ml-exp agent drain` | Gracefully stop an agent executor from claiming new jobs |
-| `ml-exp agent upgrade` | Upgrade the worker of online agents without downtime |
+| `ml-exp agent drain` | Gracefully stop an agent executor from claiming new jobs. A rented machine still ends after its idle limit |
+| `ml-exp agent upgrade` | Upgrade the worker of online agents, each one when its jobs and `exec` commands have ended |
 | `ml-exp agent colab-snippet` | Print a Colab cell that starts an agent |
 | `ml-exp agent colab usage` | Show Google Colab Compute Units balance, burn rate, and active assignments via `colab usage` |
 | `ml-exp agent colab ls` | List active `colab sessions` alongside `ml-exp` agent pools |

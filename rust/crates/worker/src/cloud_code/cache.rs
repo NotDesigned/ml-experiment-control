@@ -178,7 +178,7 @@ pub fn read_package_code_file(
             return Err(Failure::Again("truncated target code file".into()));
         }
         use sha2::{Digest, Sha256};
-        let actual = format!("sha256:{:x}", Sha256::digest(&buf));
+        let actual = format!("{:x}", Sha256::digest(&buf));
         if actual != expected_sha {
             return Err(Failure::Final(Error::Bootstrap(format!(
                 "SHA-256 mismatch reading '{clean}' from code source"

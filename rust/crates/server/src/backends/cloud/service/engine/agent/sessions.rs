@@ -48,13 +48,19 @@ impl AgentBroker {
             }
             for ex in state.execs.values_mut() {
                 if !ex.is_terminal() && ex.session_id.as_deref() == Some(sid.as_str()) {
-                    ex.state = "FAILED".into();
-                    ex.exit_code = Some(1);
-                    ex.logs.push(format!(
-                        "[ml-exp exec] agent session heartbeat expired ({ttl}s TTL)"
-                    ));
-                    ex.updated_unix = now_unix;
+                    let why = format!("agent session heartbeat expired ({ttl}s TTL)");
+                    ex.give_up(&why, now_unix);
                 }
+            }
+        }
+        // An agent ends every command at its time limit, but its report can be lost.
+        for ex in state.execs.values_mut() {
+            let quiet = now_unix.saturating_sub(ex.updated_unix);
+            if !ex.is_terminal()
+                && ex.state != "QUEUED"
+                && quiet > ex.max_time_seconds as i64 + UNREPORTED_EXEC_SECS
+            {
+                ex.give_up("the agent did not report an end", now_unix);
             }
         }
 

@@ -35,6 +35,15 @@ impl Service {
         Ok(())
     }
 
+    /// An executor can be saved without a backend, when a later step of the request that
+    /// created it was refused.
+    fn ensure_agent_backend(&self, profile: &agent::Profile) -> cloud::Result<()> {
+        if self.try_backend(&profile.executor).is_some() {
+            return Ok(());
+        }
+        self.register_dynamic_agent_backend(profile)
+    }
+
     pub fn agent_create_token(&self, req: CreateAgentTokenRequest) -> cloud::Result<Value> {
         let (view, maybe_profile) = self
             .agent_broker
@@ -55,11 +64,11 @@ impl Service {
         &self,
         req: ProvisionerHeartbeatRequest,
     ) -> cloud::Result<ProvisionerHeartbeatResponse> {
-        let (resp, new_profiles) = self
+        let (resp, profiles) = self
             .agent_broker
             .provisioner_heartbeat(req, |ex| self.other_backend(ex))?;
-        for profile in &new_profiles {
-            self.register_dynamic_agent_backend(profile)?;
+        for profile in &profiles {
+            self.ensure_agent_backend(profile)?;
         }
         Ok(resp)
     }
@@ -70,12 +79,10 @@ impl Service {
         req: RegisterRequest,
     ) -> cloud::Result<RegisterResponse> {
         let expected_worker = self.builds.as_ref().map(|b| b.worker_sha256.clone());
-        let (resp, maybe_profile) =
-            self.agent_broker
-                .register(auth, req, expected_worker, |ex| self.other_backend(ex))?;
-        if let Some(profile) = maybe_profile {
-            self.register_dynamic_agent_backend(&profile)?;
-        }
+        let (resp, profile) = self
+            .agent_broker
+            .register(auth, req, expected_worker, |ex| self.other_backend(ex))?;
+        self.ensure_agent_backend(&profile)?;
         Ok(resp)
     }
 

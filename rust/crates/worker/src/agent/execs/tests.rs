@@ -1,7 +1,7 @@
 //! What the server hears about a diagnostic command, for each way it can end.
 use super::*;
+use crate::agent::tests::{accepting, direct_client, shared_state};
 use serde_json::{Value, json};
-use std::net::TcpListener;
 
 fn exec(command: &[&str]) -> ClaimedExec {
     serde_json::from_value(json!({
@@ -13,51 +13,39 @@ fn exec(command: &[&str]) -> ClaimedExec {
 }
 /// Run it against a server that accepts every report, and return them all.
 fn reports(ex: ClaimedExec, work_root: &Path) -> Vec<ExecStateReport> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = format!("http://{}", listener.local_addr().unwrap());
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap();
-    let heard = thread::spawn(move || {
-        let mut heard = Vec::new();
-        loop {
-            let mut socket = BufReader::new(listener.accept().unwrap().0);
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                assert!(socket.read_line(&mut head).unwrap() > 0);
-            }
-            assert!(head.starts_with("POST /api/agent/v1/exec/x/state "));
-            let length = head
-                .lines()
-                .find_map(|line| {
-                    let line = line.to_ascii_lowercase();
-                    line.strip_prefix("content-length: ")?.parse().ok()
-                })
-                .unwrap();
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).unwrap();
-            let report: ExecStateReport = serde_json::from_slice(&body).unwrap();
-            let reply = r#"{"ok":true,"exec_id":"x","state":"RUNNING"}"#;
-            write!(
-                socket.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-            let ended = report.state != AgentJobState::Running;
-            heard.push(report);
-            if ended {
-                return heard;
-            }
-        }
-    });
+    let shared = shared_state();
+    let heard = reports_with(ex, work_root, "token", &shared);
+    // Nothing of an ended command keeps the agent from its idle end or an upgrade.
+    let gone = Instant::now() + Duration::from_secs(5);
+    while shared.lock().unwrap().busy() > 0 {
+        assert!(Instant::now() < gone, "an ended exec still holds the agent");
+        thread::sleep(Duration::from_millis(20));
+    }
+    heard
+}
+fn reports_with(
+    ex: ClaimedExec,
+    work_root: &Path,
+    token: &str,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Vec<ExecStateReport> {
+    let (server, requests) = accepting();
     let runtimes = BTreeMap::from([("host".to_owned(), PathBuf::from("python3"))]);
     let path = "/usr/bin:/bin";
+    let client = direct_client();
     spawn_claimed_exec(
-        ex, "session", &runtimes, path, &server, "token", work_root, &client,
+        ex, shared, &runtimes, path, &server, token, work_root, &client,
     );
-    let heard = heard.join().unwrap();
+    let mut heard: Vec<ExecStateReport> = Vec::new();
+    while heard
+        .last()
+        .is_none_or(|report| !report.state.is_terminal())
+    {
+        let (path, body) = requests.recv().unwrap();
+        assert_eq!(path, "/api/agent/v1/exec/x/state");
+        assert!(body.len() <= 512 * 1024, "the server refuses a larger body");
+        heard.push(serde_json::from_slice(&body).unwrap());
+    }
     for report in &heard {
         assert_eq!(
             (report.session_id.as_str(), report.lease_id.as_str()),
@@ -149,11 +137,105 @@ fn a_command_that_cannot_start_says_why_and_is_never_running() {
 
 #[test]
 fn a_command_over_its_time_is_stopped_with_its_children() {
-    let mut slow = exec(&["sh", "-c", "echo started; sleep 60 & wait"]);
-    slow.max_time_seconds = 1; // The agent gives at least ten seconds.
-    let (state, code, lines) = end(slow);
-    assert_eq!((state, code), (AgentJobState::Timeout, Some(124)));
-    assert_eq!(lines, ["started", "[ml-exp exec] timed out after 1s"]);
+    // In the second one only a child is left, which still holds the output.
+    let ended = ["echo started; sleep 60 & wait", "echo started; sleep 60 &"].map(|script| {
+        thread::spawn(move || {
+            let mut slow = exec(&["sh", "-c", script]);
+            slow.max_time_seconds = 1; // The agent gives at least ten seconds.
+            end(slow)
+        })
+    });
+    for ended in ended {
+        let (state, code, lines) = ended.join().unwrap();
+        assert_eq!((state, code), (AgentJobState::Timeout, Some(124)));
+        assert_eq!(lines, ["started", "[ml-exp exec] timed out after 10s"]);
+    }
+}
+
+#[test]
+fn the_end_of_a_long_output_and_the_exit_code_arrive() {
+    let (state, code, lines) = end(exec(&["sh", "-c", "seq 1 200000; exit 3"]));
+    assert_eq!((state, code), (AgentJobState::Failed, Some(3)));
+    assert_eq!(lines.last().unwrap(), "200000");
+    // Everything is there, or a line says that something is not.
+    let gap = lines.iter().any(|line| line.contains("left out here"));
+    assert!(gap || lines.len() == 200_000, "{}", lines.len());
+
+    // A line without an end, such as a progress bar, comes in pieces.
+    let (_, _, lines) = end(exec(&["sh", "-c", "head -c 300000 /dev/zero | tr '\\0' x"]));
+    assert!(lines.len() > 1);
+    assert_eq!(lines.concat(), "x".repeat(300_000));
+}
+
+#[test]
+fn a_byte_that_is_no_text_does_not_end_the_command() {
+    let script = r"printf 'a\377b\r\n'; echo after; exit 5";
+    let (state, code, lines) = end(exec(&["sh", "-c", script]));
+    assert_eq!((state, code), (AgentJobState::Failed, Some(5)));
+    assert_eq!(lines, ["a\u{fffd}b", "after"]);
+}
+
+#[test]
+fn a_command_does_not_see_the_token_of_its_agent() {
+    // Any variable that holds the token is the agent's own.
+    let token = std::env::var("HOME").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let show = exec(&["sh", "-c", "echo \"[$HOME][$GIVEN]\""]);
+    let heard = reports_with(show, root.path(), &token, &shared_state());
+    let lines: Vec<_> = heard.iter().flat_map(|r| &r.log_lines).collect();
+    assert_eq!(lines, ["[][by-the-user]"]);
+}
+
+#[test]
+fn a_running_command_keeps_its_gpus_and_its_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = shared_state();
+    let mut on_gpu = exec(&["sleep", "2"]);
+    on_gpu.assigned_gpu_indices = vec![2];
+    thread::scope(|scope| {
+        let ended = scope.spawn(|| reports_with(on_gpu, root.path(), "token", &shared));
+        while shared.lock().unwrap().execs.is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // An idle end and an upgrade wait for it.
+        let busy = shared.lock().unwrap().busy();
+        assert_eq!(drain_action(busy, false, false, true), DrainAction::Wait);
+        // A job for the same GPU goes back to the queue.
+        let (server, requests) = accepting();
+        let job: ClaimedJob = serde_json::from_value(json!({
+            "job_id":"job","lease_id":"other","project":"demo","run_id":"train",
+            "attempt_id":"attempt-001","runtime_name":"host","assigned_gpu_indices":[2],
+            "gpus":1,"cpus":1,"memory_gb":1,"max_time_seconds":60,
+            "package_url":"http://127.0.0.1:1/package","package_token":"t","package_sha256":"s"
+        }))
+        .unwrap();
+        spawn_claimed_job(
+            job,
+            Path::new("/no/such/worker"),
+            &BTreeMap::new(),
+            "",
+            &server,
+            "token",
+            root.path(),
+            false,
+            GcPolicy::default(),
+            None,
+            None,
+            1024,
+            None,
+            false,
+            false,
+            0,
+            &direct_client(),
+            &shared,
+        );
+        let (path, body) = requests.recv().unwrap();
+        assert_eq!(path, "/api/agent/v1/jobs/job/state");
+        let report: JobStateReport = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report.state, AgentJobState::Requeued);
+        assert!(report.reason.unwrap().contains("GPU 2 is already leased"));
+        ended.join().unwrap();
+    });
 }
 
 #[test]

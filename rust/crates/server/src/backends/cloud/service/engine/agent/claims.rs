@@ -53,10 +53,11 @@ impl AgentBroker {
         let executor_id = sess.executor_id.clone();
         let emit_upgrade = sess.upgrade_requested && version(&sess.agent_version) >= REMOTE_UPGRADE;
 
-        let executor_draining = guard
-            .executors
-            .get(&executor_id)
-            .is_some_and(|e| e.draining);
+        let executor = guard.executors.get(&executor_id);
+        let executor_draining = executor.is_some_and(|e| e.draining);
+        let lease_ttl = executor
+            .map(|e| e.profile.lease_ttl_secs)
+            .unwrap_or(agent::DEFAULT_LEASE_TTL_SECS);
 
         let mut jobs_dirty = false;
         let mut cancel_job_ids = Vec::new();
@@ -107,11 +108,10 @@ impl AgentBroker {
                     }
                 } else if job.drain_requested {
                     drain_job_ids.push(job.job_id.clone());
-                } else if job.provider_state != "Claimed"
-                    && !active_job_ids.contains(job.job_id.as_str())
-                    && now_unix.saturating_sub(job.updated_unix) > 15
-                    && self.end_lost_job(job, None, &now_rfc, now_unix)
-                {
+                }
+                if active_job_ids.contains(job.job_id.as_str()) {
+                    job.missing_since = None;
+                } else if self.settle_missing_job(job, lease_ttl, &now_rfc, now_unix) {
                     jobs_dirty = true;
                 }
             }
@@ -255,6 +255,7 @@ impl AgentBroker {
             job_mut.session_id = Some(req.session_id.clone());
             job_mut.lease_id = Some(lease_id.clone());
             job_mut.assigned_gpu_indices = assigned.clone();
+            job_mut.missing_since = None;
             job_mut.updated_at = now_rfc.clone();
             job_mut.updated_unix = now_unix;
             self.save_jobs_locked(&mut guard)?;

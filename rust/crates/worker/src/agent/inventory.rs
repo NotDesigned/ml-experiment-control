@@ -82,7 +82,7 @@ impl Registration<'_> {
     }
 }
 
-/// GPUs or TPUs, CPUs, memory and disk that no job uses.
+/// GPUs or TPUs that no job and no command uses, and the CPUs, memory and disk beside the jobs.
 pub(super) struct Free {
     pub(super) gpu_indices: Vec<u32>,
     pub(super) cpus: u32,
@@ -103,17 +103,13 @@ impl Free {
             probe_accelerators(config.allow_gpus.as_ref(), config.tpu_model.as_deref());
         let (leased_gpus, leased_cpus, leased_mem_mb) = {
             let st = shared.lock().ok()?;
-            let mut lg = BTreeSet::new();
             let mut lc = 0u32;
             let mut lm = 0u64;
             for r in st.running.values() {
-                for &idx in &r.assigned_gpus {
-                    lg.insert(idx);
-                }
                 lc = lc.saturating_add(r.cpus);
                 lm = lm.saturating_add(u64::from(r.memory_gb).saturating_mul(1024));
             }
-            (lg, lc, lm)
+            (st.leased_gpus(), lc, lm)
         };
         let free_gpu_indices: Vec<u32> = if at_job_capacity {
             Vec::new()

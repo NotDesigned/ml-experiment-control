@@ -19,6 +19,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const TOKEN_PREFIX: &str = "ml_exp_agt_";
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 120;
+/// Read as the default wherever a server stored it.
+pub const LEGACY_DEFAULT_LEASE_TTL_SECS: u64 = 45;
 pub const DEFAULT_MAX_WALLTIME_SECONDS: u64 = 86_400;
 pub const MAX_AGENT_WALLTIME_SECONDS: u64 = 1000 * 3600;
 pub const MAX_AGENT_CONCURRENT_SESSIONS: u32 = 64;
@@ -71,6 +73,18 @@ fn default_max_sessions() -> u32 {
 fn default_lease_ttl_secs() -> u64 {
     DEFAULT_LEASE_TTL_SECS
 }
+/// The default lease was 45 seconds until 0.45.19, and every Attempt of that time froze the
+/// digest of a profile with that number. How long the server waits for a heartbeat is no part of
+/// what an Attempt may do, so the default keeps its first spelling.
+fn write_lease_ttl_secs<S: serde::Serializer>(
+    lease_ttl_secs: &u64,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_u64(match *lease_ttl_secs {
+        DEFAULT_LEASE_TTL_SECS => LEGACY_DEFAULT_LEASE_TTL_SECS,
+        chosen => chosen,
+    })
+}
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -97,7 +111,10 @@ pub struct Profile {
     pub require_gpu_model: Option<String>,
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u32,
-    #[serde(default = "default_lease_ttl_secs")]
+    #[serde(
+        default = "default_lease_ttl_secs",
+        serialize_with = "write_lease_ttl_secs"
+    )]
     pub lease_ttl_secs: u64,
 }
 

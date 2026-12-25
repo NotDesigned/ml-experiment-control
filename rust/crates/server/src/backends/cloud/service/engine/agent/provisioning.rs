@@ -21,7 +21,7 @@ impl AgentBroker {
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
 
         let mut enrolled_executors = Vec::with_capacity(req.executors.len());
-        let mut created_profiles = Vec::new();
+        let mut profiles = Vec::with_capacity(req.executors.len());
         let mut executors_dirty = false;
 
         for raw_ex in &req.executors {
@@ -61,11 +61,11 @@ impl AgentBroker {
                 let profile = matched_tpl.to_profile(ex)?;
                 guard.executors.insert(
                     ex.to_owned(),
-                    SavedAgentExecutor::new(profile.clone(), now_rfc.clone()),
+                    SavedAgentExecutor::new(profile, now_rfc.clone()),
                 );
-                created_profiles.push(profile);
                 executors_dirty = true;
             }
+            profiles.extend(guard.executors.get(ex).map(|saved| saved.profile.clone()));
             guard.provisioners.insert(
                 ex.to_owned(),
                 ProvisionerLease {
@@ -91,7 +91,7 @@ impl AgentBroker {
                 enrolled_executors,
                 expires_at_unix: expires_unix,
             },
-            created_profiles,
+            profiles,
         ))
     }
 
@@ -222,6 +222,7 @@ impl Transport for AgentBroker {
                             exit_code: None,
                             reason: None,
                             worker_receipt_delivered: false,
+                            missing_since: None,
                         },
                     );
                     self.save_jobs_locked(&mut guard)?;

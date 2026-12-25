@@ -140,7 +140,6 @@ impl AgentBroker {
                     .map_err(io)?;
             }
         }
-        let mut executors_migrated = false;
         if dir.entry_exists(OsStr::new(EXECUTORS_FILE)).map_err(io)? {
             let bytes = dir
                 .read_regular(OsStr::new(EXECUTORS_FILE), 4 * 1024 * 1024)
@@ -148,19 +147,14 @@ impl AgentBroker {
             let mut list: Vec<SavedAgentExecutor> =
                 serde_json::from_slice(&bytes).map_err(why!(cloud::Error::evidence()))?;
             for item in &mut list {
-                executors_migrated |=
-                    migrate_legacy_lease_ttl_secs(&mut item.profile.lease_ttl_secs);
+                // The file keeps the earlier value, as every frozen Attempt does.
+                migrate_legacy_lease_ttl_secs(&mut item.profile.lease_ttl_secs);
                 item.profile
                     .validate()
                     .map_err(why!(cloud::Error::evidence()))?;
                 state
                     .executors
                     .insert(item.profile.executor.clone(), item.clone());
-            }
-            if executors_migrated {
-                let bytes = serde_json::to_vec(&list).map_err(why!(cloud::Error::evidence()))?;
-                dir.replace_regular(OsStr::new(EXECUTORS_FILE), &bytes)
-                    .map_err(io)?;
             }
         }
         if dir.entry_exists(OsStr::new(JOBS_FILE)).map_err(io)? {
@@ -305,6 +299,54 @@ impl AgentBroker {
         job.updated_at = now.into();
         job.updated_unix = now_unix;
         true
+    }
+
+    /// Settle a job that its own agent, alive and heard now, does not have. The claim or the
+    /// end was lost on the way, and the agent repeats an end longer than this waits. Returns
+    /// whether the job changed.
+    pub(super) fn settle_missing_job(
+        &self,
+        job: &mut AgentJobRecord,
+        ttl: u64,
+        now: &str,
+        now_unix: i64,
+    ) -> bool {
+        let missing = now_unix.saturating_sub(*job.missing_since.get_or_insert(now_unix));
+        let overdue = missing > ttl as i64;
+        let quiet = now_unix.saturating_sub(job.updated_unix) > 15;
+        if (overdue || quiet && job.provider_state != "Claimed")
+            && self.end_lost_job(job, None, now, now_unix)
+        {
+            return true;
+        }
+        if !overdue {
+            return false;
+        }
+        if job.cancel_requested {
+            job.provider_state = "Cancelled".into();
+            job.reason = Some("cancelled; its agent does not run it".into());
+        } else if job.provider_state == "Claimed" && !self.worker_was_heard(job) {
+            job.requeue();
+            job.reason = Some("the agent never received this job".into());
+        } else {
+            let why = "the agent no longer runs this job and did not report its end";
+            return self.end_lost_job(job, Some(why.into()), now, now_unix);
+        }
+        job.updated_at = now.into();
+        job.updated_unix = now_unix;
+        true
+    }
+
+    /// Whether the worker of this Attempt ever reported. If that cannot be read, it counts as
+    /// heard: such a job must not run a second time.
+    fn worker_was_heard(&self, job: &AgentJobRecord) -> bool {
+        let Ok(slot) = native::attempt_slot(&job.project, &job.run_id, &job.attempt_id) else {
+            return true;
+        };
+        let name = format!("{slot}.json.exchange.json");
+        self.slots_dir
+            .as_ref()
+            .is_none_or(|slots| slots.entry_exists(OsStr::new(&name)).unwrap_or(true))
     }
 
     /// Inspect an Attempt's sealed worker-exchange receipt on disk, if any, so an expired

@@ -10,6 +10,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         }
     }
     let work_root = prepare_work_root(&config.work_root)?;
+    let _only = only_agent(&work_root, &config.executor)?;
     let hostname = probe_hostname();
     let cpu_count = thread::available_parallelism()
         .map(|n| n.get() as u32)
@@ -62,10 +63,11 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let session_deadline_unix = config
-        .max_session_hours
-        .filter(|h| *h > 0.0 && h.is_finite())
-        .map(|h| started_unix + (h * 3600.0) as i64);
+    let session_deadline_unix = session_deadline(
+        config.max_session_hours,
+        started_unix,
+        std::env::var(DEADLINE_ENV).ok().as_deref(),
+    );
 
     let api_client = build_http_client(Duration::from_secs(20), config.use_proxy)?;
     let claim_client = build_http_client(
@@ -106,20 +108,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         config.ephemeral
     );
 
-    let shared = Arc::new(Mutex::new(SharedState {
-        session_id: reg.session_id,
-        executor_id: reg.executor_id,
-        heartbeat_interval_secs: reg.heartbeat_interval_secs.clamp(5, 60),
-        running: BTreeMap::new(),
-        local_draining: false,
-        server_draining: reg.draining,
-        reexec_on_drain: false,
-        upgrade_pending: false,
-        need_reregister: false,
-        fatal_disconnect: false,
-        last_activity: Instant::now(),
-        completed_jobs: 0,
-    }));
+    let shared = Arc::new(Mutex::new(SharedState::new(reg)));
 
     let hb_thread = thread::spawn({
         let heartbeat = Heartbeat {
@@ -159,15 +148,27 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
                 st.reexec_on_drain = true;
             }
         }
-        let (need_rereg, fatal, draining, running_count, completed, last_activity, session_id) = {
+        let (
+            need_rereg,
+            fatal,
+            leaving,
+            server_draining,
+            jobs,
+            busy,
+            completed,
+            last_activity,
+            session_id,
+        ) = {
             let Ok(st) = shared.lock() else {
                 break;
             };
             (
                 st.need_reregister,
                 st.fatal_disconnect,
-                st.local_draining || st.server_draining || st.upgrade_pending,
+                st.local_draining || st.upgrade_pending,
+                st.server_draining,
                 st.running.len(),
+                st.busy(),
                 st.completed_jobs,
                 st.last_activity,
                 st.session_id.clone(),
@@ -177,7 +178,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         if fatal {
             break;
         }
-        if config.once && completed > 0 && running_count == 0 {
+        if config.once && completed > 0 && busy == 0 {
             eprintln!("ml-exp-agent: --once job finished; exiting cleanly");
             break;
         }
@@ -227,12 +228,39 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             }
         }
 
-        if draining {
+        // Idle shutdown check (saves Colab Compute Units!). An executor that the server drains
+        // gives no more work either. An agent that leaves by itself has its own end below.
+        if let Some(idle_mins) = config.idle_shutdown_minutes.filter(|_| !leaving) {
+            if busy == 0
+                && last_activity.elapsed() >= Duration::from_secs(idle_mins.saturating_mul(60))
+            {
+                eprintln!(
+                    "ml-exp-agent: idle for {idle_mins} minute(s) with no running jobs; shutting down cleanly"
+                );
+                let _ = post_json::<_, HeartbeatResponse>(
+                    &api_client,
+                    &format!("{server}/api/agent/v1/heartbeat"),
+                    &config.token,
+                    &HeartbeatRequest {
+                        session_id: session_id.clone(),
+                        draining: true,
+                        uptime_secs: started_at.elapsed().as_secs(),
+                        seconds_until_deadline: None,
+                        gpus: Vec::new(),
+                        disk_avail_bytes: probe_disk_bytes(&work_root).1,
+                        active_leases: Vec::new(),
+                    },
+                );
+                break;
+            }
+        }
+
+        if leaving || server_draining {
             // Only the claim loop can start work. Wait for it to be idle and release
             // the shared lock before doing any network or filesystem I/O.
             let action = match shared.lock() {
                 Ok(st) => drain_action(
-                    st.running.len(),
+                    st.busy(),
                     st.local_draining,
                     st.reexec_on_drain,
                     st.upgrade_pending,
@@ -278,33 +306,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             continue;
         }
 
-        // Idle shutdown check (saves Colab Compute Units!).
-        if let Some(idle_mins) = config.idle_shutdown_minutes {
-            if running_count == 0
-                && last_activity.elapsed() >= Duration::from_secs(idle_mins.saturating_mul(60))
-            {
-                eprintln!(
-                    "ml-exp-agent: idle for {idle_mins} minute(s) with no running jobs; shutting down cleanly"
-                );
-                let _ = post_json::<_, HeartbeatResponse>(
-                    &api_client,
-                    &format!("{server}/api/agent/v1/heartbeat"),
-                    &config.token,
-                    &HeartbeatRequest {
-                        session_id: session_id.clone(),
-                        draining: true,
-                        uptime_secs: started_at.elapsed().as_secs(),
-                        seconds_until_deadline: None,
-                        gpus: Vec::new(),
-                        disk_avail_bytes: probe_disk_bytes(&work_root).1,
-                        active_leases: Vec::new(),
-                    },
-                );
-                break;
-            }
-        }
-
-        let at_job_capacity = running_count >= max_concurrent as usize;
+        let at_job_capacity = jobs >= max_concurrent as usize;
 
         let Some(free) = Free::now(&config, &shared, &work_root, cpu_count, at_job_capacity) else {
             break;
@@ -315,7 +317,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             wait_seconds = wait_seconds.min(5);
         }
         if let Some(idle_mins) = config.idle_shutdown_minutes {
-            if running_count == 0 {
+            if busy == 0 {
                 let budget = Duration::from_secs(idle_mins.saturating_mul(60))
                     .saturating_sub(last_activity.elapsed());
                 wait_seconds = wait_seconds.min(budget.as_secs().max(1));
@@ -336,12 +338,9 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
         match post_json::<_, ClaimResponse>(&claim_client, &claim_url, &config.token, &claim_req) {
             Ok(Some(ClaimResponse { exec: Some(ex), .. })) => {
                 backoff_secs = 2;
-                if let Ok(mut st) = shared.lock() {
-                    st.last_activity = Instant::now();
-                }
                 spawn_claimed_exec(
                     ex,
-                    &session_id,
+                    &shared,
                     &runtime_map,
                     &ambient_path,
                     &server,
@@ -404,7 +403,7 @@ pub fn run(config: AgentConfig) -> Result<(), String> {
             "ml-exp-agent: drain complete; exec() in-place into upgraded binary {}",
             self_exe.display()
         );
-        return Err(exec_in_place(&self_exe, &saved_argv));
+        return Err(exec_in_place(&self_exe, &saved_argv, session_deadline_unix));
     }
     Ok(())
 }

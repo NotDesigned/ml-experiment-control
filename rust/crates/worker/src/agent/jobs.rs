@@ -23,15 +23,7 @@ pub(super) fn spawn_claimed_job(
     shared: &Arc<Mutex<SharedState>>,
 ) {
     let (session_id, currently_leased) = match shared.lock() {
-        Ok(st) => {
-            let mut lg = BTreeSet::new();
-            for r in st.running.values() {
-                for &idx in &r.assigned_gpus {
-                    lg.insert(idx);
-                }
-            }
-            (st.session_id.clone(), lg)
-        }
+        Ok(st) => (st.session_id.clone(), st.leased_gpus()),
         Err(_) => return,
     };
 
@@ -59,12 +51,12 @@ pub(super) fn spawn_claimed_job(
         }
         if let Some(reason) = conflict_reason {
             eprintln!("ml-exp-agent: {reason} (job={})", job.job_id);
-            post_state_with_retries(
+            post_job_end(
                 api_client,
                 server,
                 token,
-                &job.job_id,
-                &JobStateReport {
+                job.job_id,
+                JobStateReport {
                     session_id,
                     lease_id: job.lease_id,
                     state: AgentJobState::Requeued,
@@ -78,6 +70,7 @@ pub(super) fn spawn_claimed_job(
     }
 
     let mut cmd = Command::new(self_exe);
+    hide_own_environment(&mut cmd, token);
     cmd.args([
         "cloud-launch",
         "--agent-mode",
@@ -149,12 +142,12 @@ pub(super) fn spawn_claimed_job(
                 "ml-exp-agent: failed to spawn worker for {}: {err}",
                 job.job_id
             );
-            post_state_with_retries(
+            post_job_end(
                 api_client,
                 server,
                 token,
-                &job.job_id,
-                &JobStateReport {
+                job.job_id,
+                JobStateReport {
                     session_id,
                     lease_id: job.lease_id,
                     state: AgentJobState::Failed,
@@ -192,7 +185,7 @@ pub(super) fn spawn_claimed_job(
         );
     }
 
-    post_state_with_retries(
+    post_job_state(
         api_client,
         server,
         token,
@@ -238,36 +231,14 @@ pub(super) fn spawn_claimed_job(
             )
         };
 
-        let (final_state, exit_code, reason) = match status {
-            Ok(es) if was_cancel => (
-                AgentJobState::Cancelled,
-                es.code(),
-                Some("cancelled by server".into()),
-            ),
-            Ok(es) if was_drain => (
-                AgentJobState::Preempted,
-                es.code(),
-                Some("graceful drain before session deadline".into()),
-            ),
-            Ok(es) if es.success() => (AgentJobState::Succeeded, es.code(), None),
-            Ok(es) => (
-                AgentJobState::Failed,
-                es.code(),
-                Some(format!("worker exited with status {es}")),
-            ),
-            Err(err) => (
-                AgentJobState::Failed,
-                None,
-                Some(format!("waitpid error: {err}")),
-            ),
-        };
+        let (final_state, exit_code, reason) = outcome(status, was_cancel, was_drain);
 
         eprintln!(
             "ml-exp-agent: finished {}/{}/{} -> {:?} (exit={:?})",
             job.project, job.run_id, job.attempt_id, final_state, exit_code
         );
 
-        post_state_with_retries(
+        post_job_state(
             &waiter_client,
             &waiter_server,
             &waiter_token,
@@ -288,23 +259,30 @@ pub(super) fn spawn_claimed_job(
     });
 }
 
-pub(super) fn post_exec_state_with_retries(
-    client: &reqwest::blocking::Client,
-    server: &str,
-    token: &str,
-    exec_id: &str,
-    report: &ExecStateReport,
-) {
-    let url = format!("{server}/api/agent/v1/exec/{exec_id}/state");
-    for attempt in 0..4u32 {
-        match post_json::<_, ExecStateResponse>(client, &url, token, report) {
-            Ok(_) => return,
-            Err(ApiError::Unauthorized(_))
-            | Err(ApiError::Conflict(_))
-            | Err(ApiError::NotFound(_)) => return,
-            Err(_) => {
-                thread::sleep(Duration::from_millis(400 * u64::from(attempt + 1)));
-            }
+/// The end of a job: its state, its exit code and why it did not succeed.
+pub(super) fn outcome(
+    status: io::Result<std::process::ExitStatus>,
+    cancelled: bool,
+    drained: bool,
+) -> (AgentJobState, Option<i32>, Option<String>) {
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            let why = format!("waitpid error: {err}");
+            return (AgentJobState::Failed, None, Some(why));
         }
-    }
+    };
+    let (state, why) = if cancelled {
+        (AgentJobState::Cancelled, Some("cancelled by server".into()))
+    } else if status.success() {
+        // Also after a drain: training was done before the machine went.
+        (AgentJobState::Succeeded, None)
+    } else if drained {
+        let why = "graceful drain before session deadline";
+        (AgentJobState::Preempted, Some(why.into()))
+    } else {
+        let why = format!("worker exited with status {status}");
+        (AgentJobState::Failed, Some(why))
+    };
+    (state, status.code(), why)
 }

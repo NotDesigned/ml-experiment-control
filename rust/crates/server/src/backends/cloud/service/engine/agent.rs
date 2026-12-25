@@ -42,10 +42,9 @@ pub(super) use provisioning::definition_for_profile;
 const AGENTS_DIR: &str = "agents";
 const TOKENS_FILE: &str = "tokens.json";
 const EXECUTORS_FILE: &str = "executors.json";
-const LEGACY_DEFAULT_LEASE_TTL_SECS: u64 = 45;
 
 fn migrate_legacy_lease_ttl_secs(ttl_secs: &mut u64) -> bool {
-    if *ttl_secs == LEGACY_DEFAULT_LEASE_TTL_SECS {
+    if *ttl_secs == agent::LEGACY_DEFAULT_LEASE_TTL_SECS {
         *ttl_secs = agent::DEFAULT_LEASE_TTL_SECS;
         true
     } else {
@@ -58,6 +57,8 @@ const MAX_RETAINED_TERMINAL_JOBS: usize = 500;
 const MAX_RETAINED_AGENT_EXECS: usize = 200;
 const MAX_EXEC_LOG_LINES: usize = 4000;
 const MAX_EXEC_LOG_BYTES: usize = 512 * 1024;
+/// How much longer than its time limit a command may be silent: it can wait for its code.
+const UNREPORTED_EXEC_SECS: i64 = 600;
 
 /// The first worker versions that run training jobs, `exec`, and `exec` with code or a
 /// remote upgrade.
@@ -245,9 +246,23 @@ pub struct AgentJobRecord {
     pub reason: Option<String>,
     #[serde(default)]
     pub worker_receipt_delivered: bool,
+    /// Since when the agent that holds this job does not name it. Never saved, so that a
+    /// restart of the server gives every agent the whole time again.
+    #[serde(skip)]
+    pub missing_since: Option<i64>,
 }
 
 impl AgentJobRecord {
+    /// Back to the queue. Without its lease no earlier claim counts any more.
+    fn requeue(&mut self) {
+        self.provider_state = "QueuedForAgent".into();
+        self.claimed_at = None;
+        self.session_id = None;
+        self.lease_id = None;
+        self.assigned_gpu_indices.clear();
+        self.missing_since = None;
+    }
+
     fn queued_for(&self, executor: &str) -> bool {
         self.executor == executor
             && self.provider_state == "QueuedForAgent"
@@ -353,6 +368,14 @@ impl AgentExecRecord {
             "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMEOUT"
         )
     }
+
+    /// End a command that its agent no longer reports.
+    fn give_up(&mut self, why: &str, now_unix: i64) {
+        self.state = "FAILED".into();
+        self.exit_code = Some(1);
+        self.logs.push(format!("[ml-exp exec] {why}"));
+        self.updated_unix = now_unix;
+    }
 }
 
 impl LiveSession {
@@ -392,6 +415,9 @@ pub struct ProvisionerLease {
     pub expires_unix: i64,
     pub updated_at: String,
 }
+
+#[cfg(test)]
+mod lost_tests;
 
 #[cfg(test)]
 mod queue_tests;

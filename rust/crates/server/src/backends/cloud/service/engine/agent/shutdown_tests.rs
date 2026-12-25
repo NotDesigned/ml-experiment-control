@@ -1,5 +1,5 @@
 use super::*;
-use ml_exp_core::cloud::agent::DEFAULT_LEASE_TTL_SECS;
+use ml_exp_core::cloud::agent::{DEFAULT_LEASE_TTL_SECS, LEGACY_DEFAULT_LEASE_TTL_SECS};
 
 #[test]
 fn keep_demand_and_autoscaling_visible_without_a_session() {
@@ -81,7 +81,7 @@ fn legacy_persisted_ttl_is_migrated_for_executors_and_tokens() {
         .replace_regular(
             OsStr::new(EXECUTORS_FILE),
             &serde_json::to_vec(&json!([{
-                "profile":legacy_profile, "created_at":"2026-01-01T00:00:00Z"
+                "profile":&legacy_profile, "created_at":"2026-01-01T00:00:00Z"
             }]))
             .unwrap(),
         )
@@ -101,8 +101,17 @@ fn legacy_persisted_ttl_is_migrated_for_executors_and_tokens() {
     drop(state);
     drop(restored);
 
+    // What an Attempt froze under the earlier default is still the executor's profile.
+    let mut frozen = legacy_profile;
+    frozen["provider"] = json!("agent");
     let reopened = AgentBroker::open(root.path()).unwrap();
     let state = reopened.state.lock().unwrap();
+    assert_eq!(
+        Profile::Agent(state.executors["local-5090"].profile.clone())
+            .digest()
+            .unwrap(),
+        ml_exp_core::canonical::protocol_identity(&frozen).unwrap()
+    );
     assert_eq!(
         state.tokens[0].template.lease_ttl_secs,
         DEFAULT_LEASE_TTL_SECS

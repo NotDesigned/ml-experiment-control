@@ -124,6 +124,67 @@ fn vram_guard_and_persistent_gc_policies_work() {
     assert_eq!(usize::from(a1.exists()) + usize::from(a2.exists()), 1);
 }
 
+/// What the agent keeps after its registration.
+pub(super) fn shared_state() -> Arc<Mutex<SharedState>> {
+    Arc::new(Mutex::new(SharedState::new(RegisterResponse {
+        session_id: "session".into(),
+        executor_id: "colab".into(),
+        heartbeat_interval_secs: 15,
+        lease_ttl_secs: 120,
+        expected_worker_sha256: None,
+        work_root: "/work".into(),
+        draining: false,
+    })))
+}
+
+/// A server that gives these answers, one for each request, and hands on the path and the
+/// body of each request.
+fn answering(
+    replies: impl Iterator<Item = (u16, String)> + Send + 'static,
+) -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let (heard, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for (status, reply) in replies {
+            let mut socket = BufReader::new(listener.accept().unwrap().0);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(socket.read_line(&mut head).unwrap() > 0);
+            }
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let line = line.to_ascii_lowercase();
+                    line.strip_prefix("content-length: ")?.parse().ok()
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).unwrap();
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            let path = head.split_whitespace().nth(1).unwrap().to_owned();
+            if heard.send((path, body)).is_err() {
+                return;
+            }
+        }
+    });
+    (server, requests)
+}
+
+/// A server that accepts every report.
+pub(super) fn accepting() -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
+    answering(std::iter::repeat((200, "{}".to_owned())))
+}
+
+pub(super) fn direct_client() -> reqwest::blocking::Client {
+    build_http_client(Duration::from_secs(20), false).unwrap()
+}
+
 fn running_job() -> RunningJob {
     RunningJob {
         job_id: "job".into(),
@@ -181,21 +242,10 @@ fn a_stopped_job_whose_training_has_ended_gets_time_to_deliver_its_checkpoint() 
 #[test]
 fn a_rented_agent_waits_for_a_delivery_and_ends_with_the_last_job() {
     let work = tempfile::tempdir().unwrap();
+    let shared = shared_state();
     let job = running_job();
-    let shared = Mutex::new(SharedState {
-        session_id: "session".into(),
-        executor_id: "colab".into(),
-        heartbeat_interval_secs: 15,
-        running: BTreeMap::from([(job.job_id.clone(), job)]),
-        local_draining: false,
-        server_draining: false,
-        reexec_on_drain: false,
-        upgrade_pending: false,
-        need_reregister: false,
-        fatal_disconnect: false,
-        last_activity: Instant::now(),
-        completed_jobs: 0,
-    });
+    let id = job.job_id.clone();
+    shared.lock().unwrap().running.insert(id, job);
     thread::scope(|scope| {
         let waiting = scope.spawn(|| stop_children(&shared, work.path(), true));
         thread::sleep(Duration::from_millis(50));
@@ -203,4 +253,114 @@ fn a_rented_agent_waits_for_a_delivery_and_ends_with_the_last_job() {
         shared.lock().unwrap().running.clear();
         waiting.join().unwrap();
     });
+}
+
+#[test]
+fn an_end_is_reported_until_the_server_has_answered() {
+    // Four refused connections are what a restart of the server costs.
+    let restarting = [503, 503, 503, 503, 200].map(|status| (status, "{}".to_owned()));
+    let (server, requests) = answering(restarting.into_iter());
+    let end = JobStateReport {
+        session_id: "session".into(),
+        lease_id: "lease".into(),
+        state: AgentJobState::Failed,
+        exit_code: Some(1),
+        reason: None,
+        worker_receipt_delivered: true,
+    };
+    post_job_state(&direct_client(), &server, "token", "job", &end);
+    let heard: Vec<_> = requests.iter().collect();
+    assert_eq!(heard.len(), 5);
+    let (path, body) = heard.last().unwrap();
+    assert_eq!(path, "/api/agent/v1/jobs/job/state");
+    let last: JobStateReport = serde_json::from_slice(body).unwrap();
+    assert_eq!(last, end);
+}
+
+#[test]
+fn a_job_that_ends_well_in_a_drain_has_succeeded() {
+    use std::os::unix::process::ExitStatusExt;
+    let exited = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
+    let state = |status, cancelled, drained| jobs::outcome(status, cancelled, drained).0;
+    assert_eq!(state(exited(0), false, true), AgentJobState::Succeeded);
+    assert_eq!(state(exited(99), false, true), AgentJobState::Preempted);
+    let killed = Ok(std::process::ExitStatus::from_raw(libc::SIGTERM));
+    assert_eq!(state(killed, false, true), AgentJobState::Preempted);
+    assert_eq!(state(exited(0), true, true), AgentJobState::Cancelled);
+    assert_eq!(state(exited(0), false, false), AgentJobState::Succeeded);
+    let (state, code, why) = jobs::outcome(exited(3), false, false);
+    assert_eq!((state, code), (AgentJobState::Failed, Some(3)));
+    assert!(why.unwrap().contains("exit status: 3"));
+}
+
+#[test]
+fn an_upgraded_agent_keeps_the_end_of_its_session() {
+    let started = session_deadline(Some(11.0), 1_000, None).unwrap();
+    assert_eq!(started, 1_000 + 11 * 3600);
+    let argv = ["worker", "agent"].map(OsString::from);
+    let upgraded = heartbeat::upgraded(Path::new("/bin/worker"), &argv, Some(started));
+    let (_, inherited) = upgraded
+        .get_envs()
+        .find(|(name, _)| *name == DEADLINE_ENV)
+        .unwrap();
+    // Six hours later the machine still goes at the same time.
+    let inherited = inherited.unwrap().to_str();
+    let later = 1_000 + 6 * 3600;
+    assert_eq!(
+        session_deadline(Some(11.0), later, inherited),
+        Some(started)
+    );
+    assert_eq!(session_deadline(None, later, inherited), None);
+}
+
+#[test]
+fn a_second_agent_of_the_executor_does_not_start_in_the_same_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let first = only_agent(work.path(), "local-5090").unwrap();
+    assert!(first.is_some());
+    let refused = only_agent(work.path(), "local-5090").unwrap_err();
+    assert!(refused.contains("already runs"), "{refused}");
+    assert!(only_agent(work.path(), "other").unwrap().is_some());
+    drop(first);
+    assert!(only_agent(work.path(), "local-5090").unwrap().is_some());
+}
+
+#[test]
+fn a_drained_machine_without_work_still_ends_at_its_idle_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let registered = serde_json::json!({
+        "session_id":"session","executor_id":"runpod-a100","heartbeat_interval_secs":15,
+        "lease_ttl_secs":120,"work_root":"/work","draining":true
+    });
+    let first = std::iter::once((200, registered.to_string()));
+    let (server_url, _requests) = answering(first.chain(std::iter::repeat((200, "{}".to_owned()))));
+    let config = AgentConfig {
+        server_url,
+        executor: "runpod-a100".into(),
+        token: "token".into(),
+        work_root: work.path().to_owned(),
+        ephemeral: true,
+        max_concurrent_jobs: Some(1),
+        allow_gpus: None,
+        require_gpu_model: None,
+        tpu_model: None,
+        external_vram_threshold_mb: 1024,
+        min_free_vram_mb: None,
+        runtimes: Vec::new(),
+        shared_datasets: Vec::new(),
+        max_session_hours: None,
+        idle_shutdown_minutes: Some(0),
+        min_free_disk_gb: 0,
+        max_work_gb: None,
+        gc_older_than_secs: None,
+        claim_wait_secs: 1,
+        use_proxy: false,
+        allow_insecure_http: false,
+        once: false,
+        labels: BTreeMap::new(),
+    };
+    let (ended, end) = mpsc::channel();
+    thread::spawn(move || ended.send(run(config)));
+    let end = end.recv_timeout(Duration::from_secs(60));
+    end.expect("the machine is still rented").unwrap();
 }

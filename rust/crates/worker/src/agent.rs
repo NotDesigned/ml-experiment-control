@@ -7,9 +7,8 @@
 use ml_exp_core::{
     cloud::agent::{
         self, ActiveLeaseReport, AgentJobState, AgentRuntimeSpec, ClaimRequest, ClaimResponse,
-        ClaimedExec, ClaimedJob, ExecStateReport, ExecStateResponse, GpuHeartbeat, GpuInventory,
-        HeartbeatRequest, HeartbeatResponse, JobStateReport, PROTOCOL_VERSION, RegisterRequest,
-        RegisterResponse,
+        ClaimedExec, ClaimedJob, ExecStateReport, GpuHeartbeat, GpuInventory, HeartbeatRequest,
+        HeartbeatResponse, JobStateReport, PROTOCOL_VERSION, RegisterRequest, RegisterResponse,
     },
     datasets::SharedDataset,
 };
@@ -38,24 +37,29 @@ mod inventory;
 mod jobs;
 mod main_loop;
 mod probes;
+mod reports;
 use api::{ApiError, build_http_client, post_json, validate_server_url};
 pub use api::{auto_discover_agent_credentials, signal_running_agents_graceful_reexec};
 pub use cleanup::{gc_completed_runs, runtime_env_overlay};
 use cleanup::{
-    pid_is_alive, post_state_with_retries, prepare_work_root, signal_process_group, stop_grace,
+    hide_own_environment, only_agent, pid_is_alive, prepare_work_root, signal_process_group,
+    stop_grace,
 };
 use execs::spawn_claimed_exec;
-use heartbeat::{Heartbeat, exec_in_place, stop_children};
+use heartbeat::{Heartbeat, exec_in_place, session_deadline, stop_children};
 use inventory::{Free, Registration, check_gpu_model};
-use jobs::{post_exec_state_with_retries, spawn_claimed_job};
+use jobs::spawn_claimed_job;
 pub use main_loop::run;
 pub use probes::{
     normalize_tpu_model, parse_nvidia_smi_csv, probe_accelerators, tpu_pci_device_info,
 };
 use probes::{probe_disk_bytes, probe_hostname, probe_meminfo_mb, probe_runtime, which_python};
+use reports::{post_exec_state, post_job_end, post_job_state};
 
 const EXTERNAL_VRAM_DEFAULT_MB: u64 = 1024;
 const PACKAGE_TOKEN_ENV: &str = "ML_EXP_AGENT_PACKAGE_TOKEN";
+/// When the session of this machine ends. An upgraded agent takes it from the one before it.
+const DEADLINE_ENV: &str = "ML_EXP_AGENT_DEADLINE_UNIX";
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -122,8 +126,8 @@ enum DrainAction {
     Upgrade,
 }
 
-fn drain_action(running: usize, local: bool, reexec: bool, upgrade: bool) -> DrainAction {
-    if running > 0 {
+fn drain_action(busy: usize, local: bool, reexec: bool, upgrade: bool) -> DrainAction {
+    if busy > 0 {
         DrainAction::Wait
     } else if reexec {
         DrainAction::Reexec
@@ -141,6 +145,8 @@ struct SharedState {
     executor_id: String,
     heartbeat_interval_secs: u64,
     running: BTreeMap<String, RunningJob>,
+    /// Diagnostic commands whose end is not reported yet, with their GPUs.
+    execs: BTreeMap<String, Vec<u32>>,
     local_draining: bool,
     server_draining: bool,
     reexec_on_drain: bool,
@@ -149,6 +155,36 @@ struct SharedState {
     fatal_disconnect: bool,
     last_activity: Instant,
     completed_jobs: u64,
+}
+
+impl SharedState {
+    fn new(registered: RegisterResponse) -> Self {
+        Self {
+            session_id: registered.session_id,
+            executor_id: registered.executor_id,
+            heartbeat_interval_secs: registered.heartbeat_interval_secs.clamp(5, 60),
+            running: BTreeMap::new(),
+            execs: BTreeMap::new(),
+            local_draining: false,
+            server_draining: registered.draining,
+            reexec_on_drain: false,
+            upgrade_pending: false,
+            need_reregister: false,
+            fatal_disconnect: false,
+            last_activity: Instant::now(),
+            completed_jobs: 0,
+        }
+    }
+
+    /// Jobs and commands that would end with this process.
+    fn busy(&self) -> usize {
+        self.running.len() + self.execs.len()
+    }
+
+    fn leased_gpus(&self) -> BTreeSet<u32> {
+        let jobs = self.running.values().flat_map(|job| &job.assigned_gpus);
+        jobs.chain(self.execs.values().flatten()).copied().collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

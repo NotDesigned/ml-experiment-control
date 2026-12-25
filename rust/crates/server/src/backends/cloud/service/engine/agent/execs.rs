@@ -166,6 +166,9 @@ impl AgentBroker {
         exec_id: &str,
         req: ExecStateReport,
     ) -> cloud::Result<ExecStateResponse> {
+        // Before the lock, because every agent waits for it.
+        let redact = |line: &String| experiment_redact::redact_line(line);
+        let lines: Vec<String> = req.log_lines.iter().map(redact).collect();
         let (now_unix, now_rfc) = now_utc();
         let mut guard = self.state.lock().map_err(|_| cloud::Error::evidence())?;
         self.reap_expired_locked(&mut guard, now_unix, &now_rfc);
@@ -198,20 +201,17 @@ impl AgentBroker {
             ex.logs.clear();
             ex.log_bytes = 0;
         }
-        for line in req.log_lines {
-            let line_bytes = line.len() + 1;
-            if ex.logs.len() >= MAX_EXEC_LOG_LINES || ex.log_bytes + line_bytes > MAX_EXEC_LOG_BYTES
-            {
-                if ex.logs.len() >= MAX_EXEC_LOG_LINES && !ex.logs.is_empty() {
-                    let removed = ex.logs.remove(0);
-                    ex.log_bytes = ex.log_bytes.saturating_sub(removed.len() + 1);
-                } else {
-                    continue;
-                }
-            }
-            ex.log_bytes += line_bytes;
-            ex.logs.push(line);
+        ex.log_bytes += lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        ex.logs.extend(lines);
+        // The end says how it went, so the oldest lines go first.
+        let mut old = 0;
+        while old < ex.logs.len()
+            && (ex.logs.len() - old > MAX_EXEC_LOG_LINES || ex.log_bytes > MAX_EXEC_LOG_BYTES)
+        {
+            ex.log_bytes = ex.log_bytes.saturating_sub(ex.logs[old].len() + 1);
+            old += 1;
         }
+        ex.logs.drain(..old);
         if !ex.is_terminal() {
             ex.state = mapped.to_owned();
             if req.exit_code.is_some() {
@@ -293,11 +293,7 @@ impl AgentBroker {
             if job.cancel_requested {
                 job.provider_state = AgentJobState::Cancelled.provider_state().into();
             } else {
-                job.provider_state = "QueuedForAgent".into();
-                job.claimed_at = None;
-                job.session_id = None;
-                job.lease_id = None;
-                job.assigned_gpu_indices.clear();
+                job.requeue();
             }
             if req.reason.is_some() {
                 job.reason = req.reason;

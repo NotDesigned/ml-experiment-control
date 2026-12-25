@@ -1,5 +1,13 @@
 //! Supervise one diagnostic command.
 use super::*;
+use std::collections::VecDeque;
+
+/// The longest time limit that the server gives a command.
+const MAX_SECONDS: u64 = 14_400;
+/// The server takes 512 KiB in one request.
+const REPORT_BYTES: usize = 480 * 1024;
+/// A longer line is sent in pieces, also while the command still writes it.
+const LINE_BYTES: u64 = 240 * 1024;
 
 /// How a command ended, with the lines that were not reported yet.
 struct Ended {
@@ -15,10 +23,59 @@ fn failed(exit_code: i32, message: String) -> Ended {
     }
 }
 
+/// What a command wrote since the last report: its last lines, as many as one report holds.
+#[derive(Default)]
+struct Output {
+    lines: VecDeque<(usize, String)>,
+    bytes: usize,
+    left_out: usize,
+}
+impl Output {
+    fn push(&mut self, line: String) {
+        let bytes = serde_json::to_string(&line).map_or(0, |json| json.len() + 1);
+        self.bytes += bytes;
+        self.lines.push_back((bytes, line));
+        while self.bytes > REPORT_BYTES {
+            let Some((bytes, _)) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= bytes;
+            self.left_out += 1;
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.left_out == 0
+    }
+    fn take(&mut self) -> Vec<String> {
+        let Self {
+            lines, left_out, ..
+        } = std::mem::take(self);
+        let gap = (left_out > 0)
+            .then(|| format!("[ml-exp exec] {left_out} lines of output are left out here"));
+        gap.into_iter()
+            .chain(lines.into_iter().map(|(_, line)| line))
+            .collect()
+    }
+}
+
+/// Holds a command and its GPUs in the shared state until its end is reported.
+struct Held {
+    shared: Arc<Mutex<SharedState>>,
+    exec_id: String,
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.execs.remove(&self.exec_id);
+            st.last_activity = Instant::now();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_claimed_exec(
     ex: ClaimedExec,
-    session_id: &str,
+    shared: &Arc<Mutex<SharedState>>,
     runtime_map: &BTreeMap<String, PathBuf>,
     ambient_path: &str,
     server: &str,
@@ -26,7 +83,18 @@ pub(super) fn spawn_claimed_exec(
     work_root: &Path,
     api_client: &reqwest::blocking::Client,
 ) {
-    let session_id = session_id.to_owned();
+    let session_id = {
+        let Ok(mut st) = shared.lock() else {
+            return;
+        };
+        st.execs
+            .insert(ex.exec_id.clone(), ex.assigned_gpu_indices.clone());
+        st.session_id.clone()
+    };
+    let held = Held {
+        shared: Arc::clone(shared),
+        exec_id: ex.exec_id.clone(),
+    };
     let python = runtime_map
         .get(&ex.runtime_name)
         .or_else(|| runtime_map.get("host"))
@@ -38,9 +106,10 @@ pub(super) fn spawn_claimed_exec(
     let client = api_client.clone();
 
     thread::spawn(move || {
+        let _held = held;
         eprintln!("ml-exp-agent: starting ephemeral exec {}", ex.exec_id);
         let report = |state, exit_code, log_lines| {
-            post_exec_state_with_retries(
+            post_exec_state(
                 &client,
                 &server,
                 &token,
@@ -57,6 +126,10 @@ pub(super) fn spawn_claimed_exec(
         };
         let running = |lines| report(AgentJobState::Running, None, lines);
         let ended = prepare(&ex, python.as_deref(), &ambient_path, &container)
+            .map(|mut command| {
+                hide_own_environment(&mut command, &token);
+                command
+            })
             .and_then(|command| supervise(command, ex.max_time_seconds, &running))
             .unwrap_or_else(|ended| ended);
         report(ended.state, Some(ended.exit_code), ended.lines);
@@ -154,14 +227,27 @@ fn prepare(
 /// Send every line of one stream. The reader ends when the stream does.
 fn forward(
     stream: Option<impl Read + Send + 'static>,
-    lines: &mpsc::Sender<String>,
+    lines: &mpsc::SyncSender<String>,
 ) -> Option<thread::JoinHandle<()>> {
-    let (stream, lines) = (stream?, lines.clone());
+    let (mut stream, lines) = (BufReader::new(stream?), lines.clone());
     Some(thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
+        let mut line = Vec::new();
+        while let Ok(1..) = stream
+            .by_ref()
+            .take(LINE_BYTES)
+            .read_until(b'\n', &mut line)
+        {
+            if line.last() == Some(&b'\n') {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+            }
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if lines.send(text).is_err() {
                 break;
             }
+            line.clear();
         }
     }))
 }
@@ -179,54 +265,65 @@ fn supervise(
     let pid = child.id();
     running(Vec::new());
 
-    let (tx, rx) = mpsc::channel::<String>();
+    // A command that writes faster than this reads has to wait.
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
     let readers = [
         forward(child.stdout.take(), &tx),
         forward(child.stderr.take(), &tx),
     ];
     drop(tx);
 
-    let deadline = Instant::now() + Duration::from_secs(max_time_seconds.clamp(10, 3600));
+    let limit = max_time_seconds.clamp(10, MAX_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs(limit);
     let mut timed_out = false;
-    let mut pending: Vec<String> = Vec::new();
+    let mut output = Output::default();
     let mut last_flush = Instant::now();
-    let status = loop {
-        while let Ok(line) = rx.try_recv() {
-            pending.push(line);
-            if pending.len() >= 64 {
-                break;
+    let mut status = None;
+    loop {
+        let pass = Instant::now() + Duration::from_millis(100);
+        while let Some(wait) = pass.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(wait) {
+                Ok(line) => output.push(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    thread::sleep(wait);
+                    break;
+                }
             }
         }
-        if !pending.is_empty()
-            && (pending.len() >= 64 || last_flush.elapsed() >= Duration::from_millis(500))
-        {
-            running(std::mem::take(&mut pending));
+        if !output.is_empty() && last_flush.elapsed() >= Duration::from_millis(500) {
+            running(output.take());
             last_flush = Instant::now();
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                for reader in readers.into_iter().flatten() {
-                    let _ = reader.join();
-                }
-                pending.extend(rx.try_iter());
-                break Some(status);
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(ended) => status = ended,
+                Err(_) => break,
             }
-            Ok(None) if Instant::now() >= deadline && !timed_out => {
-                timed_out = true;
-                signal_process_group(pid, libc::SIGTERM);
-                thread::sleep(Duration::from_secs(2));
-                if pid_is_alive(pid) {
-                    signal_process_group(pid, libc::SIGKILL);
-                }
-            }
-            Ok(None) => {}
-            Err(_) => break None,
         }
-        thread::sleep(Duration::from_millis(100));
-    };
+        // What the command left running can still write, until the time limit.
+        let read = readers.iter().flatten().all(|reader| reader.is_finished());
+        if status.is_some() && (read || timed_out) {
+            break;
+        }
+        if !timed_out && Instant::now() >= deadline {
+            timed_out = true;
+            signal_process_group(pid, libc::SIGTERM);
+            thread::sleep(Duration::from_secs(2));
+            signal_process_group(pid, libc::SIGKILL);
+        }
+    }
+    let rest = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < rest {
+        let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) else {
+            break;
+        };
+        output.push(line);
+    }
 
+    let mut lines = output.take();
     let (state, exit_code) = if timed_out {
-        pending.push(format!("[ml-exp exec] timed out after {max_time_seconds}s"));
+        lines.push(format!("[ml-exp exec] timed out after {limit}s"));
         (AgentJobState::Timeout, 124)
     } else {
         match status {
@@ -240,7 +337,7 @@ fn supervise(
     Ok(Ended {
         state,
         exit_code,
-        lines: pending,
+        lines,
     })
 }
 

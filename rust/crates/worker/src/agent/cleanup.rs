@@ -48,6 +48,43 @@ pub(super) fn prepare_work_root(raw: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Two agents of one executor on one machine would end each other's jobs. Returns the lock
+/// that this process keeps until it ends or becomes the upgraded agent.
+pub(super) fn only_agent(
+    work_root: &Path,
+    executor: &str,
+) -> Result<Option<ml_exp_io::directory::FileLock>, String> {
+    let name = OsString::from(format!(".agent-{executor}.lock"));
+    let options = ml_exp_io::directory::LockOptions {
+        create: true,
+        ..Default::default()
+    };
+    let lock = ml_exp_io::directory::Directory::open(work_root, false)
+        .and_then(|directory| directory.lock(&name, options));
+    match lock {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(format!(
+            "an agent of executor '{executor}' already runs in {}; stop it first",
+            work_root.display()
+        )),
+        // A file system without locks must not keep the agent away.
+        Err(err) => {
+            eprintln!("ml-exp-agent: cannot lock {}: {err}", work_root.display());
+            Ok(None)
+        }
+    }
+}
+
+/// Keep what belongs to the agent itself from the processes of its users.
+pub(super) fn hide_own_environment(command: &mut Command, token: &str) {
+    command.env_remove(DEADLINE_ENV);
+    for (name, value) in std::env::vars_os() {
+        if value.to_str().is_some_and(|value| value.trim() == token) {
+            command.env_remove(name);
+        }
+    }
+}
+
 pub(super) fn signal_process_group(pid: u32, sig: libc::c_int) {
     if pid > 0 {
         unsafe {
@@ -227,33 +264,6 @@ pub fn gc_completed_runs(
                 if now_avail >= policy.min_free_bytes {
                     break;
                 }
-            }
-        }
-    }
-}
-
-pub(super) fn post_state_with_retries(
-    client: &reqwest::blocking::Client,
-    server: &str,
-    token: &str,
-    job_id: &str,
-    report: &JobStateReport,
-) {
-    let url = format!("{server}/api/agent/v1/jobs/{job_id}/state");
-    for attempt in 0..4 {
-        match post_json::<_, serde_json::Value>(client, &url, token, report) {
-            Ok(_) => return,
-            Err(ApiError::Conflict(msg)) => {
-                eprintln!("ml-exp-agent: job {job_id} state rejected ({msg})");
-                return;
-            }
-            Err(err) => {
-                eprintln!(
-                    "ml-exp-agent: state report for {job_id} ({:?}) attempt {} failed: {err}",
-                    report.state,
-                    attempt + 1
-                );
-                thread::sleep(Duration::from_secs(1 << attempt.min(3)));
             }
         }
     }
