@@ -332,6 +332,7 @@ impl Transport for CopyProvider {
                 Ok(json!({}))
             }
             "GetJobEvents" => Ok(json!({"Events":["scheduled"]})),
+            "ListQuotaWorkloads" => Ok(json!({"TotalCount":0,"Workloads":[]})),
             "ListWorkers" => Ok(json!({"workers":[]})),
             "ListTrainingJobEvents" => Ok(json!({"events":[]})),
             other => panic!("unexpected provider operation {other}"),

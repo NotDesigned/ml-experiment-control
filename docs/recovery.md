@@ -358,7 +358,11 @@ for another Attempt of the same Run, or create a new Run with explicit
 code restores optimizer, scheduler, RNG and data cursor. Registration alone does
 not prove a successful restore or make state downloadable.
 
-There is no automatic preemption recovery. The
+On PAI the server sends a next Attempt by itself only for a Run submitted with
+`--retry-on-preempt`, `--max-continuations` (which `--total-time` sets) or `--min-gpus`,
+or when `--allocation auto`, also as the default of the backend, moves a queued job to idle
+resources. With `--target-gpus` or `--auto-upscale` it starts a new Run instead. See
+[DLC scheduling options](pai.md#dlc-scheduling-options). The
 collector never launches replacement training. Worker restore, inside-job data,
 training and result return share one worker duration. A hard kill can interrupt
 publication; offline recovery can only return bytes that were actually persisted.

@@ -7,7 +7,8 @@ mod profile;
 mod quota;
 pub(super) use diagnostics::text;
 pub use diagnostics::{
-    diagnostic_job, diagnostic_pod, diagnostic_tail, exec_log_tail, is_preempted, normalize,
+    TIME_LIMIT, diagnostic_job, diagnostic_pod, diagnostic_tail, exec_log_tail, is_preempted,
+    normalize,
 };
 pub use profile::{Profile, Storage, Vpc};
 pub use quota::quota_capacity_summary_with_quota;

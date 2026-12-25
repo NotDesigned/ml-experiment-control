@@ -30,6 +30,10 @@ pub struct Receipt {
     /// (skips empty/unstarted intermediate Attempts and cross-Run rescale placeholders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_state_from: Option<crate::first_submission::native::creation::StateSource>,
+    /// The parent's own `resume_from`, when an automatic step replaces a job that never ran:
+    /// the next one restores the same checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_resume_from: Option<checkpoints::Reference>,
 }
 impl Receipt {
     pub fn validate(&self, run: &Value, attempt: &str) -> Result<()> {
@@ -38,6 +42,13 @@ impl Receipt {
             .map_err(|_| Error("retry request"))?;
         let b = &self.parent_binding;
         let count = retry::number(attempt).map_err(|_| Error("retry count"))?;
+        if self.parent_resume_from.as_ref().is_some_and(|earlier| {
+            self.request.restart_from.is_none()
+                || earlier.run_id != b.run_id
+                || retry::number(&earlier.attempt_id).unwrap_or(count) >= count - 1
+        }) {
+            return Err(Error("retry checkpoint"));
+        }
         let run_gpus = run["resources"]["gpus"]
             .as_u64()
             .ok_or(Error("retry budget"))?;
@@ -93,7 +104,12 @@ pub fn plan(run: &Value, receipt: Receipt, checkpoint: &Value) -> Result<Value> 
     let next =
         retry::next(&receipt.parent_binding.attempt_id).map_err(|_| Error("retry sequence"))?;
     receipt.validate(run, &next)?;
-    if let Some(reference) = &receipt.request.resume_from {
+    let restored = receipt
+        .request
+        .resume_from
+        .as_ref()
+        .or(receipt.parent_resume_from.as_ref());
+    if let Some(reference) = restored {
         let (context, _) =
             checkpoints::validate_document(checkpoint, None, Some(&reference.checkpoint_id))
                 .map_err(|_| Error("retry checkpoint"))?;
@@ -114,8 +130,8 @@ pub fn plan(run: &Value, receipt: Receipt, checkpoint: &Value) -> Result<Value> 
     if let Some(fb) = &receipt.fallback_resources {
         attempt["resources"] = json!(fb);
     }
-    if receipt.request.resume_from.is_some() {
-        attempt["resume_from"] = json!(receipt.request.resume_from);
+    if let Some(reference) = restored {
+        attempt["resume_from"] = json!(reference);
         attempt["native_checkpoint"] = checkpoint.clone();
     } else if run["native_checkpoint"].is_null() {
         // The Run's science says it continues from something this cannot restore.

@@ -104,6 +104,7 @@ pub(super) fn compiled_with_worker(
                 fallback_resources: None,
                 fallback_allocation: None,
                 resume_state_from: None,
+                parent_resume_from: None,
             },
             &Value::Null,
         )
@@ -319,6 +320,32 @@ fn dlc_resources_idle_permission_personal_mounts_and_frozen_ownership_are_explic
     assert_eq!(detail.code.as_deref(), Some("roleMaximumResource"));
     assert_eq!(detail.position, Some(3));
     assert!(p.validate_queue(&queue, "dlc-foreign").is_err());
+}
+
+#[test]
+fn a_job_that_pai_stopped_at_its_time_limit_says_so() {
+    let (p, job) = (pai(), job());
+    let seen = |status: &str, finished: &str| {
+        let row = json!({"JobId":"dlc1","WorkspaceId":253,"ResourceId":p.quota_id,
+            "DisplayName":job.name().unwrap(),"Settings":{"Tags":job.tags(&p.scope().unwrap()).unwrap()},
+            "Status":status,"GmtRunningTime":"2026-12-24T08:00:00Z","GmtFinishTime":finished});
+        let seen = p.validate_job(&row, &job, Some("dlc1")).unwrap();
+        (seen.provider_state, seen.state)
+    };
+    // The job may run for a day.
+    for (finished, provider_state) in [
+        ("2026-12-25T08:00:20Z", pai::TIME_LIMIT),
+        ("2026-12-25T07:59:30Z", pai::TIME_LIMIT),
+        ("2026-12-25T07:30:00Z", "Stopped"),
+        ("", "Stopped"),
+    ] {
+        let expected = (provider_state.to_owned(), crate::state::RunState::Cancelled);
+        assert_eq!(seen("Stopped", finished), expected, "{finished}");
+    }
+    assert_eq!(
+        seen("Succeeded", "2026-12-25T08:00:20Z"),
+        ("Succeeded".to_owned(), crate::state::RunState::Succeeded)
+    );
 }
 
 #[test]

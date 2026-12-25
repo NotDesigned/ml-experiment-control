@@ -241,12 +241,10 @@ impl Service {
         match id {
             Some(id) => store
                 .read(&context, id)
-                .map_err(why!(cloud::Error::evidence()))?
+                .map_err(registry_refusal)?
                 .ok_or_else(missing),
             None => {
-                let rows = store
-                    .list_archived(&context)
-                    .map_err(why!(cloud::Error::evidence()))?;
+                let rows = store.list_archived(&context).map_err(registry_refusal)?;
                 // Each verified object-store copy, by checkpoint. A checkpoint without
                 // one is still only on backend storage.
                 let archives = rows

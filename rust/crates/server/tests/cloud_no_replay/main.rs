@@ -50,6 +50,7 @@ use std::{
     time::Duration,
 };
 
+mod automatic_retry;
 mod builders;
 mod claims;
 mod copies;

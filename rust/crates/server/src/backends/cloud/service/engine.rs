@@ -94,6 +94,8 @@ pub struct Service {
     /// Actions whose automatic retry/fallback failed with a permanent evidence
     /// mismatch (e.g. legacy worker schema), excluded from further observer retries.
     pub(super) failed_auto_retries: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When this process last read from the provider that the job of an Action had not ended.
+    seen_alive: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 pub(super) fn op(error: operations::Error) -> cloud::Error {
     if matches!(error, operations::Error::NotFound) {

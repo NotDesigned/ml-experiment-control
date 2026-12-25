@@ -4,7 +4,8 @@ use super::*;
 impl Service {
     /// Actions of terminal Attempts whose Run qualifies for automatic same-Run retry
     /// or continuation (preemption, walltime, pre-expiry exit 99/SIGUSR1, or stall watchdog)
-    /// and whose next Attempt has not been verified-dispatched yet.
+    /// and whose next Attempt has not been verified-dispatched yet. A job that ended long ago
+    /// is left to its owner.
     pub fn pending_preempt_retries(&self) -> cloud::Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         if !self.enabled || !self.creation {
@@ -37,14 +38,11 @@ impl Service {
             let Ok(Some(state)) = self.outbox.optional_status(&prepared.execution.job) else {
                 continue;
             };
-            let obs_state = state["observation"]["state"].as_str().unwrap_or("");
-            if matches!(obs_state, "SUCCEEDED" | "CANCELLED")
-                || state["cancellation_started"] == true
-            {
+            if done_or_stopped(&state) {
                 settle(name);
                 continue;
             }
-            if !matches!(obs_state, "PREEMPTED" | "FAILED" | "TIMEOUT") {
+            if !has_ended(&state) {
                 continue;
             }
             if prepared.plan["action_id"]
@@ -71,7 +69,8 @@ impl Service {
             let Ok(manifest) = read(&run_dir, "manifest.json") else {
                 continue;
             };
-            let Some((_, max_allowed)) = self.auto_continue_trigger(&prepared, &state, &manifest)
+            let Some((trigger, max_allowed)) =
+                self.auto_continue_trigger(&prepared, &state, &manifest)
             else {
                 let no_auto_policy = manifest["native_cloud"]["retry_on_preempt"]
                     .as_u64()
@@ -81,7 +80,7 @@ impl Service {
                         .as_u64()
                         .unwrap_or(0)
                         == 0;
-                let exchange_known = obs_state != "FAILED"
+                let exchange_known = state["observation"]["state"] != "FAILED"
                     || self.exchange_saved(&prepared).ok().flatten().is_some();
                 if no_auto_policy || exchange_known {
                     settle(name);
@@ -91,6 +90,14 @@ impl Service {
             if max_allowed == 0 || attempt_num > max_allowed {
                 settle(name);
                 continue;
+            }
+            match self.ended_recently(&prepared, trigger) {
+                Ok(true) => {}
+                Ok(false) => {
+                    settle(name);
+                    continue;
+                }
+                Err(_) => continue,
             }
             let Some(already_dispatched) = self.next_dispatched(b) else {
                 continue;
@@ -125,21 +132,25 @@ impl Service {
         let Some(state) = self.outbox.optional_status(&prepared.execution.job)? else {
             return Ok(false);
         };
+        // `retry` would ask the provider again, and it holds the service lock meanwhile.
+        if read_may_pass(&state["diagnostic"]) {
+            return Ok(false);
+        }
         let Some((trigger, max_allowed)) = self.auto_continue_trigger(&prepared, &state, &manifest)
         else {
             return Ok(false);
         };
-        if max_allowed == 0 || attempt_num > max_allowed {
+        if max_allowed == 0
+            || attempt_num > max_allowed
+            || !self.ended_recently(&prepared, trigger)?
+        {
             return Ok(false);
         }
         let next = common::next(&b.attempt_id).map_err(why!(cloud::Error::evidence()))?;
         if self.current_attempt(&b.project, &b.run_id)? == b.attempt_id {
-            let ckpts = self
-                .checkpoints(&b.project, &b.run_id, &b.attempt_id, None)
-                .ok();
-            let latest_ckpt = ckpts
-                .as_ref()
-                .and_then(|listing| ml_exp_core::checkpoints::latest(listing, true))
+            // An unreadable list is not an empty one: that would restart from the beginning.
+            let listing = self.checkpoints(&b.project, &b.run_id, &b.attempt_id, None)?;
+            let latest_ckpt = ml_exp_core::checkpoints::latest(&listing, true)
                 .and_then(|c| c["checkpoint_id"].as_str())
                 .map(str::to_owned);
             let req = common::Request {

@@ -248,15 +248,22 @@ impl Service {
         // prevents deletion. A slow provider GET must not hold the global
         // authorship/worker-ingress lock across every other Run.
         drop(lock);
-        self.outbox.reconcile(
+        let state = self.outbox.reconcile(
             &self.execution_adapter(execution)?,
             &execution.job,
             execution.allocation,
             &|| self.still_live(&guard, &execution.job.project, &execution.job.run_id),
             cancelled,
         )?;
+        if state["diagnostic"].is_null() && state["observation"].is_object() && !has_ended(&state) {
+            if let Ok(mut seen) = self.seen_alive.lock() {
+                seen.insert(action.to_owned(), std::time::Instant::now());
+            }
+        }
         self.get(action, now)
     }
+    /// Stop the job because a user asked. No other job follows it, even when an automatic
+    /// step had stopped it already to send one.
     pub fn cancel(
         &self,
         action: &str,
@@ -267,8 +274,20 @@ impl Service {
         if !self.enabled || confirmation != format!("CANCEL {action}") {
             return Err(cloud::Error::configuration());
         }
+        self.stop_job(action, true, now, cancelled)
+    }
+    pub(super) fn stop_job(
+        &self,
+        action: &str,
+        by_user: bool,
+        now: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
         let lock = self.lock("actions.cancel")?;
         let prepared = self.load(action)?;
+        if by_user {
+            self.give_up_changes(&prepared)?;
+        }
         let execution = &prepared.execution;
         if self.actions.observe(action).map_err(op)?["execution"]["status"] != "VERIFIED" {
             return Err(cloud::Error::evidence());

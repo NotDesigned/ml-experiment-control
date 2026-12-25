@@ -1,5 +1,10 @@
 //! Job validation and bounded provider diagnostics.
 use super::*;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+/// The provider state of a job that PAI stopped at its time limit. PAI itself says only
+/// `Stopped`, as it does for a job that a person stopped.
+pub const TIME_LIMIT: &str = "TimedOut";
 
 impl Profile {
     pub fn validate_job(
@@ -26,7 +31,11 @@ impl Profile {
         }
         Ok(JobObservation {
             job_id: id.into(),
-            provider_state: raw.into(),
+            provider_state: if reached_time_limit(row, job.max_time_seconds) {
+                TIME_LIMIT.into()
+            } else {
+                raw.into()
+            },
             state: if is_preempted(row) {
                 RunState::Preempted
             } else {
@@ -77,6 +86,20 @@ pub fn normalize(value: &str) -> RunState {
         | "UserStopped" | "Killed" | "Deleted" => RunState::Cancelled,
         _ => RunState::Unknown,
     }
+}
+
+/// Whether the job ran for as long as it was allowed to. PAI counts minutes, so the last
+/// minute of the limit counts as reached, or the last tenth of a short one.
+fn reached_time_limit(row: &Value, limit_seconds: u64) -> bool {
+    if !matches!(row["Status"].as_str(), Some("Stopped" | "StoppedReserving")) {
+        return false;
+    }
+    let at = |field: &str| OffsetDateTime::parse(row[field].as_str()?, &Rfc3339).ok();
+    let (Some(running), Some(finished)) = (at("GmtRunningTime"), at("GmtFinishTime")) else {
+        return false;
+    };
+    let limit = i64::try_from(limit_seconds).unwrap_or(i64::MAX);
+    (finished - running).whole_seconds() >= limit - (limit / 10).min(60)
 }
 
 pub fn is_preempted(row: &Value) -> bool {

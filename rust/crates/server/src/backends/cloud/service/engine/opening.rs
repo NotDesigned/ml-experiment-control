@@ -143,6 +143,7 @@ impl Service {
             asking_directories: Default::default(),
             settled_preempt_slots: Default::default(),
             failed_auto_retries: Default::default(),
+            seen_alive: Default::default(),
         })
     }
 

@@ -43,10 +43,13 @@ receives the same effective timeout. Preparation budgets must cover GPU count
 multiplied by duration: 8 GPUs for the default day require 192 GPU-hours.
 A frozen Run or preparation keeps its duration.
 
-For longer training, save complete recovery state on CPFS and explicitly submit
-a subsequent Run with `resume_from`. Provider restart and paid Spot are disabled, and
-[idle resources can be reclaimed earlier](#dlc-scheduling-options);
-there is no automatic continuation or unbounded cumulative budget. Client wait
+For longer training, save complete recovery state on CPFS and submit with
+`--max-continuations N` or `--total-time`. When an Attempt reaches its time limit, the
+server then sends the next Attempt of the same Run, at most N times. PAI says only
+`Stopped` for such a job, so the platform compares its running time with the limit and
+shows the provider state `TimedOut`. Without that option the Run ends there, and a
+subsequent Run can start with `resume_from`. Provider restart and paid Spot are disabled,
+and [idle resources can be reclaimed earlier](#dlc-scheduling-options). Client wait
 timeouts do not terminate the remote job.
 
 ## DLC scheduling options
@@ -83,11 +86,21 @@ reclamation (`UseOversoldResource` + preemption reason), it marks the Attempt `P
 and automatically creates & dispatches the next Attempt with `RESUME_STATE_DIR` pointing
 to the preempted Attempt's `state/` directory (or verified OSS checkpoint archive).
 
+The server sends a next Attempt by itself only within 24 hours of the end of the job. No
+record holds that time, so it counts from the latest moment at which the job was certainly
+there: its own last read of the live job, the last report of the worker, or the creation of
+the Attempt, plus the time limit when the job ran to it. The server forgets its own reads
+when it restarts. After files were collected from the Attempt (`ml-exp results --collect`,
+`ml-exp state ls`), the reports do not count, because collecting repeats an old one. An
+older Run waits for its owner: `ml-exp retry` still continues it.
+
 If a multi-GPU job hits cluster fragmentation (for example, 8 GPUs free in total quota
 but split across two 4-GPU half-nodes), pass `--gpus 8 --min-gpus 4 --queue-timeout 3m`
 (or set `min_gpus` / `queue_timeout` in `ml-exp.toml`): if the 8-GPU Attempt remains queued
 past the timeout with a fragmentation/resource blocker, the server cancels the queued pod
-and automatically re-dispatches the next Attempt at 4 GPUs. Run `ml-exp backend pai-h200 --refresh`
+and automatically re-dispatches the next Attempt at 4 GPUs. Later retries of that Run keep the
+smaller size, unless `--target-gpus` or `--auto-upscale` lets it grow again. `ml-exp cancel`
+between the two Attempts ends the Run: the smaller job is not sent. Run `ml-exp backend pai-h200 --refresh`
 to inspect live quota totals, `UsedQuota` breakdown, and active `ListQuotaWorkloads` queue
 positions/blockers before submitting.
 

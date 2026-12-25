@@ -41,6 +41,7 @@ fn fixture() -> (Value, Receipt) {
         fallback_resources: None,
         fallback_allocation: None,
         resume_state_from: None,
+        parent_resume_from: None,
     };
     (
         json!({"project":"demo","run_id":"train","resources":{"gpus":1},"native_cloud":{"walltime_seconds":3600},
@@ -120,6 +121,46 @@ fn a_retry_without_a_checkpoint_restores_what_the_run_was_frozen_with() {
     let mut dropped = attempt;
     dropped["native_checkpoint"] = Value::Null;
     assert!(validate_attempt(&run, &dropped, &binding).is_err());
+}
+#[test]
+fn a_job_that_replaces_another_restores_only_a_checkpoint_of_an_earlier_attempt() {
+    let (run, mut receipt) = fixture();
+    let text = |field: &str| run[field].as_str().unwrap().to_owned();
+    let context = checkpoints::Context {
+        project: "demo".into(),
+        run_id: "train".into(),
+        attempt_id: "attempt-001".into(),
+        source_id: text("source_id"),
+        image_id: text("image_id"),
+        storage_scope: format!("sha256:{}", "a".repeat(64)),
+        state_root: "/mnt/runs/demo/train/attempt-001/state".into(),
+    };
+    let ready = json!({"step":4,"files":[
+        {"path":"checkpoints/step-4/state.bin","bytes":7,"sha256":"a".repeat(64)}
+    ]});
+    let document = checkpoints::document(&context, &ready).unwrap();
+    receipt.parent_binding.attempt_id = "attempt-002".into();
+    receipt.request.restart_from.as_mut().unwrap().attempt_id = "attempt-002".into();
+    receipt.request_sha256 = receipt.request.identity(ACTION).unwrap();
+    receipt.reserved_gpu_seconds = 3600;
+    let from = |attempt: &str| {
+        Some(checkpoints::Reference {
+            run_id: "train".into(),
+            attempt_id: attempt.into(),
+            checkpoint_id: document["checkpoint_id"].as_str().unwrap().into(),
+        })
+    };
+    receipt.parent_resume_from = from("attempt-001");
+    let attempt = plan(&run, receipt.clone(), &document).unwrap();
+    assert_eq!(attempt["resume_from"]["attempt_id"], "attempt-001");
+    assert_eq!(attempt["native_checkpoint"], document);
+    let mut binding = receipt.parent_binding.clone();
+    binding.attempt_id = "attempt-003".into();
+    validate_attempt(&run, &attempt, &binding).unwrap();
+    for other in ["attempt-002", "attempt-003"] {
+        receipt.parent_resume_from = from(other);
+        assert!(plan(&run, receipt.clone(), &document).is_err(), "{other}");
+    }
 }
 #[test]
 fn every_kind_of_retry_keeps_the_code_it_started_with() {

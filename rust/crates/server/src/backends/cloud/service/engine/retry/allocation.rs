@@ -93,7 +93,7 @@ impl Service {
                     cancelled,
                 )?;
             }
-            if self.current_attempt(&b.project, &b.run_id)? != next {
+            if self.current_attempt(&b.project, &b.run_id)? != next || !self.marked(&marker_name)? {
                 return Ok(false);
             }
             let (_, sent) = self.dispatch_next(

@@ -38,6 +38,7 @@ impl Polled for Polling {
             .map_err(why!(()))
             .and_then(|(now, _)| {
                 let value = self.0.refresh(action, &now, stop).map_err(why!(()))?;
+                let mut failed = false;
                 for outcome in [
                     self.0.maybe_auto_retry_preempted(action, &now, stop),
                     self.0
@@ -46,12 +47,18 @@ impl Polled for Polling {
                     self.0.maybe_auto_upscale_running_gpus(action, &now, stop),
                 ] {
                     if let Err(err) = outcome {
+                        failed = true;
                         if err.code == "CLOUD_EVIDENCE_INVALID" {
                             self.0.mark_auto_retry_settled(action);
                         }
                     }
                 }
-                Ok(value)
+                // The next step of an ended job can wait longer each time. A live job is
+                // read at its usual rate, whatever its steps do.
+                if failed && super::engine::has_ended(&value["cloud_observation"]) {
+                    return Err(());
+                }
+                Ok(())
             });
         if refreshed.is_ok() {
             Sample::Done

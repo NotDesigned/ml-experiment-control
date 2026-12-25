@@ -335,6 +335,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "CLOUD_RUN_BUSY",
                     "the cloud effects journal is busy with a provider call; repeat the same query",
                 ),
+                ("CLOUD_JOB_UNREAD", _) => (
+                    503,
+                    "CLOUD_RUN_BUSY",
+                    "the provider did not answer for the original job; nothing was created, repeat the same request",
+                ),
                 (_, Some(503)) => (
                     503,
                     "CLOUD_RUN_BUSY",

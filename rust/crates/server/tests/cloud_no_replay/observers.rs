@@ -258,7 +258,7 @@ fn a_retried_attempt_is_observed_with_reads_only() {
 }
 
 /// A queued two-GPU job of a Run that may go down to one.
-fn queued(f: &Fixture, service: &Service) -> String {
+pub(super) fn queued(f: &Fixture, service: &Service) -> String {
     let mut request = f.run_request("train");
     request.resources.gpus = 2;
     request.min_gpus = Some(1);
@@ -271,7 +271,7 @@ fn queued(f: &Fixture, service: &Service) -> String {
     assert_eq!(state(f, service, &action), "QUEUED");
     action
 }
-fn state(f: &Fixture, service: &Service, action: &str) -> Value {
+pub(super) fn state(f: &Fixture, service: &Service, action: &str) -> Value {
     f.get(service, action)["cloud_observation"]["observation"]["state"].clone()
 }
 
@@ -294,7 +294,7 @@ fn an_old_queue_fallback_is_never_continued() {
     assert_eq!(f.provider.creates(), 1);
 }
 
-fn now(hours_ago: u64) -> String {
+pub(super) fn now(hours_ago: u64) -> String {
     (time::OffsetDateTime::now_utc() - Duration::from_secs(hours_ago * 3600))
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap()

@@ -350,7 +350,7 @@ impl Service {
             .map_err(why!(cloud::Error::evidence()))?;
         let (document, archive_receipt) = store
             .archived(&context, &reference.checkpoint_id)
-            .map_err(why!(cloud::Error::evidence()))?
+            .map_err(super::checkpoint_archive::registry_refusal)?
             .ok_or_else(missing)?;
         if cross_executor && (!self.has_artifacts() || archive_receipt.is_none()) {
             return Err(cloud::Error {

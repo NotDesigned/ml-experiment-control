@@ -124,14 +124,38 @@ impl Service {
                 &|| self.still_live(&guard, project, run),
                 cancelled,
             )?;
+            if read_may_pass(&state["diagnostic"]) {
+                return Err(unread());
+            }
             let termination =
                 super::sync_jobs::proven_terminal(&state)?.ok_or_else(cloud::Error::evidence)?;
+            let from = self.attempt_document(binding)?;
+            // An automatic step replaces a job that never ran, so what that job was to
+            // restore still holds. A user who restarts from the beginning means that.
+            let replaces = fallback_resources.is_some() || fallback_allocation.is_some();
+            let parent_resume_from: Option<ml_exp_core::checkpoints::Reference> =
+                if replaces && from["resume_from"] != manifest["resume_from"] {
+                    serde_json::from_value(from["resume_from"].clone())
+                        .map_err(why!(cloud::Error::evidence()))?
+                } else {
+                    None
+                };
             let checkpoint = match &request.resume_from {
                 Some(reference) => {
                     self.restore_reference(project, &parent.execution.backend_id, reference)?
                 }
+                None if parent_resume_from.is_some() => from["native_checkpoint"].clone(),
                 None => Value::Null,
             };
+            // A Run that went down to fewer GPUs stays there. At its full size it could wait
+            // and step down again, once for each retry it has left.
+            let mut fallback_resources = fallback_resources;
+            if fallback_resources.is_none() {
+                fallback_resources = serde_json::from_value(
+                    from["native_cloud_retry"]["fallback_resources"].clone(),
+                )
+                .map_err(why!(cloud::Error::evidence()))?;
+            }
             let next_gpus = fallback_resources
                 .as_ref()
                 .map_or(parent.execution.job.gpus, |r| r.gpus);
@@ -154,6 +178,7 @@ impl Service {
                 fallback_resources,
                 fallback_allocation,
                 resume_state_from: provenance_state,
+                parent_resume_from,
             };
             let attempt = retry::plan(&manifest, receipt, &checkpoint)
                 .map_err(why!(cloud::Error::evidence()))?;
@@ -280,7 +305,7 @@ impl Service {
     }
 
     /// Decide whether a terminal Attempt qualifies for automatic same-Run continuation:
-    /// - `SUCCEEDED` (exit 0), `CANCELLED`, or manual `cancellation_started` NEVER continue.
+    /// - `SUCCEEDED` (exit 0) or a job that somebody stopped NEVER continues.
     /// - `PREEMPTED` (worker unfinished) continues up to `retry_on_preempt`.
     /// - Clean pre-expiry drain (`exit 99` / `SIGUSR1`), walltime `TIMEOUT` / `timed_out`,
     ///   or `WATCHDOG:STALLED` continues up to `max_continuations` (and `STALLED` also
@@ -292,13 +317,10 @@ impl Service {
         outbox_state: &Value,
         manifest: &Value,
     ) -> Option<(&'static str, u32)> {
-        if outbox_state["cancellation_started"] == true {
+        if done_or_stopped(outbox_state) {
             return None;
         }
         let obs_state = outbox_state["observation"]["state"].as_str().unwrap_or("");
-        if matches!(obs_state, "SUCCEEDED" | "CANCELLED") {
-            return None;
-        }
         let max_preempt = manifest["native_cloud"]["retry_on_preempt"]
             .as_u64()
             .unwrap_or(0) as u32;
@@ -344,16 +366,50 @@ impl Service {
                 }
             }
         }
-        let provider_state = outbox_state["observation"]["provider_state"]
-            .as_str()
-            .unwrap_or("");
+        // A program that failed by itself is a failure, however long its job then stayed.
         if max_cont > 0
-            && (obs_state == "TIMEOUT"
-                || matches!(provider_state, "Timeout" | "TimedOut" | "TIMEOUT"))
+            && timed_out(outbox_state)
+            && receipt
+                .is_none_or(|r| r.training != ml_exp_core::managed::evidence::Training::Failed)
         {
             return Some(("walltime", max_cont));
         }
         None
+    }
+}
+
+/// Whether the provider ended the job at its time limit.
+fn timed_out(state: &Value) -> bool {
+    matches!(
+        state["observation"]["provider_state"].as_str(),
+        Some("Timeout" | "TIMEOUT" | ml_exp_core::cloud::pai::TIME_LIMIT)
+    )
+}
+
+/// Whether the job did its work, or somebody stopped it. A job that PAI ended at its time
+/// limit reads as cancelled too, but nobody asked for that.
+fn done_or_stopped(state: &Value) -> bool {
+    let seen = &state["observation"]["state"];
+    state["cancellation_started"] == true
+        || seen == "SUCCEEDED"
+        || (seen == "CANCELLED" && !timed_out(state))
+}
+
+/// The provider did not say what became of the original job.
+fn unread() -> cloud::Error {
+    cloud::Error {
+        code: "CLOUD_JOB_UNREAD".into(),
+        http_status: Some(503),
+        uncertain: false,
+    }
+}
+
+/// Whether the last read of a job failed for a reason that says nothing about the job, so
+/// that asking again can succeed.
+fn read_may_pass(diagnostic: &Value) -> bool {
+    match diagnostic["http_status"].as_u64() {
+        Some(status) => u16::try_from(status).is_ok_and(ml_exp_core::retry::may_pass),
+        None => diagnostic["code"] == "CLOUD_RESPONSE_UNAVAILABLE",
     }
 }
 
