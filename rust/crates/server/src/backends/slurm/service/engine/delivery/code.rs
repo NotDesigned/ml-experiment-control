@@ -137,7 +137,7 @@ impl Service {
         cancelled: &AtomicBool,
     ) -> Result<()> {
         let previous = DELIVERY_DEADLINE
-            .with(|cell| cell.replace(Some(Instant::now() + super::delivery_limit())));
+            .with(|cell| cell.replace(Some(Instant::now() + super::delivery_limit(self))));
         let result = (|| {
             self.refresh_helper(backend, cancelled)?;
             let (manifest, _) = prepared

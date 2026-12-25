@@ -429,9 +429,7 @@ fn dispatcher_records_gateway_503_and_retries_after_queue_recovery() {
         assert!(std::time::Instant::now() < started_deadline);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    crate::backends::slurm::service::set_delivery_limit_for_test(Some(
-        std::time::Duration::from_millis(100),
-    ));
+    service.set_delivery_limit_for_test(Some(std::time::Duration::from_millis(100)));
     fs::write(&mode, "gateway-timeout").unwrap();
 
     let send = || {
@@ -471,7 +469,7 @@ fn dispatcher_records_gateway_503_and_retries_after_queue_recovery() {
     );
     assert_eq!(d.sbatch_calls(), 0);
 
-    crate::backends::slurm::service::set_delivery_limit_for_test(None);
+    service.set_delivery_limit_for_test(None);
     fs::write(&mode, "normal").unwrap();
     let _ = send();
     let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

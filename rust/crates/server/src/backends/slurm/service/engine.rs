@@ -154,6 +154,8 @@ pub struct Service {
     dispatchers: std::sync::OnceLock<BTreeMap<String, dispatch::Lane>>,
     /// Deduplicated SSH gateway health state (`ONLINE` / `OFFLINE` / `UNKNOWN`).
     gateway_health: Arc<std::sync::RwLock<BTreeMap<String, health::GatewayHealth>>>,
+    #[cfg(test)]
+    delivery_limit_ms: std::sync::atomic::AtomicU64,
 }
 /// A Runtime this backend does not list in its configuration but may have had
 /// built for it, and the workers those builds keep. This is all Slurm asks of
@@ -314,11 +316,6 @@ mod preparation;
 mod retention;
 mod retry;
 mod scheduler;
-
-#[cfg(test)]
-pub(crate) fn set_delivery_limit_for_test(limit: Option<std::time::Duration>) {
-    delivery::set_delivery_limit_for_test(limit);
-}
 
 impl Service {
     pub fn enabled(&self) -> bool {

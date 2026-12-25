@@ -390,7 +390,7 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
     assert_eq!(busy.status, 503);
     assert_eq!(busy.code, "SUBMISSION_BUSY");
     assert!(!d.f.root.path().join("cancel-calls").exists());
-    assert!(!service.get(id, &now).unwrap().get("cancellation").is_some());
+    assert!(service.get(id, &now).unwrap().get("cancellation").is_none());
 
     fs::remove_file(hold).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

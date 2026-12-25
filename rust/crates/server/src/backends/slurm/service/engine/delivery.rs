@@ -79,26 +79,27 @@ const CHECK: Duration = Duration::from_secs(90);
 const TRANSFER: Duration = Duration::from_secs(90);
 const DELIVERY_LIMIT: Duration = Duration::from_secs(90);
 
-#[cfg(test)]
-static TEST_DELIVERY_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-pub(crate) fn set_delivery_limit_for_test(limit: Option<Duration>) {
-    TEST_DELIVERY_LIMIT_MS.store(
-        limit.map_or(0, |value| value.as_millis().try_into().unwrap_or(u64::MAX)),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-fn delivery_limit() -> Duration {
+impl Service {
     #[cfg(test)]
-    {
-        let millis = TEST_DELIVERY_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed);
-        if millis != 0 {
-            return Duration::from_millis(millis);
-        }
+    pub(crate) fn set_delivery_limit_for_test(&self, limit: Option<Duration>) {
+        self.delivery_limit_ms.store(
+            limit.map_or(0, |value| value.as_millis().try_into().unwrap_or(u64::MAX)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
-    DELIVERY_LIMIT
+
+    fn delivery_limit(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let millis = self
+                .delivery_limit_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if millis != 0 {
+                return Duration::from_millis(millis);
+            }
+        }
+        DELIVERY_LIMIT
+    }
 }
 
 thread_local! {

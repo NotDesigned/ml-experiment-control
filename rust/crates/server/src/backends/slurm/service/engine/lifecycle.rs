@@ -105,6 +105,8 @@ impl Service {
             delivery_locks: Default::default(),
             dispatchers: Default::default(),
             gateway_health: Default::default(),
+            #[cfg(test)]
+            delivery_limit_ms: Default::default(),
         })
     }
 
