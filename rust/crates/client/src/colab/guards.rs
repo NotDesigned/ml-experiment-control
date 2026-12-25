@@ -91,6 +91,10 @@ pub(super) fn run_one_colab_vm(
         colab_bin,
         session_name,
     });
+    // An agent that starts now could still claim a job before the VM goes.
+    if stop.load(Ordering::Relaxed) {
+        return Err("interrupted before the agent was started".into());
+    }
 
     let bootstrap = render_headless_bootstrap_python(
         server_url,

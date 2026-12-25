@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "experiment-redact"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "regex",
  "serde_json",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "ml-exp-client"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "clap",
  "flate2",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "ml-exp-core"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "base64 0.22.1",
  "experiment-redact",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "ml-exp-io"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "fs2",
  "getrandom 0.3.4",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "ml-exp-server"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "ml-exp-worker"
-version = "0.45.45"
+version = "0.45.46"
 dependencies = [
  "clap",
  "experiment-redact",

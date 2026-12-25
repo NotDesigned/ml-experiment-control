@@ -3,6 +3,29 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.46 (2026-12-25)
+
+What status, list and wait say:
+
+- `ml-exp wait` keeps waiting when a PAI Run is preempted, or changes its GPUs, and the server sends the next Attempt by itself. `status` says so too. `wait` used to end as failed in the minutes between the two Attempts.
+- `status`, `list` and `ps` count the running time of a PAI job from the start to the end that PAI gives, and show its time limit and the time left. The time in the queue used to count, and a late sync could add days.
+- `status RUN --attempt attempt-001` shows why that Attempt failed. It said `NO_EXACT_SUBMISSION` once the Run had a newer Attempt.
+- A short server outage during an image build no longer ends `wait` and `status --watch` with `not found`.
+- `ml-exp show` prints the time limit, checkpoint options, `--torchrun` and `--env` in the repeat command of Slurm and bare-metal Runs, and the same state as `status`.
+- `ps` and `ls -A` give the number of all matching Runs and the GPUs of all active ones. They used to count only the rows of the page.
+- `run diagnose` and `show` remove control characters from the text of jobs and of other users. A log that ends in the middle of a character is shown up to that character.
+- `--env LD_LIBRARY_PATH=...` works on PAI and agents. `CUDA_VISIBLE_DEVICES`, `NVIDIA_VISIBLE_DEVICES` and `NVIDIA_DRIVER_CAPABILITIES` are refused before anything is created. A Run with one of these names was created and could never be submitted.
+- When the server stopped while it was sending a job, `status` names the `ml-exp run reconcile` command that finds the job.
+
+Rented machines (`ml-exp agent colab`, `runpod` and `modal`). RunPod and Modal were not tried against the real provider:
+
+- Ctrl-C, a termination or a closed terminal during `up` and `autoscale` stops the rented machines and revokes the token before the command ends. The command used to die at once, and the machine and its token stayed. A second interrupt leaves at once.
+- A RunPod Pod deletes itself when its agent exits, unless you pass `--keep`. A Modal agent drains its job before the time limit of its container.
+- The autoscalers rent one machine for each waiting job, and none for a job that they cannot run or for an executor that you drained. They print why.
+- `down` names each machine that it could not stop, and fails. It used to say that nothing matched.
+- `ml-exp agent colab` passes a long time limit to the Colab CLI, which otherwise gives up after 30 seconds without output and stopped the VM during training. The agent token is no longer on its command line.
+- `ml-exp agent runpod up --gpu L4` rents an L4 or reports that none is offered. It could rent an L40S at a higher price.
+
 ## 0.45.45 (2026-12-25)
 
 Submissions that wait on the server:
