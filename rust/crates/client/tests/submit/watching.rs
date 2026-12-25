@@ -388,3 +388,56 @@ fn repeating_submit_keeps_a_retry_even_after_another_run_became_the_latest() {
     let named = submit::run_directory(&states, None, &retried.run_id).unwrap();
     assert_eq!(submit::latest(&named).unwrap(), retried);
 }
+
+#[test]
+fn finding_a_run_does_not_forget_that_the_outcome_of_a_send_is_unknown() {
+    let files = Files::new();
+    let fake = Fake::start(ended());
+    submitted_train(&files, &fake);
+    let states = files.root.path().join("states");
+    let lookup = |newest: &str| {
+        let path = "/api/experiments/demo/train/submissions".to_owned();
+        let page =
+            json!({"project":"demo","run_id":"train","submissions":[{"submission_id":newest}]});
+        fake.world.lock().unwrap().pages.insert(path, (200, page));
+        submit::sync_run_directory(&fake.client(), &states, None, Some("demo"), "train").unwrap()
+    };
+    let forget_outcome = || {
+        unsettle(&files);
+        let own = states.join("runs/demo/train/latest.json");
+        std::fs::copy(states.join("latest.json"), own).unwrap();
+    };
+    forget_outcome();
+    let retry = || {
+        let found = lookup(ID);
+        submit::retry(&fake.client(), &found, None, quiet(&mut |_| Ok(true))).unwrap()
+    };
+    assert_eq!(retry()["already_submitted"], true);
+    assert_eq!(fake.count("POST", "/retry"), 0);
+    assert_eq!(retry()["submission_id"], SECOND);
+    assert_eq!(fake.count("POST", "/execute"), 2);
+    // A newer Submission is not the one whose outcome was unknown.
+    forget_outcome();
+    let newer = submit::latest(&lookup("action-00000000000000aa")).unwrap();
+    assert!(!newer.unsettled);
+}
+
+#[test]
+fn a_dispatch_that_the_server_accepted_leaves_nothing_to_find_out() {
+    let files = Files::new();
+    let mut world = ended();
+    world.cloud = false;
+    world.delivers_first = true;
+    let fake = Fake::start(world);
+    submitted_train(&files, &fake);
+    let states = files.root.path().join("states");
+    assert!(!submit::latest(&states).unwrap().unsettled);
+    {
+        let mut world = fake.world.lock().unwrap();
+        world.delivers_first = false;
+        world.status = "VERIFIED";
+        world.next_action = "NONE";
+    }
+    submit::retry(&fake.client(), &states, None, quiet(&mut |_| Ok(true))).unwrap();
+    assert_eq!(fake.count("POST", "/retry"), 1);
+}

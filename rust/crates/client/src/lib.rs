@@ -201,6 +201,16 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
     }
     serde_json::json!({ "error": document })
 }
+
+/// Print a note once, however many Runs of a batch it is about.
+pub(crate) fn note_once(note: String) {
+    use std::{collections::BTreeSet, sync::Mutex};
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if TOLD.lock().is_ok_and(|mut told| told.insert(note.clone())) {
+        eprintln!("{note}");
+    }
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::*;

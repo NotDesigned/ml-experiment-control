@@ -325,3 +325,34 @@ fn a_batch_with_confirm_sends_no_run_without_an_answer() {
     assert_eq!(fake.count("POST", "/execute"), 0);
     assert_eq!(fake.count("POST", "/experiment-preparations"), 0);
 }
+
+#[test]
+fn a_retried_child_keeps_the_batch_readable_and_is_never_sent_by_it() {
+    let batch = SavedBatch::new();
+    let run = {
+        let mut world = batch.fake.world.lock().unwrap();
+        world.attempt = "attempt-002";
+        world.action = SECOND;
+        world.status = "VERIFIED";
+        world.next_action = "NONE";
+        world.run_id.clone()
+    };
+    let state = batch.dispatch().unwrap();
+    let child = &state["experiments"][0];
+    assert_eq!(child["submission"]["attempt_id"], "attempt-002");
+    assert_eq!(state["occupied_slots"], 1);
+    {
+        let mut world = batch.fake.world.lock().unwrap();
+        world.status = "PREPARED";
+        world.next_action = "EXECUTE";
+    }
+    assert_eq!(batch.dispatch().unwrap()["occupied_slots"], 0);
+    assert_eq!(batch.fake.count("POST", "/execute"), 0);
+    // A child that cannot be read takes a slot and does not hide the others.
+    let page = format!("/api/runs/demo/{run}/submission");
+    let refused = (503, json!({"code":"BUSY"}));
+    batch.fake.world.lock().unwrap().pages.insert(page, refused);
+    let state = batch.dispatch().unwrap();
+    assert_eq!(state["experiments"][0]["status"], "UNKNOWN");
+    assert_eq!(state["occupied_slots"], 1);
+}

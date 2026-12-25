@@ -366,12 +366,7 @@ pub(super) fn run_with_archive(
         || (saved.is_some() && over(&current));
     remember(
         state_directory,
-        &latest_for(
-            spec,
-            &plan.run_id,
-            Some(&id),
-            current["status"] != "VERIFIED",
-        ),
+        &latest_for(spec, &plan.run_id, Some(&id), unlearned(&current)),
     );
     let current = watch(
         client,

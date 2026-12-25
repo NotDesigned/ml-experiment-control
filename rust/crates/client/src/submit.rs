@@ -55,7 +55,10 @@ pub use naming::{
     Identity, PATH_PREPEND_ENV, choose, identify, identify_prebuilt, resolve, resources,
     select_prebuilt_runtime,
 };
-use option_checks::{check_command, check_shared_datasets, mounted_runs, resume_options};
+use option_checks::{
+    check_command, check_continued_options, check_shared_datasets, check_unattended_options,
+    mounted_runs, resume_options,
+};
 pub use options::spec;
 use planning::{
     BuildView, building, gpu_hours, latest_for, may_build_again, may_exist, request, show,
@@ -83,7 +86,8 @@ use saved::{LATEST, records_root, remember, run_records, sent};
 use sending::idle_note;
 pub use sending::{batch_outcomes, job_state};
 use sending::{
-    describe, dispatch, finished, observe, outcome, over, refreshed, reporting, send, watch,
+    describe, dispatch, finished, observe, outcome, over, refreshed, reporting, send, unlearned,
+    watch,
 };
 
 const DOCKERFILE_LIMIT: u64 = 256 * 1024;
@@ -118,6 +122,8 @@ pub struct Spec {
     pub reason: Option<String>,
     /// True when `scheduling.allocation` came only from `ml-exp.toml` rather than CLI/`--file`.
     pub allocation_from_config: bool,
+    /// Further fields of `extra` that came only from `ml-exp.toml`.
+    pub from_config: Vec<&'static str>,
 }
 
 /// Which tracking destinations `submit --tracking` asks for.
@@ -174,6 +180,8 @@ pub struct Options {
     pub allocation: Option<String>,
     /// True when `allocation` was inherited from `ml-exp.toml` rather than explicit CLI `--allocation`.
     pub allocation_from_config: bool,
+    /// The same for `max_continuations` and `target_gpus`, by name.
+    pub from_config: Vec<&'static str>,
     /// Optional PAI job priority (`1..=9`, default `5`).
     pub priority: Option<u8>,
     pub tracking: Option<Tracking>,

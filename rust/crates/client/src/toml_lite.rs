@@ -29,6 +29,22 @@ pub fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// The whole value after `=`: an open array or inline table goes on over the next lines.
+/// None when the text ends before it is closed.
+pub fn whole_value<'a>(first: &str, further: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut value = first.trim().to_owned();
+    while (value.starts_with('[') && !value.ends_with(']'))
+        || (value.starts_with('{') && !value.ends_with('}'))
+    {
+        let piece = strip_comment(further.next()?).trim();
+        if !piece.is_empty() {
+            value.push(' ');
+            value.push_str(piece);
+        }
+    }
+    Some(value)
+}
+
 /// Split `s` on top-level occurrences of `sep` (ignoring separators inside single
 /// or double quoted strings).
 pub fn split_top_level(s: &str, sep: char) -> Vec<&str> {

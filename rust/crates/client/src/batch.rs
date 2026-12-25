@@ -76,20 +76,26 @@ pub fn status(client: &Client, directory: &Path) -> Result<Value, Error> {
     for request in requests {
         let id = request.id(project).map_err(|_| invalid())?;
         let path = format!("/api/projects/{project}/experiment-preparations/{id}");
-        match client.get(&path){
-            Ok(mut value)=>{if value["project"]!=project||value["preparation_id"]!=id||value["run_id"]!=request.run["run_id"]{return Err(Error::Response);}
-                if value["submission"]["submission_id"].is_string(){
-                    let run=request.run["run_id"].as_str().ok_or_else(invalid)?;
-                    let plan=submissions::plan(submissions::Command::Existing{project,run})?;
-                    let current=submissions::response(&plan,client.get(&format!("/api/runs/{project}/{run}/submission"))?)?;
-                    if current["project"]!=project||current["run_id"]!=request.run["run_id"]||current["attempt_id"]!="attempt-001"{return Err(Error::Response);}
-                    value["submission"]=current;
-                }
-                rows.push(value);},
-            Err(_)=>rows.push(json!({"project":project,"run_id":request.run["run_id"],"preparation_id":id,"status":"UNKNOWN","recovery_path":path})),
-        }
+        let run = request.run["run_id"].as_str().ok_or_else(invalid)?;
+        // One child that cannot be read must not hide the others.
+        rows.push(child(client, project, run, &id, &path).unwrap_or_else(|_| {
+            json!({"project":project,"run_id":run,"preparation_id":id,"status":"UNKNOWN","recovery_path":path})
+        }));
     }
     Ok(json!({"project":project,"experiments":rows}))
+}
+/// One child with the Submission of its current Attempt, which a retry replaces.
+fn child(client: &Client, project: &str, run: &str, id: &str, path: &str) -> Result<Value, Error> {
+    let mut value = client.get(path)?;
+    if value["project"] != project || value["preparation_id"] != id || value["run_id"] != run {
+        return Err(Error::Response);
+    }
+    if value["submission"]["submission_id"].is_string() {
+        let plan = submissions::plan(submissions::Command::Existing { project, run })?;
+        let current = client.get(&format!("/api/runs/{project}/{run}/submission"))?;
+        value["submission"] = submissions::response(&plan, current)?;
+    }
+    Ok(value)
 }
 /// One explicit preparation pass: build/reconcile environments, stage data and
 /// freeze each ordinary Submission. It cannot start training.
@@ -176,7 +182,11 @@ pub fn dispatch(
             break;
         }
         let s = &row["submission"];
-        if s["status"] != "PREPARED" || s["next_action"] == "WAIT" {
+        // The batch asked for the first Attempt only; whoever retried a child sends the next.
+        if s["status"] != "PREPARED"
+            || s["next_action"] == "WAIT"
+            || s["attempt_id"] != "attempt-001"
+        {
             continue;
         }
         let expired = s["next_action"] == "REPREPARE";

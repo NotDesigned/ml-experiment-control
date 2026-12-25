@@ -174,10 +174,10 @@ pub(crate) struct SubmitArgs {
     /// Queue wait before stepping down toward `--min-gpus` (default `2m`, e.g. `90s`, `3m`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) queue_timeout: Option<u64>,
-    /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+    /// PAI only: target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
     #[arg(long)]
     pub(crate) target_gpus: Option<u32>,
-    /// Auto-upscale to the executor's full-node GPU count (e.g. 8 GPUs) once a whole node frees up and a fresh checkpoint lands.
+    /// PAI only: auto-upscale to the executor's full-node GPU count (e.g. 8 GPUs) once a whole node frees up and a fresh checkpoint lands.
     #[arg(long)]
     pub(crate) auto_upscale: bool,
     /// Longest the job may run, such as 90s, 10m, 2h or 1d.
@@ -260,13 +260,13 @@ pub(crate) struct SubmitArgs {
     /// Authorize the bounded [periodic_eval] plan in ml-exp.toml for each submitted Run.
     #[arg(long, conflicts_with = "no_checkpoints")]
     pub(crate) periodic_eval: bool,
-    /// Automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
+    /// PAI only: automatically retry in-place up to N times (`0..=20`) when preempted/evicted.
     #[arg(long)]
     pub(crate) retry_on_preempt: Option<u32>,
-    /// Automatically continue under the SAME Run ID up to N times (`0..=50`) on walltime expiry, clean drain (`exit 99`/`SIGUSR1`), or stall watchdog.
+    /// PAI only: automatically continue under the SAME Run ID up to N times (`0..=50`) on walltime expiry, clean drain (`exit 99`/`SIGUSR1`), or stall watchdog.
     #[arg(long)]
     pub(crate) max_continuations: Option<u32>,
-    /// Desired total training time across walltime continuations (e.g. `--total-time 72h --time 24h` auto-sets `--max-continuations 2`).
+    /// PAI only: desired total training time across walltime continuations (e.g. `--total-time 72h --time 24h` auto-sets `--max-continuations 2`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time, conflicts_with = "max_continuations")]
     pub(crate) total_time: Option<u64>,
     /// Send `SIGUSR1` to the training processes that handle it this long before `--time` expiry for clean checkpoint + `exit 99` (e.g. `4m`, `10s..=1h`).
@@ -317,7 +317,7 @@ pub(crate) struct SubmitArgs {
     /// Relative pip/uv requirements file inside the code directory for content-addressed delta venvs on Agent hosts (or `none` to disable `requirements-agent.txt` auto-detection).
     #[arg(long, visible_alias = "pip-requirements")]
     pub(crate) requirements: Option<String>,
-    /// Optional experiment JSON file; CLI options win.
+    /// Optional experiment JSON file. CLI options come before it, and it comes before `ml-exp.toml`.
     #[arg(long)]
     pub(crate) file: Option<PathBuf>,
     /// Follow build and job status until completion (default submits and returns once dispatched).

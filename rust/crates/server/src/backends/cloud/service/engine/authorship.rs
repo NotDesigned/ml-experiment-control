@@ -341,6 +341,25 @@ impl Service {
             }
         };
         req.run_id = new_run_id;
+        if req.resume_state_from.is_none() && !cross_executor {
+            // The `state/` may be purged since the same request created this Run.
+            let name = OsStr::new(&req.run_id);
+            let runs = self.authority(project, &req.run_id)?;
+            if runs.entry_exists(name).map_err(io)? {
+                let made = read(&runs.child(name, false).map_err(io)?, "request.json")?;
+                let source: Option<creation::StateSource> =
+                    serde_json::from_value(made["resume_state_from"].clone())
+                        .map_err(why!(cloud::Error::evidence()))?;
+                req.resume_state_from = source.filter(|source| source.run_id == parent_run);
+            }
+        }
+        let size = &req.resources;
+        if size.cpus > max_cpus
+            || size.memory_gb.is_some_and(|gb| gb > max_mem)
+            || req.walltime_seconds > max_walltime
+        {
+            return Err(cloud::Error::configuration());
+        }
         // Last, because a client asks before it stops the job, and a request that can never
         // be met must not cost that job.
         if !terminal {

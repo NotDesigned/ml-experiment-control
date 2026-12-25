@@ -103,6 +103,12 @@ pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, E
     observe(client, id, current, health)
 }
 
+/// Whether the outcome of a send is still open. The server finishes a dispatch that it
+/// accepted by itself, so there is nothing to find out about that one.
+pub(super) fn unlearned(current: &Value) -> bool {
+    current["status"] != "VERIFIED" && submissions::dispatch_phase(current).is_none()
+}
+
 /// The scheduler's state, normalized, from either kind of backend.
 pub fn job_state(submission: &Value) -> Option<&str> {
     submission

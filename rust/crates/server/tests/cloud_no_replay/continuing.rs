@@ -43,14 +43,15 @@ fn register(f: &Fixture, execution: &Execution, step: u64, copied: bool, at: &st
 
 /// The record of a finished purge of the first Attempt's `state/`.
 fn purged(f: &Fixture, execution: &Execution) {
-    let scope = json!(["native-state-purge.v1", "demo", "train", "attempt-001"]);
+    let run = &execution.binding.run_id;
+    let scope = json!(["native-state-purge.v1", "demo", run, "attempt-001"]);
     let plan = maintenance::Plan {
         contract: "native-storage-maintenance.v1".into(),
         config: execution.package().unwrap().config,
         selection: maintenance::Selection::State,
         request_id: canonical::digest(&scope).unwrap()[..32].into(),
     };
-    let slot = native::attempt_slot("demo", "train", "attempt-001").unwrap();
+    let slot = native::attempt_slot("demo", run, "attempt-001").unwrap();
     private(
         &slots(f).join(format!("{slot}.json.state-purge.json")),
         &json!({"contract":"native-state-purge.v1","plan":plan,"trigger":"automatic",
@@ -133,6 +134,44 @@ fn an_attempt_without_a_checkpoint_does_not_hide_the_ones_before_it() {
     let (status, reply) = continued(&app, "child", json!({"new_run_id":"later"}));
     assert_eq!(status, 200, "{reply}");
     assert_eq!(request(&f, "later")["resume_from"], source);
+}
+
+#[test]
+fn a_purged_run_without_checkpoints_hands_on_the_copy_that_it_started_from() {
+    let f = Fixture::new(Kind::Pai);
+    // Only a server with an object store restores a copy.
+    let service = Arc::new(MetricGap::open_with(&f, "http://127.0.0.1:9"));
+    let app = app(&f, &service);
+    let (_, execution) = f.ready(&service, "train");
+    let id = register(&f, &execution, 7, true, T_CREATE);
+    let source = json!({"run_id":"train","attempt_id":"attempt-001","checkpoint_id":id});
+    let mut child = f.run_request("child");
+    child.resume_from = Some(serde_json::from_value(source.clone()).unwrap());
+    let action = prepared(&f, &service, child);
+    ended(&f, &service, &action);
+    purged(&f, &f.saved("child", "attempt-001"));
+    let (status, reply) = continued(&app, "child", json!({"new_run_id":"last"}));
+    assert_eq!(status, 200, "{reply}");
+    let last = request(&f, "last");
+    assert_eq!(last["resume_from"], source);
+    assert_eq!(last["resume_state_from"], Value::Null);
+}
+
+#[test]
+fn a_repeated_command_finds_its_run_after_the_state_was_purged() {
+    let f = Fixture::new(Kind::Pai);
+    let service = Arc::new(f.open());
+    let app = app(&f, &service);
+    let (action, execution) = f.ready(&service, "train");
+    register(&f, &execution, 10, true, T_CREATE);
+    ended(&f, &service, &action);
+    let (status, first) = continued(&app, "train", json!({}));
+    assert_eq!(status, 200, "{first}");
+    purged(&f, &execution);
+    let (status, again) = continued(&app, "train", json!({}));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["run_id"], first["run_id"]);
+    assert_eq!(again["reused"], true);
 }
 
 #[test]
@@ -271,6 +310,14 @@ fn state_stays_while_the_next_attempt_that_reads_it_has_not_ended() {
     let kept = discard();
     assert_eq!(kept["blocked_by"], json!(["MOUNTED_BY_ACTIVE_RUN"]));
     assert_eq!(kept["active_dependents"], json!(["demo/train/attempt-002"]));
+    // `ml-exp purge` offers only what this list leaves free.
+    let listed = service.storage_inventory(Some("demo"), true).unwrap();
+    let rows = listed["attempts"].as_array().unwrap();
+    let earlier = rows.iter().find(|row| row["attempt_id"] == "attempt-001");
+    assert_eq!(
+        earlier.unwrap()["active_dependents"],
+        kept["active_dependents"]
+    );
     assert_eq!(c.provider.creates(), 2);
     c.provider.set_state("CANCELLED");
     seen(&service, &second);
@@ -283,8 +330,17 @@ fn a_request_that_can_never_be_met_is_refused_while_the_job_still_runs() {
     let service = Arc::new(f.open());
     let app = app(&f, &service);
     f.ready(&service, "train");
-    let too_large = continued(&app, "train", json!({"new_run_id":"next","gpus":4000}));
-    assert_eq!(too_large.0, 422, "{}", too_large.1);
+    for (size, value) in [
+        ("gpus", 4000),
+        ("cpus", 4000),
+        ("memory_gb", 40_000),
+        ("walltime_seconds", 3_000_000),
+    ] {
+        let mut body = json!({"new_run_id":"next"});
+        body[size] = json!(value);
+        let too_large = continued(&app, "train", body);
+        assert_eq!(too_large.0, 422, "{size}: {}", too_large.1);
+    }
     let (status, reply) = continued(&app, "train", json!({"new_run_id":"next"}));
     assert_eq!(
         (status, &reply["code"]),

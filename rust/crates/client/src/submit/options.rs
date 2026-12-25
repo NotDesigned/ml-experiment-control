@@ -266,7 +266,8 @@ pub fn spec(
                 "--retry-on-preempt must be between 0 and 20".into(),
             ));
         }
-        if retries > 0 {
+        // A zero is written only over a value of the file, so that other Runs keep their identity.
+        if retries > 0 || extra.contains_key("retry_on_preempt") {
             extra.insert("retry_on_preempt".into(), json!(retries));
         }
     }
@@ -276,7 +277,7 @@ pub fn spec(
                 "--max-continuations must be between 0 and 50".into(),
             ));
         }
-        if conts > 0 {
+        if conts > 0 || extra.contains_key("max_continuations") {
             extra.insert("max_continuations".into(), json!(conts));
         }
     }
@@ -328,16 +329,17 @@ pub fn spec(
             )));
         }
         extra.insert("min_gpus".into(), json!(min_g));
-        if let Some(ft) = options.fallback_timeout_seconds {
-            if !(15..=86400).contains(&ft) {
-                return Err(Error::Submit(
-                    "--queue-timeout must be between 15s and 24h".into(),
-                ));
-            }
-            extra.insert("fallback_timeout_seconds".into(), json!(ft));
+    }
+    if let Some(ft) = options.fallback_timeout_seconds {
+        if !extra.contains_key("min_gpus") {
+            return Err(Error::Submit("--queue-timeout requires --min-gpus".into()));
         }
-    } else if options.fallback_timeout_seconds.is_some() {
-        return Err(Error::Submit("--queue-timeout requires --min-gpus".into()));
+        if !(15..=86400).contains(&ft) {
+            return Err(Error::Submit(
+                "--queue-timeout must be between 15s and 24h".into(),
+            ));
+        }
+        extra.insert("fallback_timeout_seconds".into(), json!(ft));
     }
     if let Some(tg) = options.target_gpus {
         if tg == 0 || tg > 1024 || tg < resolved_gpus {
@@ -394,5 +396,6 @@ pub fn spec(
         max_gpu_hours: file.approval.max_gpu_hours,
         reason: file.approval.reason,
         allocation_from_config: options.allocation_from_config && !file_has_scheduling,
+        from_config: options.from_config,
     })
 }

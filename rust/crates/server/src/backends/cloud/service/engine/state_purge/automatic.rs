@@ -135,7 +135,9 @@ impl Service {
         if blocked.contains(&"CHECKPOINT_ARCHIVE_NOT_ENABLED") {
             return Ok(true);
         }
-        if blocked.contains(&"ATTEMPT_NOT_TERMINAL") {
+        // A job that reads this `state/` may be stopped to start again from it, so the whole
+        // delay counts from its end as well. An outstanding sync does not wait for that.
+        if blocked.contains(&"ATTEMPT_NOT_TERMINAL") || blocked == ["MOUNTED_BY_ACTIVE_RUN"] {
             if self
                 .syncs_saved(prepared)?
                 .unfinished_terminal_since

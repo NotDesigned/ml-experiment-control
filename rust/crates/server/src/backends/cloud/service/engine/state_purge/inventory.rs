@@ -161,16 +161,17 @@ impl Service {
             if live_only && state_storage == "PURGED" {
                 continue;
             }
-            let active_dependents = if state_storage == "PURGED" {
-                Vec::new()
-            } else {
-                self.active_mount_consumers_for(slot_name, &meta.project)
-            };
+            let prepared = self
+                .saved_attempt(&meta.project, &meta.run_id, &meta.attempt_id)
+                .ok()
+                .flatten();
+            let active_dependents = prepared
+                .as_ref()
+                .filter(|_| state_storage != "PURGED")
+                .and_then(|prepared| self.active_mount_consumers(prepared).ok())
+                .unwrap_or_default();
             let verified_archive_bytes = registry.as_ref().and_then(|store| {
-                let prepared = self
-                    .saved_attempt(&meta.project, &meta.run_id, &meta.attempt_id)
-                    .ok()??;
-                let context = self.checkpoint_context(&prepared).ok()?;
+                let context = self.checkpoint_context(prepared.as_ref()?).ok()?;
                 if context.project != meta.project
                     || context.run_id != meta.run_id
                     || context.attempt_id != meta.attempt_id

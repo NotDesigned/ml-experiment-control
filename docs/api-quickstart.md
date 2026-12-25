@@ -121,6 +121,7 @@ mount and a new Run with restored state.
 
 `--file` takes the experiment file below, with everything `submit` derives left out, for
 metrics, W&B, scheduling and required files. Options win over the file, and the file over
+[`ml-exp.toml`](configuration.md#repository-configuration-ml-exptoml--pyprojecttoml) and
 saved settings. It cannot set `request_id`, `source_id`, `code_source_id`, `base_image` or
 `runtime_id`; to fix those, use the steps below.
 

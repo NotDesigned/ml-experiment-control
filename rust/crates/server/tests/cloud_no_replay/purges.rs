@@ -387,3 +387,52 @@ fn mounted_by_only_blocks_while_consumer_is_active_and_discard_stops_active_sync
         .unwrap();
     assert_eq!(discarded["status"], "PURGING", "{discarded}");
 }
+
+/// A state/ that only waits for its reader is looked at again, and purged after the whole
+/// delay from the end of that reader, so that a stopped Run can still start again from it.
+#[test]
+fn an_unfinished_state_that_another_run_reads_is_purged_once_that_run_ended() {
+    const LATER: &str = "2026-11-05T00:00:00Z";
+    const ALMOST: &str = "2026-11-06T23:59:00Z";
+    const AFTER_THE_DELAY: &str = "2026-11-07T00:00:00Z";
+    let c = CopyFixture::new(Kind::Pai, 1);
+    let service = c.open();
+    let flag = AtomicBool::new(false);
+    let (source, _) = c.f.ready_with_archive(&service, "train", true);
+    c.f.execute(&service, &source).unwrap();
+    c.provider.set_state("CANCELLED");
+    service.refresh(&source, T_RECONCILE, &flag).unwrap();
+    let (reader, _) = c.f.ready(&service, "reader");
+    c.f.execute(&service, &reader).unwrap();
+    let slot = native::attempt_slot("demo", "train", "attempt-001").unwrap();
+    let slots = c.f.settings.registry_root.join("cloud-submissions/slots");
+    let beside = |name: &str| slots.join(format!("{slot}.json.{name}.json"));
+    private(
+        &beside("mounted-by"),
+        &json!({"project":"demo","run_id":"train","attempt_id":"attempt-001",
+            "consumers":["demo/reader"]}),
+    );
+    // A sync delivered everything, although the worker never reported its end.
+    private(
+        &beside("syncs"),
+        &json!({"unfinished_delivered_at":T_RECONCILE,"unfinished_terminal_since":T_RECONCILE}),
+    );
+    let mut done = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        service.purge_pass(LATER, &mut done);
+    }
+    assert_eq!(c.provider.creates(), 2, "no sync and no purge job");
+    c.provider.set_state("SUCCEEDED");
+    service.refresh(&reader, LATER, &flag).unwrap();
+    for now in [LATER, ALMOST] {
+        service.purge_pass(now, &mut done);
+        assert_eq!(c.provider.creates(), 2, "{now}");
+    }
+    service.purge_pass(AFTER_THE_DELAY, &mut done);
+    assert_eq!(c.provider.creates(), 3);
+    let view = service
+        .purge_state("demo", "train", "attempt-001", true, AFTER_THE_DELAY)
+        .unwrap();
+    assert_eq!(view["status"], "PURGING", "{view}");
+    assert_eq!(view["trigger"], "automatic_unfinished");
+}

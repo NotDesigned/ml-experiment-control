@@ -195,6 +195,17 @@ impl Service {
             }
         };
         req.validate(project)?;
+        let backend = self.backends.get(&req.executor).ok_or(Error::Authority)?;
+        let (most, size) = (&backend.profile, &req.resources);
+        if size.gpus > most.max_gpus
+            || size.cpus > most.max_cpus
+            || size.memory_gb.is_some_and(|gb| gb > most.max_memory_gb)
+            || req.walltime_seconds > most.max_walltime_seconds
+        {
+            return Err(Error::Admission(native::Error(
+                "Slurm continuation is larger than the executor allows",
+            )));
+        }
         // Last, because a client asks before it stops the job, and a request that can never
         // be met must not cost that job.
         let refreshed = self.refresh_scheduler(action, now, &AtomicBool::new(false))?;

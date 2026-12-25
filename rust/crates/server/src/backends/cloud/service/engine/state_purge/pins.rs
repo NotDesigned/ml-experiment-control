@@ -1,4 +1,4 @@
-//! Checkpoint policy, pins and mounted consumers.
+//! Checkpoint policy and pins.
 use super::*;
 
 impl Service {
@@ -138,42 +138,6 @@ impl Service {
                 .is_some_and(|v| v["keep_state"] == true);
         }
         manifest_keep_state
-    }
-
-    pub(super) fn active_mount_consumers_for(&self, slot_name: &str, project: &str) -> Vec<String> {
-        let pin_file = format!("{slot_name}.mounted-by.json");
-        if !self
-            .slots
-            .entry_exists(OsStr::new(&pin_file))
-            .unwrap_or(false)
-        {
-            return Vec::new();
-        }
-        let Ok(raw) = read(&self.slots, &pin_file) else {
-            return Vec::new();
-        };
-        let consumers: Vec<String> =
-            serde_json::from_value(raw["consumers"].clone()).unwrap_or_default();
-        let mut active = Vec::new();
-        for entry in consumers {
-            let (c_proj, c_run) = match entry.split_once('/') {
-                Some((p, r)) => (p, r),
-                None => (project, entry.as_str()),
-            };
-            let Ok(Some(consumer_prepared)) = self.saved(c_proj, c_run) else {
-                continue;
-            };
-            if self
-                .outbox
-                .optional_status(&consumer_prepared.execution.job)
-                .ok()
-                .and_then(|s| ended(s).ok().flatten())
-                .is_none()
-            {
-                active.push(entry);
-            }
-        }
-        active
     }
 
     pub(super) fn count_unpurged_keep_state(&self, project: &str) -> u32 {

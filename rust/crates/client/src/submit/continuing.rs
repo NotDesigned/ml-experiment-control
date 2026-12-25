@@ -45,6 +45,31 @@ fn continuation(
     health: &Value,
     hooks: &mut Hooks<'_>,
 ) -> Result<Value, Error> {
+    let parents = current["preflight_summary"]["backend"].as_str();
+    let mut on = Spec {
+        executor: overrides
+            .executor
+            .as_deref()
+            .or(parents)
+            .unwrap_or_default()
+            .to_owned(),
+        ..Spec::default()
+    };
+    let effective_target_gpus = match overrides.target_gpus {
+        None if overrides.auto_upscale => Some(gpu_limit(client, &on)?),
+        given => given,
+    };
+    for (name, given) in [
+        ("max_continuations", overrides.max_continuations),
+        ("target_gpus", effective_target_gpus),
+        ("retry_on_preempt", overrides.retry_on_preempt),
+    ] {
+        on.extra
+            .extend(given.map(|value| (name.to_owned(), json!(value))));
+    }
+    if !on.extra.is_empty() {
+        check_continued_options(client, &on)?;
+    }
     let code_source_id = match &overrides.reupload_code_dir {
         Some(dir) => {
             let mut merged_ex = crate::repo_config::RepoConfig::discover(dir)
@@ -82,19 +107,6 @@ fn continuation(
                 ));
             }
             Some(sid)
-        }
-        None => None,
-    };
-    let effective_target_gpus = match overrides.target_gpus {
-        Some(tg) => Some(tg),
-        None if overrides.auto_upscale => {
-            let parents = current["preflight_summary"]["backend"].as_str();
-            let executor = overrides.executor.as_deref().or(parents);
-            let on = Spec {
-                executor: executor.ok_or(Error::Response)?.to_owned(),
-                ..Spec::default()
-            };
-            Some(gpu_limit(client, &on)?)
         }
         None => None,
     };
@@ -236,7 +248,7 @@ fn continue_as(
     } else {
         prepared
     };
-    let final_rec = make_rec(dispatched["status"] != "VERIFIED");
+    let final_rec = make_rec(unlearned(&dispatched));
     remember(state_directory, &final_rec);
     let watched = watch(
         client,
@@ -271,7 +283,20 @@ pub fn pause(
         crate::purge_state::set_keep_state_for_submission(client, &parent, true).is_ok();
 
     let prev_state = job_state(&current).unwrap_or("UNKNOWN").to_owned();
-    if !over(&current) {
+    let cancel_plan = submissions::plan(submissions::Command::Cancel {
+        submission: &parent,
+        confirmation: &format!("CANCEL {parent}"),
+    })?;
+    if prev_state == "CANCELLED" {
+        // The server may have stopped this job to send one with other GPUs next. A cancel
+        // by a user ends that as well.
+        if let Err(error) = submissions::execute(client, &cancel_plan, &health) {
+            (hooks.progress)(&format!(
+                "WARNING: the server did not take the cancel ({error}), so another job may still follow; check `ml-exp status {}`",
+                latest_rec.run_id
+            ));
+        }
+    } else if !over(&current) {
         let question = format!(
             "Pause {} (currently {prev_state}): pin state/ and cancel active job",
             latest_rec.run_id
@@ -283,10 +308,6 @@ pub fn pause(
             "Pausing {} ({prev_state}) — pinning state/ and stopping job...",
             latest_rec.run_id
         ));
-        let cancel_plan = submissions::plan(submissions::Command::Cancel {
-            submission: &parent,
-            confirmation: &format!("CANCEL {parent}"),
-        })?;
         submissions::execute(client, &cancel_plan, &health)?;
 
         let deadline = Instant::now() + cancel_timeout;

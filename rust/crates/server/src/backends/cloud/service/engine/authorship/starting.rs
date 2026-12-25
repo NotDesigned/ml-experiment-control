@@ -49,6 +49,12 @@ impl Service {
                 break;
             }
         }
+        if same_storage && named.is_none() && found.is_none() {
+            // Every other executor needs a verified copy, so naming none asks for just that.
+            copied = own
+                .as_ref()
+                .is_some_and(|own| self.restore_reference_with_scope(project, "", own).is_ok());
+        }
         let checkpoint = match named {
             // Authorship finds its Attempt, or answers that no such checkpoint exists.
             Some(checkpoint_id) => Some(Reference {

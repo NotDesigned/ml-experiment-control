@@ -35,7 +35,9 @@ submission still requires reconciliation before another attempt.
 
 Job scripts written since 0.45.43 carry `--no-requeue`, because an Attempt starts only once. After a
 node failure, a failed node boot or a preemption the job ends with that state,
-and `ml-exp retry` starts the next Attempt.
+and `ml-exp retry` starts the next Attempt. The server never does so by itself, so `ml-exp submit`
+refuses `--max-continuations`, `--total-time` and `--target-gpus` here and prints a note for
+`retry_on_preempt`.
 
 When a capacity probe observes `SchedulerType=sched/backfill`, `ml-exp backend`
 shows the policy and `submit` and `submit --preflight` report the requested

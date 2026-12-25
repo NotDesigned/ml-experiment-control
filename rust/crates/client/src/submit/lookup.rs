@@ -219,14 +219,18 @@ pub(super) fn lookup_named(
             .and_then(|arr| arr.last())
             .and_then(|row| row["submission_id"].as_str())
         {
+            let own = run_records(records_root(directory), &project, run);
+            // Finding a Submission does not tell this machine what became of its own send.
+            let unsettled = latest(&own).is_ok_and(|known| {
+                known.unsettled && known.submission_id.as_deref() == Some(sub_id)
+            });
             let rec = Latest {
                 project: project.clone(),
                 run_id: run.to_owned(),
                 submission_id: Some(sub_id.to_owned()),
-                unsettled: false,
+                unsettled,
             };
             let _ = ml_exp_io::create_private_dir(directory);
-            let own = run_records(records_root(directory), &project, run);
             if let Ok(bytes) = serde_json::to_vec(&rec) {
                 if std::fs::create_dir_all(&own).is_ok() {
                     let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);

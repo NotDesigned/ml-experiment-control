@@ -459,7 +459,9 @@ accept that anything still unregistered is removed. When
 `checkpoint_archive.unfinished_purge_delay_seconds` is set (default `172800`, 48 hours;
 `null` disables), a terminal Attempt whose worker never reported its end automatically
 runs one sync after that delay and purges `state/` once every registered checkpoint is on
-OSS. The endpoint is
+OSS. While another job still reads the `state/` that this sync delivered, the purge waits, and
+since 0.45.46 the whole delay starts again when the last such job has ended, for instance
+because of `ml-exp pause`. The endpoint is
 `POST /api/runs/P/R/attempts/A/purge-state` with `{"confirmation": ...}`.
 
 A registered checkpoint whose CPFS files were removed before its copy was made cannot

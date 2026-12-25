@@ -88,3 +88,44 @@ name = "same-run"
 "#;
     assert!(BatchSpec::parse(dup).is_err());
 }
+
+#[test]
+fn a_toml_batch_reads_every_setting_that_a_json_batch_does() {
+    let toml = r#"
+group = "sweep"
+command = [
+    "python",  # the interpreter
+    "train.py",
+]
+[[runs]]
+name = "one"
+campaign = "other"
+args = ["--lr",
+    "1e-4"]
+env = { TAG = "a",
+    NOTE = "b" }
+priority = 9
+[[runs]]
+name = "two"
+"#;
+    let json = r#"{"defaults":{"group":"sweep","command":["python","train.py"]},
+"runs":[{"name":"one","campaign":"other","args":["--lr","1e-4"],
+    "env":{"TAG":"a","NOTE":"b"},"priority":9},{"name":"two"}]}"#;
+    assert_eq!(
+        BatchSpec::parse(toml).unwrap(),
+        BatchSpec::parse(json).unwrap()
+    );
+    let open = "command = [\"python\",\n[[runs]]\nname = \"one\"";
+    assert!(BatchSpec::parse(open).is_err());
+}
+
+#[test]
+fn a_priority_that_is_too_large_is_refused_in_both_formats() {
+    for raw in [
+        "priority = 260\n[[runs]]\nname = \"one\"",
+        "[[runs]]\nname = \"one\"\npriority = 260",
+        r#"{"runs":[{"name":"one","priority":260}]}"#,
+    ] {
+        assert!(BatchSpec::parse(raw).is_err(), "{raw}");
+    }
+}

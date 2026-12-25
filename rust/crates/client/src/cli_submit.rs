@@ -27,7 +27,8 @@ struct Inputs<'a> {
     resolved_run: Option<String>,
     repo: RepoConfig,
     file_bytes: Option<Vec<u8>>,
-    file_disables_wandb: bool,
+    /// The same file as JSON. `submit::spec` reports what is wrong with it.
+    file: serde_json::Value,
     checkpoints: CheckpointSettings,
     views: Views,
 }
@@ -80,10 +81,10 @@ pub(crate) fn handle(
                 .map_err(|_| format!("cannot read the experiment file {}", path.display()))
         })
         .transpose()?;
-    let file_disables_wandb = file_bytes
+    let file = file_bytes
         .as_deref()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-        .is_some_and(|v| v["run"]["wandb"]["enabled"] == false);
+        .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        .unwrap_or_default();
     let inputs = Inputs {
         client,
         settings,
@@ -93,7 +94,7 @@ pub(crate) fn handle(
         resolved_run,
         repo: raw_repo_cfg,
         file_bytes,
-        file_disables_wandb,
+        file,
         checkpoints,
         views,
     };

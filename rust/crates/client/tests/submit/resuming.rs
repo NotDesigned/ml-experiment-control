@@ -83,3 +83,79 @@ fn auto_upscale_aims_at_the_gpus_of_the_executor() {
     let run = submitted(World::new(), options).1.unwrap();
     assert_eq!(run["target_gpus"], 1);
 }
+
+#[test]
+fn pausing_a_job_that_the_server_stopped_itself_also_ends_what_was_to_follow() {
+    for (state, cancels) in [("CANCELLED", 1), ("FAILED", 0)] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.job_states = vec![(state, "Stopped")];
+        let fake = Fake::start(world);
+        submitted_train(&files, &fake);
+        let paused = submit::pause(
+            &fake.client(),
+            &files.root.path().join("states"),
+            Duration::from_secs(5),
+            quiet(&mut |_| Ok(true)),
+        )
+        .unwrap();
+        assert_eq!(paused["previous_state"], state);
+        assert_eq!(fake.count("POST", "/cancel"), cancels, "{state}");
+    }
+}
+
+#[test]
+fn a_job_elsewhere_is_not_stopped_for_an_option_that_only_pai_follows() {
+    let files = Files::new();
+    let mut world = World::new();
+    world.job_states = vec![("RUNNING", "Running")];
+    let fake = Fake::start(world);
+    submitted_train(&files, &fake);
+    {
+        let mut world = fake.world.lock().unwrap();
+        world.continuation = Some((409, json!({"code":"ATTEMPT_NOT_TERMINAL"})));
+        let row = json!({"executor_id":"pai","kind":"slurm","limits":{"gpus":8}});
+        let page = (200, json!({"executors":[row]}));
+        world.pages.insert("/api/executors".into(), page);
+    }
+    let states = files.root.path().join("states");
+    let resume = |overrides: submit::RetryOverrides| {
+        submit::resume_with_overrides(
+            &fake.client(),
+            &states,
+            &states,
+            overrides,
+            Duration::from_secs(5),
+            quiet(&mut |_| Ok(true)),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    for (overrides, option) in [
+        (
+            submit::RetryOverrides {
+                max_continuations: Some(2),
+                ..Default::default()
+            },
+            "--max-continuations",
+        ),
+        (
+            submit::RetryOverrides {
+                auto_upscale: true,
+                ..Default::default()
+            },
+            "--target-gpus",
+        ),
+    ] {
+        let refused = resume(overrides);
+        assert!(refused.starts_with(option), "{refused}");
+    }
+    assert_eq!(fake.count("POST", "/cancel"), 0);
+    // Retries after a preemption are only named, so the job is stopped as asked.
+    let stopped = resume(submit::RetryOverrides {
+        retry_on_preempt: Some(3),
+        ..Default::default()
+    });
+    assert!(stopped.contains("AFTER_THE_JOB_STOPPED"), "{stopped}");
+    assert_eq!(fake.count("POST", "/cancel"), 1);
+}

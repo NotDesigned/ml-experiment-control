@@ -85,7 +85,7 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
     let mut found_tool = !pyproject;
     let mut workspace = None;
 
-    let mut lines = text.lines().enumerate().peekable();
+    let mut lines = text.lines().enumerate();
     while let Some((lineno, raw_line)) = lines.next() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
@@ -145,19 +145,10 @@ pub(super) fn parse_sections(text: &str, pyproject: bool) -> Result<(bool, RepoC
             return Err(parse_err(lineno + 1, "expected KEY = VALUE"));
         };
         let key = unquote_key(k_raw.trim());
-        let mut rhs = v_raw.trim().to_owned();
-        while (rhs.starts_with('[') && !rhs.ends_with(']'))
-            || (rhs.starts_with('{') && !rhs.ends_with('}'))
-        {
-            let Some((_, next_raw)) = lines.next() else {
-                return Err(parse_err(lineno + 1, "unclosed array or inline table"));
-            };
-            let piece = strip_comment(next_raw).trim();
-            if !piece.is_empty() {
-                rhs.push(' ');
-                rhs.push_str(piece);
-            }
-        }
+        let mut further = lines.by_ref().map(|(_, line)| line);
+        let Some(rhs) = whole_value(v_raw, &mut further) else {
+            return Err(parse_err(lineno + 1, "unclosed array or inline table"));
+        };
         match &section {
             Section::Workspace => {
                 let bad = || parse_err(lineno + 1, "invalid workspace option");

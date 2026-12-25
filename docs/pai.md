@@ -99,7 +99,7 @@ but split across two 4-GPU half-nodes), pass `--gpus 8 --min-gpus 4 --queue-time
 past the timeout with a fragmentation/resource blocker, the server cancels the queued pod
 and automatically re-dispatches the next Attempt at 4 GPUs. Later retries of that Run keep the
 smaller size, unless `--target-gpus` or `--auto-upscale` lets it grow again. `ml-exp cancel`
-between the two Attempts ends the Run: the smaller job is not sent. Run `ml-exp backend pai-h200 --refresh`
+or `ml-exp pause` between the two Attempts stops the Run: the smaller job is not sent. Run `ml-exp backend pai-h200 --refresh`
 to inspect live quota totals, `UsedQuota` breakdown, and active `ListQuotaWorkloads` queue
 positions/blockers before submitting.
 

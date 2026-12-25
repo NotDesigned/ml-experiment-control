@@ -1,5 +1,58 @@
-//! Checkpoint, mount, command and dataset options.
+//! Checkpoint, mount, command and dataset options, and options that an executor ignores.
 use super::*;
+
+/// Only PAI continues a Run, retries it or moves it to more GPUs without being asked again.
+/// Elsewhere such a request would never be met, so it is refused. `ml-exp.toml` serves every
+/// executor of a repository, so its settings are only named, as is `retry_on_preempt`.
+pub(super) fn check_unattended_options(
+    spec: &Spec,
+    executor_id: &str,
+    executor: &Value,
+) -> Result<(), Error> {
+    if !matches!(
+        executor["kind"].as_str(),
+        Some("slurm" | "baremetal" | "agent")
+    ) {
+        return Ok(());
+    }
+    let asked = |name: &str| spec.extra.get(name).and_then(Value::as_u64) > Some(0);
+    let mut ignored = Vec::new();
+    for (name, option) in [
+        ("max_continuations", "--max-continuations (or --total-time)"),
+        ("target_gpus", "--target-gpus (or --auto-upscale)"),
+    ] {
+        if asked(name) && !spec.from_config.contains(&name) {
+            return Err(Error::Submit(format!(
+                "{option} works only on PAI executors, and {executor_id} is not one. \
+                 Leave it out; `ml-exp resume` continues the Run after its job ended"
+            )));
+        }
+        if asked(name) {
+            ignored.push(name);
+        }
+    }
+    if asked("retry_on_preempt") {
+        ignored.push("retry_on_preempt");
+    }
+    if !ignored.is_empty() {
+        crate::note_once(format!(
+            "note: {executor_id} is not a PAI executor and ignores {}",
+            ignored.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The same for a continuation, whose options are in `spec.extra` and which only the server
+/// can place on an executor.
+pub(super) fn check_continued_options(client: &Client, spec: &Spec) -> Result<(), Error> {
+    let catalog = client.get("/api/executors").unwrap_or_default();
+    let rows = catalog["executors"].as_array().map(Vec::as_slice);
+    match choose(spec, rows.unwrap_or_default()) {
+        Ok(executor) => check_unattended_options(spec, &spec.executor, executor),
+        Err(_) => Ok(()),
+    }
+}
 
 /// Record which checkpoint or state a Run starts from.
 pub(super) fn resume_options(trimmed: &str, extra: &mut Map<String, Value>) -> Result<(), Error> {

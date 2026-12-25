@@ -235,3 +235,32 @@ fn every_spelling_of_a_table_sets_the_same_settings() {
     );
     assert_eq!(RepoConfig::parse_pyproject_toml(&other).unwrap(), None);
 }
+
+#[test]
+fn a_file_that_turns_wandb_off_takes_its_names_along_but_never_lifts_a_pin() {
+    let mut cfg = RepoConfig::parse_ml_exp_toml(
+        r#"
+keep_state = true
+tracking = "mlflow,wandb"
+mlflow_experiment = "study/one"
+wandb_project = "shared"
+wandb_mirror = "always"
+data = { train = "@one", test = "@two" }
+"#,
+    )
+    .unwrap();
+    let file = serde_json::json!({"run":{
+        "keep_state":false,"wandb":{"enabled":false},
+        "data":[{"name":"train","asset_id":"asset.other"}]}});
+    let unused = cfg.beside_file(&file, None);
+    assert_eq!(unused, ["data", "tracking"]);
+    assert_eq!(cfg.keep_state, Some(true));
+    let tracking = submit::Tracking {
+        mlflow: true,
+        wandb: false,
+    };
+    assert_eq!(cfg.tracking, Some(tracking));
+    assert_eq!(cfg.mlflow_experiment.as_deref(), Some("study/one"));
+    assert_eq!((cfg.wandb_project, cfg.wandb_mirror), (None, None));
+    assert_eq!(cfg.data, [("test".to_owned(), "@two".to_owned())]);
+}

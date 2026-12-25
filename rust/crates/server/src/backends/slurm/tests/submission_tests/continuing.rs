@@ -273,6 +273,24 @@ async fn native_continue_checks_the_job_and_freezes_updated_code_and_overrides_o
     );
 }
 
+/// The client stops the job once the server names it as what stands in the way.
+#[test]
+fn native_continue_refuses_a_size_above_the_limits_without_looking_at_the_job() {
+    let (_d, service, id) = running_diagnostic();
+    let size = |gpus, walltime_seconds| crate::runs::continuation::ContinueRequest {
+        parent_submission_id: Some(id.clone()),
+        gpus,
+        walltime_seconds,
+        ..Default::default()
+    };
+    for changes in [size(Some(4000), None), size(None, Some(3_000_000))] {
+        assert!(matches!(
+            service.continue_run("demo", "diagnostic", changes, NOW),
+            Err(ServiceError::Admission(_))
+        ));
+    }
+}
+
 #[test]
 fn native_continue_refuses_an_unregistered_checkpoint_before_publication() {
     let (d, service, id) = running_diagnostic();

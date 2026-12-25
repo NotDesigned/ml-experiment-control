@@ -132,10 +132,10 @@ pub(crate) struct ContinuationArgs {
     /// New queue wait before stepping down toward `--min-gpus` (e.g. `5m`).
     #[arg(long, value_parser = ml_exp_client::submit::parse_time)]
     pub(crate) queue_timeout: Option<u64>,
-    /// New automatic preemption retry count (`0..=20`).
+    /// PAI only: new automatic preemption retry count (`0..=20`).
     #[arg(long)]
     pub(crate) retry_on_preempt: Option<u32>,
-    /// New automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
+    /// PAI only: new automatic walltime/drain/stall continuation count under the same Run ID (`0..=50`).
     #[arg(long)]
     pub(crate) max_continuations: Option<u32>,
     /// New pre-expiry `SIGUSR1` drain lead time (e.g. `4m`, `10s..=1h`).
@@ -159,10 +159,10 @@ pub(crate) struct ContinuationArgs {
     /// Override or add environment variables (`KEY=VALUE`, repeatable).
     #[arg(long, value_parser = ml_exp_client::submit::parse_env)]
     pub(crate) env: Vec<(String, String)>,
-    /// Target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
+    /// PAI only: target whole-node GPU count for automatic cluster upscale once contiguous capacity opens (e.g. `--target-gpus 8`).
     #[arg(long)]
     pub(crate) target_gpus: Option<u32>,
-    /// Auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
+    /// PAI only: auto-upscale to the executor's full-node GPU count once a whole node frees up and a fresh checkpoint lands.
     #[arg(long)]
     pub(crate) auto_upscale: bool,
     /// Explicitly fork a new W&B Run instead of continuing the parent Run's W&B curve.

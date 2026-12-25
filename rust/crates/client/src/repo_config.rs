@@ -4,7 +4,7 @@ use crate::{
     Error, submit,
     toml_lite::{
         parse_bool, parse_inline_table, parse_scalar_as_string, parse_string, parse_string_list,
-        strip_comment, unquote_key,
+        strip_comment, unquote_key, whole_value,
     },
 };
 use std::{
@@ -12,10 +12,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod beside_file;
 #[cfg(test)]
 mod periodic_tests;
 mod sections;
 mod values;
+pub use beside_file::said;
 use sections::parse_sections;
 use values::{apply_root_key, parse_err};
 

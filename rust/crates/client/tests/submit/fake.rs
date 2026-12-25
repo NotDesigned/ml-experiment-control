@@ -201,6 +201,10 @@ impl World {
                 if self.execute_refused {
                     return Some((409, json!({"code":"SUBMISSION_EVIDENCE_UNAVAILABLE"})));
                 }
+                if self.delivers_first {
+                    self.next_action = "WAIT";
+                    return Some((200, self.submission()));
+                }
                 self.status = "EXECUTING";
                 self.next_action = "RECONCILE";
                 if self.lose_execute_reply {

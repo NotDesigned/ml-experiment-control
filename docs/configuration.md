@@ -112,6 +112,15 @@ Never include credentials or private data in free text.
 
 Place an `ml-exp.toml` file (or `[tool.ml-exp]` section in `pyproject.toml`) at the repository root to share project, executor, image, tracking, scheduling, and dataset defaults across all commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`, `data`, `env`, `backend`). `ml-exp` searches upward from the working directory (or `--dir` target) and resolves values in order: **CLI flags > `--file` > `ml-exp.toml` / `pyproject.toml` > `~/.config/ml-exp/client.json`**.
 
+With `ml-exp submit --file` every setting is taken from the first of these that gives it, and
+`env`, `data`, `display`, `mlflow` and `wandb` are joined entry by entry. A `[profiles.<name>]` or
+`[executors.<name>]` section belongs to `ml-exp.toml`, so the file comes before it as well.
+`submit` prints one line that names the settings of `ml-exp.toml` it did not use. Clients
+before 0.45.46 took most of them from `ml-exp.toml` instead. There is one exception:
+`keep_state = true` in `ml-exp.toml` also holds for a file that says `false`, because state
+that was purged cannot be brought back. `args` of `ml-exp.toml` follow the command, wherever
+that comes from.
+
 ```toml
 project = "compute-namespace"      # ML-Expd Project (controls source.*, runtime.*, asset.* cache scope)
 wandb_project = "r-gdn"            # Independent W&B project name (defaults to `project` only if unset)
@@ -119,7 +128,7 @@ mlflow_experiment = "r-gdn/main"   # Optional MLflow experiment override
 executor = "pai-h200"
 dockerfile = "Docker/Dockerfile.pai"
 allocation = "auto"                # auto | guaranteed | allow_idle | idle_only (PAI; ignored with a note on Slurm)
-retry_on_preempt = 5               # 0..20 automatic server-side retries on idle preemption
+retry_on_preempt = 5               # 0..20 automatic server-side retries on idle preemption (PAI; ignored with a note elsewhere)
 keep_state = false                 # true exempts Runs from automatic CPFS state/ TTL purge
 torchrun = false                   # true wraps command in `torch.distributed.run --nproc_per_node=$GPUS`
 auto_update = false                # true auto-updates local `ml-exp` binary when newer release exists
@@ -158,7 +167,7 @@ command = ["train.py", "--batch-size", "32"]
 TOKENIZERS_PARALLELISM = "false"
 ```
 
-When targeting a Slurm executor, any PAI-only `allocation` (whether from `ml-exp.toml` or CLI `--allocation`) is ignored with a one-line `note:` on `stderr` rather than aborting submission. Profiles compose cleanly with `[executors.<name>]` overrides; trailing CLI flags starting with `-` (e.g. `-- --lr 1e-4`) append to the profile's `command`, while an explicit program overrides it.
+When targeting a Slurm executor, any PAI-only `allocation` (whether from `ml-exp.toml` or CLI `--allocation`) is ignored with a one-line `note:` on `stderr` rather than aborting submission. Only PAI executors retry, continue or enlarge a Run by themselves (Slurm only replaces a queued job with a smaller one, for `min_gpus`): elsewhere a note names `retry_on_preempt` and any `max_continuations`, `target_gpus` or `auto_upscale` from `ml-exp.toml`, and `submit`, `resume`, `retry` and `rescale` refuse `--max-continuations`, `--total-time`, `--target-gpus` and `--auto-upscale`, also from a batch or experiment file. Profiles compose cleanly with `[executors.<name>]` overrides; trailing CLI flags starting with `-` (e.g. `-- --lr 1e-4`) append to the `command` of the experiment file or, without one, of the profile, while an explicit program overrides it.
 
 `ml-exp check` validates the authenticated connection and returns the
 server's version, capabilities and source limits. `ml-exp backend` lists executors.

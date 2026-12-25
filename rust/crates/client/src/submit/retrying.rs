@@ -189,7 +189,7 @@ pub fn retry(
     };
     remember(directory, &settled(&id, true));
     let current = send(client, &id, &health)?;
-    remember(directory, &settled(&id, current["status"] != "VERIFIED"));
+    remember(directory, &settled(&id, unlearned(&current)));
     let current = watch(
         client,
         &latest.project,

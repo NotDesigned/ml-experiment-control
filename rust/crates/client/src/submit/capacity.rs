@@ -264,6 +264,7 @@ pub(super) fn validate_executor_inputs(
         )));
     }
     validate_glob_executor(spec, executor_id, executor)?;
+    check_unattended_options(spec, executor_id, executor)?;
     if spec.shared_datasets.is_empty() {
         return Ok(());
     }

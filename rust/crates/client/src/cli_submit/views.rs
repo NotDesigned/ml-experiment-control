@@ -45,13 +45,19 @@ impl Views {
         if spec.extra.contains_key("periodic_eval") {
             return Err("use [periodic_eval] and --periodic-eval to authorize a budget".into());
         }
+        // What is there already comes from the experiment file, and that one comes first.
         if let Some(workspace) = &self.workspace {
             spec.extra
-                .insert("workspace".into(), serde_json::json!(workspace));
+                .entry("workspace")
+                .or_insert_with(|| serde_json::json!(workspace));
         }
         if !self.rules.is_empty() {
-            spec.extra
-                .insert("display".into(), serde_json::json!(self.rules));
+            let mut rules = serde_json::json!(self.rules);
+            let given = spec.extra.get("display").and_then(|v| v.as_object());
+            if let (Some(rules), Some(given)) = (rules.as_object_mut(), given) {
+                rules.extend(given.clone());
+            }
+            spec.extra.insert("display".into(), rules);
         }
         if let Some(catalog) = &self.catalog {
             let plan = submit::periodic_plan(spec, &self.evaluation, catalog)?;

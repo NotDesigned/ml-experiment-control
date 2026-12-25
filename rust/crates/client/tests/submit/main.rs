@@ -19,6 +19,7 @@ use std::{
 mod batches;
 mod code;
 mod fake;
+mod layers;
 mod resuming;
 mod submission;
 mod watching;
@@ -46,6 +47,8 @@ struct World {
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
     execute_refused: bool,
+    /// The server accepts a dispatch and delivers files before it submits the job.
+    delivers_first: bool,
     /// The answer to a request to continue the Run.
     continuation: Option<(u16, Value)>,
     /// Cloud reports through its observation; Slurm through the Submission's result.
@@ -98,6 +101,7 @@ impl World {
             lose_execute_reply: false,
             execute_never_arrives: false,
             execute_refused: false,
+            delivers_first: false,
             continuation: None,
             cloud: true,
             polling: true,
@@ -137,7 +141,7 @@ impl World {
             "attempt_id":self.attempt,
             "operation":"SUBMIT_RUN","status":self.status,"next_action":self.next_action,
             "confirmation":format!("EXECUTE {}",self.action),
-            "preflight_summary":{"resources":{"gpus":1},"max_gpu_hours":0.5},
+            "preflight_summary":{"backend":"pai","resources":{"gpus":1},"max_gpu_hours":0.5},
             "execution":{"status":self.status,"revision":revision,
                 "result":{"submission":{"backend_job_id":"123"}}}});
         if self.status == "VERIFIED" {
@@ -152,6 +156,10 @@ impl World {
                     value["native_scheduler_observation"] = json!(true);
                 }
             }
+        }
+        if self.next_action == "WAIT" {
+            value["ready"] = json!(false);
+            value["dispatch_phase"] = json!("DELIVERING_CODE");
         }
         if !self.cloud {
             value["cancellation"] = json!({"request_sha256":format!("sha256:{}","4".repeat(64)),

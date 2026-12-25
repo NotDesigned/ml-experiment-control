@@ -218,6 +218,11 @@ fn parse_u32(raw: &str, key: &str) -> Result<u32, Error> {
         .map_err(|_| Error::Submit(format!("invalid integer for `{key}`: `{raw}`")))
 }
 
+fn parse_priority(raw: &str) -> Result<u8, Error> {
+    u8::try_from(parse_u32(raw, "priority")?)
+        .map_err(|_| Error::Submit("`priority` must be between 1 and 9".into()))
+}
+
 fn parse_i64(raw: &str, key: &str) -> Result<i64, Error> {
     raw.trim()
         .parse::<i64>()
@@ -227,6 +232,7 @@ fn parse_i64(raw: &str, key: &str) -> Result<i64, Error> {
 fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), Error> {
     match key {
         "project" => d.project = Some(parse_string(val)?),
+        "group" | "campaign" => d.group = Some(parse_string(val)?),
         "executor" => d.executor = Some(parse_string(val)?),
         "profile" => d.profile = Some(parse_string(val)?),
         "dockerfile" => d.dockerfile = Some(parse_string(val)?),
@@ -245,7 +251,7 @@ fn apply_default_kv(d: &mut BatchDefaults, key: &str, val: &str) -> Result<(), E
                 .unwrap_or(raw);
             d.allocation = Some(norm);
         }
-        "priority" => d.priority = Some(parse_u32(val, key)? as u8),
+        "priority" => d.priority = Some(parse_priority(val)?),
         "keep_state" => d.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => d.auto_purge_state_on_success = Some(parse_bool(val)?),
         "checkpoint_glob" => d.checkpoint_glob = Some(parse_string(val)?),
@@ -290,6 +296,7 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
     match key {
         "name" => r.name = parse_string(val)?,
         "project" => r.project = Some(parse_string(val)?),
+        "group" | "campaign" => r.group = Some(parse_string(val)?),
         "executor" => r.executor = Some(parse_string(val)?),
         "profile" => r.profile = Some(parse_string(val)?),
         "dockerfile" => r.dockerfile = Some(parse_string(val)?),
@@ -308,7 +315,7 @@ fn apply_run_kv(r: &mut BatchRun, key: &str, val: &str) -> Result<(), Error> {
                 .unwrap_or(raw);
             r.allocation = Some(norm);
         }
-        "priority" => r.priority = Some(parse_u32(val, key)? as u8),
+        "priority" => r.priority = Some(parse_priority(val)?),
         "keep_state" => r.keep_state = Some(parse_bool(val)?),
         "auto_purge_state_on_success" => r.auto_purge_state_on_success = Some(parse_bool(val)?),
         "checkpoint_glob" => r.checkpoint_glob = Some(parse_string(val)?),
@@ -364,7 +371,8 @@ fn parse_toml(text: &str) -> Result<BatchSpec, Error> {
     let mut spec = BatchSpec::default();
     let mut section = Section::Defaults;
 
-    for (line_no, raw_line) in text.lines().enumerate() {
+    let mut lines = text.lines().enumerate();
+    while let Some((line_no, raw_line)) = lines.next() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -423,7 +431,14 @@ fn parse_toml(text: &str) -> Result<BatchSpec, Error> {
             )));
         };
         let key = raw_k.trim().trim_matches('"').trim_matches('\'');
-        let val = raw_v.trim();
+        let mut further = lines.by_ref().map(|(_, line)| line);
+        let Some(val) = crate::toml_lite::whole_value(raw_v, &mut further) else {
+            return Err(Error::Submit(format!(
+                "line {}: unclosed array or inline table",
+                line_no + 1
+            )));
+        };
+        let val = val.as_str();
         match section {
             Section::Defaults => apply_default_kv(&mut spec.defaults, key, val)?,
             Section::DefaultsEnv => {
