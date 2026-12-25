@@ -86,6 +86,9 @@ pub struct Service {
     /// speeding up `storage_inventory` and `count_unpurged_keep_state`.
     storage_slot_cache:
         std::sync::Mutex<std::collections::HashMap<String, state_purge::CachedSlotMeta>>,
+    public_directories: std::sync::Mutex<oss_datasets::PublicDirectories>,
+    /// Held by the one caller that asks the bucket for those names.
+    asking_directories: std::sync::Mutex<()>,
     /// Slot filenames that can never trigger an automatic preemption retry.
     pub(super) settled_preempt_slots: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Actions whose automatic retry/fallback failed with a permanent evidence

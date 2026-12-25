@@ -27,6 +27,28 @@ pub struct Listing {
     pub directories: Vec<String>,
     pub files: Vec<File>,
     pub next: Option<String>,
+    /// An empty object named like the directory, which keeps an empty one visible.
+    marked: bool,
+}
+impl Listing {
+    /// Whether OSS knows the address at all. It answers a wrong one without any name.
+    pub fn exists(&self) -> bool {
+        self.marked || !self.directories.is_empty() || !self.files.is_empty()
+    }
+}
+/// Why there is no listing. Only `Unavailable` may pass with time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The page token is not one that OSS gave.
+    Page,
+    /// The configured key may not list this directory.
+    Denied,
+    Unavailable,
+}
+impl From<io::Error> for Failure {
+    fn from(_: io::Error) -> Self {
+        Self::Unavailable
+    }
 }
 
 fn encode(value: &str) -> String {
@@ -39,7 +61,7 @@ fn elements<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
         .filter_map(|rest| rest.split_once(&close).map(|(value, _)| value.trim()))
         .collect()
 }
-/// OSS percent-encodes names on request, so none of them can hold markup.
+/// OSS percent-encodes names and the page token on request, so none can hold markup.
 fn decoded(value: &str) -> io::Result<String> {
     let spaces = value.replace('+', " ");
     percent_decode_str(&spaces)
@@ -59,11 +81,11 @@ fn listing(text: &str, prefix: &str) -> io::Result<Listing> {
             .ok_or_else(invalid)
     };
     let field = |row: &str, name: &str| elements(row, name).first().copied().map(str::to_owned);
-    let mut files = Vec::new();
+    let (mut files, mut marked) = (Vec::new(), false);
     for row in elements(text, "Contents") {
         let name = below(&field(row, "Key").ok_or_else(invalid)?)?;
-        // An empty object named like the directory only makes the directory visible.
         if name.is_empty() {
+            marked = true;
             continue;
         }
         files.push(File {
@@ -80,13 +102,17 @@ fn listing(text: &str, prefix: &str) -> io::Result<Listing> {
         .collect::<io::Result<_>>()?;
     let next = match field(text, "IsTruncated").as_deref() {
         Some("false") => None,
-        Some("true") => Some(field(text, "NextContinuationToken").ok_or_else(invalid)?),
+        Some("true") => {
+            let token = field(text, "NextContinuationToken").ok_or_else(invalid)?;
+            Some(decoded(&token)?)
+        }
         _ => return Err(invalid()),
     };
     Ok(Listing {
         directories,
         files,
         next,
+        marked,
     })
 }
 
@@ -171,15 +197,21 @@ impl Store {
     }
 
     /// The directories and files right below `prefix`. No object is opened.
-    pub fn list(&self, prefix: &str, page: Option<&str>) -> io::Result<Listing> {
+    pub fn list(
+        &self,
+        prefix: &str,
+        page: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Listing, Failure> {
         let region = self.oss_region().ok_or_else(invalid)?;
         let roots = oss::roots(&self.settings.prefix).map_err(why!(invalid()))?;
-        if !oss::listable(prefix, &roots)
-            || page.is_some_and(|token| {
-                token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control)
-            })
-        {
-            return Err(invalid());
+        if !oss::listable(prefix, &roots) {
+            return Err(Failure::Denied);
+        }
+        if page.is_some_and(|token| {
+            token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control)
+        }) {
+            return Err(Failure::Page);
         }
         let mut query = BTreeMap::from([
             ("delimiter", "/"),
@@ -197,7 +229,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join("&");
         let url = url::Url::parse(&format!("{}/?{query}", self.origin)).map_err(why!(invalid()))?;
-        let mut request = self.http.get(url).timeout(Duration::from_secs(20));
+        let mut request = self.http.get(url).timeout(timeout);
         for (name, value) in self.signed_v4(region, &query, time::OffsetDateTime::now_utc())? {
             request = request.header(name, value);
         }
@@ -211,9 +243,13 @@ impl Store {
         if status != 200 || text.len() as u64 > MAX_REPLY {
             let code = elements(&text, "Code").first().copied().unwrap_or("-");
             let cause = format!("object listing answered HTTP {status} {code:.64}");
-            return Err(cause).map_err(why!(invalid()));
+            return Err(cause).map_err(why!(match status {
+                400 if page.is_some() => Failure::Page,
+                403 => Failure::Denied,
+                _ => Failure::Unavailable,
+            }));
         }
-        listing(&text, prefix)
+        Ok(listing(&text, prefix)?)
     }
 }
 

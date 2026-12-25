@@ -108,6 +108,9 @@ impl Flow {
         if run["source_id"].is_string() {
             let mut identity = json!({"environment_source_id":run["source_id"],
                 "runtime_id":run["container"]["runtime_id"],"image_id":run["image_id"]});
+            if let Some(mounts) = run["native_cloud"]["oss_mounts"].as_object() {
+                identity["oss_datasets"] = json!(mounts.keys().collect::<Vec<_>>());
+            }
             if run["code_source_id"].is_string() {
                 identity["code_source_id"] = run["code_source_id"].clone();
             }

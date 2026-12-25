@@ -1,7 +1,7 @@
 //! Durable experiment setup over the same build and submission contracts.
 //! Continuing may build the environment and freeze an Action; it never
 //! executes training. GET only reads retained evidence.
-use super::*;
+use super::{oss_datasets::SharedInputs, *};
 use ml_exp_core::preparation::Request;
 
 mod progress;
@@ -92,7 +92,8 @@ impl Service {
         request: &Request,
         frozen: &str,
         external: Option<&ExternalExecutors>,
-    ) -> cloud::Result<()> {
+    ) -> cloud::Result<SharedInputs> {
+        let mut shared = SharedInputs::default();
         let run = request
             .resolve(project, frozen)
             .map_err(why!(cloud::Error::configuration()))?;
@@ -111,6 +112,7 @@ impl Service {
                 }
                 (runtime.source_id, runtime.image)
             };
+            shared = self.shared_inputs(&run.executor, &run.shared_data)?;
             let resources = &run.resources;
             let job = ml_exp_core::cloud::Job {
                 project: project.into(),
@@ -128,7 +130,7 @@ impl Service {
                 max_time_seconds: run.walltime_seconds,
                 priority: run.scheduling.as_ref().map(|s| s.priority).unwrap_or(5),
                 read_only_storage: false,
-                oss_mounts: BTreeMap::new(),
+                oss_mounts: shared.mounts.clone(),
             };
             backend
                 .adapter
@@ -194,7 +196,7 @@ impl Service {
                 uncertain: false,
             });
         }
-        Ok(())
+        Ok(shared)
     }
     fn setup_load(&self, project: &str, id: &str) -> cloud::Result<Saved> {
         let slot = name(id)?;
@@ -335,7 +337,10 @@ impl Service {
             .runtime
             .as_ref()
             .and_then(|definition| self.bootstrap_identity(&definition.executor));
-        self.setup_preflight(project, &request, identity.unwrap_or(&worker), external)?;
+        let shared =
+            self.setup_preflight(project, &request, identity.unwrap_or(&worker), external)?;
+        // Once, before an image is built. Later steps repeat, and must not wait for OSS.
+        self.confirm_mounts(&shared)?;
         if let Some(definition) = &request.runtime {
             self.prepare_runtime(project, definition.clone())?;
         }

@@ -60,6 +60,7 @@ Research code may use Python/PyTorch or another image language.
 | Dockerfile prepare/build/reconcile/log/progress | `core/cloud/build.rs`, `server/backends/cloud/service/engine/builds.rs`, `server/src/ml_exp_server/builds/native_image.py` | Frozen recipe and late-publication bridge tests; isolated DSW-to-Tokyo build passed |
 | OCI-to-SIF on Slurm gateway | `worker/materialize.rs` | Exact reuse/capacity/tampering checks; real private ACR-to-SIF conversion passed |
 | Upload/download cloud datasets | `server/objects.rs`, `server/backends/cloud/service/engine/datasets.rs`, `client/datasets.rs` | Bounded parts and immutable receipts; two-part OSS transfer/PAI CPU consumption and Slurm shared-storage upload/reuse passed |
+| Mount a public OSS directory on PAI DLC | `core/datasets/oss.rs`, `server/backends/cloud/service/engine/oss_datasets.rs`, `server/objects/listing.rs` | Read-only mount with the job's own role, frozen in the Run; one real zero-GPU job listed, read and could not write |
 | Import existing approved OSS datasets | `core/datasets/oss.rs`, `server/backends/cloud/service/engine/oss_import.rs`, `client/datasets.rs` | Scope-bound plain-tar inspection, immutable part reuse, no API-host spool; real OSS import and PAI CPU consumption passed |
 | Download into CPFS input cache | `worker/{data_import,cloud_data}.rs` | Import/hash/cache tests; personal CPFS consumption passed |
 | Frozen download script and verified persistent input cache | `core/data_preparation.rs`, `worker/data_preparation.rs` | CPFS script execution and verified reuse passed; two-backend dispatch acceptance pending |
@@ -151,7 +152,7 @@ bound behavior:
 - Administrative deletion is a separate explicit plan. It cannot impersonate a
   verified download or cause a removed result to be collected again.
 - PAI dataset loading uses signed object URLs and a verified personal CPFS cache.
-  This does not enable the provider's blocked native OSS filesystem mount.
+  It does not mount OSS as a filesystem.
 
 Metrics preserve arbitrary names and explicit units; protocol, checkpoint and
 variant are identity fields. Scientific aggregation and model selection remain

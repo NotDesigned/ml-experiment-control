@@ -142,6 +142,11 @@ pub(super) fn check_shared_datasets(
     }
     let mut seen_shared = std::collections::BTreeSet::new();
     for sd in shared {
+        if sd.contains("oss://") {
+            return Err(Error::Submit(
+                "--shared-data takes the name of a directory below public/datasets/, such as `corpus` for oss://BUCKET/public/datasets/corpus/; `ml-exp data ls --shared` shows the names".into(),
+            ));
+        }
         identity::validate_id(sd).map_err(|_| {
             Error::Submit(format!("`{sd}` is not a valid --shared-data dataset name"))
         })?;

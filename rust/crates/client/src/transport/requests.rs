@@ -89,7 +89,7 @@ impl Client {
         if !body["shared_data"].is_null() {
             crate::session::require(
                 &self.health()?,
-                "oss-listing.v1",
+                "exec-shared-data.v1",
                 "this server's exec cannot open --shared-data; upgrade the server",
             )?;
         }

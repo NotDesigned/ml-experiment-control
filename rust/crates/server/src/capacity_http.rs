@@ -41,6 +41,7 @@ async fn list(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> 
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         let mut rows = api.submissions().map(|s| s.catalogue()).unwrap_or_default();
         if let Some(cloud) = api.cloud() {
+            cloud.refresh_public_directories();
             rows.extend(cloud.catalogue()?);
         }
         let mut names = std::collections::BTreeSet::new();

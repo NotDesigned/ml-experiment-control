@@ -14,7 +14,9 @@ tree live there, and it is the only storage training reads and writes.
 On cloud backends, objects in OSS carry dataset parts and result archives between the
 client and primary storage. The platform and the client move those objects through
 signed part URLs, so a dataset's bytes do not pass through the API host.
-Training code never reads or writes there, and a Run mounts no OSS path. Slurm uses no
+Training code never reads or writes there. The one exception is a
+[public directory](#directories-of-the-oss-bucket) that a job mounts read-only on PAI.
+Slurm uses no
 object store: parts arrive over SSH and its archive stays on shared storage.
 
 On PAI, OSS is also where registered checkpoints are kept. In a Run that copies
@@ -312,8 +314,7 @@ Downloads obtain object-part tickets, verify the archive and every file, and pub
 one tar file at `--output`, which must not already exist. They do not unpack it.
 Dataset downloads send no result ACK and never delete the dataset or the original
 object. Bucket, endpoint, prefix and credentials are
-operator configuration; credentials are not sent to clients. A Run mounts no OSS
-path; CPFS supplies the training filesystem.
+operator configuration; credentials are not sent to clients.
 
 ## Directories of the OSS bucket
 
@@ -331,17 +332,31 @@ One reply holds at most 1000 names. A longer directory prints the command for th
 page. Every client of the server sees the same names, because all of them use one API
 token.
 
-A zero-GPU `exec` on PAI can open one directory below `public/datasets/` without a copy.
-PAI mounts it read-only at `/mnt/oss/NAME` with the personal role that the job already
-holds, and `ML_EXP_SHARED_<NAME>` holds the path:
+A job on PAI can open a directory below `public/datasets/` without a copy, when the bucket
+and the executor are in one region. `ml-exp data ls --shared` lists these directories
+with the other shared datasets, at most a minute late. Name one like any shared dataset:
 
 ```bash
 ml-exp exec --executor pai-h200 --shared-data fineweb-edu -- ls /mnt/oss/fineweb-edu
+ml-exp submit --executor pai-h200 --gpus 1 --shared-data fineweb-edu -- python train.py
 ```
 
-The mount is on trial and only `exec` asks for one, see
-[PAI data limits](pai.md#data-and-recovery-limits). A mounted directory has no hash: its
-files can change between two jobs. Use `--data` when a Run must name its exact bytes.
+PAI mounts it read-only at `/mnt/oss/NAME` with the personal role that the job already
+holds. `ML_EXP_SHARED_<NAME>` holds the path, `DATASETS_JSON` maps the name to it, and a
+Run also finds it at `./data/NAME`. `attach-eval` mounts what its Run mounted, on any
+executor that offers it. A `data_preparation` script finds only the path.
+
+The server asks the bucket whether the directory holds something before it creates a Run,
+also for a continuation or a periodic evaluation. The Run then keeps the address: a retry
+mounts the same directory and asks nobody.
+
+| Limit | What to do |
+| --- | --- |
+| Only a directory right below `public/datasets/` whose name has letters, digits, `.`, `_` and `-` | Open a deeper directory inside the mount. Rename one with other characters |
+| No hash: files can change between two jobs, and a Run records only the name and address | Use `--data` when a Run must name its exact bytes |
+| Each read crosses the network | Copy the files you read often to `$PROJECT_CACHE_DIR` |
+| A registered shared dataset of the same name wins | Give the directory another name |
+| `ml-exp data sync` does not copy it, and gives no other dataset its name on that executor | Use `--src-path` with a directory on CPFS and another name |
 
 ## Native HTTP endpoints
 

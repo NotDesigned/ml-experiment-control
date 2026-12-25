@@ -80,4 +80,57 @@ fn the_text_shows_sizes_the_next_page_and_the_other_root() {
         assert!(text.contains(part), "{part}\n{text}");
     }
     assert!(!text.contains("Also: oss://data/public/"));
+
+    // A shortened name or token would name something else.
+    let mut long = page();
+    long["directories"] = json!(["two  spaces/", "plain/"]);
+    long["next"] = json!("T".repeat(500));
+    let text = presentation::oss_listing(&long);
+    assert!(
+        text.contains(
+            "Look inside: ml-exp data ls --oss oss://data/public/datasets/corpus/plain/\n"
+        )
+    );
+    assert!(text.contains(&format!("--page {}", "T".repeat(500))));
+}
+
+#[test]
+fn an_exec_opens_a_dataset_only_on_a_server_that_knows_the_field() {
+    let body = json!({"command":["ls"],"max_time_seconds":30,"shared_data":["corpus"]});
+    for (capability, posts) in [("exec-shared-data.v1", true), ("oss-listing.v1", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for reply in [
+                json!({"status":"ok","capabilities":[capability]}),
+                json!({"exec_id":"e".repeat(32),"executor":"pai-h200","kind":"pai-dlc",
+                    "state":"QUEUED","job_id":null,"logs":[],"exit_code":null}),
+            ]
+            .into_iter()
+            .take(if posts { 2 } else { 1 })
+            {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                let header = String::from_utf8(header).unwrap().to_lowercase();
+                let length = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.parse().unwrap());
+                socket.read_exact(&mut vec![0; length]).unwrap();
+                let body = reply.to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                lines.push(header.lines().next().unwrap().to_owned());
+            }
+            lines
+        });
+        let client = Client::new(&origin, "synthetic-token".into()).unwrap();
+        assert_eq!(client.start_exec(&body).is_ok(), posts);
+        assert_eq!(served.join().unwrap().len(), if posts { 2 } else { 1 });
+    }
 }

@@ -201,7 +201,7 @@ pub(crate) struct SubmitArgs {
     /// Uploaded dataset asset as `NAME=asset.HASH` or `NAME=@ALIAS` (symlinked at `./data/NAME`; for pre-staged shared datasets use `--shared-data`).
     #[arg(long, visible_alias = "data-asset", value_parser = ml_exp_client::submit::parse_data)]
     pub(crate) data: Vec<(String, String)>,
-    /// Required pre-staged read-only shared dataset name to validate during `--preflight` (e.g. `--shared-data fineweb-10BT`).
+    /// Read-only shared dataset by name (repeatable, linked at `./data/NAME`): one that `ml-exp data ls --shared` lists for the executor. On PAI that includes the OSS directories below `public/datasets/`, mounted without a copy.
     #[arg(long = "shared-data")]
     pub(crate) shared_datasets: Vec<String>,
     /// Environment variable for the job, as `KEY=VALUE`.

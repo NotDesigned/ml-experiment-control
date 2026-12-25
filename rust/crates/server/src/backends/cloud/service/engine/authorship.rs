@@ -378,6 +378,7 @@ impl Service {
             let runtime = self.runtime(project, &request.executor, &request.runtime_id)?;
             self.check_new_code_run(project, &request.run_id, &runtime)?;
         }
+        self.confirm_new_inputs(project, &request)?;
         self.author_run_with_note(project, request, now, transition_note)
     }
 }

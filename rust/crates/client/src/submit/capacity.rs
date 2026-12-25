@@ -274,7 +274,9 @@ pub(super) fn validate_executor_inputs(
                 .iter()
                 .filter_map(|d| d["name"].as_str())
                 .collect();
-            let avail_note = if names.is_empty() {
+            let avail_note = if executor["capabilities"]["shared_datasets_incomplete"] == true {
+                "the server could not list all OSS directories just now, try again".to_owned()
+            } else if names.is_empty() {
                 "none registered on this executor".to_owned()
             } else {
                 format!("available: {}", names.join(", "))

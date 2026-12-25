@@ -380,6 +380,23 @@ pub(crate) fn extract_exec_logs_and_exit(diag: &Value) -> (Vec<String>, Option<i
     (lines, exit_code)
 }
 
+/// What the provider says about a job that wrote no line itself.
+pub(crate) fn provider_reason(diag: &Value) -> Vec<String> {
+    let said = ["reason_code", "reason_message", "sub_status"]
+        .iter()
+        .filter_map(|field| diag[*field].as_str())
+        .chain(
+            diag["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        );
+    said.filter(|text| !text.is_empty())
+        .map(|text| format!("[provider] {text}"))
+        .collect()
+}
+
 impl Service {
     pub fn default_executor_id(&self) -> Option<String> {
         self.all_backends().into_iter().next().map(|(k, _)| k)

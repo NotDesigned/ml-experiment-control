@@ -3,6 +3,15 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.38 (2026-12-25)
+
+- Runs on PAI can mount a directory below `public/datasets/` in OSS, read-only and without a copy: `ml-exp submit --shared-data NAME`. `ml-exp data ls --shared` lists these directories. A real job read one at `/mnt/oss/NAME`. FB-686e316a02809ae7.
+- `ml-exp attach-eval` mounts the OSS directories that its Run mounted.
+- An unknown `--shared-data` name is refused before an image is built, and so are two names that share one `ML_EXP_SHARED_` variable. An automatic step to more GPUs leaves the job alone when its inputs are gone.
+- `ml-exp exec` prints the provider's reason when a PAI job fails before its command starts.
+- `ml-exp data ls --oss` reports an address where nothing exists, a wrong page token and a missing permission each in its own words.
+- `ml-exp exec --shared-data` also works with registered shared datasets on a server without an OSS bucket.
+
 ## 0.45.37 (2026-12-25)
 
 - `ml-exp data ls --oss [DIR]` lists a directory of the OSS bucket with file sizes, below `public/datasets/` or the operator's own `datasets/`. FB-686e316a02809ae7.

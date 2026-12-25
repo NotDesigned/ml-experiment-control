@@ -328,8 +328,7 @@ buffer and part count. It has explicit metadata, part-count, provider and storag
 has its own smaller source-only policy and is not a way to upload datasets.
 
 PAI workers can download approved OSS objects through signed part URLs into their
-personal CPFS cache. This native path does not activate provider OSS filesystem
-mounts. Download capabilities
+personal CPFS cache. This path does not mount OSS as a filesystem. Download capabilities
 stay outside Docker contexts. Training waits for a verified READY receipt.
 
 `DATA_DIR` / `DATASETS_JSON`, `STATE_DIR`, `OUTPUT_DIR`, and `ml_exp.log()` are

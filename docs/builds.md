@@ -271,7 +271,7 @@ are unsupported. Pinned base pulls have bounded download retries; Dockerfile
 execution and pushes are not blindly replayed. Docker cache is temporary.
 
 Optional CPFS workspace/role configuration follows [PAI personal storage](pai.md#approved-cpfs-personal-workspace).
-Keep native OSS mounts unset: they remain provider-blocked. With a configured VPC,
+Keep native OSS mounts unset: they remain provider-blocked on DSW. With a configured VPC,
 `pai_dsw.default_route` requests shared `eth0` or private `eth1`.
 Before uploading credentials the builder verifies the VPC, switch and security
 group IDs. Both interfaces and an empty route string are accepted when these

@@ -210,6 +210,8 @@ impl Service {
                 }
             }
         }
+        // An old preparation may name a directory that has gone since it was checked.
+        self.confirm_new_inputs(project, &run)?;
         // The preflight above has checked this, and a build frozen here keeps its worker.
         self.author_run(project, run.clone(), now)?;
         let submission = self.prepare(

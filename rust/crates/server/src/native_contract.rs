@@ -209,7 +209,7 @@ pub(crate) fn extend(document: &mut Value) {
     insert(
         "/api/executors",
         "get",
-        "Configured backend capabilities; no credentials, private paths or implicit provider query",
+        "Configured backend capabilities; no credentials, private paths or implicit provider query. At most once a minute it lists the public directories of the OSS bucket, which PAI executors offer as shared datasets.",
         None,
     );
     insert(

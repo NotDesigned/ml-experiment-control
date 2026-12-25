@@ -102,7 +102,16 @@ impl Service {
                         json!(["auto","guaranteed","allow_idle","idle_only"]),
                     );
                     let mut caps = json!({"code_delivery":self.code_delivery(&id),"oci_images":true,"persistent_checkpoints":true,"dataset_upload":self.has_datasets(),"data_image_copy":false,"data_preparation":"inside_job","metrics":self.has_exchange(),"result_objects":self.has_artifacts(),"cpu_collection":backend.collector.is_some(),"capacity_query":true});
-                    let merged_ds = self.merged_shared_datasets(&id);
+                    let mut merged_ds = self.merged_shared_datasets(&id);
+                    let (mountable, complete) = self.mountable_datasets(&backend);
+                    if !complete {
+                        caps["shared_datasets_incomplete"] = json!(true);
+                    }
+                    for offered in mountable {
+                        if merged_ds.iter().all(|own| own.name != offered.name) {
+                            merged_ds.push(offered);
+                        }
+                    }
                     if !merged_ds.is_empty() {
                         caps["shared_datasets"] = json!(merged_ds);
                     }

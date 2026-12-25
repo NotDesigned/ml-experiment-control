@@ -261,6 +261,7 @@ pub fn backend_multi_table(results: &[Value]) -> String {
 /// Render operator-registered read-only shared datasets across executors (`ml-exp data ls --shared`).
 pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str>) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut incomplete = "";
     for ex in get(executors_doc, "executors")
         .as_array()
         .map(Vec::as_slice)
@@ -269,6 +270,10 @@ pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str
         let eid = text(get(ex, "executor_id"), "-");
         if filter_executor.is_some_and(|want| want != eid) {
             continue;
+        }
+        if ex.pointer("/capabilities/shared_datasets_incomplete") == Some(&Value::Bool(true)) {
+            incomplete =
+                "\nThe server could not list all OSS directories just now, so some may be missing.";
         }
         for ds in ex
             .pointer("/capabilities/shared_datasets")
@@ -286,8 +291,10 @@ pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str
     }
     if rows.is_empty() {
         return match filter_executor {
-            Some(ex) => format!("No shared read-only datasets registered on executor `{ex}`."),
-            None => "No shared read-only datasets registered on any executor.".into(),
+            Some(ex) => {
+                format!("No shared read-only datasets registered on executor `{ex}`.{incomplete}")
+            }
+            None => format!("No shared read-only datasets registered on any executor.{incomplete}"),
         };
     }
     let headers = vec![
@@ -297,7 +304,7 @@ pub fn shared_datasets_table(executors_doc: &Value, filter_executor: Option<&str
         "DESCRIPTION".to_owned(),
     ];
     format!(
-        "Shared read-only datasets ({} entry/entries)\n{}",
+        "Shared read-only datasets ({} entry/entries)\n{}{incomplete}",
         rows.len(),
         fmt_table(&headers, &rows)
     )
@@ -334,21 +341,32 @@ pub fn oss_listing(value: &Value) -> String {
         let headers = ["NAME", "SIZE", "MODIFIED"].map(str::to_owned);
         out.push_str(&format!("\n{}", fmt_table(&headers, &rows)));
     }
-    // Whoever fills the bucket chose these names, and a reader may paste the command.
-    let command = |place: &str| format!("ml-exp data ls --oss {}", shell_quote_arg(place));
-    if let Some(name) = directories.first() {
-        let inside = format!("{here}{}", text(name, "DIR/"));
-        out.push_str(&format!("\nLook inside: {}", command(&inside)));
-    }
-    let next = text(get(value, "next"), "");
-    if !next.is_empty() {
-        out.push_str(&format!(
-            "\nMore names follow: {} --page {}",
-            command(&here),
-            shell_quote_arg(&next)
-        ));
-    }
+    // Whoever fills the bucket chose these names, and a reader may paste the command. A
+    // name that a terminal cannot show whole gets no command, because another one would
+    // list another directory.
+    let bucket_raw = get(value, "bucket").as_str().unwrap_or_default();
     let prefix = get(value, "prefix").as_str().unwrap_or_default();
+    let command = |raw: &str| {
+        (text(&Value::from(raw), "") == raw)
+            .then(|| format!("ml-exp data ls --oss {}", shell_quote_arg(raw)))
+    };
+    let place = format!("oss://{bucket_raw}/{prefix}");
+    let inside = directories
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|name| command(&format!("{place}{name}")));
+    if let Some(inside) = inside {
+        out.push_str(&format!("\nLook inside: {inside}"));
+    }
+    if let Some(next) = get(value, "next").as_str() {
+        out.push_str(&match command(&place) {
+            Some(again) if next.bytes().all(|b| b.is_ascii_graphic()) => format!(
+                "\nMore names follow: {again} --page {}",
+                shell_quote_arg(next)
+            ),
+            _ => "\nMore names follow: use --json for the next page token".to_owned(),
+        });
+    }
     for root in list("roots") {
         if root.as_str().is_some_and(|root| !prefix.starts_with(root)) {
             out.push_str(&format!("\nAlso: oss://{bucket}/{}", text(root, "")));

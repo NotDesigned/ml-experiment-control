@@ -26,6 +26,26 @@ impl From<crate::backends::cloud::Error> for Error {
                     "OSS_LISTING_UNSUPPORTED",
                     "this server has no Alibaba Cloud OSS bucket configured, so there is nothing to list",
                 ),
+                ("OSS_LISTING_PAGE_INVALID", _) => (
+                    422,
+                    "OSS_LISTING_PAGE_INVALID",
+                    "the page token is not one that this listing gave; start again without it",
+                ),
+                ("OSS_LISTING_DENIED", _) => (
+                    403,
+                    "OSS_LISTING_DENIED",
+                    "the server's OSS key may not list this directory; ask the operator to allow it",
+                ),
+                ("OSS_DIRECTORY_NOT_FOUND", _) => (
+                    404,
+                    "OSS_DIRECTORY_NOT_FOUND",
+                    "nothing exists below this OSS address; a file is shown in the listing of its directory",
+                ),
+                ("SHARED_DATASET_NAMES_COLLIDE", _) => (
+                    422,
+                    "SHARED_DATASET_NAMES_COLLIDE",
+                    "two --shared-data names give the same ML_EXP_SHARED_ variable, because only letters and digits count in it; use one of them",
+                ),
                 ("OSS_LISTING_UNAVAILABLE", _) => (
                     503,
                     "OSS_LISTING_UNAVAILABLE",

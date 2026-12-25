@@ -23,6 +23,22 @@ fn exec_output_round_trips_long_json_and_redacts_beyond_4096() {
     assert!(saved.finished);
 }
 
+/// A mount that the provider refuses fails the job before its command can write a line.
+#[test]
+fn a_job_that_never_ran_is_explained_by_the_provider() {
+    let diag = json!({"reason_code":"DatasetMountFailed","reason_message":"mount failed",
+        "sub_status":null,"events":["pod created",""],"pods":[]});
+    assert_eq!(
+        provider_reason(&diag),
+        [
+            "[provider] DatasetMountFailed",
+            "[provider] mount failed",
+            "[provider] pod created"
+        ]
+    );
+    assert!(provider_reason(&json!({"pods":[]})).is_empty());
+}
+
 #[test]
 fn exec_provider_fallback_keeps_complete_rows_within_tail_budget() {
     let line = json!({"data": "y".repeat(8192)}).to_string();

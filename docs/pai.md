@@ -174,6 +174,10 @@ personal path, role and endpoint:
 | `/mnt/models` | `/public/models/` | RO |
 | `/mnt/datasets` | `/public/datasets/` | RO |
 
+A job that names a [public OSS directory](data.md#directories-of-the-oss-bucket) gets one
+more read-only mount for each, at `/mnt/oss/NAME`. OSS `public/datasets/` and CPFS
+`/public/datasets/` are different stores.
+
 The platform mounts no root, other user's directory or project directory. Set
 matching `user_vpc` values (`VpcId`, `VSwitchId`, `SecurityGroupId`) when required
 by the mount target; verify filesystem/quota affinity rather than guessing an
@@ -181,8 +185,8 @@ endpoint. Direct personal storage identities bind the endpoint and approved
 user, so identical container paths do not make another user's state reusable.
 
 DLC injects the approved personal role through `EnableCredentialInject` and
-`CredentialConfigItems`. A Run's mounts are exactly the three above: the profile has
-no other mount setting and refuses unknown fields. A declared `storage` is
+`CredentialConfigItems`. A job has no other mounts than those above: the profile has
+no setting for one and refuses unknown fields. A declared `storage` is
 configuration, not proof that the remote mount works.
 
 ### Data and recovery limits
@@ -197,16 +201,13 @@ bytes. An alternative is an experiment-authored
 download script writing to persistent `DATA_DIR` before training. Successful
 image pulls do not prove general Internet connectivity for that script.
 
-Native OSS filesystem mounts remain **blocked and disabled** for Runs and DSW machines,
-because provider mount authorization failed on DSW before user code started. Neither the
-backend profile nor the DSW builder has a setting for one. Do not add OSS `Datasets`
-mounts by hand as a workaround, change the role, or make the bucket public. CPFS mounts
-and OSS object transfers are independent and remain the supported paths. No native-mount
-acceptance is claimed.
+DLC mounts a public OSS directory with the job's own personal role. A zero-GPU job on
+2026-12-25 listed one, read 512 MiB from it and was refused a write.
 
-One DLC path is on trial: `ml-exp exec --shared-data NAME` asks for a fourth, read-only
-source, `public/datasets/NAME/` at `/mnt/oss/NAME`, with the job's own personal role. No
-Run uses it.
+Native OSS filesystem mounts remain **blocked and disabled** on DSW machines, because
+provider mount authorization failed there before user code started. The DSW builder has no
+setting for one. Do not add OSS `Datasets` mounts by hand as a workaround, change the
+role, or make the bucket public.
 
 A Run created with `artifacts` and `exchange` configured copies every registered
 checkpoint to OSS while it trains, and the verified copy is the checkpoint's authority;

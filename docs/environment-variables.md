@@ -21,7 +21,7 @@ A job can read these. Set only `ML_EXP_AGENT_REQUIREMENTS` yourself, with `--env
 | Variable | Meaning |
 |---|---|
 | `ML_EXP_MOUNT_<ALIAS>` | Path of a Run mounted with `--mount-run` |
-| `ML_EXP_SHARED_<ALIAS>` | Path of a shared dataset |
+| `ML_EXP_SHARED_<ALIAS>` | Path of a shared dataset or of a mounted OSS directory |
 | `ML_EXP_PATH_PREPEND` | Directories the worker puts before `PATH` on a prebuilt runtime, from the `path_prepend` setting |
 | `ML_EXP_AGENT_REQUIREMENTS` | Requirements file that an agent installs over its host environment, instead of `requirements-agent.txt` |
 | `ML_EXP_HEARTBEAT_PATH` | File to touch so `--stall-timeout` sees progress |

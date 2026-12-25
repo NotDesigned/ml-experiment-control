@@ -1,6 +1,18 @@
 //! Launch or import an evaluation and post its derived metrics.
 use super::*;
 
+/// Whether the executor lists every one of these datasets.
+fn offers(executors: &Value, executor: &str, names: &[Value]) -> bool {
+    let rows = executors["executors"].as_array().into_iter().flatten();
+    let listed: Vec<&Value> = rows
+        .filter(|row| row["executor_id"] == executor)
+        .filter_map(|row| row["capabilities"]["shared_datasets"].as_array())
+        .flatten()
+        .map(|dataset| &dataset["name"])
+        .collect();
+    names.iter().all(|name| listed.contains(&name))
+}
+
 pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error> {
     if opts.metrics_file.is_none() && opts.command.is_empty() {
         return Err(Error::Submit(
@@ -187,7 +199,7 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
         );
     }
 
-    let exec_body = json!({
+    let mut exec_body = json!({
         "executor": target_executor,
         "project": opts.project,
         "mount_runs": [format!("{}/{}", opts.project, opts.run_id)],
@@ -201,6 +213,18 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
         "env": env_map,
         "code_source_id": code_source_id,
     });
+    // CPFS is there in every job. An OSS directory is only where a job mounts it.
+    if let Some(mounted) = run_status["identity"]["oss_datasets"].as_array() {
+        if run_executor.as_ref() == Some(&target_executor)
+            || offers(&client.get("/api/executors")?, &target_executor, mounted)
+        {
+            exec_body["shared_data"] = json!(mounted);
+        } else {
+            eprintln!(
+                "[attach-eval] WARNING: {target_executor} cannot mount the OSS directories of this Run, so /mnt/oss is missing in this evaluation"
+            );
+        }
+    }
 
     let mut doc = client.start_exec(&exec_body)?;
     let exec_id = doc["exec_id"].as_str().unwrap_or("").to_owned();

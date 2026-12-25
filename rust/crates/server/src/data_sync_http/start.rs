@@ -49,6 +49,19 @@ pub(super) async fn start_sync(
                 ));
             }
 
+            // A registered dataset wins over an OSS directory of the same name, so the next
+            // continuation of a Run that mounts the directory would read this copy.
+            if cloud
+                .as_ref()
+                .is_some_and(|c| c.offers_public_directory(&req.to_executor, &req.name))
+            {
+                return Err(error(
+                    409,
+                    "SHARED_DATASET_NAME_TAKEN",
+                    "the destination already offers an OSS directory of this name; choose another name and pass --src-path",
+                ));
+            }
+
             let src_path = req
                 .src_path
                 .clone()
@@ -67,7 +80,7 @@ pub(super) async fn start_sync(
                     error(
                         404,
                         "SHARED_DATASET_NOT_FOUND",
-                        "dataset name is not registered on source executor (pass --src-path to sync a custom path)",
+                        "no dataset of this name lies on the source executor's own storage, and an OSS directory is only mounted, not synced; pass --src-path to sync another path",
                     )
                 })?;
 

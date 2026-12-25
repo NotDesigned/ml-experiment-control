@@ -28,8 +28,15 @@ impl Service {
             return Err(cloud::Error::configuration());
         }
         let shared = self.shared_inputs(&req.executor, &req.shared_data)?;
-        ml_exp_core::environment::inject_shared_dataset_env(&mut req.env, &shared.paths)
-            .map_err(why!(cloud::Error::configuration()))?;
+        self.confirm_mounts(&shared)?;
+        if !shared.paths.is_empty() {
+            // The same variables as in a Run.
+            ml_exp_core::environment::inject_shared_dataset_env(&mut req.env, &shared.paths)
+                .map_err(why!(cloud::Error::configuration()))?;
+            let paths = ml_exp_core::datasets::merged_paths_json(&[], &shared.paths)
+                .map_err(why!(cloud::Error::configuration()))?;
+            req.env.insert("DATASETS_JSON".into(), paths);
+        }
 
         let mut mounted_runs = BTreeMap::new();
         let mut env_aliases = BTreeMap::new();
@@ -145,6 +152,7 @@ impl Service {
                 "job_id": Value::Null,
                 "code_source_id": req.code_source_id,
                 "mounted_runs": mounted_runs,
+                "shared_datasets": shared.paths,
                 "logs": [],
                 "exit_code": Value::Null,
             }));
@@ -329,6 +337,11 @@ impl Service {
                     let (d_logs, d_exit) = extract_exec_logs_and_exit(&diag);
                     logs = d_logs;
                     exit_code = d_exit;
+                    // A job that failed before its command wrote anything, for example on a
+                    // mount, is explained only by the provider.
+                    if logs.is_empty() && exit_code.is_none() && state == "FAILED" {
+                        logs = provider_reason(&diag);
+                    }
                 }
             }
         }

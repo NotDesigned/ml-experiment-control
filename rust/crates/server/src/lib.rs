@@ -262,6 +262,7 @@ async fn health(State(state): State<Arc<AppState>>) -> crate::http_effect::Reply
             enabled.push("backend-capacity.v1");
             enabled.push("native-experiment-preparations.v1");
             enabled.push("ephemeral-exec.v1");
+            enabled.push("exec-shared-data.v1");
             enabled.push("data-sync.v1");
         }
         if api.administration().is_some() {

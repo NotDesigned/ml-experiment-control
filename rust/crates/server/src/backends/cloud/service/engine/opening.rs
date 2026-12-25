@@ -139,6 +139,8 @@ impl Service {
             settled_slots: Default::default(),
             settled_setups: Default::default(),
             storage_slot_cache: Default::default(),
+            public_directories: Default::default(),
+            asking_directories: Default::default(),
             settled_preempt_slots: Default::default(),
             failed_auto_retries: Default::default(),
         })

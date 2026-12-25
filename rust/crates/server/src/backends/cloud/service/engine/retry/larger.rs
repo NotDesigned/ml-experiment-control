@@ -123,7 +123,9 @@ impl Service {
             } else {
                 0
             };
-            if has_contiguous_capacity_for_upscale(cap, target_gpus, own_guar, strict_guaranteed) {
+            if has_contiguous_capacity_for_upscale(cap, target_gpus, own_guar, strict_guaranteed)
+                && self.inputs_remain(&prepared.execution.backend_id, &manifest)
+            {
                 let marker = json!({
                                     "from_gpus": cur_gpus,
                                     "target_gpus": target_gpus,
