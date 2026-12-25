@@ -23,7 +23,11 @@ def program(path, name, version, tag=""):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'#!/bin/sh\n# {tag}\n[ "$1" = --version ] && echo "{name} {version}" && exit 0\n'
                     '[ -n "$FAKE_SERVER_LOG" ] && echo "$3" >> "$FAKE_SERVER_LOG"\n'
-                    '[ "$3" = "$FAKE_SERVER_REFUSES" ] && exit 1\nexit 0\n')
+                    '[ "$3" = "$FAKE_SERVER_REFUSES" ] && exit 1\n'
+                    # An unknown key in the server configuration or the cloud file it names.
+                    'cloud=$(sed -n \'s/.*"cloud_config": "\([^"]*\)".*/\\1/p\' "$2")\n'
+                    '[ -n "$FAKE_UNKNOWN_KEY" ] && grep -q "$FAKE_UNKNOWN_KEY" "$2" "$cloud" '
+                    '&& echo "unknown field $FAKE_UNKNOWN_KEY" && exit 1\nexit 0\n')
     path.chmod(0o755)
 
 
@@ -56,7 +60,8 @@ class DeployCase(unittest.TestCase):
         self.registry = self.base / "registry"
         (self.registry / "cloud-submissions/slots").mkdir(parents=True)
         (self.base / "reads.json").write_text(json.dumps({"registry_root": str(self.registry)}))
-        (self.base / "server.json").write_text(json.dumps({"read_config": str(self.base / "reads.json")}))
+        (self.base / "server.json").write_text(json.dumps(
+            {"read_config": str(self.base / "reads.json"), "cloud_config": str(self.cloud)}))
         token = self.base / "token"
         token.write_text("secret\n")
 
@@ -126,9 +131,10 @@ class DeployCase(unittest.TestCase):
                     tar.add(path, arcname=str(path.relative_to(source)))
         return archive
 
-    def run_tool(self, *args, refuses=""):
+    def run_tool(self, *args, refuses="", unknown_key=""):
         env = {**os.environ, "PATH": f"{self.fake}:{os.environ['PATH']}",
-               "FAKE_SERVER_LOG": str(self.server_log), "FAKE_SERVER_REFUSES": refuses}
+               "FAKE_SERVER_LOG": str(self.server_log), "FAKE_SERVER_REFUSES": refuses,
+               "FAKE_UNKNOWN_KEY": unknown_key}
         return subprocess.run([sys.executable, str(TOOL), "--root", str(self.root),
                                "--health-timeout", "2", *map(str, args)],
                               env=env, capture_output=True, text=True, timeout=60)
@@ -143,8 +149,8 @@ class DeployCase(unittest.TestCase):
     def server_calls(self):
         return self.server_log.read_text().splitlines() if self.server_log.exists() else []
 
-    def version(self):
-        return subprocess.check_output([str(self.root / "bin/ml-expd-rs"), "--version"],
+    def version(self, installed=None):
+        return subprocess.check_output([str((installed or self.root) / "bin/ml-expd-rs"), "--version"],
                                        text=True).split()[1]
 
     def calls(self):

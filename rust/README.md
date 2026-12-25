@@ -202,7 +202,8 @@ ml-exp run start --project demo --file experiment.json --state ./private-state.j
 For an existing Runtime, omit `runtime` and provide `run.runtime_id`. Inline
 Runtime and explicit runtime_id are mutually exclusive. `scheduling` is a cloud
 option; Slurm rejects it. Each request ID is a durable recovery slot; changing its
-payload is a conflict. Budget and known provider limits are checked before build.
+payload is a conflict. Known provider limits are checked before build. `max_gpu_hours` is a
+note and limits nothing.
 
 `run.env` contains per-experiment string values and participates in the frozen
 Run and protocol identity. Platform directory, identity, GPU-runtime, resume and

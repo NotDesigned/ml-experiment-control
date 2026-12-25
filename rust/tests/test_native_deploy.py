@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tarfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -101,7 +102,7 @@ class Upgrade(DeployCase):
     def test_a_later_rollback_needs_no_such_check(self):
         self.assertEqual(self.deploy(self.bundle("1.1.0"), "--apply").returncode, 0)
         self.assertEqual(self.deploy(self.bundle("1.2.0"), "--apply").returncode, 0)
-        (self.base / "server.json").unlink()
+        (self.base / "reads.json").unlink()
         self.assertEqual(self.run_tool("--rollback").returncode, 0)
         self.assertEqual(self.version(), "1.1.0")
 
@@ -197,6 +198,33 @@ class Upgrade(DeployCase):
         self.assertEqual(self.version(), "1.0.0")
         self.assertEqual(self.calls()[-1], "start api.service")
 
+    def test_refused_upgrade_keeps_the_retained_release(self):
+        self.assertEqual(self.deploy(self.bundle("1.1.0"), "--apply").returncode, 0)
+        self.status.write_text("1\n")
+        self.assertEqual(self.deploy(self.bundle("1.2.0"), "--apply").returncode, 1)
+        self.assertEqual(self.version(), "1.1.0")
+        self.assertEqual(self.version(self.root / "previous"), "1.0.0")
+
+    def test_failed_upgrade_is_recorded_even_when_the_old_release_does_not_answer(self):
+        self.assertEqual(self.deploy(self.bundle("1.1.0"), "--apply").returncode, 0)
+        self.unhealthy.update(("1.1.0", "1.2.0"))
+        self.assertEqual(self.deploy(self.bundle("1.2.0"), "--apply").returncode, 1)
+        self.assertEqual(self.version(), "1.1.0")
+        recorded = json.loads((self.root / "DEPLOYED.json").read_text())
+        self.assertEqual((recorded["version"], recorded["action"]), ("1.1.0", "automatic rollback"))
+
+    def test_build_that_begins_while_the_api_stops_is_not_interrupted(self):
+        tool, archive = self.tool(), self.bundle("1.1.0")
+        settings = json.loads((self.root / "deployment.json").read_text())
+        args = SimpleNamespace(bundle=archive, sha256=digest(archive), version=None, apply=True, health_timeout=2)
+        with patch.dict(os.environ, {"PATH": f"{self.fake}:{os.environ['PATH']}"}), \
+                patch.object(tool, "active_builds", side_effect=[[], ["build.lock"]]):
+            with self.assertRaisesRegex(tool.Refused, "build.lock"):
+                tool.deploy(self.root, settings, args)
+        self.assertEqual(self.version(), "1.0.0")
+        self.assertNotIn("stop builder.service", self.calls())
+        self.assertEqual(self.calls()[-1], "start api.service")
+
     def test_downgrade_refuses(self):
         result = self.deploy(self.bundle("0.9.0"), "--apply")
         self.assertEqual(result.returncode, 1)
@@ -229,6 +257,64 @@ class Upgrade(DeployCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unsafe", result.stderr)
         self.assertFalse((self.root.parent / "evil-copy").exists())
+
+
+class Rollback(DeployCase):
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.deploy(self.bundle("1.1.0"), "--apply").returncode, 0)
+        self.log.unlink()
+
+    def change(self, path, **values):
+        path.write_text(json.dumps({**json.loads(path.read_text()), **values}))
+
+    def test_a_release_that_crashes_at_every_start_can_be_left(self):
+        self.status.write_text("1\n")
+        result = self.run_tool("--rollback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.version(), "1.0.0")
+        self.assertEqual(json.loads((self.root / "DEPLOYED.json").read_text())["action"], "rollback")
+
+    def test_changes_an_operator_made_since_the_deploy_stay(self):
+        self.change(self.cloud, allow_run_creation=False)
+        self.assertEqual(self.run_tool("--rollback").returncode, 0)
+        self.assertEqual(json.loads(self.cloud.read_text()),
+                         {"builds": {"worker_sha256": "sha256:old"}, "allow_run_creation": False})
+        self.assertEqual(self.cloud.stat().st_mode & 0o777, 0o600)
+
+    def test_builds_enabled_since_the_deploy_get_the_retained_worker(self):
+        (self.root / "previous/cloud_config.json").write_text("{}")
+        self.assertEqual(self.run_tool("--rollback").returncode, 0)
+        self.assertEqual(json.loads(self.cloud.read_text())["builds"]["worker_sha256"],
+                         "sha256:" + digest(self.root / "bin/ml-exp-worker-rs"))
+
+    def test_configuration_the_retained_release_refuses_stops_nothing(self):
+        for path in (self.cloud, self.base / "server.json"):
+            before = path.read_text()
+            self.change(path, added_later=True)
+            result = self.run_tool("--rollback", unknown_key="added_later")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("unknown field added_later", result.stderr)
+            self.assertIn("previous/cloud_config.json", result.stderr)
+            self.assertTrue(json.loads(path.read_text())["added_later"])
+            path.write_text(before)
+        bridge = self.root / "previous/python/ml_exp_server/image_builder.py"
+        before = bridge.read_text()
+        bridge.write_text('raise SystemExit("unknown builder key")\n')
+        self.assertIn("unknown builder key", self.run_tool("--rollback").stderr)
+        self.assertEqual((self.version(), self.calls()), ("1.1.0", []))
+        bridge.write_text(before)
+        self.assertEqual(self.run_tool("--rollback").returncode, 0)
+
+    def test_a_running_build_is_interrupted_only_on_request(self):
+        with open(self.state / "build.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.run_tool("--rollback")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("build.lock", result.stderr)
+            self.assertEqual((self.version(), self.calls()), ("1.1.0", []))
+            self.assertEqual(self.run_tool("--rollback", "--interrupt-builds").returncode, 0)
+        self.assertEqual(self.version(), "1.0.0")
 
 
 if __name__ == "__main__":

@@ -50,8 +50,8 @@ the code source; only the reverse is free:
 - A retry or a checkpoint resume keeps the original code: on PAI in a new directory of
   its own, on Slurm in the same read-only shared copy.
 - The code that goes with a job is at most 64 MiB of files and 20,000 entries. A larger
-  directory is not refused: it stays in the image and any change builds it again, and the
-  question says so. Move large files to data with [`ml-exp data upload`](data.md) to avoid
+  directory is not refused: it stays in the image and any change builds it again, which
+  `ml-exp submit --confirm` shows. Move large files to data with [`ml-exp data upload`](data.md) to avoid
   that. A Run named by hand with `code_source_id` over the limit is refused.
 - Choosing a Runtime by hand with `code_source_id` needs one built with the current
   worker, unless it can bootstrap (see [below](#the-worker-and-upgrades)).
@@ -62,7 +62,8 @@ then be known for certain: a source of `.`, a glob, a variable, a path outside t
 directory, `ADD` from a URL, `RUN --mount`, a heredoc or `ONBUILD`. The same holds for a
 source that is not among the uploaded files, for a Run with `data_preparation`, whose job
 may start before any Attempt has code, and on a Slurm executor without a delivery root. `COPY --from` is another
-stage and does not count. The question before submitting says which applies, and why.
+stage and does not count. `ml-exp submit --confirm` says which applies, and why, before it
+sends the job.
 
 A base image with its own `ONBUILD COPY` cannot be seen from here. It would see only the
 environment files, so name what it needs in your Dockerfile, or avoid such a base.

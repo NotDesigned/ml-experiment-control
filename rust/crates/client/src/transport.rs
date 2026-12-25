@@ -377,6 +377,9 @@ impl Client {
         Ok(health)
     }
 
+    /// The health answer, once this client is known not to be too old for the server. A newer
+    /// client goes on: the server refuses what it does not know, and an update at session
+    /// start can come before the server's own.
     pub(crate) fn submission_health(&self) -> Result<serde_json::Value, Error> {
         let health = self.health()?;
         if let (Some(version), Some(min), Some(max)) = (
@@ -388,7 +391,9 @@ impl Client {
                 .pointer("/client_versions/max")
                 .and_then(|v| v.as_str()),
         ) {
-            if let Some(message) = incompatible_version(version, min, max) {
+            let message = incompatible_version(version, min, max)
+                .filter(|_| crate::update::is_newer(min, version));
+            if let Some(message) = message {
                 let message = if !self.token.is_empty() && message.contains(&self.token) {
                     "Client outside server range. Update ml-exp before submitting.".to_owned()
                 } else {

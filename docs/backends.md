@@ -125,8 +125,8 @@ unknown free capacity.
 ```
 
 Replace placeholder identities with API responses. Instead of `runtime`, supply
-`run.runtime_id` for an existing image. Uploaded assets use `run.inputs`; selection
-and requirements are sibling fields. The API returns 202 and a durable preparation
+`run.runtime_id` for an existing image. Uploaded datasets go in `run.data`, a list of
+`{"name": "NAME", "asset_id": "asset.64_HEX"}`. The API returns 202 and a durable preparation
 ID. GET the same resource or its `/progress` endpoint to observe:
 `ACCEPTED → BUILDING_RUNTIME → PREPARING_DATA → FREEZING_RUN → PREPARING_DATA_SCRIPT → CHECKING_SUBMISSION`.
 The script stage is optional; progress includes its exact operation/job identity and safe diagnostic.

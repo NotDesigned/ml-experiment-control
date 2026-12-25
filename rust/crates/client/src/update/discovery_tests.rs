@@ -19,6 +19,27 @@ fn website_fallback_requires_exact_repository_and_stable_native_tag() {
 }
 
 #[test]
+fn more_releases_than_the_listing_shows_leave_the_answer_to_the_website() {
+    let release = serde_json::json!({"tag_name":"native-v0.1.24","draft":false,"prerelease":false});
+    let listing = |published: usize| {
+        complete_listing(|page| {
+            let before = (page as usize - 1) * 100;
+            Ok(Some(vec![
+                release.clone();
+                published.saturating_sub(before).min(100)
+            ]))
+        })
+        .unwrap()
+        .map(|releases| releases.len())
+    };
+    assert_eq!(listing(0), Some(0));
+    assert_eq!(listing(999), Some(999));
+    assert_eq!(listing(1000), None);
+    assert_eq!(listing(2500), None);
+    assert!(complete_listing(|_| Ok(None)).unwrap().is_none());
+}
+
+#[test]
 fn server_hint_supersedes_session_cache_only_until_installed() {
     let dir = tempfile::tempdir().unwrap();
     write_update_cache(dir.path(), "0.41.0");

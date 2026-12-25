@@ -2,8 +2,9 @@
 
 ## Native commands
 
-The operator enables this with `administration: true` in the deployment file. Each
-step is explicit:
+The operator enables this with `administration: true` in the deployment file. On a service
+that was installed without it, [initialize its store](operator-guide.md#add-a-backend-to-an-installed-service)
+first. Each step is explicit:
 
 ```sh
 ml-exp admin plan --submission SUBMISSION_ID --request-id 32_HEX_REQUEST_ID --kind outputs

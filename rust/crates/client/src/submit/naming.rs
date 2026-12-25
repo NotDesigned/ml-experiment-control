@@ -275,7 +275,7 @@ pub fn resolve(spec: &Spec, identity: Identity, executor: &Value) -> Result<Plan
         memory_gb,
         max_gpu_hours: spec
             .max_gpu_hours
-            .unwrap_or((f64::from(gpus) * spec.walltime_seconds as f64 / 36.0).ceil() / 100.0),
+            .unwrap_or_else(|| gpu_hours(gpus, spec.walltime_seconds)),
         allocation,
         prebuilt_runtime_id: identity.prebuilt_runtime_id,
     })

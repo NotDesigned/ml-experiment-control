@@ -17,7 +17,7 @@ mod discovery;
 use discovery::discover;
 pub use discovery::verify_executable;
 #[cfg(test)]
-use discovery::web_version;
+use discovery::{complete_listing, web_version};
 
 static UPDATE_BANNER_SHOWN: AtomicBool = AtomicBool::new(false);
 static UPDATE_BANNER_SUPPRESSED: AtomicBool = AtomicBool::new(false);

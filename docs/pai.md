@@ -36,11 +36,10 @@ requested GPU count remain explicit.
 
 ### Duration and scheduling
 
-New DLC Runs default to `resources.max_time: "24:00:00"`; a shorter explicit
-value is preserved. Values above 24 hours are rejected before image construction
-or submission. The provider receives `JobMaxRunningTimeMinutes` and the worker
-receives the same effective timeout. Preparation budgets must cover GPU count
-multiplied by duration: 8 GPUs for the default day require 192 GPU-hours.
+Every Run names how long it may run, with `--time` in `ml-exp submit` or
+`run.walltime_seconds` in an experiment file; there is no default. Values above 24 hours
+are rejected before image construction or submission. The provider receives
+`JobMaxRunningTimeMinutes` and the worker receives the same effective timeout.
 A frozen Run or preparation keeps its duration.
 
 For longer training, save complete recovery state on CPFS and submit with
@@ -54,9 +53,9 @@ timeouts do not terminate the remote job.
 
 ## DLC scheduling options
 
-A job with GPUs from `ml-exp submit` defaults to `allow_idle` and priority **5**. The
-question before it is sent names the allocation and says when the job may be preempted.
-Choose another with `--allocation`, or in the file `submit --file` reads:
+A job with GPUs from `ml-exp submit` defaults to `allow_idle` and priority **5**, and is
+sent without a question. With `--confirm`, the question names the allocation and says when
+the job may be preempted. Choose another with `--allocation`, or in the file `submit --file` reads:
 
 ```bash
 ml-exp submit . --gpus 8 --time 8h --allocation guaranteed -- python train.py
@@ -104,8 +103,8 @@ between the two Attempts ends the Run: the smaller job is not sent. Run `ml-exp 
 to inspect live quota totals, `UsedQuota` breakdown, and active `ListQuotaWorkloads` queue
 positions/blockers before submitting.
 
-`max_gpu_hours` is unchanged by the allocation. It bounds GPU count times duration for
-one Attempt, whichever resources it runs on, and it is not a bill. A retry is a new
+`max_gpu_hours` is a note kept with an Attempt and limits nothing. The GPU count and the
+walltime decide what a job can use, whichever resources it runs on. A retry is a new
 Attempt that asks and spends again.
 
 Each Run freezes its choice, in the Run itself, and a retry keeps it; create a new Run
@@ -118,7 +117,7 @@ option out keeps the identity a repeat of an older command had, so:
 - The default applies when `ml-exp submit` creates a new preparation, which then holds
   `allow_idle` explicitly. Changing the default later changes no existing Run.
 
-Only `ml-exp submit` applies this default, because only it asks first. A job with no
+Only `ml-exp submit` applies this default. A job with no
 GPUs, such as on a CPU executor, stays guaranteed, and so do the platform's own copy,
 collection, sync, script-preparation and diagnostic jobs. `run start`, `run create`,
 `run batch`, the HTTP API and clients older than this release freeze what they are

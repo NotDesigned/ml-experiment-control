@@ -92,6 +92,12 @@ you. Create what it cannot, as above: the service account, its directories, the
 configuration files, the API token, the Run directory and the installed API unit.
 Then write `ROOT/deployment.json` ([example](../rust/deploy/deployment.example.json)).
 `cloud_config` must name an existing file, because the tool pins the worker there.
+`client_config` must name a file that tells the tool where the API answers and which file
+holds its token, because the tool asks `/api/health` whether the release runs:
+
+```json
+{"url": "http://127.0.0.1:18765", "token_file": "/etc/ml-exp/api-token"}
+```
 
 An API-only host can use a `cloud_config` holding `{}`. With no `builds` block the tool
 needs no builder: it neither runs `python` nor reads `builder_config` nor touches
@@ -159,14 +165,24 @@ the tool without `--apply` first and resolve anything it refuses.
    registry remains usable as the configured `repository`. A leftover `.acr.json` in
    the builder state is never read.
 
-With `--apply` it keeps the installed files in `ROOT/previous/`, stops the API and
-requires exit status 0, stops the builder, takes the publisher locks that exist (a
-missing one means no publisher has run, and is not created), replaces the files, keeps the
+With `--apply` it stops the API and requires exit status 0, looks for an active build once
+more, stops the builder, takes the publisher locks that exist (a
+missing one means no publisher has run, and is not created), keeps the installed files in
+`ROOT/previous/`, replaces them, keeps the
 new worker in `ROOT/workers/` under its hash, sets `builds.worker_sha256` to it and
 `builds.worker_store` to that directory, and starts both services. If
 the API does not report the new version on `/api/health`, it restores the previous
 files and worker hash and restarts them. On success it writes `ROOT/DEPLOYED.json`
 with the version, source commit and hashes; read that file to learn what is running.
+
+`--rollback` brings back the release in `ROOT/previous/`, also when the installed one
+crashes at every start. First it runs that release's `--check`, and the builder's, against
+the configuration it will find, and changes nothing if they refuse, for example because a
+key is new since then. `cloud_config` keeps every change made since the deploy, apart from
+`builds.worker_sha256` and `builds.worker_store`, which return to what they were. The file as
+it was before the deploy is `ROOT/previous/cloud_config.json`; copy it back yourself if you
+want it. A running image build stops a rollback too, unless you add `--interrupt-builds`:
+then that build is lost.
 
 The tool replaces programs only. It does not touch registries, Runs, Attempts,
 provider jobs or remote Slurm helpers, and rollback restores no database. A Slurm
@@ -189,6 +205,22 @@ frozen with it, so `--rollback` past this release refuses while any exist, and n
 to remove. Runs on those Runtimes are then unreadable to it. Automatic rollback on failed health
 is not affected: a release that never became healthy made none.
 
+## Add a backend to an installed service
+
+A start opens the store of each configured part and never makes one, and `--initialize`
+refuses a registry that exists. Before you add `cloud_config`, the first of
+`submission_config` and `baremetal_config`, or `administration: true` to the deployment file
+of an installed service, make its store once, as the service account:
+
+```sh
+ml-expd-rs --read-config /etc/ml-exp/reads.json --initialize-cloud-submissions
+ml-expd-rs --read-config /etc/ml-exp/reads.json --initialize-submissions      # Slurm and bare metal
+ml-expd-rs --read-config /etc/ml-exp/reads.json --initialize-administration
+```
+
+Each creates only its own store and contacts no provider. Then add the setting, run
+`--check`, which names a store that is still missing, and restart.
+
 ## Enable training after source import
 
 A successful source import completes code registration. The **service operator**
@@ -196,7 +228,8 @@ prepares the rest in this order; researchers only need the API connection and an
 experiment file.
 
 1. **Choose one backend and its persistent storage.** Add it through
-   [the matching example](configuration.md#enable-only-the-backends-you-use), with
+   [the matching example](configuration.md#enable-only-the-backends-you-use) and
+   [make its store](#add-a-backend-to-an-installed-service), with
    credentials, shared data/Run paths and pull authorization. Follow its
    [Slurm](slurm.md) or [PAI](pai.md) preconditions.
    Confirm the compute nodes can access those paths; API access alone does not

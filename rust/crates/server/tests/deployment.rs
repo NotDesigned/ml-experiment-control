@@ -192,6 +192,35 @@ fn single_config_initializes_once_then_supports_restart_without_reinitializing()
     }
 }
 
+#[test]
+fn check_names_a_store_that_was_configured_after_the_registry_was_initialized() {
+    let fixture = Fixture::new();
+    let root = fixture.temp.path();
+    let mut config = fixture.value();
+    config["administration"] = json!(false);
+    write(&fixture.config, &config);
+    value(fixture.command("--initialize"));
+    config["administration"] = json!(true);
+    write(&fixture.config, &config);
+    let before = tree(root);
+    for result in [fixture.command("--check"), fixture.startup()] {
+        refused(&result, "administration_store_not_initialized");
+        assert_eq!(before, tree(root));
+    }
+    let initialized = Command::new(SERVER)
+        .arg("--read-config")
+        .arg(&fixture.reads)
+        .arg("--initialize-administration")
+        .output()
+        .unwrap();
+    assert!(initialized.status.success());
+    assert_eq!(
+        value(fixture.command("--check"))["registry_initialized"],
+        true
+    );
+    let (_server, _) = start(&fixture.config);
+}
+
 /// Every worker fetches its package through the exchange, so this refuses before
 /// any Run or outbox entry exists. A server that creates nothing may still omit it.
 #[test]

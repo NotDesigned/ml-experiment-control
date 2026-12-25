@@ -85,6 +85,19 @@ fn submit_rejects_an_older_client_before_any_write() {
     }
 }
 
+/// An update at session start can come before the server's own, and a rollback leaves the
+/// client newer for longer.
+#[test]
+fn a_client_newer_than_the_server_still_submits() {
+    let files = Files::new();
+    let mut world = World::new();
+    world.client_versions = Some(json!({"min":"0.1.0","max":"0.1.1"}));
+    let fake = Fake::start(world);
+    let value = files.run(&fake, true, &mut Vec::new()).unwrap();
+    assert_eq!(value["status"], "VERIFIED");
+    assert_eq!(fake.count("POST", "/execute"), 1);
+}
+
 #[test]
 fn one_command_confirms_once_and_sends_one_job() {
     let files = Files::new();

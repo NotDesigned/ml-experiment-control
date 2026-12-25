@@ -125,6 +125,17 @@ class FirstInstall(DeployCase):
         self.assertNotIn("--initialize", self.server_calls())
         self.assertFalse((self.root / "bin/ml-expd-rs").exists())
 
+    def test_missing_client_config_or_token_is_refused_before_any_change(self):
+        self.empty_host()
+        archive = self.bundle("1.1.0")
+        for name in ("token", "client.json"):
+            (self.base / name).unlink()
+            result = self.deploy(archive, "--first-install", "--apply")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(str(self.base / name), result.stderr)
+            self.assertNotIn("--initialize", self.server_calls())
+            self.assertEqual(self.calls(), [])
+
     def test_unhealthy_first_install_stops_units_and_an_ordinary_apply_records_it(self):
         self.empty_host()
         archive = self.bundle("1.1.0")

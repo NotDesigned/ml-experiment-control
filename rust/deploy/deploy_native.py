@@ -68,11 +68,20 @@ def active_builds(state):
     return active
 
 
-def health(settings):
+def refuse_active_builds(settings):
+    active = active_builds(settings["builder_state"])
+    if active:
+        raise Refused(f"builds are active: {', '.join(active)}")
+
+
+def connection(settings):
     client = json.loads(Path(settings["client_config"]).read_text())
-    token = Path(client["token_file"]).read_text().strip()
-    request = urllib.request.Request(client["url"] + "/api/health", headers={
-        "Authorization": "Bearer " + token})
+    return client["url"], Path(client["token_file"]).read_text().strip()
+
+
+def health(settings):
+    url, token = connection(settings)
+    request = urllib.request.Request(url + "/api/health", headers={"Authorization": "Bearer " + token})
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.load(response)
 
@@ -93,7 +102,7 @@ def wait_healthy(settings, version, timeout):
 
 
 @contextlib.contextmanager
-def publishers_stopped(settings):
+def publishers_stopped(settings, clean_exit=True, interrupt_builds=False):
     """Stop both services and prove the API released its publisher locks.
 
     A failure inside the block leaves the services running again; the block
@@ -103,9 +112,12 @@ def publishers_stopped(settings):
     try:
         command("systemctl", "stop", settings["api_unit"])
         status = command("systemctl", "show", settings["api_unit"], "-p", "ExecMainStatus", "--value")
-        if status != "0":
+        if clean_exit and status != "0":
             raise Refused(f"API exited with status {status}; investigate before installing")
         if builder_configured(settings):
+            if not interrupt_builds:
+                # The API took requests until now, so a build may have begun since the first look.
+                refuse_active_builds(settings)
             command("systemctl", "stop", settings["builder_unit"])
         for path in settings["publisher_locks"]:
             try:
@@ -167,11 +179,15 @@ def install(root, settings, source):
         install_tree(source / "python" / package, site / package)
 
 
-def replace_config(temporary, path):
+def same_access(path, original):
     """The service account refuses a private file it does not own, so keep the owner."""
-    before = path.stat()
-    os.chown(temporary, before.st_uid, before.st_gid)
-    temporary.chmod(before.st_mode & 0o777)
+    before = os.stat(original)
+    os.chown(path, before.st_uid, before.st_gid)
+    path.chmod(before.st_mode & 0o777)
+
+
+def replace_config(temporary, path):
+    same_access(temporary, path)
     os.replace(temporary, path)
 
 
@@ -206,12 +222,13 @@ def save_previous(root, settings):
     os.replace(temporary, previous)
 
 
-def restore_previous(root, settings):
+def restore_previous(root, settings, cloud=None):
+    """Without `cloud`, the cloud configuration saved beside the retained release returns."""
     previous = root / "previous"
     install(root, settings, previous)
     path = Path(settings["cloud_config"])
     temporary = path.with_name(f".{path.name}.deploy")
-    shutil.copyfile(previous / "cloud_config.json", temporary)
+    shutil.copyfile(cloud or previous / "cloud_config.json", temporary)
     replace_config(temporary, path)
     return version_of(root / "bin/ml-expd-rs")
 
@@ -264,7 +281,40 @@ def archive_state(root, settings):
             if b'"checkpoint_archive":true' in path.read_bytes()]
 
 
-def rollback(root, settings, timeout):
+def check_retained(root, settings, work):
+    """Prove that the retained release starts with the configuration a rollback leaves it.
+
+    That is the present one with the worker the retained release pinned: an operator may
+    have changed anything else since the deploy. Returns its cloud configuration file.
+    """
+    config = json.loads(Path(settings["cloud_config"]).read_text())
+    saved = root / "previous/cloud_config.json"
+    if config.get("builds"):
+        worker = "sha256:" + sha256(root / "previous/bin/ml-exp-worker-rs")
+        pinned = json.loads(saved.read_text()).get("builds") or {**config["builds"], "worker_sha256": worker}
+        for key in ("worker_sha256", "worker_store"):
+            config["builds"].pop(key, None)
+            if key in pinned:
+                config["builds"][key] = pinned[key]
+    cloud, server = work / "cloud.json", work / "server.json"
+    deployment = json.loads(Path(settings["server_config"]).read_text())
+    if deployment.get("cloud_config") == settings["cloud_config"]:
+        deployment["cloud_config"] = str(cloud)
+    for path, value, original in ((cloud, config, settings["cloud_config"]),
+                                  (server, deployment, settings["server_config"])):
+        path.write_text(json.dumps(value, indent=2) + "\n")
+        same_access(path, original)
+    try:
+        preflight({**settings, "server_config": str(server)}, root / "previous", work)
+    except subprocess.CalledProcessError as error:
+        raise Refused(
+            "the retained release would not start with the present configuration, and nothing was "
+            f"changed. Correct what it names and repeat; {saved} is {settings['cloud_config']} as it "
+            f"was before the last deploy.\n{error.stdout}") from error
+    return cloud
+
+
+def rollback(root, settings, args):
     if not (root / "previous/bin/ml-expd-rs").is_file():
         raise Refused("no previous installation is retained")
     previous = json.loads((root / "previous/cloud_config.json").read_text())
@@ -281,10 +331,15 @@ def rollback(root, settings, timeout):
             "the retained release cannot read Runs that copy checkpoints to the object store; "
             "their Attempts would fail to read and to purge. Keep this release, or finish and "
             "remove these first: " + ", ".join(str(path) for path in found))
-    with publishers_stopped(settings):
-        version = restore_previous(root, settings)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".deploy-") as temporary:
+        cloud = check_retained(root, settings, Path(temporary))
+        if not args.interrupt_builds:
+            refuse_active_builds(settings)
+        # A release that crashes at every start never exits with 0, and this is the way out of it.
+        with publishers_stopped(settings, clean_exit=False, interrupt_builds=args.interrupt_builds):
+            version = restore_previous(root, settings, cloud)
     start(settings)
-    wait_healthy(settings, version, timeout)
+    wait_healthy(settings, version, args.health_timeout)
     return record(root, version, None, "rollback")
 
 
@@ -308,11 +363,12 @@ def preflight(settings, unpacked, work):
     """Run the new programs against the live configuration; returns the worker's hash."""
     for directory in (work, unpacked, unpacked / "bin"):
         directory.chmod(0o755)  # The service account runs the unpacked server.
+    connection(settings)  # The health check needs it once the services run.
     command(str(unpacked / "bin/ml-expd-rs"), "--config", settings["server_config"], "--check",
             **service_account(settings))
     if builder_configured(settings):
         # /api/health does not cover the builder, so its refusal must surface here.
-        command(settings["python"], "-m", "ml_exp_server.image_builder",
+        command(settings["python"], "-B", "-m", "ml_exp_server.image_builder",
                 "--config", settings["builder_config"], "--check",
                 cwd=str(work), env={**os.environ, "PYTHONPATH": str(unpacked / "python")})
     return "sha256:" + sha256(unpacked / "bin/ml-exp-worker-rs")
@@ -361,15 +417,14 @@ def deploy(root, settings, args):
         if parsed(version) < parsed(current):
             raise Refused(f"refusing downgrade from {current}; use --rollback")
         worker = preflight(settings, unpacked, work)
-        active = active_builds(settings["builder_state"])
-        if active:
-            raise Refused(f"builds are active: {', '.join(active)}")
+        refuse_active_builds(settings)
         plan = {"current": current, "version": version, "source_commit": commit,
                 "worker_sha256": worker}
         if not args.apply:
             return {**plan, "applied": False}
-        save_previous(root, settings)
         with publishers_stopped(settings):
+            # After every refusal, so that a refused upgrade keeps the retained release.
+            save_previous(root, settings)
             try:
                 install(root, settings, unpacked)
                 pin_worker(root, settings, plan["worker_sha256"])
@@ -385,9 +440,11 @@ def deploy(root, settings, args):
             with contextlib.suppress(subprocess.SubprocessError):
                 command("systemctl", "stop", settings["builder_unit"])
             restored = restore_previous(root, settings)
+            # Before the wait, which can fail too: without this record the next automatic
+            # run would install the failed release again.
+            record(root, restored, None, "automatic rollback")
             start(settings)
             wait_healthy(settings, restored, args.health_timeout)
-            record(root, restored, None, "automatic rollback")
             raise Refused(f"{error}; restored {restored}") from error
         return {**plan, **record(root, version, commit, "deploy"), "applied": True}
 
@@ -400,6 +457,8 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--apply", action="store_true", help="install instead of only verifying")
     parser.add_argument("--rollback", action="store_true", help="restore the retained previous install")
+    parser.add_argument("--interrupt-builds", action="store_true",
+                        help="with --rollback: stop the builder although an image build is running")
     parser.add_argument("--first-install", action="store_true",
                         help="install into a fresh ROOT and initialize a new registry")
     parser.add_argument("--health-timeout", type=int, default=120)
@@ -408,6 +467,8 @@ def main():
         parser.error("use --version, --bundle with --sha256, or --rollback")
     if args.rollback and args.first_install:
         parser.error("--first-install installs a release; it has nothing to roll back")
+    if args.interrupt_builds and not args.rollback:
+        parser.error("--interrupt-builds is only for --rollback")
     root = args.root.resolve()
     try:
         settings = json.loads((root / "deployment.json").read_text())
@@ -420,7 +481,7 @@ def main():
             except BlockingIOError:
                 raise Refused("another deployment is running") from None
             if args.rollback:
-                result = rollback(root, settings, args.health_timeout)
+                result = rollback(root, settings, args)
             elif args.first_install:
                 result = first_install(root, settings, args)
             else:

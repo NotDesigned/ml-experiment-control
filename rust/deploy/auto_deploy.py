@@ -14,6 +14,10 @@ import deploy_native as deploy
 from release_bundle import TARGET
 
 REPO = "NotDesigned/ml-experiment-control"
+# A failed release can take two service stops of 120 s, two of 90 s for the builder and two
+# health waits of 120 s before the old one is back. A kill before that leaves no API.
+# The unit allows 15 minutes for the whole run.
+DEPLOY_TIMEOUT = 13 * 60
 
 
 def api(path):
@@ -53,7 +57,7 @@ def sync_tools(bundle, directory):
 
 def check(root, client, apply):
     current = json.loads((root / "DEPLOYED.json").read_text())
-    if current["action"] != "deploy":
+    if current["action"] not in ("deploy", "first install"):
         return "Held after rollback or manual intervention"
     release = api("releases/latest")
     tag = release["tag_name"]
@@ -88,7 +92,7 @@ def check(root, client, apply):
                 "--bundle", str(bundle), "--sha256", expected]
         if apply:
             args.append("--apply")
-        result = deploy.command(*args)
+        result = deploy.command(*args, timeout=DEPLOY_TIMEOUT)
         if apply:
             sync_client(root, client)
             directory = Path(deploy.__file__).resolve().parent

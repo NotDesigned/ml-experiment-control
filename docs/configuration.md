@@ -82,7 +82,9 @@ for concurrent experiments requiring independent version pins.
 - Set `auto_update = false` in ml-exp.toml or `ML_EXPD_AUTO_UPDATE=0` to skip
   session installs. `ML_EXPD_NO_UPDATE_CHECK=1` also suppresses release notices.
 - The authenticated health response declares inclusive `client_versions.min`
-  and `client_versions.max`. Incompatible clients warn on the first response.
+  and `client_versions.max`. A client outside that range warns on the first response.
+  `submit` stops before it sends anything only when the client is older than the minimum.
+  A client newer than the server goes on, since the server refuses what it does not know.
 
 ```sh
 ml-exp feedback "Resume needed a second manual lookup" --kind friction --run demo/train

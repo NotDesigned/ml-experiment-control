@@ -30,9 +30,9 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def command(*argv, **kwargs):
+def command(*argv, timeout=300, **kwargs):
     return subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          universal_newlines=True, timeout=300, **kwargs).stdout.strip()
+                          universal_newlines=True, timeout=timeout, **kwargs).stdout.strip()
 
 
 def version_of(path):

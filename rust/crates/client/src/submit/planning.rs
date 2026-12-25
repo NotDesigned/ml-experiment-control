@@ -70,6 +70,11 @@ pub(super) fn slug(name: &str) -> String {
     }
 }
 
+/// Rounded up to a hundredth.
+pub(super) fn gpu_hours(gpus: u32, walltime_seconds: u64) -> f64 {
+    (f64::from(gpus) * walltime_seconds as f64 / 36.0).ceil() / 100.0
+}
+
 /// What the user agrees to. It must show everything that decides the spend.
 pub fn summary(spec: &Spec, plan: &Plan, files: usize, environment: &str) -> String {
     let mut lines = vec![
@@ -87,7 +92,11 @@ pub fn summary(spec: &Spec, plan: &Plan, files: usize, environment: &str) -> Str
             plan.gpus, plan.cpus, plan.memory_gb
         ),
         format!("  time      up to {} seconds", spec.walltime_seconds),
-        format!("  spend     up to {} GPU hours", plan.max_gpu_hours),
+        // Not `max_gpu_hours`: a file can set that note to anything.
+        format!(
+            "  spend     up to {} GPU hours",
+            gpu_hours(plan.gpus, spec.walltime_seconds)
+        ),
     ];
     match plan.allocation.as_deref() {
         Some("guaranteed") => lines.push("  allocation guaranteed: only the quota".into()),

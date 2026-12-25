@@ -85,22 +85,18 @@ saved-state observation and the distinct meanings of retry and checkpoint resume
 
 ## Structured errors and execution capacity
 
-Background execution has separate bounded action, preparation, build, data and
-collection lanes. Capacity counts running work, queued work and reservations
-before durable execution claims. A saturated lane rejects new execution admission
-with HTTP 503 before that request claims or enqueues work:
+Reads and operations share 12 places. A request that finds none free is refused with HTTP
+429 before it does anything, as `READ_BUSY` for a read and `LOCAL_OPERATION_BUSY` otherwise:
 
 ```json
-{"detail": "execution capacity is full or stopping; retry this request later", "code": "EXECUTION_CAPACITY_UNAVAILABLE", "lane": "action", "retry_after_seconds": 2}
+{"code": "LOCAL_OPERATION_BUSY", "detail": "local operation concurrency limit reached"}
 ```
 
-The response includes `X-ML-Expd-Error-Code: EXECUTION_CAPACITY_UNAVAILABLE` and
-`Retry-After: 2`. Observation GETs remain available while execution is saturated.
-After an accepted claim, disconnecting does not abandon its enqueue or background
-work; shutdown keeps the workspace lease until admitted handoffs and workers
-finish. A queue 503 does not authorize replaying a different, earlier request whose
-outcome is unknown. Query its saved resource first; the client never automatically
-repeats scheduler POSTs.
+The response includes `X-ML-Expd-Error-Code` with the same code and `Retry-After: 1`.
+Dataset parts have 4 places of their own and answer `DATASET_TRANSFER_BUSY`. An operation
+that has begun continues when its client disconnects or its reply times out. A 429 does not
+authorize replaying a different, earlier request whose outcome is unknown. Query its saved
+resource first; the client never automatically repeats scheduler POSTs.
 
 HTTP failures preserve their status and sanitized code without becoming
 automatically retried. The client prints one sanitized line to stderr and exits

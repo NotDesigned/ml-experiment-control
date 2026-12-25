@@ -101,6 +101,15 @@ fn a_family_is_only_fixed_shapes_that_accept_runs_and_an_exact_name_wins() {
 }
 
 #[test]
+fn the_question_counts_the_gpu_hours_itself() {
+    let mut noted = spec();
+    noted.max_gpu_hours = Some(0.01);
+    let plan = planned(&noted);
+    assert_eq!(plan.max_gpu_hours, 0.01);
+    assert!(summary(&noted, &plan, 1, "built").contains("up to 0.17 GPU hours"));
+}
+
+#[test]
 fn spend_is_rounded_up_so_the_budget_covers_the_time() {
     assert_eq!(planned(&spec()).max_gpu_hours, 0.17);
     let mut zero = spec();

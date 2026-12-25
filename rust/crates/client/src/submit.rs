@@ -58,8 +58,8 @@ pub use naming::{
 use option_checks::{check_command, check_shared_datasets, mounted_runs, resume_options};
 pub use options::spec;
 use planning::{
-    BuildView, building, latest_for, may_build_again, may_exist, request, show, show_build, slug,
-    stage, stopped, unsent,
+    BuildView, building, gpu_hours, latest_for, may_build_again, may_exist, request, show,
+    show_build, slug, stage, stopped, unsent,
 };
 pub use planning::{apply_path_prepend, new_lines, plan, summary};
 use preflight::login_shell_resets_path;

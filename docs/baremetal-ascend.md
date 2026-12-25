@@ -46,8 +46,9 @@ node) without requiring Slurm, Kubernetes, or Apptainer.
    /mnt/share/ml-exp/bin/ml-exp-worker-rs slurm-helper --config /mnt/share/ml-exp/helper.json --initialize
    ```
 3. On the API server, add `"baremetal_config": "/opt/ml-expd/state/baremetal.json"`
-   to `server.json`, verify with `ml-expd-rs --config /opt/ml-expd/state/server.json --check`,
-   and restart `ml-expd`.
+   to `server.json`. If the service has no Slurm backend yet,
+   [initialize its store](operator-guide.md#add-a-backend-to-an-installed-service). Verify
+   with `ml-expd-rs --config /opt/ml-expd/state/server.json --check`, and restart `ml-expd`.
 
 ## Containers on the host
 

@@ -49,9 +49,9 @@ It sends no provider request, starts no SDK and initializes no store. Its
 validation does not establish a working remote connection. `--initialize`
 creates all stores selected by this one configuration, with no provider jobs.
 It refuses an existing or partially initialized registry. It never repairs,
-resets or deletes one. The granular initialization commands in `--help` remain
-available for an operator to inspect and finish partial setup. Ordinary startup
-does not initialize missing stores. On a new host,
+resets or deletes one. Ordinary startup does not initialize missing stores. A backend or
+administration that is added later needs its
+[own initialization](operator-guide.md#add-a-backend-to-an-installed-service). On a new host,
 [`deploy_native.py --first-install`](operator-guide.md#first-install) runs these
 commands as the service account, installs the bundle and starts the units.
 
@@ -98,8 +98,7 @@ Unreported inode counts remain unknown; known byte or inode shortages still
 block the operation. A successful preflight does not reserve disk space.
 PAI also accepts `resources.gpus: 0` for bounded CPU Runs through the same
 preparation, authorization, metric, checkpoint and result flow. Slurm GPU profiles
-retain their positive-GPU rule. CPU Runs still require a finite positive approval
-ceiling and walltime; their GPU reservation is zero.
+retain their positive-GPU rule. CPU Runs still require a walltime.
 
 The worker creates its own private Run directories and dataset-cache parents beneath
 the already mounted personal CPFS/NAS root, from a storage plan frozen into the Run.
@@ -134,11 +133,13 @@ Unchanged versions skip publication. To retry a failed release, rerun the
 failed workflow on its original tag.
 
 On a provisioned host, install the three Python files of `rust/deploy` as root-owned
-files in /opt/ml-expd/tools and the ml-expd-auto-deploy service and timer in
-/etc/systemd/system. Enable the timer with systemctl enable --now
+files in ROOT/tools and the ml-expd-auto-deploy service and timer in
+/etc/systemd/system. The service names /opt/ml-expd as ROOT in three places: the hold file,
+the path of the tool and `--root`. Change them to the ROOT of this host, which is
+/opt/ml-exp in the other examples. Enable the timer with systemctl enable --now
 ml-expd-auto-deploy.timer. It reads the public release feed, verifies the
 tag, both workflow results, checksums and source commit, and invokes the
 existing deployment and rollback tool. After a successful upgrade it replaces its own
 files with those of the release. It does not pull source onto the host.
-Create /opt/ml-expd/.hold-auto-deploy to pause new attempts. After rollback,
+Create ROOT/.hold-auto-deploy to pause new attempts. After a rollback, automatic or not,
 a successful manual deployment is required to resume unattended upgrades.

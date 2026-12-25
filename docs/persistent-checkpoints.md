@@ -278,8 +278,10 @@ Run created before this release has an older one, and its retry stops before tra
 
 This continues the same Run from that checkpoint as a new
 [Attempt](recovery.md#cancel-or-retry-an-exact-attempt), leaving what was already
-recorded unchanged. It does not submit training or choose the
-latest checkpoint automatically. The parent can have completed successfully;
+recorded unchanged. `ml-exp retry` sends the job at once; add `--confirm` to see what it
+will use and answer first. Without `--checkpoint` it starts where the Run first started.
+`--gpus`, `--time` and other changes to the job make a new Run that inherits `state/`.
+The parent can have completed successfully;
 its checkpoint must match the same source, image and storage scope. Changed
 scientific configuration requires a new Run. See [recovery](recovery.md).
 

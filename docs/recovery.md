@@ -66,16 +66,16 @@ FAILED/SUSPENDED alone proves neither timeout nor preemption.
 
 For pre-submission failures, read:
 
-```text
-GET /api/actions/ACTION_ID/diagnostics
-GET /api/actions/ACTION_ID/diagnostics?refresh=true
+```bash
+ml-exp run submission ACTION
+ml-exp env progress RUNTIME --project PROJECT
+ml-exp env logs RUNTIME --project PROJECT
 ```
 
-The bounded redacted response can include staging stdout/stderr, exit code,
-timeout and image phases. Slurm refresh reads the frozen preparation receipt;
-it never reruns conversion or the Action. A late remote
-READY event is separate evidence and does not rewrite the Action's saved failure.
-A new Action still rechecks the actual SIF. A missing receipt remains UNKNOWN.
+`run submission` returns the saved Submission with its failure. The other two show the
+image build and, for a Slurm executor, its conversion to SIF. They are redacted and bounded,
+and never repeat a build, a conversion or the Action. A new Action still rechecks the
+actual SIF.
 
 Slurm image preparation occurs before scheduler submission. It distinguishes lock
 wait, cache verification, OCI pull/conversion, SIF verification and publication.
@@ -99,8 +99,8 @@ It does not rebuild or resubmit. Follow `safe_to_retry`, `resolution` and
 `next_action`. A not-yet-published Runtime with an obsolete recipe may need fresh
 preparation after effects are reconciled; an existing READY image remains usable.
 
-A lane-capacity `503 EXECUTION_CAPACITY_UNAVAILABLE` admits no new effect for that
-request. It does not settle an earlier uncertain request. Keep the state and
+A `429` with `READ_BUSY` or `LOCAL_OPERATION_BUSY` means that this request did nothing.
+It does not settle an earlier uncertain request. Keep the state and
 original ID. [Client errors](http_contract.md#structured-errors-and-execution-capacity)
 preserve bounded status/code/body/retry hints without credentials.
 

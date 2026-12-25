@@ -247,6 +247,34 @@ impl Settings {
         if exists && !registry_initialized {
             return Err(at("existing_non_native_registry"));
         }
+        // A start opens these stores and never makes one, so it would fail on a backend that
+        // was configured after the registry was initialized.
+        if registry_initialized {
+            let registry = ml_exp_io::directory::Directory::open(&reads.registry_root, false)
+                .map_err(why!(at("registry")))?;
+            let slurm = self.submission_config.is_some() || self.baremetal_config.is_some();
+            for (configured, store, missing) in [
+                (slurm, "submissions", "slurm_store_not_initialized"),
+                (
+                    self.cloud_config.is_some(),
+                    "cloud-submissions",
+                    "cloud_store_not_initialized",
+                ),
+                (
+                    self.administration,
+                    "administration",
+                    "administration_store_not_initialized",
+                ),
+            ] {
+                if configured
+                    && !registry
+                        .entry_exists(store.as_ref())
+                        .map_err(why!(at("registry")))?
+                {
+                    return Err(at(missing));
+                }
+            }
+        }
         Ok(Check {
             configuration_valid: true,
             provider_connectivity_checked: false,
