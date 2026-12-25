@@ -228,8 +228,20 @@ fn classify(
         match error {
             Error::Http(f) => {
                 let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
+                let submit_conflicts = [
+                    "PREPARATION_ID_REQUIRED",
+                    "SHARED_DATASET_NOT_FOUND",
+                    "RUN_ALREADY_EXISTS",
+                ];
+                let submit_conflict = command == "submit"
+                    && f.status == 409
+                    && submit_conflicts.contains(&f.error_code.as_str());
                 (
-                    if expected { "friction" } else { "bug" },
+                    if expected || submit_conflict {
+                        "friction"
+                    } else {
+                        "bug"
+                    },
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }

@@ -242,6 +242,40 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
 }
 
 #[test]
+fn submit_known_conflicts_are_friction_but_unknown_conflicts_stay_bugs() {
+    for code in [
+        "PREPARATION_ID_REQUIRED",
+        "SHARED_DATASET_NOT_FOUND",
+        "RUN_ALREADY_EXISTS",
+    ] {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            409,
+            Some(code),
+            None,
+            b"{}",
+            "",
+            0,
+        );
+        assert_eq!(
+            classify("submit", None, Some(&Error::Http(Box::new(failure)))),
+            Some(("friction", format!("HTTP 409 {code}")))
+        );
+    }
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        409,
+        Some("SUBMISSION_STATE_CONFLICT"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("submit", None, Some(&Error::Http(Box::new(failure)))),
+        Some(("bug", "HTTP 409 SUBMISSION_STATE_CONFLICT".into()))
+    );
+}
+
+#[test]
 fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
     for (detail, label) in [
         (
