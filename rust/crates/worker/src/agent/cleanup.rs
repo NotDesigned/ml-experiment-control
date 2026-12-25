@@ -54,7 +54,9 @@ pub(super) fn only_agent(
     work_root: &Path,
     executor: &str,
 ) -> Result<Option<ml_exp_io::directory::FileLock>, String> {
-    let name = OsString::from(format!(".agent-{executor}.lock"));
+    // The machines of a pool may share one work root on network storage.
+    let machine = probe_hostname().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let name = OsString::from(format!(".agent-{executor}-{machine}.lock"));
     let options = ml_exp_io::directory::LockOptions {
         create: true,
         ..Default::default()

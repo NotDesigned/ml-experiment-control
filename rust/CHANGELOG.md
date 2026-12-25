@@ -5,6 +5,38 @@ Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp -
 
 ## 0.45.46 (2026-12-25)
 
+**Changed: `ml-exp submit --file`.** A setting of the experiment file now wins over the same setting of ml-exp.toml, as the guide always said, and one line names the settings of ml-exp.toml that were not used. ml-exp.toml used to win for the executor, GPUs, time, command, environment, data, tracking and most others. `keep_state = true` in ml-exp.toml still holds. Submissions without `--file` are not affected.
+
+How a job is put together:
+
+- `--max-continuations 0`, `--retry-on-preempt 0` and `--launcher direct` turn off what the experiment file asks for. A W&B `mirror` of `off` or `always` in the file stays as it is. Both used to become `on_metric`.
+- Slurm, bare-metal and agent executors refuse `--max-continuations`, `--total-time`, `--target-gpus` and `--auto-upscale`. They used to accept them and never act on them. A note names such defaults of ml-exp.toml.
+- Repeating `ml-exp retry RUN` after a lost reply reports what became of the first retry. It could start another job. Repeating a `resume` finds the Run it made even after a purge.
+- `ml-exp resume` and `rescale` refuse a size above the limits of the executor before they stop the running job. `ml-exp pause` also stops the job with other GPUs that the server was about to send next.
+- `ml-exp run batch-status` and batch dispatch work after one Run of the batch was retried. A TOML batch may use `group` and lists over several lines, and refuses a priority out of range.
+- A purged Run that registered no checkpoint of its own continues from the stored checkpoint that it started from.
+- `ml-exp storage` and `ml-exp purge` leave out an Attempt whose state/ its own next Attempt still reads. The state/ of an unfinished Attempt is purged 48 hours after its last reader ended.
+
+The server under load and after a failure:
+
+- `ml-exp ps` and `ml-exp list` answer sooner after a server restart, and the server reads much less while little is running. For one to two minutes after each restart they could end with HTTP 504. FB-f7265cc5b46e4142, FB-c57d3a93fb41bd9a.
+- One damaged submission record no longer stops the server from watching all other jobs. A disk that was full for a moment no longer ends the submission queue of a Slurm cluster.
+- One silent Slurm gateway holds up the other clusters for at most 20 seconds per call, and a submission that was accepted meanwhile waits instead of being dropped.
+- When the server restarts during `sbatch`, or the gateway's answer is lost, the server looks for that job by itself for 24 hours. It never sends the job again.
+- An administrative deletion that runs at the same moment only delays an automatic retry or a new Run.
+- The server checks a job's token before it reads the body of a request. The default compiler caches of a job are in a directory in `/tmp` that only your account can write to.
+
+Agents. Most of this needs the new worker (`ml-exp agent upgrade`):
+
+- Agent Runs made before 0.45.20 can be retried, continued, mounted and cancelled again. Every such request was refused with `CLOUD_EVIDENCE_UNAVAILABLE`.
+- A GPU that `ml-exp exec` or `attach-eval` uses stays reserved until the command ends, and an idle limit or an upgrade waits for it. A training job could start on the same GPU, and the machine could go away in the middle of the command.
+- `exec` keeps the end of a long output, survives bytes that are no text, and works up to four hours. More than 512 KiB of output could hide the exit code, and the limit was one hour.
+- A job whose claim or end was lost on the way is settled within minutes and can be cancelled. It used to block a slot of the agent until the agent restarted. Exit code 0 during a drain is SUCCEEDED.
+- A requirements file for an agent installs, its commands start, and it sees the packages of a venv runtime. The job used to fail before training.
+- A rented machine ends at its idle limit also while its executor is drained, and an upgrade keeps the end of its session. A second agent of the same executor refuses to start in the same directory, and machines that share a hostname no longer end each other's jobs.
+- `exec` no longer passes the agent's token to the command, and secrets in its output are hidden.
+- `ml-exp debug delete` closes a debug machine that PAI never created, four hours after its lease has ended.
+
 What status, list and wait say:
 
 - `ml-exp wait` keeps waiting when a PAI Run is preempted, or changes its GPUs, and the server sends the next Attempt by itself. `status` says so too. `wait` used to end as failed in the minutes between the two Attempts.
@@ -25,6 +57,8 @@ Rented machines (`ml-exp agent colab`, `runpod` and `modal`). RunPod and Modal w
 - `down` names each machine that it could not stop, and fails. It used to say that nothing matched.
 - `ml-exp agent colab` passes a long time limit to the Colab CLI, which otherwise gives up after 30 seconds without output and stopped the VM during training. The agent token is no longer on its command line.
 - `ml-exp agent runpod up --gpu L4` rents an L4 or reports that none is offered. It could rent an L40S at a higher price.
+
+Rollback: agent Runs started under this release answer `CLOUD_EVIDENCE_UNAVAILABLE` under 0.45.45 until the next upgrade.
 
 ## 0.45.45 (2026-12-25)
 

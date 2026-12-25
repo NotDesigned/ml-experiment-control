@@ -241,19 +241,34 @@ fn a_settled_run_is_read_again_only_when_it_gets_another_attempt() {
                 .unwrap();
         }
     }
-    let watched = |service: &Service| service.background_candidates().map(|found| found.len());
-    assert_eq!(watched(&service).unwrap(), 0);
+    // No pass finds work here. A record of this size shows whether the pass read the Run.
+    let unreadable = vec![b'x'; 64 * 1024];
+    let reads_the_run = |service: &Service| {
+        let read = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            count.unwrap().parse::<usize>().unwrap()
+        };
+        let before = read();
+        assert!(service.background_candidates().unwrap().is_empty());
+        read() - before >= unreadable.len()
+    };
+    // This pass settles the Run, so it reads everything about it.
+    assert!(service.background_candidates().unwrap().is_empty());
 
-    // One unreadable record refuses the pass that reads it.
     let attempts = service.settings.projects[0].run_roots[0].join("train/attempts");
     let record = attempts.join("attempt-001/attempt.json");
     let saved = std::fs::read(&record).unwrap();
-    std::fs::write(&record, b"unreadable").unwrap();
-    assert_eq!(watched(&service).unwrap(), 0);
-    assert!(watched(&attempt.reopen()).is_err());
+    std::fs::write(&record, &unreadable).unwrap();
+    assert!(!reads_the_run(&service));
+    // Another process has settled nothing yet, and a Run it cannot read stays unsettled.
+    let restarted = attempt.reopen();
+    assert!(reads_the_run(&restarted));
+    assert!(reads_the_run(&restarted));
     std::fs::write(&record, saved).unwrap();
 
-    // The first trace of a retry, still without its record.
+    // The first trace of a retry.
     std::fs::create_dir(attempts.join("attempt-002")).unwrap();
-    assert!(watched(&service).is_err());
+    std::fs::write(attempts.join("attempt-002/attempt.json"), &unreadable).unwrap();
+    assert!(reads_the_run(&service));
 }
