@@ -286,3 +286,39 @@ fn import_only_configuration_requires_a_pinned_image_and_a_cpu_collector() {
     );
     assert_eq!(fixture.provider.creates.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn exec_image_resolution_reads_backend_configuration_after_blank_explicit_value() {
+    let fixture = Fixture::new();
+    let service = fixture.open();
+    let slot = Service::attempt_slot("demo", "run-a", "attempt-001").unwrap();
+    service
+        .slots
+        .replace_regular(
+            std::ffi::OsStr::new(&slot),
+            &encode(&json!({
+                "execution": {
+                    "backend_id": "pai",
+                    "job": {"image": "mounted@sha256:synthetic"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        service
+            .resolve_exec_image(
+                "pai",
+                Some(" \t "),
+                &[("demo".into(), "run-a".into(), "attempt-001".into())]
+            )
+            .unwrap(),
+        "mounted@sha256:synthetic"
+    );
+    assert_eq!(
+        service
+            .resolve_exec_image("pai", Some(" \t "), &[])
+            .unwrap(),
+        format!("docker.io/library/python@sha256:{}", "1".repeat(64))
+    );
+}
