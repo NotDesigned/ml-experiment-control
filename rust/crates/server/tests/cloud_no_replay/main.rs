@@ -54,6 +54,7 @@ mod builders;
 mod claims;
 mod copies;
 mod direct_uploads;
+mod exec_cancel;
 mod execute_once;
 mod gap_fills;
 mod metric_gap;

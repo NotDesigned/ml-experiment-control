@@ -189,6 +189,10 @@ fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
             "ATTACH_EVAL_METRICS_FILE_INVALID",
         ),
         (
+            "exec 0123 was still waiting for a machine",
+            "ATTACH_EVAL_NO_MACHINE",
+        ),
+        (
             "--metrics-file /home/me/results.json is empty",
             "ATTACH_EVAL_METRICS_FILE_EMPTY",
         ),

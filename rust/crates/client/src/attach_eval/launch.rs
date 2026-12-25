@@ -298,6 +298,9 @@ pub fn execute(client: &Client, opts: AttachEvalOptions) -> Result<Value, Error>
                 break;
             }
         }
+        if let Some(error) = client.abandon_exec(&doc) {
+            return Err(error);
+        }
     }
 
     let exec_state = doc["state"].as_str().unwrap_or("UNKNOWN");

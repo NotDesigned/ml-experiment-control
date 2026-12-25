@@ -1,5 +1,13 @@
-//! Start and poll a diagnostic command.
+//! Start, poll and stop a diagnostic command.
 use super::*;
+
+/// A job without a GPU runs in the pool of the collector.
+fn exec_adapter(backend: &Backend, gpus: u32) -> &Adapter<Shared> {
+    match &backend.collector {
+        Some(collector) if gpus == 0 => collector,
+        _ => &backend.adapter,
+    }
+}
 
 impl Service {
     /// Submit a 0-GPU read-only CPFS ephemeral diagnostic job on PAI without touching
@@ -186,11 +194,7 @@ impl Service {
         }
         let cfg_json = exec_config_argument(cfg_obj)?;
 
-        let adapter = if req.gpus > 0 {
-            &backend.adapter
-        } else {
-            backend.collector.as_ref().unwrap_or(&backend.adapter)
-        };
+        let adapter = exec_adapter(&backend, req.gpus);
         if req.gpus > adapter.profile.max_gpus() {
             return Err(cloud::Error::configuration());
         }
@@ -266,17 +270,8 @@ impl Service {
         }))
     }
 
-    /// Poll status + live pod stdout/stderr logs for an ephemeral 0-GPU PAI exec job.
-    pub fn poll_ephemeral_exec(
-        &self,
-        exec_id: &str,
-        max_lines: u32,
-        cancelled: &AtomicBool,
-    ) -> cloud::Result<Value> {
+    fn saved_exec(&self, exec_id: &str) -> cloud::Result<(SavedExec, Arc<Backend>)> {
         let slot_name = exec_slot_name(exec_id)?;
-        if let Some(view) = self.agent_broker.get_exec(exec_id, max_lines) {
-            return Ok(view);
-        }
         if !self
             .slots
             .entry_exists(OsStr::new(&slot_name))
@@ -291,11 +286,52 @@ impl Service {
         let saved: SavedExec = serde_json::from_value(read(&self.slots, &slot_name)?)
             .map_err(why!(cloud::Error::evidence()))?;
         let backend = self.backend(&saved.executor)?;
-        let adapter = if saved.job.gpus > 0 {
-            &backend.adapter
-        } else {
-            backend.collector.as_ref().unwrap_or(&backend.adapter)
-        };
+        Ok((saved, backend))
+    }
+
+    /// Stop a PAI exec job that nobody waits for any more. One that has ended stays as it is.
+    pub fn cancel_ephemeral_exec(
+        &self,
+        exec_id: &str,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
+        if self.agent_broker.get_exec(exec_id, 100).is_some() {
+            return Err(cloud::Error {
+                code: "EXEC_CANCEL_UNSUPPORTED".into(),
+                http_status: Some(422),
+                uncertain: false,
+            });
+        }
+        let (saved, backend) = self.saved_exec(exec_id)?;
+        let adapter = exec_adapter(&backend, saved.job.gpus);
+        let allocation = saved.allocation.unwrap_or(Allocation::Guaranteed);
+        // The reply that named the job may have been lost.
+        self.sync_outbox
+            .reconcile(adapter, &saved.job, allocation, &|| Ok(()), cancelled)?;
+        let status =
+            self.sync_outbox
+                .stop(adapter, &saved.job, allocation, &|| Ok(()), cancelled)?;
+        Ok(json!({
+            "exec_id": saved.exec_id,
+            "executor": saved.executor,
+            "state": status["observation"]["state"],
+            "job_id": status["handle"]["job_id"],
+            "diagnostic": status["diagnostic"],
+        }))
+    }
+
+    /// Poll status + live pod stdout/stderr logs for an ephemeral 0-GPU PAI exec job.
+    pub fn poll_ephemeral_exec(
+        &self,
+        exec_id: &str,
+        max_lines: u32,
+        cancelled: &AtomicBool,
+    ) -> cloud::Result<Value> {
+        if let Some(view) = self.agent_broker.get_exec(exec_id, max_lines) {
+            return Ok(view);
+        }
+        let (saved, backend) = self.saved_exec(exec_id)?;
+        let adapter = exec_adapter(&backend, saved.job.gpus);
         let allocation = saved.allocation.unwrap_or(Allocation::Guaranteed);
         let status =
             self.sync_outbox

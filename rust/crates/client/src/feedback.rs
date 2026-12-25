@@ -18,7 +18,7 @@ pub enum WaitExit {
 }
 
 /// A command, how one of its messages begins, and the category of that message.
-const CAUSES: [(&str, &str, &str); 9] = [
+const CAUSES: [(&str, &str, &str); 11] = [
     (
         "attach-eval",
         "evaluation finished with exit code 0, but no numeric metrics",
@@ -50,6 +50,8 @@ const CAUSES: [(&str, &str, &str); 9] = [
         "ATTACH_EVAL_METRICS_FILE_READ",
     ),
     ("exec", "ephemeral exec ", "EXEC_COMMAND_FAILED"),
+    ("exec", "exec ", "EXEC_NO_MACHINE"),
+    ("attach-eval", "exec ", "ATTACH_EVAL_NO_MACHINE"),
     (
         "results",
         "timed out waiting for verified result publication",

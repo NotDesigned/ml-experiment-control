@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.39 (2026-12-25)
+
+- `ml-exp exec` and `ml-exp attach-eval` stop a PAI job that still waits for a machine when they give up. It used to stay in the queue, run later for nobody and hold its GPU.
+- `ml-exp exec --cancel EXEC_ID` stops a PAI exec job.
+
 ## 0.45.38 (2026-12-25)
 
 - Runs on PAI can mount a directory below `public/datasets/` in OSS, read-only and without a copy: `ml-exp submit --shared-data NAME`. `ml-exp data ls --shared` lists these directories. A real job read one at `/mnt/oss/NAME`. FB-686e316a02809ae7.

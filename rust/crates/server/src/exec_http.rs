@@ -225,6 +225,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/exec", post(start_exec).get(recover_exec))
         .route("/api/exec/{exec_id}", get(poll_exec))
+        .route("/api/exec/{exec_id}/cancel", post(cancel_exec))
         .layer(axum::Extension(SharedReceipts::default()))
         .layer(DefaultBodyLimit::max(768 * 1024))
 }
@@ -351,6 +352,22 @@ async fn start_exec(
             "EXECUTOR_NOT_FOUND",
             "executor is not configured for ephemeral exec",
         ))
+    })
+    .await
+}
+
+async fn cancel_exec(
+    State(state): State<Arc<AppState>>,
+    path: Result<Path<String>, PathRejection>,
+) -> http_effect::Reply {
+    let Path(exec_id) = path.map_err(|_| invalid("invalid exec_id"))?;
+    http_effect::execute(state, OnTimeout::Effect, move |api_svc, _| {
+        let cloud = api_svc
+            .cloud()
+            .ok_or_else(|| error(501, "EXEC_UNAVAILABLE", "cloud backend not configured"))?;
+        cloud
+            .cancel_ephemeral_exec(&exec_id, &AtomicBool::new(false))
+            .map_err(Error::from)
     })
     .await
 }

@@ -96,6 +96,39 @@ impl Client {
         self.start_exec_with_sleep(body, std::thread::sleep)
     }
 
+    /// Stop a PAI exec job.
+    pub fn cancel_exec(&self, exec_id: &str) -> Result<serde_json::Value, Error> {
+        if exec_id.len() != 32 || !exec_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Path);
+        }
+        self.post(
+            &format!("/api/exec/{exec_id}/cancel"),
+            &serde_json::json!({}),
+        )
+    }
+
+    /// For a caller that gives up. A job that still waits for a machine would run later for
+    /// nobody, and may hold a GPU, so it is stopped. Returns what to tell the user.
+    pub fn abandon_exec(&self, exec: &serde_json::Value) -> Option<Error> {
+        if !matches!(exec["state"].as_str(), Some("QUEUED" | "STARTING")) {
+            return None;
+        }
+        let id = exec["exec_id"].as_str().unwrap_or_default();
+        let stopped = self.cancel_exec(id).and_then(|value| {
+            // The provider did not confirm it, so the job may still be there.
+            let sure = value["diagnostic"].is_null();
+            sure.then_some(()).ok_or(Error::Response)
+        });
+        Some(Error::Submit(match stopped {
+            Ok(()) => format!(
+                "exec {id} was still waiting for a machine, so it was stopped and nothing ran. Wait longer with a larger --time, or ask for less with --gpus 0"
+            ),
+            Err(error) => format!(
+                "exec {id} still waits for a machine and could not be stopped ({error}); it may run later. Try `ml-exp exec --cancel {id}`"
+            ),
+        }))
+    }
+
     pub(super) fn start_exec_with_sleep(
         &self,
         body: &serde_json::Value,

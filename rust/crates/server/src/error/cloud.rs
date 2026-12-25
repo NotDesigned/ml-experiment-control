@@ -81,6 +81,11 @@ impl From<crate::backends::cloud::Error> for Error {
                     "INPUT_NOT_READY",
                     "the original input asset has not reached verified READY; inspect its delivery record",
                 ),
+                ("EXEC_CANCEL_UNSUPPORTED", _) => (
+                    422,
+                    "EXEC_CANCEL_UNSUPPORTED",
+                    "only an exec job on PAI can be stopped; one on an agent ends at its time limit",
+                ),
                 ("EXEC_CONFIG_TOO_LARGE", _) => (
                     422,
                     "EXEC_CONFIG_TOO_LARGE",

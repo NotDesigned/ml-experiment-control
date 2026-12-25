@@ -20,8 +20,15 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
         image,
         env,
         detach,
+        cancel,
         command,
     } = command;
+    if let Some(exec_id) = cancel {
+        return Ok(ctx.show(client.cancel_exec(&exec_id)?, |value| {
+            let state = value["state"].as_str().unwrap_or("UNKNOWN");
+            format!("exec {exec_id}: stop requested (state {state})")
+        }));
+    }
 
     let inferred_mount_proj = mount_runs.iter().find_map(|raw| {
         let rhs = raw.split_once('=').map_or(raw.as_str(), |(_, r)| r);
@@ -163,6 +170,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ExecArgs) -> CommandResult {
             if is_terminal(doc["state"].as_str().unwrap_or("")) {
                 break;
             }
+        }
+        if let Some(error) = client.abandon_exec(&doc) {
+            return Err(error.into());
         }
     }
     Ok(if ctx.json {

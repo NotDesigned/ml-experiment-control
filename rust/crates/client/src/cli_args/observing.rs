@@ -327,6 +327,9 @@ pub(crate) struct ExecArgs {
     /// Return immediately with `exec_id` without waiting/streaming logs.
     #[arg(long)]
     pub(crate) detach: bool,
+    /// Stop the PAI exec job with this `exec_id` instead of starting one.
+    #[arg(long, value_name = "EXEC_ID", conflicts_with_all = ["script", "command", "detach"])]
+    pub(crate) cancel: Option<String>,
     /// Command to run after `--`.
     #[arg(last = true)]
     pub(crate) command: Vec<String>,
