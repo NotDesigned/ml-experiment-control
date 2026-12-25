@@ -24,6 +24,16 @@ pub(super) fn last_words(diag: &Value) -> String {
     format!(": {}", said.chars().take(400).collect::<String>())
 }
 
+fn configured_exec_image(explicit: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    let normalize = |image: &str| {
+        let image = image.trim();
+        (!image.is_empty()).then(|| image.to_owned())
+    };
+    explicit
+        .and_then(normalize)
+        .or_else(|| fallback.and_then(normalize))
+}
+
 impl Service {
     pub(crate) fn slots_dir(&self) -> &Directory {
         &self.slots
@@ -119,15 +129,15 @@ impl Service {
     }
 
     /// Pick a pinned `@sha256:...` container image for an ephemeral 0-GPU job on `executor`:
-    /// explicit override -> first mounted run's prepared slot -> most recent prepared slot on executor.
-    pub(super) fn resolve_exec_image(
+    /// explicit override -> first mounted run's prepared slot -> most recent prepared slot -> configured fallback.
+    pub(crate) fn resolve_exec_image(
         &self,
         executor: &str,
         explicit: Option<&str>,
         mounted_targets: &[(String, String, String)],
     ) -> cloud::Result<String> {
-        if let Some(img) = explicit.filter(|s| !s.trim().is_empty()) {
-            return Ok(img.trim().to_owned());
+        if let Some(image) = configured_exec_image(explicit, None) {
+            return Ok(image);
         }
         let pinned = |saved: &Value| {
             let image = saved["execution"]["job"]["image"].as_str()?;
@@ -178,10 +188,41 @@ impl Service {
                 }
             }
         }
+        if let Some(image) = configured_exec_image(
+            explicit,
+            self.backend(executor)?
+                .definition
+                .oss_import_image
+                .as_deref(),
+        ) {
+            return Ok(image);
+        }
         Err(cloud::Error {
             code: "EXEC_IMAGE_REQUIRED".into(),
             http_status: Some(422),
             uncertain: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configured_exec_image;
+
+    #[test]
+    fn configured_image_fallback_supplies_unmounted_exec() {
+        assert_eq!(
+            configured_exec_image(None, Some("  python@sha256:synthetic  ")),
+            Some("python@sha256:synthetic".to_owned())
+        );
+        assert_eq!(
+            configured_exec_image(Some(" explicit@sha256:image "), Some("fallback")),
+            Some("explicit@sha256:image".to_owned())
+        );
+        assert_eq!(
+            configured_exec_image(Some(" \t "), Some(" fallback@sha256:image ")),
+            Some("fallback@sha256:image".to_owned())
+        );
+        assert_eq!(configured_exec_image(None, Some("  ")), None);
     }
 }
