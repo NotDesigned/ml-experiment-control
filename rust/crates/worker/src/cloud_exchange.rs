@@ -19,7 +19,7 @@ use ml_exp_io::{
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    io::Read,
+    io::{Read, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -284,6 +284,9 @@ pub trait Transport {
 }
 pub struct Https {
     client: reqwest::blocking::Client,
+    /// The last answer said that the server takes gzip. A server that does not know it never
+    /// says so, and a refusal takes it back, so the next try goes out plain.
+    gzip: AtomicBool,
 }
 impl Https {
     pub fn new() -> Result<Self> {
@@ -297,25 +300,39 @@ impl Https {
         }
         Ok(Self {
             client: builder.build().map_err(|_| Error::Configuration)?,
+            gzip: AtomicBool::new(false),
         })
     }
 }
+fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
 impl Transport for Https {
     fn send(&self, channel: &exchange::Channel, packet: &Packet) -> Result<Ack> {
-        let bytes = serde_json::to_vec(packet).map_err(|_| Error::Configuration)?;
+        let mut bytes = serde_json::to_vec(packet).map_err(|_| Error::Configuration)?;
         if bytes.len() > exchange::MAX_BYTES {
             return Err(Error::Binding);
         }
-        let response = self
+        let mut request = self
             .client
             .post(&channel.url)
             .bearer_auth(&channel.token)
-            .header("content-type", "application/json")
-            .body(bytes)
-            .send()
-            .map_err(|_| Error::Uncertain)?;
-        if response.status().as_u16() != 200 || response.content_length().is_some_and(|n| n > 16384)
-        {
+            .header("content-type", "application/json");
+        // Every packet repeats the ends of the logs, so this leaves about a seventh of it.
+        if self.gzip.load(Ordering::Relaxed) {
+            bytes = gzip(&bytes).map_err(|_| Error::Configuration)?;
+            request = request.header("content-encoding", "gzip");
+        }
+        let response = request.body(bytes).send().map_err(|_| Error::Uncertain)?;
+        let accepted = response.status().as_u16() == 200;
+        let coding = response.headers().get("accept-encoding");
+        self.gzip.store(
+            accepted && coding.is_some_and(|coding| coding == "gzip"),
+            Ordering::Relaxed,
+        );
+        if !accepted || response.content_length().is_some_and(|n| n > 16384) {
             return Err(Error::Uncertain);
         }
         let mut bytes = Vec::new();

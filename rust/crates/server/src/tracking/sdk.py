@@ -106,6 +106,10 @@ def session(sdk, api, job, ends=False):
         else scope["project"] + "/" + scope["run"]
     )
     preserve_config = lineage_resume and remote_exists
+    # Off unless asked for, and an older SDK refuses a setting that it does not know. The SDK
+    # itself asks W&B whether it takes gzip.
+    known = getattr(sdk.Settings, "model_fields", ())
+    gzip = {"x_file_stream_no_gzip": False} if "x_file_stream_no_gzip" in known else {}
     directory = tempfile.TemporaryDirectory(prefix="ml-exp-wandb-")
     try:
         handle = request('INIT', lambda: sdk.init(
@@ -120,7 +124,7 @@ def session(sdk, api, job, ends=False):
                 x_disable_stats=True, x_disable_meta=True,
                 x_disable_machine_info=True, console="off", quiet=True,
                 init_timeout=30, x_file_stream_transmit_interval=5,
-                x_update_finish_state=ends)))
+                x_update_finish_state=ends, **gzip)))
         if (handle.id, handle.entity, handle.project) != (
                 identity, route["entity"], route["project"]):
             raise ValueError("SDK identity differs")

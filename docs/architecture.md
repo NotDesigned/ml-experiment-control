@@ -46,8 +46,15 @@ publishes to a configured registry. DSW also supports temporary debugging; **DLC
 PAI's training backend**.
 
 Cloud workers report process evidence, input progress, history pages and
-checkpoint metadata over a scoped HTTPS exchange. Slurm collects equivalent
-evidence through its gateway, so compute nodes need no internet.
+checkpoint metadata over a scoped HTTPS exchange, about every five seconds. The
+server says in its answers that it takes gzip, and a worker compresses its reports only
+then. Slurm collects equivalent evidence through its gateway, over compressed SSH, so
+compute nodes need no internet.
+
+Large files do not pass through the server on PAI: workers and clients exchange
+datasets, checkpoints and results with the object store directly. Slurm checkpoints also
+go straight from the gateway to the object store. Slurm datasets and results do pass
+through the server.
 
 A scheduler RUNNING state does not prove training has started. Process exit,
 checkpoint registration, archive publication, client verification and W&B remote

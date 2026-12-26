@@ -3,6 +3,13 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.48 (2026-12-26)
+
+The server needs less network traffic. Nothing changes in what is shown or how soon.
+
+- A PAI job compresses its reports, which repeat the ends of its logs every five seconds. A report of 279 KiB from production shrinks to 40 KiB. This holds for jobs that start after the upgrade; a running job keeps its worker.
+- Uploads to W&B are compressed, to about a tenth in a local test with generated metrics.
+
 ## 0.45.47 (2026-12-26)
 
 - `ml-exp cancel` takes back a Slurm submission at once while its files are still on their way to the cluster. It answered `SUBMISSION_BUSY` until the transfer had ended, which could take a quarter of an hour on a slow line. FB-f2cc3436fc89cd4f.

@@ -69,3 +69,49 @@ async fn a_body_is_read_only_for_the_holder_of_its_token() {
         assert!(read && status != 401, "{path} {status}");
     }
 }
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// The server says that it takes gzip, takes it, and holds the unpacked text to its limit.
+#[tokio::test]
+async fn a_worker_may_compress_its_reports() {
+    use tower::ServiceExt;
+    let gap = MetricGap::new();
+    let first = gap.packet(1, None, (0, PAGE, PAGE + 9000), false);
+    let page = (PAGE, 2 * PAGE, 2 * PAGE + 500);
+    let second = gap.packet(2, Some(first.sha256().unwrap()), page, false);
+    let token = gap.package.channel.token.clone();
+    let MetricGap { f, service, .. } = gap;
+    let app = routing_app(&f, routing_api(&f, None, Some(Arc::new(service))));
+    let [first, second] = [first, second].map(|packet| serde_json::to_vec(&packet).unwrap());
+    let bomb = gzip(&vec![b' '; ml_exp_core::cloud::exchange::MAX_BYTES + 1]);
+    let cut = gzip(&second)[..200].to_vec();
+    for (coding, body, status) in [
+        (None, first, 200),
+        (Some("gzip"), bomb, 422),
+        (Some("gzip"), cut, 422),
+        (Some("gzip"), second.clone(), 422),
+        (Some("br"), second.clone(), 422),
+        (Some("gzip"), gzip(&second), 200),
+        // A repeat after a lost answer, now plain.
+        (None, second, 200),
+    ] {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/worker-exchange/demo/train/attempt-001")
+            .header("authorization", format!("Bearer {token}"));
+        if let Some(coding) = coding {
+            request = request.header("content-encoding", coding);
+        }
+        let request = request.body(axum::body::Body::from(body)).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{coding:?}");
+        let offered = response.headers().get("accept-encoding").is_some();
+        assert_eq!(offered, status == 200);
+    }
+}

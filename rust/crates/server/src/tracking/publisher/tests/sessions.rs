@@ -16,6 +16,18 @@ fn a_synced_scope_costs_no_cloud_request_until_its_journal_grows() {
 }
 
 #[test]
+fn uploads_are_compressed_by_every_sdk_that_can() {
+    for old in [false, true] {
+        let mut fixture = Fixture::new(json!({"old_sdk":old}));
+        let scope = fixture.scope("train");
+        fixture.append(&scope, 1..=2);
+        settle(&mut fixture, &scope);
+        let cloud = fixture.cloud();
+        assert_eq!((&cloud["logs"], &cloud["gzip"]), (&json!(2), &json!(!old)));
+    }
+}
+
+#[test]
 fn a_missing_remote_run_is_never_created_by_a_resuming_request() {
     let fixture = Fixture::new(json!({}));
     let mut sdk = Sdk::open(&fixture.runtime.config.python).unwrap();

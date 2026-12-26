@@ -1,5 +1,6 @@
 //! Worker routes for artifacts, checkpoints and packets.
 use super::*;
+use std::io::Read;
 
 /// What a worker sends for its own Attempt: valid names, one token and one mapping.
 fn packet<T: serde::de::DeserializeOwned>(
@@ -97,15 +98,37 @@ pub(super) async fn receive(
         code: "INVALID_WORKER_EXCHANGE",
         detail: "invalid bounded worker packet",
     };
+    let body = unpacked(&headers, body).ok_or(invalid)?;
     let (token, packet): (_, Packet) = packet(&of, raw.as_deref(), &headers, &body, invalid)?;
     let (project, run, attempt) = of;
-    http_effect::execute(state, OnTimeout::Effect, move |api, now| {
+    let mut response = http_effect::execute(state, OnTimeout::Effect, move |api, now| {
         let cloud = api.cloud_only()?;
         let now = http_effect::rfc3339(now, invalid)?;
         let ack = cloud.receive(&project, &run, &attempt, &token, &packet, &now)?;
         serde_json::to_value(ack).map_err(|_| invalid)
     })
-    .await
+    .await?;
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    Ok(response)
+}
+
+/// The packet as its worker wrote it. A worker sends gzip only after an answer said that this
+/// server takes it. The size limit holds for the text too.
+fn unpacked(headers: &HeaderMap, body: Bytes) -> Option<Bytes> {
+    let Some(coding) = headers.get(header::CONTENT_ENCODING) else {
+        return Some(body);
+    };
+    if coding != "gzip" {
+        return None;
+    }
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(&body[..])
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .ok()?;
+    (text.len() <= MAX_BYTES).then(|| text.into())
 }
 
 /// A worker that could not start says why. The report is evidence only.

@@ -315,3 +315,97 @@ fn the_exchange_state_keeps_the_fields_of_the_last_release() {
         ]
     );
 }
+/// Answers one request per entry and returns what each one carried. An answer is its status
+/// and whether the server says that it takes gzip.
+fn answers(
+    listener: std::net::TcpListener,
+    ack: Vec<u8>,
+    answers: &[(&str, bool)],
+) -> Vec<(bool, Vec<u8>)> {
+    use std::io::{BufRead, BufReader};
+    let mut seen = Vec::new();
+    for (status, gzip) in answers {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let (mut length, mut packed) = (0, false);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                length = value.parse().unwrap();
+            }
+            packed |= line == "content-encoding: gzip";
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        seen.push((packed, body));
+        let coding = if *gzip {
+            "accept-encoding: gzip\r\n"
+        } else {
+            ""
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{coding}connection: close\r\ncontent-length: {}\r\n\r\n",
+            ack.len()
+        );
+        let mut stream = reader.into_inner();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&ack).unwrap();
+    }
+    seen
+}
+#[test]
+fn a_packet_is_compressed_only_for_a_server_that_said_it_takes_that() {
+    let temp = tempfile::tempdir().unwrap();
+    let package = finished(temp.path(), None, "seq 1 20000");
+    let mut state = State {
+        package_sha256: crate::cloud::package_sha(&package).unwrap(),
+        ..State::default()
+    };
+    let packet = packet(&package, &mut state).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let channel = exchange::Channel {
+        url: format!("http://{}/", listener.local_addr().unwrap()),
+        token: "b".repeat(64),
+    };
+    let ack = serde_json::to_vec(&Ack::for_packet(&packet).unwrap()).unwrap();
+    // The third answer is the one of an older server after a rollback.
+    let script = [
+        ("200 OK", true),
+        ("200 OK", true),
+        ("422 Unprocessable", false),
+        ("200 OK", false),
+        ("200 OK", false),
+    ];
+    let server = std::thread::spawn(move || answers(listener, ack, &script));
+    let transport = Https::new().unwrap();
+    let sent: Vec<_> = (0..script.len())
+        .map(|_| transport.send(&channel, &packet).is_ok())
+        .collect();
+    assert_eq!(sent, [true, true, false, true, true]);
+    let plain = serde_json::to_vec(&packet).unwrap();
+    let seen = server.join().unwrap();
+    let packed: Vec<_> = seen.iter().map(|(packed, _)| *packed).collect();
+    assert_eq!(packed, [false, true, true, false, false]);
+    for (packed, body) in seen {
+        if packed {
+            assert!(
+                body.len() < plain.len() / 2,
+                "{} {}",
+                body.len(),
+                plain.len()
+            );
+            let mut text = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut text)
+                .unwrap();
+            assert_eq!(text, plain);
+        } else {
+            assert_eq!(body, plain);
+        }
+    }
+}

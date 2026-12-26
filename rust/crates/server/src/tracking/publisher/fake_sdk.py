@@ -23,8 +23,13 @@ def write(value):
 
 
 class Settings:
+    model_fields = () if read().get("old_sdk") else ("x_file_stream_no_gzip",)
+
     def __init__(self, x_update_finish_state=True, **kwargs):
         self.ends = x_update_finish_state
+        self.plain = kwargs.pop("x_file_stream_no_gzip", None)
+        if self.plain is not None and not self.model_fields:
+            raise ValueError("unknown setting")
 
 
 class Summary:
@@ -183,6 +188,7 @@ def init(**kwargs):
     if kwargs["name"] is not None:
         data["runs"][identity]["name"] = kwargs["name"]
     data["runs"][identity]["state"] = "running"
+    data["gzip"] = kwargs["settings"].plain is False
     write(data)
     lag = data.get("resume_step_lag", 0) if kwargs["resume"] == "must" else 0
     return Handle(identity, lag, kwargs["settings"].ends)

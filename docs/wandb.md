@@ -167,6 +167,7 @@ checkpoint manifests and verified output receipts. It does not upload complete
 weights, datasets, recovery state or raw logs. Private commands, SSH settings,
 transfer credentials, signed URLs and object keys are excluded. The SDK disables
 host/git/code telemetry so API-server hardware is not reported as training usage.
+Uploads are compressed if the installed SDK has `x_file_stream_no_gzip` and W&B takes gzip.
 
 Saved JSONL can fill gaps; sampled stdout observations remain labelled incomplete.
 Missing history is not invented.
