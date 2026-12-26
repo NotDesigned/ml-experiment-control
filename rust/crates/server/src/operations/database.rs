@@ -155,6 +155,14 @@ impl Database {
         )
     }
 
+    /// Empties a log that an earlier process left. Every reader goes through what it holds.
+    pub fn empty_log(&self) -> Result<()> {
+        if self.path().exists() {
+            self.transaction(|_| Ok(()))?;
+        }
+        Ok(())
+    }
+
     fn read_transaction(connection: &Connection, action_id: &str) -> Result<Value> {
         let row = connection
             .query_row(

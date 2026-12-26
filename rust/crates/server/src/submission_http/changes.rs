@@ -243,7 +243,7 @@ pub(super) async fn change(
                     Err(Error {
                         status: 409,
                         code: "SUBMISSION_NOT_SENT",
-                        detail: "this job was never sent to its scheduler, so there is nothing to stop; the server does not send it by itself any more",
+                        detail: crate::error::NOT_SENT,
                     })
                 }
                 result => result,

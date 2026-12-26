@@ -3,7 +3,7 @@ use super::*;
 use crate::backends::slurm::service::SlurmExecRequest;
 
 /// Change the fake gateway before it answers.
-fn slow_gateway(root: &Path, before: &str, wait: &str) {
+pub(super) fn slow_gateway(root: &Path, before: &str, wait: &str) {
     let script = root.join("fake-ssh");
     let original = fs::read_to_string(&script).unwrap();
     assert_eq!(original.matches(before).count(), 1);

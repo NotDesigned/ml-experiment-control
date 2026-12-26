@@ -197,7 +197,9 @@ impl SshConfig {
         Ok(())
     }
     pub(crate) fn compressed_argv(&self) -> Vec<String> {
-        let mut argv = self.argv();
+        self.compressed(self.argv())
+    }
+    fn compressed(&self, mut argv: Vec<String>) -> Vec<String> {
         if self.ssh_binary.file_name() == Some(std::ffi::OsStr::new("ssh")) {
             argv.insert(1, "-C".into());
         }
@@ -213,6 +215,10 @@ impl SshConfig {
         cancelled: &AtomicBool,
     ) -> std::io::Result<process::Outcome> {
         let mut argv = self.connection();
+        // A worker shrinks to less than half, which counts on a slow line to a gateway.
+        if matches!(stdin, Input::File { .. }) {
+            argv = self.compressed(argv);
+        }
         argv.extend(remote);
         process::execute(process::Request {
             argv: &argv,

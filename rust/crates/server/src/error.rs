@@ -121,6 +121,7 @@ impl From<read_model::Error> for Error {
         }
     }
 }
+pub(crate) const NOT_SENT: &str = "this job was never sent to its scheduler, so there is nothing to stop; the server does not send it by itself any more";
 const ATTEMPT_NOT_TERMINAL: &str = "the job of this Run has not ended, and nothing else stands in the way; stop it with `ml-exp cancel`, or let `ml-exp resume` do that";
 impl From<crate::backends::slurm::service::Error> for Error {
     fn from(error: crate::backends::slurm::service::Error) -> Self {
@@ -132,6 +133,7 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "the original preparation is unavailable; no new identity was created",
             ),
             E::NotTerminal => (409, "ATTEMPT_NOT_TERMINAL", ATTEMPT_NOT_TERMINAL),
+            E::NotSent => (409, "SUBMISSION_NOT_SENT", NOT_SENT),
             E::DerivedRunNotEnded => (
                 409,
                 "DERIVED_RUN_NOT_ENDED",

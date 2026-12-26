@@ -27,6 +27,9 @@ struct Pending {
     digest: String,
     #[serde(skip)]
     phase: DispatchPhase,
+    /// Set once the submission is withdrawn. It ends the transfer that runs for it.
+    #[serde(skip)]
+    stop: Arc<AtomicBool>,
 }
 
 pub(super) struct Lane {
@@ -153,7 +156,7 @@ impl Service {
                             // later submission of this executor in the queue.
                             let mut s = Some(s);
                             while let Some(Err(error)) =
-                                s.take().map(|s| s.retire_dispatch(&id, &item.action))
+                                s.take().map(|s| s.retire_dispatch(&id, &item))
                             {
                                 eprintln!("Slurm dispatch {id} could not retire entry: {error}");
                                 std::thread::sleep(WRITE_AGAIN);
@@ -203,10 +206,14 @@ impl Service {
             .cloned()
     }
 
-    fn retire_dispatch(&self, id: &str, action: &str) -> Result<()> {
+    fn retire_dispatch(&self, id: &str, item: &Pending) -> Result<()> {
         let lane = &self.dispatchers.get().ok_or(Error::Configuration)?[id];
         let mut queue = lane.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.front().is_none_or(|p| p.action != action) {
+        // Withdrawn meanwhile, and perhaps sent again since, which is another entry.
+        if !queue.iter().any(|p| Arc::ptr_eq(&p.stop, &item.stop)) {
+            return Ok(());
+        }
+        if queue.front().is_none_or(|p| p.action != item.action) {
             return Err(Error::Conflict);
         }
         let mut next = queue.clone();
@@ -214,6 +221,34 @@ impl Service {
         lane.save(&self.slots, &next)?;
         *queue = next;
         Ok(())
+    }
+
+    /// Takes an accepted submission out of the queue, on disk first, unless it is on its way
+    /// to the scheduler. The phase and the queue change under one lock, so the dispatch
+    /// thread either claims the submission before this or never.
+    pub(super) fn withdraw(&self, action: &str) -> Result<bool> {
+        let Some(lanes) = self.dispatchers.get() else {
+            return Ok(false);
+        };
+        for lane in lanes.values() {
+            let mut queue = lane.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(item) = queue.iter().find(|p| p.action == action) else {
+                continue;
+            };
+            if item.phase == DispatchPhase::Submitting
+                || self.actions.observe(action)?["execution"]["status"] != "PREPARED"
+            {
+                return Ok(false);
+            }
+            let stop = item.stop.clone();
+            let mut next = queue.clone();
+            next.retain(|p| p.action != action);
+            lane.save(&self.slots, &next)?;
+            *queue = next;
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn dispatch_phase(&self, action: &str) -> Option<DispatchPhase> {
@@ -297,6 +332,7 @@ impl Service {
                     } else {
                         DispatchPhase::WaitingForDelivery
                     },
+                    stop: Default::default(),
                 });
                 lane.save(&self.slots, &next)?;
                 *queue = next;
@@ -312,6 +348,8 @@ impl Service {
         loop {
             match self.try_dispatch(id, item) {
                 Ok(()) => return,
+                // Nothing went wrong: a person took it back.
+                Err(_) if item.stop.load(std::sync::atomic::Ordering::Acquire) => return,
                 // A call for some other submission holds the service lock, perhaps to a gateway
                 // that does not answer. This one was accepted, so it stays until its approval
                 // ends.
@@ -368,7 +406,7 @@ impl Service {
                 expires: &now,
                 transition_id: &transition_id,
             },
-            &AtomicBool::new(false),
+            &item.stop,
         )?;
         Ok(())
     }

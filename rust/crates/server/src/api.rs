@@ -87,6 +87,11 @@ pub struct Api {
         std::sync::RwLock<std::collections::HashMap<(String, String), CachedRunListRow>>,
 }
 impl Api {
+    /// Empties the log of the Action database, where this server has one.
+    pub fn empty_action_log(&self) -> Option<Result<(), crate::operations::Error>> {
+        let actions = self.actions.as_ref()?;
+        Some(actions.database().empty_log())
+    }
     pub fn open(settings: read_config::Settings) -> Result<Self, read_config::Error> {
         settings.validate()?;
         let (registry, workspace_id) = read_config::workspace(&settings.registry_root)?;

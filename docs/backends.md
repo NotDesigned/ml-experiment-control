@@ -166,6 +166,9 @@ seconds, and sends the job once. `ml-exp status` shows the reason when it gives 
 
 `ml-exp cancel RUN` ends this as long as no job was sent. A Submission that is prepared but
 not sent answers `SUBMISSION_NOT_SENT`: nothing runs, and the server no longer sends it.
+This includes a Slurm submission whose worker or code is still on its way to the gateway.
+One that is being handed to the scheduler at that moment answers `SUBMISSION_BUSY`. Repeat
+the cancel then.
 
 A preparation that was given up has ended, even when its cause is gone. The same `submit`
 then only shows the reason again. Submit under a new Run name.

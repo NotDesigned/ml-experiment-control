@@ -3,6 +3,12 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.47 (2026-12-26)
+
+- `ml-exp cancel` takes back a Slurm submission at once while its files are still on their way to the cluster. It answered `SUBMISSION_BUSY` until the transfer had ended, which could take a quarter of an hour on a slow line. FB-f2cc3436fc89cd4f.
+- A new worker reaches a Slurm cluster in less than half the data. After each server release the first submission to a cluster waits for this transfer. FB-f2cc3436fc89cd4f.
+- The first `ml-exp ps` after a server restart answers sooner. The server empties the log of its Action database when it starts, not only with the next submission.
+
 ## 0.45.46 (2026-12-25)
 
 **Changed: `ml-exp submit --file`.** A setting of the experiment file now wins over the same setting of ml-exp.toml, as the guide always said, and one line names the settings of ml-exp.toml that were not used. ml-exp.toml used to win for the executor, GPUs, time, command, environment, data, tracking and most others. `keep_state = true` in ml-exp.toml still holds. Submissions without `--file` are not affected.

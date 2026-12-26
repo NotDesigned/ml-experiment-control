@@ -33,6 +33,7 @@ use creating::creation_request;
 pub(crate) use delivering::ModelAttempt;
 use frozen::edit_project_file;
 use interrupted::{http_app, http_app_with_service, http_request};
+use sharing::slow_gateway;
 use worker_reports::{CODE_CHILD, Delivering, Workers};
 
 const NOW: &str = "2026-10-28T00:00:00Z";

@@ -305,7 +305,7 @@ fn slow_slurm_delivery_is_accepted_once_before_sbatch() {
 }
 
 #[test]
-fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
+fn cancel_waits_for_a_submission_in_flight_then_reuses_cancel_record() {
     let d = Delivering::new();
     let service = Arc::new(d.service());
     let (now, transition_id) = crate::projects::transition_context().unwrap();
@@ -327,22 +327,20 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
     d.f.tools(&prepared);
     d.observed(&prepared, "24827");
 
-    let hold = d.f.root.path().join("cancel-hold");
+    // The first call asks whether the helper is ready. The second one submits, and its way
+    // to the gateway takes a while.
+    let root = d.f.root.path();
+    let (hold, log) = (root.join("cancel-hold"), root.join("calls"));
     fs::write(&hold, "").unwrap();
-    let script = d.f.root.path().join("fake-ssh");
-    let original = fs::read_to_string(&script).unwrap();
-    fs::write(
-        &script,
-        original.replacen(
-            "#!/bin/sh\n",
-            &format!(
-                "#!/bin/sh\nwhile test -f {}; do sleep 0.02; done\n",
-                quote(&hold)
-            ),
-            1,
+    slow_gateway(
+        root,
+        &format!("export {CHILD_ROOT}="),
+        &format!(
+            "if [ \"$(wc -l < {})\" -ge 2 ]; then while test -f {}; do sleep 0.02; done; fi\n",
+            quote(&log),
+            quote(&hold)
         ),
-    )
-    .unwrap();
+    );
     service.start_dispatchers().unwrap();
     let send = || {
         service
@@ -358,6 +356,12 @@ fn cancel_waits_for_real_dispatch_phase_then_reuses_cancel_record() {
     let view = send();
     assert_eq!(view["status"], "PREPARED");
     assert!(view["dispatch_phase"].is_string());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let asked = || fs::read_to_string(&log).map_or(0, |calls| calls.lines().count());
+    while asked() < 2 {
+        assert!(std::time::Instant::now() < deadline, "it was not submitted");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 
     let flag = AtomicBool::new(false);
     assert!(matches!(

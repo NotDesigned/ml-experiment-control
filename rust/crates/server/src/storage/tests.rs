@@ -227,3 +227,33 @@ fn many_small_commits_leave_a_short_wal_for_the_next_reader() {
         assert!(length < 300 * 1024, "{length} bytes after commit {i}");
     }
 }
+
+#[test]
+fn an_empty_commit_empties_a_log_that_an_earlier_process_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("left.sqlite");
+    let db = SqliteDatabase::new(&path).with_wal();
+    initialize(&db);
+    // Like a process that was killed: it never closed its connection.
+    let killed = Connection::open(&path).unwrap();
+    let big = "x".repeat(512 * 1024);
+    killed
+        .execute("UPDATE values_ SET value = ?1", [&big])
+        .unwrap();
+    std::mem::forget(killed);
+    let log = || {
+        fs::metadata(temp.path().join("left.sqlite-wal"))
+            .unwrap()
+            .len()
+    };
+    assert!(log() > 512 * 1024);
+    db.transaction(|| Ok::<_, Error>(()), |_| Ok(())).unwrap();
+    assert_eq!(log(), 0);
+    let kept: String = db
+        .read(|connection| {
+            let row = connection.query_row("SELECT value FROM values_", [], |row| row.get(0));
+            Ok::<_, Error>(row?)
+        })
+        .unwrap();
+    assert_eq!(kept, big);
+}

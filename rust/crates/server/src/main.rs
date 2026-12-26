@@ -329,6 +329,10 @@ async fn main() -> std::process::ExitCode {
     if let Ok(address) = listener.local_addr() {
         println!("{address}");
     }
+    // Before the observers start and the first lists come.
+    if let Some(Err(error)) = reads.as_ref().and_then(|api| api.empty_action_log()) {
+        eprintln!("the Action log stays as it is: {error}");
+    }
     let _observer = match polling.filter(|policy| policy.enabled) {
         Some(policy) => match reads
             .as_ref()

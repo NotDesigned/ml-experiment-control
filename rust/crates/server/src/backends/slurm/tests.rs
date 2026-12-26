@@ -369,3 +369,27 @@ fn prepare_submit_and_inspect_use_one_fixed_ssh_invocation_each_and_private_stdi
                 || value.contains(&prepare.intent().submission_token))
     );
 }
+
+#[test]
+fn a_file_for_the_gateway_is_compressed_on_the_way_and_nothing_else_is() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ssh = config(root.path(), "unused");
+    ssh.ssh_binary = root.path().join("ssh");
+    let program = "#!/bin/sh\ncat > /dev/null\nprintf %s \"$1\"\n";
+    fs::write(&ssh.ssh_binary, program).unwrap();
+    fs::set_permissions(&ssh.ssh_binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = root.path().join("worker");
+    fs::write(&worker, "bytes").unwrap();
+    let file = fs::File::open(&worker).unwrap();
+    let first_option = |stdin: ml_exp_io::process::Input<'_>| {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let outcome = ssh.run(["true".to_owned()], stdin, (64, 64), &flag);
+        String::from_utf8(outcome.unwrap().stdout.bytes).unwrap()
+    };
+    let upload = ml_exp_io::process::Input::File {
+        file: &file,
+        length: 5,
+    };
+    assert_eq!(first_option(upload), "-C");
+    assert_eq!(first_option(ml_exp_io::process::Input::Null), "-F");
+}

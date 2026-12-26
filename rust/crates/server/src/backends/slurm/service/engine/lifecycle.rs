@@ -231,6 +231,9 @@ impl Service {
                     }
                     self.deliver_restore(backend, &prepared, &facts.attempt, cancelled)
                 });
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::NotSent);
+                }
                 if let Err(cause) = self.note_delivery(&prepared, &delivery) {
                     crate::why::record_static(
                         file!(),
@@ -258,6 +261,10 @@ impl Service {
             action,
             ml_exp_core::slurm::delivery::DispatchPhase::Submitting,
         );
+        // From this phase on it can no longer be withdrawn, so this answer is final.
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::NotSent);
+        }
         // Held through the provider call and durable finish. A later explicit
         // reconcile can distinguish a dead claimant from an executor in flight.
         let execution_lock = self.lock()?;

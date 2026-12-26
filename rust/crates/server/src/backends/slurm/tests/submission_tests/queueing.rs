@@ -136,3 +136,62 @@ fn a_queue_whose_file_cannot_be_written_for_a_moment_goes_on() {
     until("the queue ended", || q.status(&second) == "VERIFIED");
     assert_eq!(q.d.sbatch_calls(), 2);
 }
+
+/// A worker can take many minutes to reach a gateway on a slow line.
+#[test]
+fn a_cancel_takes_back_a_submission_whose_files_are_still_on_their_way() {
+    let q = Queue::new();
+    let (first, prepared) = q.prepared("first");
+    let (second, next) = q.prepared("second");
+    q.d.f.tools(&next);
+    q.d.observed(&next, "24828");
+    // At the start one worker goes up for nobody in particular.
+    q.service.start_dispatchers().unwrap();
+    until("the worker did not go up", || {
+        Path::new(&q.d.worker_path()).exists() && Arc::strong_count(&q.service) == 1
+    });
+    let hold = q.d.f.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let wait = format!("while test -f {}; do sleep 0.02; done\n", quote(&hold));
+    slow_gateway(q.d.f.root.path(), "set -eu\n", &wait);
+    q.send(&first);
+    q.send(&second);
+    let phase = |action: &str| {
+        let view = q.service.get(action, &q.now).unwrap();
+        view["dispatch_phase"].clone()
+    };
+    until("the delivery did not start", || {
+        phase(&first) == "DELIVERING_WORKER"
+    });
+    let cancel = |action: &str| {
+        let confirmation = format!("CANCEL {action}");
+        let flag = AtomicBool::new(false);
+        q.service.cancel(action, &confirmation, &q.now, &flag)
+    };
+    assert!(matches!(cancel(&first), Err(ServiceError::NotSent)));
+    // It is gone from the disk too, so a restart does not send it.
+    let slots = q.directory().join("slots");
+    let backend = &prepared.request.intent().target.backend_id;
+    let saved = fs::read(slots.join(format!("dispatch-{backend}.json"))).unwrap();
+    let entries: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["action"], second);
+    // The transfer ends although the gateway still does not answer, so the next one starts.
+    until("the transfer went on", || {
+        phase(&second) == "DELIVERING_WORKER"
+    });
+    fs::remove_file(hold).unwrap();
+    until("the second one was not sent", || {
+        q.status(&second) == "VERIFIED"
+    });
+    assert_eq!(q.status(&first), "PREPARED");
+    assert_eq!(q.d.sbatch_calls(), 1);
+
+    // Sending it again is a new decision of the user's.
+    q.d.observed(&prepared, "24829");
+    q.send(&first);
+    until("the first one was not sent", || {
+        q.status(&first) == "VERIFIED"
+    });
+    assert_eq!(q.d.sbatch_calls(), 2);
+}

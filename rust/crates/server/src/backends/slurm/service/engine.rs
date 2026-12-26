@@ -42,6 +42,8 @@ pub enum Error {
     ObservationConflict,
     #[error("the job of this Run has not ended")]
     NotTerminal,
+    #[error("this submission was never sent to its scheduler")]
+    NotSent,
     #[error("attempt has not ended and drained its metrics")]
     DerivedRunNotEnded,
     #[error("backend results cannot be verified, collected or streamed")]

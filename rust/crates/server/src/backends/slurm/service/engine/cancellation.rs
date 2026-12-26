@@ -15,12 +15,16 @@ pub(super) enum Asked<'a> {
 }
 
 impl Service {
-    /// Delivery holds a queued Action for a while before the scheduler knows it.
-    /// Wait briefly, then answer busy. Nothing has been cancelled at that point.
-    fn wait_for_dispatch(&self, action: &str) -> Result<()> {
+    /// Delivery holds a queued Action for a while before the scheduler knows it. A person
+    /// takes it back at once. One that is just being submitted is awaited briefly, then the
+    /// answer is busy, and nothing has been cancelled.
+    fn wait_for_dispatch(&self, action: &str, asked: &Asked<'_>) -> Result<()> {
         for _ in 0..20 {
             if self.dispatch_phase(action).is_none() {
                 return Ok(());
+            }
+            if matches!(asked, Asked::User) && self.withdraw(action)? {
+                return Err(Error::NotSent);
             }
             let observed = self.actions.observe(action)?;
             if !matches!(
@@ -102,7 +106,7 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        self.wait_for_dispatch(action)?;
+        self.wait_for_dispatch(action, &asked)?;
         let _lock = self.lock()?;
         let prepared = self.load(action)?;
         let guard = self
