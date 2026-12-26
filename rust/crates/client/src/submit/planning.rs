@@ -162,11 +162,11 @@ pub(super) fn request(
     }
     if let Value::Object(run) = &mut run {
         run.extend(spec.extra.clone());
-        let only_alloc = run
-            .get("scheduling")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
-        if plan.allocation.is_none() && only_alloc && (plan.gpus > 0 || spec.allocation_from_config)
+        let scheduling = run.get("scheduling").and_then(Value::as_object);
+        let only_alloc = scheduling.is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
+        if plan.allocation.is_none()
+            && (scheduling.is_some_and(Map::is_empty)
+                || (only_alloc && (plan.gpus > 0 || spec.allocation_from_config)))
         {
             run.remove("scheduling");
         }

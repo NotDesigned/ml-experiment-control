@@ -306,6 +306,12 @@ pub(super) fn allocation(
                 .to_owned(),
         )),
         Some("slurm" | "baremetal" | "agent") if scheduling.is_some() => {
+            if scheduling
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                return Ok(None);
+            }
             let only_alloc = scheduling
                 .and_then(Value::as_object)
                 .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));

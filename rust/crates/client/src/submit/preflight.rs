@@ -47,24 +47,7 @@ pub fn preflight_with_seeds(
         chosen["kind"].as_str(),
         Some("slurm" | "baremetal" | "agent")
     ) {
-        if let Some(sched) = spec.extra.get("scheduling") {
-            let only_alloc = sched
-                .as_object()
-                .is_some_and(|m| m.len() == 1 && m.contains_key("allocation"));
-            if only_alloc {
-                let alloc_name = sched["allocation"].as_str().unwrap_or("allocation");
-                eprintln!(
-                    "note: ignoring PAI-only --allocation '{alloc_name}' on {} executor {chosen_id}",
-                    chosen["kind"].as_str().unwrap_or("Slurm")
-                );
-            } else {
-                return Err(Error::Submit(format!(
-                    "{chosen_id} is a {} executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {chosen_id})",
-                    chosen["kind"].as_str().unwrap_or("Slurm")
-                )));
-            }
-        }
-        None
+        naming::allocation(&spec, &chosen_id, chosen, gpus)?
     } else {
         spec.extra
             .get("scheduling")

@@ -193,6 +193,37 @@ fn a_pai_job_with_no_gpus_stays_as_it_was() {
     assert!(!frozen_run(&cpu, &plan).contains_key("scheduling"));
 }
 #[test]
+fn empty_file_scheduling_requests_no_cloud_options() {
+    let file = br#"{"run":{"executor":"pool","scheduling":{}}}"#;
+    let spec = spec_of(settings::complete(), Some(file)).unwrap();
+    for kind in ["slurm", "baremetal", "agent"] {
+        let executor = row("pool", kind);
+        let plan = on(&spec, &executor).unwrap();
+        assert_eq!(plan.allocation, None);
+        assert!(!frozen_run(&spec, &plan).contains_key("scheduling"));
+    }
+    let pai = row("pool", "pai-dlc");
+    let mut omitted = spec.clone();
+    omitted.extra.remove("scheduling");
+    assert_eq!(
+        on(&spec, &pai).unwrap().allocation,
+        on(&omitted, &pai).unwrap().allocation
+    );
+    for value in [
+        json!({"priority": 7}),
+        json!({"unknown": true}),
+        json!(false),
+    ] {
+        let mut invalid = spec.clone();
+        invalid.extra.insert("scheduling".into(), value);
+        assert!(matches!(
+            on(&invalid, &row("pool", "slurm")),
+            Err(Error::Submit(_))
+        ));
+    }
+}
+
+#[test]
 fn slurm_is_asked_nothing_new() {
     let spec = spec();
     let plan = on(&spec, &row("slurm-h100", "slurm")).unwrap();
