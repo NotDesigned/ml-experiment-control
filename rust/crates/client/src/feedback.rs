@@ -234,8 +234,8 @@ fn classify(
                 )
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
-            // The text is fixed in the program, so it holds nothing a user typed.
-            Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
+            // Keep observation feedback to a fixed label. The detail is not report-safe.
+            Error::Observation(_) => ("bug", "OBSERVATION_ERROR".into()),
             _ => ("bug", code(&error.code()).to_owned()),
         }
     } else if let Some(source) = err.source() {

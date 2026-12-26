@@ -126,6 +126,41 @@ impl ModelAttempt {
 }
 
 #[test]
+fn service_get_projects_failed_slurm_job_without_worker_receipt_or_logs() {
+    let attempt = ModelAttempt::new("exit 1");
+    let service = attempt.reopen();
+    let file = attempt.fixture.root.path().join("evidence");
+    let failed = fs::read_to_string(&file)
+        .unwrap()
+        .replace("|RUNNING|0:01|0:0", "|FAILED|00:00:17|1:0");
+    fs::write(file, failed).unwrap();
+    service
+        .refresh_scheduler(attempt.action(), NOW, &AtomicBool::new(false))
+        .unwrap();
+
+    let view = service.get(attempt.action(), NOW).unwrap();
+    assert_eq!(view["run_state"], "FAILED");
+    assert!(view["worker_observation"].is_null());
+    assert_eq!(
+        view["execution"]["result"]["observation"]["status"]["state"],
+        "FAILED"
+    );
+    assert_eq!(
+        view["execution"]["result"]["observation"]["status"]["raw_state"],
+        "FAILED"
+    );
+    assert_eq!(
+        view["execution"]["result"]["observation"]["status"]["exit_code"],
+        "1:0"
+    );
+    assert!(
+        view["execution"]["result"]["observation"]
+            .get("logs")
+            .is_none()
+    );
+}
+
+#[test]
 fn model_completion_receipt_order() {
     let graph = crate::model::graph("Completion");
     for (command, worker) in [("exit 0", "Clean"), ("exit 7", "Failed")] {
