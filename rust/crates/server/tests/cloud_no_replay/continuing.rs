@@ -351,35 +351,25 @@ fn a_request_that_can_never_be_met_is_refused_while_the_job_still_runs() {
 
 #[test]
 fn malformed_capacity_cache_preserves_evidence_failure_semantics() {
-    let f = Fixture::new(Kind::Pai);
-    let service = f.open();
-    let path = slots(&f).join(format!("capacity-{}.json", f.executor));
-    let base = json!({
-        "executor_id": f.executor,
-        "status": "OBSERVED",
-        "data": {"resources": {}},
-        "observed_at": Some(T_CREATE),
-        "checked_at": Some(T_CREATE),
-        "diagnostic": Value::Null,
-        "admission_guaranteed": false,
-    });
-    for (label, cache) in [
-        ("foreign executor", {
-            let mut value = base.clone();
-            value["executor_id"] = json!("other-executor");
-            value
-        }),
-        ("unknown field", {
-            let mut value = base.clone();
-            value["unexpected"] = json!("synthetic");
-            value
-        }),
-        ("damaged field", {
-            let mut value = base.clone();
-            value["admission_guaranteed"] = json!("yes");
-            value
-        }),
-    ] {
+    for label in ["foreign executor", "unknown field", "damaged field"] {
+        let f = Fixture::new(Kind::Pai);
+        let service = f.open();
+        let path = slots(&f).join(format!("capacity-{}.json", f.executor));
+        let mut cache = json!({
+            "executor_id": f.executor,
+            "status": "OBSERVED",
+            "data": {"resources": {}},
+            "observed_at": Some(T_CREATE),
+            "checked_at": Some(T_CREATE),
+            "diagnostic": Value::Null,
+            "admission_guaranteed": false,
+        });
+        match label {
+            "foreign executor" => cache["executor_id"] = json!("other-executor"),
+            "unknown field" => cache["unexpected"] = json!("synthetic"),
+            "damaged field" => cache["admission_guaranteed"] = json!("yes"),
+            _ => unreachable!(),
+        }
         private(&path, &cache);
         let error = service
             .capacity(f.executor, false, T_RECONCILE)
