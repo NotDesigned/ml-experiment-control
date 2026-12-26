@@ -233,7 +233,20 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
-            Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Submit(s) => {
+                let label = if command == "submit"
+                    && (s.contains("does not support")
+                        || s.contains("cannot enforce")
+                        || s.contains("requires OSS"))
+                {
+                    "SUBMIT_CAPABILITY_UNSUPPORTED"
+                } else if command == "submit" && s.contains("cannot be combined") {
+                    "SUBMIT_OPTION_CONFLICT"
+                } else {
+                    validation_label(command, s)
+                };
+                ("friction", label.into())
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),
