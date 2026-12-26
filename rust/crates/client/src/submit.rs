@@ -79,7 +79,7 @@ use saved::RUNS;
 pub(crate) use saved::instructions;
 pub use saved::{
     Hooks, Latest, Plan, base_image, latest, parse_data, parse_env, parse_time, parse_timeout,
-    parse_tracking, run_directory,
+    parse_tracking, remembered_project, run_directory,
 };
 use saved::{LATEST, records_root, remember, run_records, sent};
 #[cfg(test)]
