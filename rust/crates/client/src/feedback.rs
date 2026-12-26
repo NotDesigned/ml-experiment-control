@@ -233,7 +233,29 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
-            Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Submit(s) => {
+                let mut label = validation_label(command, s);
+                if command == "submit"
+                    && s == "--keep-state cannot be combined with --auto-purge-state"
+                {
+                    label = "SUBMIT_OPTION_CONFLICT".into();
+                } else if command == "submit" && label == "SUBMIT_VALIDATION" {
+                    if let Some((executor, reason)) = s.split_once(' ') {
+                        match reason {
+                            "cannot enforce --shared-data read-only mounts"
+                            | "Slurm launcher cannot enforce --shared-data read-only mounts; use an Apptainer executor"
+                            | "(Slurm) does not support --checkpoint-glob with the requested archive policy. Check executor capabilities or choose a scanning executor." => {
+                                label = "SUBMIT_CAPABILITY_UNSUPPORTED".into();
+                            }
+                            _ if ["slurm", "baremetal", "agent"].iter().any(|kind| {
+                                reason == format!("is a {kind} executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {executor})")
+                            }) => label = "SUBMIT_SCHEDULING_UNSUPPORTED".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                ("friction", label)
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),

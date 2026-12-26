@@ -299,6 +299,50 @@ fn classify_reported_submit_and_cancel_outcomes() {
 }
 
 #[test]
+fn submit_capability_and_option_failures_keep_fixed_causes() {
+    for (detail, label) in [
+        (
+            "the image build failed: compiler does not support this. No training job was submitted",
+            "SUBMIT_PREPARATION_FAILED",
+        ),
+        (
+            "unknown profile 'cannot be combined with another'",
+            "SUBMIT_VALIDATION",
+        ),
+        (
+            "pool is a slurm executor, which has no priority choice (hint: remove run.scheduling.priority when targeting pool)",
+            "SUBMIT_SCHEDULING_UNSUPPORTED",
+        ),
+        (
+            "shared dataset `corpus` is not registered on executor-x (none registered)",
+            "SUBMIT_SHARED_DATASET_NOT_FOUND",
+        ),
+        (
+            "executor-x cannot enforce --shared-data read-only mounts",
+            "SUBMIT_CAPABILITY_UNSUPPORTED",
+        ),
+        (
+            "executor-x Slurm launcher cannot enforce --shared-data read-only mounts; use an Apptainer executor",
+            "SUBMIT_CAPABILITY_UNSUPPORTED",
+        ),
+        (
+            "cross-executor --resume-from (source -> target) requires OSS artifacts/checkpoint archiving enabled on the server",
+            "SUBMIT_RESUME_INVALID",
+        ),
+        (
+            "--keep-state cannot be combined with --auto-purge-state",
+            "SUBMIT_OPTION_CONFLICT",
+        ),
+    ] {
+        let error = Error::Submit(detail.into());
+        assert_eq!(
+            classify("submit", None, Some(&error)).unwrap(),
+            ("friction", label.into())
+        );
+    }
+}
+
+#[test]
 fn a_name_that_looks_like_an_option_never_reaches_a_category() {
     for detail in [
         "--secret is not a valid Run name",
