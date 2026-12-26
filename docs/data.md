@@ -51,7 +51,7 @@ ml-exp data download asset.ACTUAL_HASH -o ./eval_suite.tar
 
 Pass datasets to `ml-exp submit` via `--data eval=@eval-v1` (or `[data]` in `ml-exp.toml`). Inside the container:
 - `DATASETS_JSON` maps each logical name (`"eval"`) to its verified read-only directory on backend storage; and
-- `./data/<name>` (`./data/eval`) is automatically symlinked in the Run's working directory so training code can read relative paths (`data/eval/...`) without platform-specific wrapper scripts.
+- `./data/<name>` (`./data/eval`) is automatically symlinked in the Run's working directory so training code can read relative paths (`data/eval/...`) without platform-specific wrapper scripts. There are two exceptions. On Slurm a Run whose code was delivered beside its image gets no such link, because all its Runs share that read-only copy of the code. A path `data/eval` that your own code already contains is kept. `DATASETS_JSON` is right everywhere.
 
 For multi-gigabyte datasets downloaded or tokenized directly on remote compute nodes (such as FineWeb `.bin` shards), write them under `$PROJECT_CACHE_DIR` (`<mount_root>/project-cache/<project>` on both PAI CPFS and Slurm shared storage), which persists across Runs and is never removed by per-Attempt `state/` purges. Concurrent `ml-exp submit` calls referencing the same unmaterialized `--data` asset automatically coalesce onto one copy job, and once `READY` every subsequent Run mounts the verified tree read-only without re-running copy jobs.
 
@@ -352,7 +352,7 @@ ml-exp submit --executor pai-h200 --gpus 1 --shared-data fineweb-edu -- python t
 
 PAI mounts it read-only at `/mnt/oss/NAME` with the personal role that the job already
 holds. `ML_EXP_SHARED_<NAME>` holds the path, `DATASETS_JSON` maps the name to it, and a
-Run also finds it at `./data/NAME`. `attach-eval` mounts what its Run mounted, on any
+Run also finds it at `./data/NAME`, unless its code has that path. `attach-eval` mounts what its Run mounted, on any
 executor that offers it. A `data_preparation` script finds only the path.
 
 The server asks the bucket whether the directory holds something before it creates a Run,

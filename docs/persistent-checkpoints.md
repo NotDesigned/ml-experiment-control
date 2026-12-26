@@ -12,7 +12,7 @@ These variables are the same on Slurm and PAI DLC:
 | Variable | Purpose |
 |---|---|
 | `DATA_DIR` | This Project's data directory on backend storage, or with `data_preparation` the verified tree that script wrote. See [data](data.md#paths-in-the-job) |
-| `DATASETS_JSON` | Declared `data` inputs: each name maps to its verified directory (also symlinked at `./data/<name>`). Set only when the Run declares `data` |
+| `DATASETS_JSON` | Declared `data` inputs: each name maps to its verified directory (also symlinked at `./data/<name>`, with [exceptions](data.md)). Set only when the Run declares `data` |
 | `PROJECT_CACHE_DIR` | Persistent shared writable cache directory for this Project (`<mount_root>/project-cache/<project>`) across Runs on both PAI CPFS and Slurm shared storage |
 | `MOUNTED_RUNS_JSON` | Read-only map of upstream Runs mounted via `--mount-run` (also symlinked at `./mounted_runs/<alias>`) |
 | `STATE_DIR` | This Attempt's persistent complete recovery generations |
