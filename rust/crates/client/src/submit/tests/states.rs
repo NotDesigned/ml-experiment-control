@@ -291,6 +291,17 @@ fn an_earlier_run_can_still_be_named() {
     remember(root.path(), &record("demo", "second"));
     remember(root.path(), &record("other", "second"));
     assert_eq!(latest(root.path()).unwrap().project, "other");
+    assert_eq!(
+        crate::submit::remembered_project(root.path(), "first")
+            .unwrap()
+            .as_deref(),
+        Some("demo")
+    );
+    assert!(crate::submit::remembered_project(root.path(), "second").is_err());
+    assert_eq!(
+        crate::submit::remembered_project(root.path(), "absent").unwrap(),
+        None
+    );
     let first = run_directory(root.path(), None, "first").unwrap();
     assert_eq!(latest(&first).unwrap().run_id, "first");
     assert!(
