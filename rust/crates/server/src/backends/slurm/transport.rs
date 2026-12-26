@@ -215,7 +215,7 @@ impl SshConfig {
         cancelled: &AtomicBool,
     ) -> std::io::Result<process::Outcome> {
         let mut argv = self.connection();
-        // A worker shrinks to less than half, which counts on a slow line to a gateway.
+        // This saves about 30 percent of a worker, which counts on a slow line to a gateway.
         if matches!(stdin, Input::File { .. }) {
             argv = self.compressed(argv);
         }

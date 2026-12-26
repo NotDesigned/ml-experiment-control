@@ -6,7 +6,7 @@ Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp -
 ## 0.45.47 (2026-12-26)
 
 - `ml-exp cancel` takes back a Slurm submission at once while its files are still on their way to the cluster. It answered `SUBMISSION_BUSY` until the transfer had ended, which could take a quarter of an hour on a slow line. FB-f2cc3436fc89cd4f.
-- A new worker reaches a Slurm cluster in less than half the data. After each server release the first submission to a cluster waits for this transfer. FB-f2cc3436fc89cd4f.
+- A new worker is compressed on its way to a Slurm cluster, which saved about 30 percent of the data in production. After each server release the first submission to a cluster waits for this transfer. FB-f2cc3436fc89cd4f.
 - The first `ml-exp ps` after a server restart answers sooner. The server empties the log of its Action database when it starts, not only with the next submission.
 
 ## 0.45.46 (2026-12-25)
