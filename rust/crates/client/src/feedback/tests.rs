@@ -234,11 +234,32 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
             "",
             0,
         );
+        let expected = if matches!(code, "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY") {
+            format!("RESULTS_{code}")
+        } else {
+            format!("HTTP {status} {code}")
+        };
         assert_eq!(
             classify("results", None, Some(&Error::Http(Box::new(failure)))),
-            Some((kind, format!("HTTP {status} {code}")))
+            Some((kind, expected))
         );
     }
+}
+
+#[test]
+fn results_unpublished_artifact_has_a_stable_friction_category() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        409,
+        Some("ARTIFACT_NOT_PUBLISHED"),
+        None,
+        b"{\"detail\":\"synthetic detail\"}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("results", None, Some(&Error::Http(Box::new(failure)))),
+        Some(("friction", "RESULTS_ARTIFACT_NOT_PUBLISHED".into(),))
+    );
 }
 
 #[test]
