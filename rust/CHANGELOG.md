@@ -8,6 +8,7 @@ Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp -
 The server needs less network traffic. Nothing changes in what is shown or how soon.
 
 - A PAI job compresses its reports, which repeat the ends of its logs every five seconds. A report of 279 KiB from production shrinks to 40 KiB. This holds for jobs that start after the upgrade; a running job keeps its worker.
+- PAI jobs keep the 12.6 MB worker on their shared storage for each other. Each job used to download it from the server after a release. This holds for environments built after the upgrade.
 - Uploads to W&B are compressed, to about a tenth in a local test with generated metrics.
 
 ## 0.45.47 (2026-12-26)

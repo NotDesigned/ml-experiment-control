@@ -110,6 +110,32 @@ fn a_worker_with_the_wrong_hash_is_refused_and_not_tried_again() {
     assert_eq!(thread.join().unwrap().len(), 1);
 }
 #[test]
+fn jobs_of_one_storage_download_a_worker_once_and_never_trust_a_changed_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let runs = temp.path().canonicalize().unwrap().join("runs");
+    let worker = b"the worker".to_vec();
+    let required = helper::sha256_bytes(&worker);
+    let package = serde_json::json!({"worker_sha256":required, "storage":{"runs":runs}});
+    let package = serde_json::to_vec(&package).unwrap();
+    let (url, thread) = server(vec![(200, worker.clone()); 4]);
+    let obtain = |package: &[u8]| obtain(package, &url, "tok", &required).unwrap();
+    // The storage is not there, and an older package names none.
+    assert_eq!(obtain(&package), worker);
+    assert!(!runs.exists());
+    fs::create_dir(&runs).unwrap();
+    assert_eq!(obtain(b"{}"), worker);
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
+    // The third download is the last one, until somebody changes the copy.
+    assert_eq!(obtain(&package), worker);
+    assert_eq!(obtain(&package), worker);
+    let copy = runs.join(SHARED).join(&required[7..]);
+    fs::write(&copy, b"another program").unwrap();
+    assert_eq!(obtain(&package), worker);
+    assert_eq!(fs::read(&copy).unwrap(), worker);
+    assert_eq!(obtain(&package), worker);
+    assert_eq!(thread.join().unwrap().len(), 4);
+}
+#[test]
 fn a_passing_failure_is_tried_again_and_a_refusal_is_not() {
     let good = b"the frozen worker".to_vec();
     let expected = helper::sha256_bytes(&good);

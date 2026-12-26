@@ -89,11 +89,15 @@ finds the same Runtime after any number of releases. The worker in the image is 
 - A new Run freezes the server's current worker as `native_cloud.worker_sha256`, which is
   also where the Run shows what it ran with. A Runtime records the one it was built with.
   A retry keeps the Run's worker.
-- `cloud-launch` first reads `worker_sha256` from the package, and nothing else in it, since
-  a later server's package may not decode in this worker. If its own hash differs, it
+- `cloud-launch` first reads `worker_sha256` from the package, and relies on nothing else in it,
+  since a later server's package may not decode in this worker. If its own hash differs, it
   downloads that worker from the Attempt's `/worker` exchange endpoint with the Attempt's
   token, retrying a passing failure for at most ten minutes, checks the hash, seals it in a
   memory file, checks that again, and `exec`s it with the same arguments.
+- Since 0.45.48 the worker in a new image also keeps the download as
+  `.worker-cache/<sha256>` in the directory of all Runs, where the next job reads it instead
+  of downloading. A copy with another hash is downloaded again. Any of these files may be
+  deleted at any time.
 - The worker `exec`ed must have that hash, or the job stops. Any failure stops before
   training and the job's log says why; lines start `ML_EXPD_WORKER_BOOTSTRAP=`.
 - A memory file needs no writable or executable directory and leaves nothing behind, and needs

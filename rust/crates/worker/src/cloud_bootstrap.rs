@@ -1,17 +1,20 @@
 //! The worker in an image is only a bootstrap. A package names the worker its Run froze,
 //! and when that is another one, this fetches it, proves it and becomes it, with the same
-//! arguments, before anything else happens. This reads nothing from a package except
+//! arguments, before anything else happens. This relies on nothing in a package except
 //! `worker_sha256`, because the package may come from a server far newer than this image.
+//! Where the package also names the storage of the Runs, jobs keep a copy of the worker there
+//! for each other, so not every job downloads it.
 //!
 //! The worker runs from a sealed memory file, which needs no writable or executable
 //! directory and leaves nothing behind. Where that is not possible, it goes in a local
-//! temporary directory. It never goes on shared storage: the Attempt's directory cannot
-//! exist yet, since `cloud::prepare` reads an existing one as a launch that began, and shared
-//! storage may be mounted noexec. Either way a restarted job downloads it again.
+//! temporary directory. It never runs from shared storage, which may be mounted noexec, and
+//! never goes in the Attempt's directory, since `cloud::prepare` reads an existing one as a
+//! launch that began.
 use crate::managed::{Error, Result};
 use ml_exp_core::{cloud::launch::MAX_WORKER_BYTES, slurm::helper};
+use ml_exp_io::directory::Directory;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
     os::unix::{
@@ -26,6 +29,8 @@ use std::{
 /// Set only by this module on the worker it starts, naming the hash that worker must have.
 const STARTED_AS: &str = "ML_EXPD_WORKER_BOOTSTRAPPED";
 const PROGRAM: &str = "ml-exp-worker-rs";
+/// Below the directory of all Runs, beside `.code-cache`. A worker is named by its hash.
+const SHARED: &str = ".worker-cache";
 /// Far longer than about 8 MiB takes, and a GPU waits for this. A stalled read tries again.
 const ONE_READ: Duration = Duration::from_secs(120);
 const ALL_READS: Duration = Duration::from_secs(600);
@@ -143,6 +148,33 @@ pub fn fetch(url: &str, token: &str, expected: &str) -> Result<Vec<u8>> {
             }
         }
     }
+}
+
+/// `None` if the package names no storage, or this job cannot use it.
+fn shared(package: &[u8]) -> Option<Directory> {
+    let package = ml_exp_core::json::mapping(package).ok()?;
+    let runs = Path::new(package.get("storage")?.get("runs")?.as_str()?);
+    let runs = Directory::open(runs, false).ok()?;
+    runs.child(OsStr::new(SHARED), true).ok()
+}
+/// The bytes of the required worker. Whoever can write to the storage cannot choose another
+/// program, because a copy with another hash is downloaded again and replaced.
+fn obtain(package: &[u8], url: &str, token: &str, required: &str) -> Result<Vec<u8>> {
+    let shared = shared(package);
+    let name = OsStr::new(&required["sha256:".len()..]);
+    let kept = shared
+        .as_ref()
+        .and_then(|shared| shared.read_regular(name, MAX_WORKER_BYTES).ok())
+        .filter(|bytes| helper::sha256_bytes(bytes) == required);
+    if let Some(bytes) = kept {
+        eprintln!("ML_EXPD_WORKER_BOOTSTRAP=SHARED {required}");
+        return Ok(bytes);
+    }
+    let bytes = fetch(url, token, required)?;
+    if let Some(Err(error)) = shared.map(|shared| shared.replace_regular(name, &bytes)) {
+        eprintln!("ML_EXPD_WORKER_BOOTSTRAP=NOT_SHARED {error}");
+    }
+    Ok(bytes)
 }
 
 fn install(directory: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
@@ -295,7 +327,7 @@ fn enter_as(
         .strip_suffix("/package")
         .ok_or_else(|| refused("the package address"))?;
     eprintln!("ML_EXPD_WORKER_BOOTSTRAP=FETCH {running} -> {required}");
-    let bytes = fetch(&format!("{base}/worker"), token, &required)?;
+    let bytes = obtain(package, &format!("{base}/worker"), token, &required)?;
     Err(become_worker(directories, &bytes, &required, arguments))
 }
 

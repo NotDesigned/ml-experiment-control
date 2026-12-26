@@ -78,16 +78,17 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The server says that it takes gzip, takes it, and holds the unpacked text to its limit.
-#[tokio::test]
-async fn a_worker_may_compress_its_reports() {
+#[test]
+fn a_worker_may_compress_its_reports() {
     use tower::ServiceExt;
     let gap = MetricGap::new();
     let first = gap.packet(1, None, (0, PAGE, PAGE + 9000), false);
     let page = (PAGE, 2 * PAGE, 2 * PAGE + 500);
     let second = gap.packet(2, Some(first.sha256().unwrap()), page, false);
     let token = gap.package.channel.token.clone();
-    let MetricGap { f, service, .. } = gap;
-    let app = routing_app(&f, routing_api(&f, None, Some(Arc::new(service))));
+    let api = routing_api(&gap.f, None, Some(Arc::new(gap.service)));
+    let app = routing_app(&gap.f, api);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let [first, second] = [first, second].map(|packet| serde_json::to_vec(&packet).unwrap());
     let bomb = gzip(&vec![b' '; ml_exp_core::cloud::exchange::MAX_BYTES + 1]);
     let cut = gzip(&second)[..200].to_vec();
@@ -109,7 +110,7 @@ async fn a_worker_may_compress_its_reports() {
             request = request.header("content-encoding", coding);
         }
         let request = request.body(axum::body::Body::from(body)).unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
+        let response = runtime.block_on(app.clone().oneshot(request)).unwrap();
         assert_eq!(response.status().as_u16(), status, "{coding:?}");
         let offered = response.headers().get("accept-encoding").is_some();
         assert_eq!(offered, status == 200);
