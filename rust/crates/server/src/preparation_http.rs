@@ -29,6 +29,10 @@ fn invalid() -> Error {
         detail: "invalid experiment configuration or exact preparation identity",
     }
 }
+
+fn cloud_preparation_missing(error: &crate::backends::cloud::Error) -> bool {
+    error.code == "CLOUD_SUBMISSION_NOT_FOUND"
+}
 fn external(slurm: &Option<Arc<slurm::Service>>) -> Option<ExternalExecutors> {
     slurm.as_deref().map(|service| ExternalExecutors {
         executors: service.executors(),
@@ -71,13 +75,15 @@ async fn discover(
     http_effect::execute(state, OnTimeout::NoEffect, move |api, now| {
         let preparation = match api.cloud() {
             Some(cloud) => cloud.experiment_for_run(&project, &run)?,
-            None => match api.submissions() {
-                Some(slurm) => slurm.experiment_for_run(&project, &run)?,
-                None => None,
-            },
+            None => None,
         };
         if let Some(value) = preparation {
             return Ok(value);
+        }
+        if let Some(slurm) = api.submissions() {
+            if let Some(value) = slurm.experiment_for_run(&project, &run)? {
+                return Ok(value);
+            }
         }
         let now = http_effect::rfc3339(now, invalid())?;
         match api.run_owner(&project, &run)? {
@@ -142,7 +148,13 @@ async fn show(
     }
     http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
         if let Some(cloud) = api.cloud() {
-            return cloud.experiment_status(&project, &id).map_err(Into::into);
+            match cloud.experiment_status(&project, &id) {
+                Ok(value) => return Ok(value),
+                Err(error) if !cloud_preparation_missing(&error) => {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
         }
         if let Some(slurm) = api.submissions() {
             return slurm.experiment_status(&project, &id).map_err(Into::into);
@@ -181,12 +193,24 @@ async fn advance(
             expires: &expires,
             transition_id: &transition,
         };
-        if api.cloud().is_none() {
-            if let Some(slurm) = api.submissions() {
-                return slurm
-                    .experiment_continue(&project, &id, &confirmation, context)
-                    .map_err(Into::into);
+        if let Some(cloud) = api.cloud() {
+            match cloud.experiment_status(&project, &id) {
+                Ok(_) => {}
+                Err(error) if cloud_preparation_missing(&error) => {
+                    if let Some(slurm) = api.submissions() {
+                        let _guard = Transition::claim(api, &id)?;
+                        return slurm
+                            .experiment_continue(&project, &id, &confirmation, context)
+                            .map_err(Into::into);
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
+        } else if let Some(slurm) = api.submissions() {
+            let _guard = Transition::claim(api, &id)?;
+            return slurm
+                .experiment_continue(&project, &id, &confirmation, context)
+                .map_err(Into::into);
         }
         // The server may be sending this very job. Its client then sees the result, and does
         // not send the same Submission beside it.
@@ -375,4 +399,26 @@ async fn arm_auto_submit(
             .map_err(Into::into)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cloud_preparation_missing;
+    use crate::backends::cloud::Error;
+
+    #[test]
+    fn only_missing_cloud_preparation_allows_slurm_fallback() {
+        let missing = Error {
+            code: "CLOUD_SUBMISSION_NOT_FOUND".into(),
+            http_status: Some(404),
+            uncertain: false,
+        };
+        let other = Error {
+            code: "CLOUD_ACTION_UNAVAILABLE".into(),
+            http_status: None,
+            uncertain: false,
+        };
+        assert!(cloud_preparation_missing(&missing));
+        assert!(!cloud_preparation_missing(&other));
+    }
 }
