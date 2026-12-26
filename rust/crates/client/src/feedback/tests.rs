@@ -310,6 +310,10 @@ fn submit_capability_and_option_failures_keep_fixed_causes() {
             "SUBMIT_CAPABILITY_UNSUPPORTED",
         ),
         (
+            "cross-executor --resume-from (source -> target) requires OSS artifacts/checkpoint archiving enabled on the server",
+            "SUBMIT_RESUME_INVALID",
+        ),
+        (
             "--keep-state cannot be combined with --auto-purge-state",
             "SUBMIT_OPTION_CONFLICT",
         ),

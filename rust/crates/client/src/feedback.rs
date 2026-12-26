@@ -234,18 +234,19 @@ fn classify(
                 )
             }
             Error::Submit(s) => {
-                let label = if command == "submit"
+                let label: String = if command == "submit"
+                    && !s.contains("--resume-from")
                     && (s.contains("does not support")
                         || s.contains("cannot enforce")
                         || s.contains("requires OSS"))
                 {
-                    "SUBMIT_CAPABILITY_UNSUPPORTED"
+                    "SUBMIT_CAPABILITY_UNSUPPORTED".into()
                 } else if command == "submit" && s.contains("cannot be combined") {
-                    "SUBMIT_OPTION_CONFLICT"
+                    "SUBMIT_OPTION_CONFLICT".into()
                 } else {
                     validation_label(command, s)
                 };
-                ("friction", label.into())
+                ("friction", label)
             }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
