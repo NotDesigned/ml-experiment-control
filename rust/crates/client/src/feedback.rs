@@ -234,22 +234,22 @@ fn classify(
                 )
             }
             Error::Submit(s) if command == "results" => {
-                let label = if s.starts_with("invalid Run reference ") {
-                    "RESULTS_RUN_REFERENCE_INVALID"
+                let label: String = if s.starts_with("invalid Run reference ") {
+                    "RESULTS_RUN_REFERENCE_INVALID".into()
                 } else if s.starts_with("use --attempt attempt-") {
-                    "RESULTS_ATTEMPT_INVALID"
+                    "RESULTS_ATTEMPT_INVALID".into()
                 } else if s.starts_with("specify PROJECT/RUN with --attempt") {
-                    "RESULTS_ATTEMPT_PROJECT_REQUIRED"
+                    "RESULTS_ATTEMPT_PROJECT_REQUIRED".into()
                 } else if s.starts_with("no submission for ") {
-                    "RESULTS_ATTEMPT_NOT_FOUND"
+                    "RESULTS_ATTEMPT_NOT_FOUND".into()
                 } else if s.starts_with("specify which Run") {
-                    "RESULTS_RUN_REQUIRED"
+                    "RESULTS_RUN_REQUIRED".into()
                 } else if s.starts_with("this Run is still being prepared") {
-                    "RESULTS_NOT_READY"
+                    "RESULTS_NOT_READY".into()
                 } else {
-                    return Some(("friction", validation_label(command, s)));
+                    validation_label(command, s)
                 };
-                ("friction", label.into())
+                ("friction", label)
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             Error::Observation(cause)
