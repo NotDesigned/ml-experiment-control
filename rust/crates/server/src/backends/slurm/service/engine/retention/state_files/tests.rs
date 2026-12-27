@@ -58,7 +58,7 @@ impl Fixture {
         service
     }
     /// What `cover_state` says when the gateway finds `answer`, and how often it uploaded.
-    fn look(&self, service: &Service, answer: &str, crc64: u64) -> (Result<Look>, usize) {
+    fn look(&self, service: &Service, answer: &str, crc64: u64) -> (Result<Cover>, usize) {
         let mut uploads = 0;
         let look = service.cover_state(
             &self.attempt.prepared,
@@ -103,16 +103,14 @@ fn a_leftover_is_copied_once_and_can_be_downloaded() {
     assert!(service.copied(p).unwrap().copy.is_none());
 
     let (look, uploads) = f.look(&service, &leftover(), 7);
-    let Look::Covered(Some((document, receipt))) = look.unwrap() else {
-        panic!("the file has a copy");
-    };
+    let (document, receipt) = look.unwrap().unwrap().pop().unwrap();
     assert_eq!((uploads, &document["step"]), (1, &json!(11)));
     receipt.validate(&document).unwrap();
 
     // After a restart the same file is not sent again.
     let service = f.open();
     let (look, uploads) = f.look(&service, &leftover(), 7);
-    assert!(matches!(look.unwrap(), Look::Covered(Some((known, _))) if known == document));
+    assert_eq!(look.unwrap().unwrap()[0].0, document);
     assert_eq!(uploads, 0);
 
     let view = service.retention_view(p, 1, 1).unwrap().unwrap();
@@ -143,13 +141,13 @@ fn a_file_without_a_possible_copy_holds_the_state_until_it_is_gone() {
     let held = |service: &Service| service.copied(p).unwrap().held;
     assert!(!held(&service));
     let (look, uploads) = f.look(&service, "\"Protected\"", 7);
-    assert!(matches!(look, Ok(Look::Held)));
+    assert_eq!(look.unwrap(), None);
     assert_eq!(uploads, 0);
     let service = f.open();
     assert!(held(&service));
     let view = service.retention_view(p, 1, 1).unwrap().unwrap();
     assert_eq!(view["state_files"], json!({"held":true}));
     let (look, _) = f.look(&service, "\"Idle\"", 7);
-    assert!(matches!(look, Ok(Look::Covered(None))));
+    assert_eq!(look.unwrap(), Some(Vec::new()));
     assert!(!held(&service));
 }

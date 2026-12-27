@@ -1,5 +1,5 @@
 //! Remove state that is archived and has no reader.
-use super::{state_files::Look, *};
+use super::*;
 
 impl Service {
     pub(in super::super) fn reconcile_retention(
@@ -91,9 +91,10 @@ impl Service {
             ));
         }
         if purge {
-            let look = if state.purging {
+            let cover = if state.purging {
                 // That removal may have taken some of the files, so it goes on with what it had.
-                self.copied(p).map(|copied| Look::Covered(copied.copy))
+                self.copied(p)
+                    .map(|copied| Some(copied.copy.into_iter().collect()))
             } else if self.supports_scanning(backend) {
                 self.current_worker(backend, stop).and_then(|worker| {
                     self.cover_state(p, &context, pattern, &archives, &mut |request| {
@@ -101,11 +102,11 @@ impl Service {
                     })
                 })
             } else {
-                Ok(Look::Covered(None))
+                Ok(Some(Vec::new()))
             };
-            match look {
-                Ok(Look::Covered(copy)) => archives.extend(copy),
-                Ok(Look::Held) => return wait(&mut state, UNARCHIVED_FILES, Some(DAY as u64)),
+            match cover {
+                Ok(Some(others)) => archives.extend(others),
+                Ok(None) => return wait(&mut state, UNARCHIVED_FILES, Some(DAY as u64)),
                 Err(_) => return wait(&mut state, "STATE_FILES_PENDING", Some(300)),
             }
         }

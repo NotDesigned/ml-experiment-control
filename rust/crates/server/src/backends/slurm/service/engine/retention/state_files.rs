@@ -20,12 +20,9 @@ pub(super) struct Copied {
     pub(super) copy: Option<(Value, Receipt)>,
 }
 
-#[derive(Debug)]
-pub(super) enum Look {
-    /// The removal may start, with this archive beside those of the checkpoints.
-    Covered(Option<(Value, Receipt)>),
-    Held,
-}
+/// The archives that a removal needs beside those of the checkpoints: none or one. `None`
+/// when a file cannot have a copy, so that nothing may be removed.
+pub(super) type Cover = Option<Vec<(Value, Receipt)>>;
 
 fn name(p: &Prepared) -> Result<String> {
     let b = &p.binding;
@@ -65,7 +62,7 @@ impl Service {
     }
 
     /// Nothing but a person can change what holds this state/, so it is looked at once a day.
-    pub(super) fn hold_state(&self, p: &Prepared) -> Result<Look> {
+    pub(super) fn hold_state(&self, p: &Prepared) -> Result<()> {
         let copied = self.copied(p)?;
         if !copied.held {
             self.save_copied(
@@ -76,7 +73,7 @@ impl Service {
                 },
             )?;
         }
-        Ok(Look::Held)
+        Ok(())
     }
 
     /// Copy every file that `archives` leave out. `send` asks the current worker on the
@@ -88,7 +85,7 @@ impl Service {
         pattern: &str,
         archives: &[(Value, Receipt)],
         send: &mut dyn FnMut(CheckpointSync) -> Result<SyncResult>,
-    ) -> Result<Look> {
+    ) -> Result<Cover> {
         let question = CheckpointSync::StateFiles(Box::new(StateFiles {
             state_root: context.state_root.clone(),
             pattern: pattern.into(),
@@ -96,7 +93,8 @@ impl Service {
         }));
         let answer = send(question)?;
         if matches!(answer, SyncResult::Protected) {
-            return self.hold_state(p);
+            self.hold_state(p)?;
+            return Ok(None);
         }
         let mut copied = self.copied(p)?;
         if copied.held {
@@ -104,14 +102,14 @@ impl Service {
             self.save_copied(p, &copied)?;
         }
         let ready = match answer {
-            SyncResult::Idle => return Ok(Look::Covered(None)),
+            SyncResult::Idle => return Ok(Some(Vec::new())),
             SyncResult::Ready(ready) => ready,
             _ => return Err(Error::CheckpointConflict),
         };
         let document =
             state_files_document(context, &ready).map_err(|_| Error::CheckpointConflict)?;
         if let Some(copy) = copied.copy.filter(|(known, _)| *known == document) {
-            return Ok(Look::Covered(Some(copy)));
+            return Ok(Some(vec![copy]));
         }
         let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
         let SyncResult::Uploaded {
@@ -132,16 +130,16 @@ impl Service {
             part_crc64,
             |document, parts| builder.verify_upload(document, parts),
         )?;
-        let copy = Some((document, receipt));
+        let copy = (document, receipt);
         self.save_copied(
             p,
             &Copied {
                 attempt_sha256: p.binding.attempt_sha256.clone(),
                 held: false,
-                copy: copy.clone(),
+                copy: Some(copy.clone()),
             },
         )?;
-        Ok(Look::Covered(copy))
+        Ok(Some(vec![copy]))
     }
 
     pub(super) fn state_files_view(&self, p: &Prepared) -> Result<Option<Value>> {

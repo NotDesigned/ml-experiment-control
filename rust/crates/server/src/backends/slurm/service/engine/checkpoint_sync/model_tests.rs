@@ -153,11 +153,12 @@ fn model_queue_parallel_backfill() {
     let attempt = ModelAttempt::new("exit 0");
     let service = Arc::new(attempt.reopen());
     attempt.complete_job(&service);
-    service
-        .checkpoint_queue
-        .lock()
-        .unwrap()
-        .schedule(AUTOMATIC, None, true);
+    {
+        // The long automatic upload belongs to a running job.
+        let mut queues = service.checkpoint_queue.lock().unwrap();
+        queues.schedule(AUTOMATIC, None, true);
+        queues.mark(AUTOMATIC, true);
+    }
     // Hold both I/O calls until the test observes them. No assumed thread order or upload duration.
     let (started, calls) = mpsc::channel();
     let (release_auto, auto) = mpsc::channel();
