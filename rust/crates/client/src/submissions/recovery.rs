@@ -33,7 +33,11 @@ pub(super) fn observe_ledger(
         {
             let recovery = if executing {
                 Recovery::Execution
-            } else if current["status"] == "EXECUTING" {
+            } else if matches!(
+                current["status"].as_str(),
+                Some("EXECUTING" | "RECONCILE_REQUIRED")
+            ) {
+                // A timed-out reconciliation may still commit the original claim.
                 Recovery::Claim
             } else {
                 Recovery::Once
