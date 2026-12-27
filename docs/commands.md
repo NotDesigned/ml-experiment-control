@@ -41,6 +41,20 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+`ml-exp wait` retries transient status reads per Run with bounded backoff,
+including the GET after an initial `UNKNOWN` refresh. Retries do not repeat
+the refresh or advance other Runs' schedules. With `--any --until terminal`,
+a busy Run stays pending and a failure in the same round takes precedence
+over success. At the deadline, wait checks pending Runs skipped in that round
+without an early refresh. If the batch remains undecided, a final read error
+or exhausted retry budget returns the request error instead of `WAIT_TIMEOUT`.
+
+After HTTP 503 `SUBMISSION_BUSY`, affected JSON rows show `submission_busy`
+by operation. `RECOVERED` means the same request succeeded after its latest
+busy response. `UNCONFIRMED` means no such success was seen. Neither determines
+the Run outcome. A Run's `TIMEOUT` differs from the wait deadline
+(`WAIT_TIMEOUT`). Query the same Run before retrying.
+
 `ml-exp ps` and `ml-exp list -A` give the total of all matching Runs, not only of the rows
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.

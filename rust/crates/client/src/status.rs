@@ -15,6 +15,7 @@ mod training;
 use summary::apply_run_state;
 use tracking::attach_tracking;
 pub use training::observe;
+pub(crate) use training::observe_with;
 use training::{annotate_publication, annotate_training};
 
 fn fail(message: &'static str) -> Error {

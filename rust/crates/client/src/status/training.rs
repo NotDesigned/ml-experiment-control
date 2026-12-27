@@ -322,7 +322,25 @@ pub fn observe(
     selection: Selection<'_>,
     details: bool,
 ) -> Result<Value, Error> {
-    let mut step = begin(client.base_url(), health, saved, selection, details)?;
+    observe_with(
+        client.base_url(),
+        health,
+        saved,
+        selection,
+        details,
+        |path| client.get(path),
+    )
+}
+
+pub(crate) fn observe_with(
+    base: &str,
+    health: &Value,
+    saved: Option<&Value>,
+    selection: Selection<'_>,
+    details: bool,
+    mut get: impl FnMut(&str) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let mut step = begin(base, health, saved, selection, details)?;
     loop {
         step = match step {
             Step::Complete(mut value) => {
@@ -334,7 +352,7 @@ pub fn observe(
                         observation::segment(value["project"].as_str().ok_or(Error::Response)?)?,
                         observation::segment(value["run_id"].as_str().ok_or(Error::Response)?)?
                     );
-                    match client.get(&path) {
+                    match get(&path) {
                         Ok(doc) => attach_tracking(&mut value, &doc),
                         Err(_) => value["tracking"] = json!({"status":"UNAVAILABLE"}),
                     }
@@ -342,7 +360,7 @@ pub fn observe(
                 return Ok(value);
             }
             Step::Read(read) => {
-                let response = client.get(read.path());
+                let response = get(read.path());
                 read.accept(response)?
             }
         };

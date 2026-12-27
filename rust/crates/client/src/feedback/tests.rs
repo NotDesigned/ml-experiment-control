@@ -183,6 +183,69 @@ fn a_rejected_submit_without_an_option_still_has_a_cause() {
 }
 
 #[test]
+fn wait_busy_preserves_observed_failure_without_assuming_recovery() {
+    use crate::wait::WaitResult;
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Printed(#[source] Box<dyn std::error::Error>);
+
+    let busy = || Some("HTTP 503 SUBMISSION_BUSY".to_owned());
+    assert_eq!(
+        classify("wait", busy(), None).unwrap().1,
+        "WAIT_SATISFIED with HTTP 503 SUBMISSION_BUSY"
+    );
+    let mut result = WaitResult {
+        exit_ok: false,
+        value: serde_json::json!({"status":"FAILED","runs":[
+            {"outcome":"FAILED","state":"FAILED","tail_logs":"private"},
+            {"outcome":"PENDING","state":"RUNNING"}
+        ]}),
+    };
+    let failed = result.failure().unwrap();
+    assert_eq!(
+        classify("wait", busy(), Some(failed.as_ref())),
+        Some((
+            "friction",
+            "WAIT_RUN_FAILED (FAILED) with HTTP 503 SUBMISSION_BUSY".into()
+        ))
+    );
+    assert_eq!(
+        classify("wait", None, Some(failed.as_ref())).unwrap().1,
+        "WAIT_RUN_FAILED"
+    );
+    result.value["runs"][0]["submission_busy"] = serde_json::json!({"RUN":"RECOVERED"});
+    let failed = result.failure();
+    let message = classify("wait", busy(), failed.as_deref()).unwrap().1;
+    assert_eq!(
+        message,
+        "WAIT_RUN_FAILED (FAILED) with HTTP 503 SUBMISSION_BUSY (FAILED_TARGET RUN RECOVERED)"
+    );
+    let event = Some("HTTP 502 API_ERROR".into());
+    assert_eq!(
+        classify("wait", event, failed.as_deref()).unwrap().1,
+        format!("{message} after HTTP 502 API_ERROR")
+    );
+    result.value["runs"] = serde_json::json!([
+        {"outcome":"FAILED","state":"TIMEOUT"},
+        {"outcome":"FAILED","state":"CANCELLED"},
+        {"outcome":"FAILED","state":"private"},
+        {"outcome":"FAILED","state":"SUCCEEDED","publication":{"status":"RELEASED"}}
+    ]);
+    let printed = Printed(result.failure().unwrap());
+    assert_eq!(
+        classify("wait", busy(), Some(&printed)).unwrap().1,
+        "WAIT_RUN_FAILED (CANCELLED,RESULTS_UNAVAILABLE,TIMEOUT,UNKNOWN) with HTTP 503 SUBMISSION_BUSY"
+    );
+    result.value["status"] = serde_json::json!("TIMEOUT");
+    assert_eq!(
+        classify("wait", busy(), result.failure().as_deref())
+            .unwrap()
+            .1,
+        "WAIT_TIMEOUT after HTTP 503 SUBMISSION_BUSY"
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(

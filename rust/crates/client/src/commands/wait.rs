@@ -43,19 +43,14 @@ pub(crate) fn handle(ctx: &Context<'_>, command: WaitArgs) -> CommandResult {
     let res = ml_exp_client::wait::run(client, &health, &targets, &opts, |msg| {
         eprintln!("{msg}");
     })?;
-    use ml_exp_client::feedback::WaitExit;
-    let failed = (!res.exit_ok).then_some(if res.value["status"] == "TIMEOUT" {
-        WaitExit::Timeout
-    } else {
-        WaitExit::Failed
-    });
+    let failed = res.failure();
     if ctx.json {
-        return finish(Output::Json(res.value), failed.map(Into::into));
+        return finish(Output::Json(res.value), failed);
     }
     let summary = presentation::wait_summary(&res.value);
     if let Some(exit) = failed {
         eprintln!("{summary}");
-        return Err(exit.into());
+        return Err(exit);
     }
     Ok(Output::Text(summary))
 }

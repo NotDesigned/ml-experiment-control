@@ -202,7 +202,13 @@ fn classify(
 ) -> Option<(&'static str, String)> {
     let Some(err) = err else {
         return event.map(|s| {
-            if s.starts_with("HTTP ") {
+            if command == "wait" && s == "HTTP 503 SUBMISSION_BUSY" {
+                // A sibling may satisfy --any while the busy read remains unresolved.
+                (
+                    "friction",
+                    "WAIT_SATISFIED with HTTP 503 SUBMISSION_BUSY".into(),
+                )
+            } else if s.starts_with("HTTP ") {
                 ("friction", format!("recovered: {s}"))
             } else {
                 ("friction", s)
@@ -215,6 +221,21 @@ fn classify(
         ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
     } else if command == "submit" && err.to_string() == "one or more batch Runs failed to submit" {
         ("bug", "SUBMIT_BATCH_FAILED".into())
+    } else if let Some(failed) = err.downcast_ref::<crate::wait::FailedWait>() {
+        const BUSY: &str = "HTTP 503 SUBMISSION_BUSY";
+        let cause = format!("WAIT_RUN_FAILED ({})", failed.states);
+        if !failed.busy.is_empty() {
+            let message = format!("{cause} with {BUSY} ({})", failed.busy);
+            if event.as_deref() == Some(BUSY) {
+                return Some(("friction", message));
+            }
+            // Keep a different final event alongside the observed busy request.
+            ("friction", message)
+        } else if let Some(http) = event.as_deref().filter(|s| s.starts_with("HTTP ")) {
+            return Some(("friction", format!("{cause} with {http}")));
+        } else {
+            return classify(command, event, err.source());
+        }
     } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
         (
             "friction",

@@ -250,6 +250,91 @@ pub struct WaitResult {
     pub exit_ok: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{exit}")]
+pub(crate) struct FailedWait {
+    #[source]
+    exit: crate::feedback::WaitExit,
+    pub(crate) states: String,
+    pub(crate) busy: String,
+}
+
+impl WaitResult {
+    pub fn failure(&self) -> Option<Box<dyn std::error::Error>> {
+        use crate::feedback::WaitExit;
+        if self.exit_ok {
+            return None;
+        }
+        if self.value["status"] == "TIMEOUT" {
+            return Some(WaitExit::Timeout.into());
+        }
+
+        // Only fixed labels from failed rows may reach feedback. A batch can
+        // include successful and still pending siblings as well.
+        let mut states = std::collections::BTreeSet::new();
+        let mut busy = std::collections::BTreeSet::new();
+        for row in self.value["runs"].as_array().into_iter().flatten() {
+            if let Some(reads) = row["submission_busy"].as_object() {
+                let role = if row["outcome"] == "FAILED" {
+                    "FAILED_TARGET"
+                } else {
+                    "SIBLING"
+                };
+                for op in [
+                    "RUN",
+                    "ATTEMPTS",
+                    "ATTEMPT",
+                    "COLLECTION",
+                    "TRACKING",
+                    "PREPARATION",
+                    "SUBMISSIONS",
+                    "PROGRESS",
+                    "STATUS",
+                    "LOOKUP",
+                    "REFRESH",
+                    "LOGS",
+                ] {
+                    let recovery = match reads.get(op).and_then(Value::as_str) {
+                        Some("RECOVERED") => "RECOVERED",
+                        Some("UNCONFIRMED") => "UNCONFIRMED",
+                        _ => continue,
+                    };
+                    busy.insert(format!("{role} {op} {recovery}"));
+                }
+            }
+            if row["outcome"] != "FAILED" {
+                continue;
+            }
+            states.insert(match row["state"].as_str() {
+                Some("FAILED") => "FAILED",
+                Some("CANCELLED") => "CANCELLED",
+                Some("PREEMPTED") => "PREEMPTED",
+                Some("TIMEOUT") => "TIMEOUT",
+                Some("UNVERIFIED") => "UNVERIFIED",
+                _ if matches!(
+                    row["publication"]["status"].as_str(),
+                    Some("RELEASING" | "RELEASED")
+                ) =>
+                {
+                    "RESULTS_UNAVAILABLE"
+                }
+                _ => "UNKNOWN",
+            });
+        }
+        if states.is_empty() {
+            return Some(WaitExit::Failed.into());
+        }
+        Some(
+            FailedWait {
+                exit: WaitExit::Failed,
+                states: states.into_iter().collect::<Vec<_>>().join(","),
+                busy: busy.into_iter().collect::<Vec<_>>().join(","),
+            }
+            .into(),
+        )
+    }
+}
+
 /// Maximum consecutive transient API/gateway failures tolerated by `ml-exp wait`
 /// before giving up (~105s total exponential backoff window across reverse-proxy
 /// reloads, brief `HTTP 502/503/504` blips, or transient network drops).
@@ -298,3 +383,10 @@ fn refresh_submission(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn busy_error() -> Error {
+    use ml_exp_core::diagnostic::HttpFailure;
+    let failure = HttpFailure::from_response(503, Some("SUBMISSION_BUSY"), None, b"", "", 0);
+    Error::Http(Box::new(failure))
+}
