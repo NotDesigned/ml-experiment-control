@@ -39,6 +39,33 @@ fn a_destination_is_absolute_and_never_climbs() {
     }
 }
 
+#[test]
+fn pai_sync_requires_a_directory_inside_the_download_jobs_writable_mount() {
+    let mounts = [
+        json!({"MountPath":"/volume", "MountAccess":"RW"}),
+        json!({"MountPath":"/reference", "MountAccess":"RO"}),
+        json!({"MountPath":"/volume/catalog", "MountAccess":"RO"}),
+    ];
+    for dst in [
+        "/unmounted/datasets/sample",
+        "/reference/sample",
+        "/volume/catalog/sample",
+        "/volume-copy/sample",
+        "/volume",
+        "/volume/",
+        "/volume/.",
+        "/volume/../outside",
+        "//volume/sample",
+    ] {
+        let error = pai_destination_mount(dst, &mounts).unwrap_err();
+        assert_eq!(error.status, 422, "{dst}");
+        assert_eq!(error.code, "INVALID_DATA_SYNC_REQUEST");
+    }
+    let dst = "/volume/datasets/sample";
+    assert!(pai_destination_mount(dst, &[]).is_err());
+    assert_eq!(pai_destination_mount(dst, &mounts).unwrap(), "/volume");
+}
+
 /// Writes a tree with a dangling link as one tar part with its manifest.
 const PACK_PY: &str = r#"
 import hashlib, json, os, pathlib, sys, tarfile

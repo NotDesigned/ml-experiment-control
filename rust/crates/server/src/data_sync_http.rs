@@ -94,6 +94,35 @@ fn plain_absolute(path: &str) -> bool {
             })
 }
 
+fn pai_destination_mount(dst: &str, mounts: &[Value]) -> Result<String, Error> {
+    let refused = || {
+        invalid(
+            "PAI --dst-path must be a directory below a writable CPFS mount. Omit --dst-path to use the dataset default.",
+        )
+    };
+    if !plain_absolute(dst)
+        || dst.starts_with("//")
+        || dst.contains('\0')
+        || dst.split('/').any(|part| part == ".")
+    {
+        return Err(refused());
+    }
+    let path = std::path::Path::new(dst);
+    // A more specific read-only mount takes precedence over its writable parent.
+    let (root, mount) = mounts
+        .iter()
+        .filter_map(|mount| {
+            let root = mount["MountPath"].as_str()?;
+            path.starts_with(root).then_some((root, mount))
+        })
+        .max_by_key(|(root, _)| root.len())
+        .ok_or_else(refused)?;
+    if path == std::path::Path::new(root) || mount["MountAccess"] != "RW" {
+        return Err(refused());
+    }
+    Ok(root.to_owned())
+}
+
 fn sync_file_name(sync_id: &str) -> Result<String, Error> {
     if sync_id.len() != 32 || !sync_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("invalid sync_id"));
@@ -288,17 +317,39 @@ print(json.dumps({"ok": True, "parts": len(up.parts), "total_bytes": up.total_by
 /// with retries and SHA256 verification), extracts atomically into `dst_path`, and
 /// sets read-only permissions (`0444`/`0555`).
 const DOWNLOAD_TAR_CHUNKS_PY: &str = r#"
-import atexit, concurrent.futures, hashlib, json, os, pathlib, shutil, socket, sys, tarfile, time, urllib.parse, urllib.request
+import atexit, concurrent.futures, hashlib, json, os, pathlib, shutil, socket, stat, sys, tarfile, time, urllib.parse, urllib.request
 
 cfg = json.loads(sys.argv[1]) if len(sys.argv) > 1 else json.load(sys.stdin)
 dst = pathlib.Path(cfg["dst_path"])
 get_urls = cfg["get_urls"]
+
+def verify_storage():
+    if not cfg.get("pai_mount"):
+        return
+    root = pathlib.Path(cfg["pai_mount"])
+    reason = "PAI destination must stay on the writable CPFS mount without symlinks"
+    if not root.is_mount() or root.resolve() != root or root not in dst.parents:
+        sys.exit(reason)
+    if os.statvfs(root).f_flag & os.ST_RDONLY:
+        sys.exit(reason)
+    device = root.stat().st_dev
+    current = root
+    for part in dst.relative_to(root).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode) or info.st_dev != device:
+            sys.exit(reason)
+
+verify_storage()
 if not cfg["replace"] and dst.exists() and (not dst.is_dir() or any(dst.iterdir())):
     sys.exit(f"{dst} already holds files, and data sync replaces only its own copy of this dataset; choose an empty or new path")
 if cfg.get("check_only"):
     sys.exit(0)
 staging = dst.parent / (".staging-" + dst.name + "-" + cfg["sync_id"][:8])
-staging.mkdir(parents=True, exist_ok=True)
+staging.mkdir(parents=True, exist_ok=not cfg.get("pai_mount"))
 atexit.register(shutil.rmtree, staging, ignore_errors=True)
 
 use_internal = False
@@ -399,6 +450,7 @@ def set_modes(top, directory, file):
                 os.chmod(path, file)
         os.chmod(root, directory)
 
+verify_storage()
 if dst.exists():
     for root, dirs, files in os.walk(dst):
         os.chmod(root, 0o755)
