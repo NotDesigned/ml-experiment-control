@@ -287,6 +287,88 @@ fn backfill_guidance_requires_a_positive_scheduler_probe() {
 }
 
 #[test]
+fn exhausted_creation_busy_follows_only_the_original_accepted_attempt() {
+    let busy = || {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                503,
+                Some("RUN_CREATION_BUSY"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    };
+    let id = "action-0123456789abcdef";
+    let preparation = "preparation-0123456789abcdef0123456789abcdef";
+    let pending = json!({
+        "project":"demo","run_id":"train","preparation_id":preparation,
+        "auto_submit":true,"auto_submitted":false,"status":"PREPARING",
+        "attempt_id":null,"submission":null
+    });
+    let saved = json!({
+        "submission_id":id,"project":"demo","run_id":"train",
+        "attempt_id":"attempt-001","status":"PREPARED","execution":{"status":"PREPARED"}
+    });
+    let mut ready = pending.clone();
+    ready["status"] = json!("READY");
+    ready["attempt_id"] = json!("attempt-001");
+    ready["submission"] = saved.clone();
+    let mut accepted = saved.clone();
+    accepted["ready"] = json!(false);
+    accepted["next_action"] = json!("WAIT");
+    accepted["dispatch_phase"] = json!("DELIVERING_CODE");
+
+    let mut views = [pending, ready.clone(), ready.clone()].into_iter();
+    let mut actions = [saved.clone(), accepted.clone()].into_iter();
+    let mut waits = 0;
+    let (found, current) = delivery::recover_busy(
+        busy(),
+        "demo",
+        "train",
+        preparation,
+        || Ok(views.next().unwrap()),
+        |requested| {
+            assert_eq!(requested, id);
+            Ok(actions.next().unwrap())
+        },
+        || waits += 1,
+    )
+    .unwrap();
+    assert_eq!(waits, 2);
+    assert_eq!(found, id);
+    let mut result = json!({"project":"demo","run_id":"train"});
+    describe_dispatch(&current, &mut result);
+    assert_eq!(result["status"], "SUBMITTING");
+    assert_eq!(failure(&result), None);
+
+    let rejected = |view: &Value, action: &Value| {
+        let error = delivery::recover_busy(
+            busy(),
+            "demo",
+            "train",
+            preparation,
+            || Ok(view.clone()),
+            |_| Ok(action.clone()),
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Http(f) if f.status == 503 && f.error_code == "RUN_CREATION_BUSY")
+        );
+    };
+    rejected(&ready, &saved);
+    for key in ["project", "run_id", "attempt_id", "submission_id"] {
+        let mut other = accepted.clone();
+        other[key] = json!("other");
+        rejected(&ready, &other);
+    }
+    ready["preparation_id"] = json!("other");
+    rejected(&ready, &accepted);
+}
+
+#[test]
 fn accepted_delivery_is_not_a_scheduler_confirmation() {
     let current = json!({"status":"PREPARED","execution":{"status":"PREPARED"},"ready":false,"next_action":"WAIT","dispatch_phase":"DELIVERING_CODE"});
     let mut result = json!({"status":"PREPARED","project":"demo","run_id":"first"});
