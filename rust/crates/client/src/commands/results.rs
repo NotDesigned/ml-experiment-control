@@ -85,7 +85,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             ml_exp_client::purge_state::set_keep_state_for_submission(client, &submission, true)?;
         }
         if let Some(dest) = output {
-            let val = artifacts::download_file(client, &submission, &rel_path, &dest, &health)?;
+            let val = artifacts::download_cat_file(client, &submission, &rel_path, &dest, &health)?;
             ctx.show(val, |_| {
                 format!(
                     "Pulled {}/{} -> {}",

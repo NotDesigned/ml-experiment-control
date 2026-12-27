@@ -69,8 +69,26 @@ pub fn download(
     output: &Path,
     health: &Value,
 ) -> Result<Value, Error> {
-    save(client, action, path, output, false, health)
+    save(
+        client,
+        action,
+        Selection::Exact(path),
+        output,
+        false,
+        health,
+    )
 }
+
+pub fn download_cat_file(
+    client: &Client,
+    action: &str,
+    path: &str,
+    output: &Path,
+    health: &Value,
+) -> Result<Value, Error> {
+    save(client, action, Selection::Cat(path), output, false, health)
+}
+
 /// Another file at `output` stays until the new one is complete and verified.
 pub(super) fn download_replacing(
     client: &Client,
@@ -79,32 +97,48 @@ pub(super) fn download_replacing(
     output: &Path,
     health: &Value,
 ) -> Result<Value, Error> {
-    save(client, action, path, output, true, health)
+    save(client, action, Selection::Exact(path), output, true, health)
 }
 fn save(
     client: &Client,
     action: &str,
-    path: &str,
+    selection: Selection<'_>,
     output: &Path,
     replace: bool,
     health: &Value,
 ) -> Result<Value, Error> {
     validate_action_id(action).map_err(|_| invalid())?;
-    if !artifacts::publication::export_path(path) {
-        return Err(invalid());
-    }
+    selection.validate()?;
     let output = destination(output)?;
     let value = observe(client, action, false, health)?;
     let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
     let receipt = &state.bundle.archive;
-    let record = receipt
-        .files
-        .iter()
-        .find(|f| f.path == path)
-        .ok_or(Error::Observation(
-            "requested file is absent from the verified archive inventory",
-        ))?;
-    let reused = match std::fs::symlink_metadata(&output) {
+    let (record, reused) = save_verified(
+        selection,
+        receipt,
+        &output,
+        replace,
+        state.available().map_err(|_| invalid())?,
+        || archive_reader(client, action, &value, receipt),
+    )?;
+    Ok(
+        json!({"submission_id":action,"source":"verified_result_archive","file":record,"local_file":output,
+        "local_file_verified":true,"reused_existing_file":reused,"archive_skipped":state.bundle.skipped,"acknowledgement_sent":false,"scheduler_mutation_performed":false}),
+    )
+}
+
+fn save_verified<'a, R: Read>(
+    selection: Selection<'_>,
+    receipt: &'a artifacts::ArchiveReceipt,
+    output: &Path,
+    replace: bool,
+    available: bool,
+    open: impl FnOnce() -> Result<R, Error>,
+) -> Result<(&'a artifacts::FileReceipt, bool), Error> {
+    let record = selection.find(&receipt.files).ok_or(Error::Observation(
+        "requested file is absent from the verified archive inventory",
+    ))?;
+    let reused = match std::fs::symlink_metadata(output) {
         // The link is replaced, not the file behind it.
         Ok(meta) if replace && meta.file_type().is_symlink() && output.is_file() => false,
         Ok(meta) => {
@@ -112,7 +146,7 @@ fn save(
                 return Err(invalid());
             }
             let (sha, size) =
-                ml_exp_io::artifacts::hash(&mut File::open(&output).map_err(|_| invalid())?)
+                ml_exp_io::artifacts::hash(&mut File::open(output).map_err(|_| invalid())?)
                     .map_err(|_| invalid())?;
             let same = sha == record.sha256 && size == record.bytes;
             if !same && !replace {
@@ -126,29 +160,31 @@ fn save(
         Err(_) => return Err(invalid()),
     };
     if !reused {
-        if !state.available().map_err(|_| invalid())? {
+        if !available {
             return Err(Error::Observation(
                 "result archive is unavailable; original backend-file recovery is a separate operation",
             ));
         }
         let mut temporary = tempfile::NamedTempFile::new_in(output.parent().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
-        let mut source = archive_reader(client, action, &value, receipt)?;
-        ml_exp_io::artifacts::copy_result_file(&mut source, receipt, path, temporary.as_file_mut())
-            .map_err(|_| invalid())?;
+        let mut source = open()?;
+        ml_exp_io::artifacts::copy_result_file(
+            &mut source,
+            receipt,
+            &record.path,
+            temporary.as_file_mut(),
+        )
+        .map_err(|_| invalid())?;
         temporary.as_file().sync_all().map_err(|_| invalid())?;
         let saved = if replace {
-            temporary.persist(&output)
+            temporary.persist(output)
         } else {
-            temporary.persist_noclobber(&output)
+            temporary.persist_noclobber(output)
         };
         saved.map_err(|_| Error::Observation("destination changed; no file was overwritten"))?;
         ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
-    Ok(
-        json!({"submission_id":action,"source":"verified_result_archive","file":record,"local_file":output,
-        "local_file_verified":true,"reused_existing_file":reused,"archive_skipped":state.bundle.skipped,"acknowledgement_sent":false,"scheduler_mutation_performed":false}),
-    )
+    Ok((record, reused))
 }
 
 /// Read a single file from a verified result archive into memory (bounded by `max_bytes`).
@@ -162,16 +198,8 @@ pub fn cat(
 ) -> Result<Value, Error> {
     use std::io::{Seek, SeekFrom};
     validate_action_id(action).map_err(|_| invalid())?;
-    let trimmed = requested_path.trim().trim_start_matches("./");
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.contains('\0')
-        || trimmed.split('/').any(|seg| seg == "..")
-    {
-        return Err(Error::Submit(format!(
-            "invalid relative path for cat: {requested_path}"
-        )));
-    }
+    let selection = Selection::Cat(requested_path);
+    selection.validate()?;
     let value = observe(client, action, false, health)?;
     let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
     if !state.available().map_err(|_| invalid())? {
@@ -182,60 +210,48 @@ pub fn cat(
         ));
     }
     let receipt = &state.bundle.archive;
-    let candidate_without_outputs = trimmed.strip_prefix("outputs/").unwrap_or(trimmed);
-    let candidate_with_outputs = format!("outputs/{candidate_without_outputs}");
-    let record = receipt
-        .files
-        .iter()
-        .find(|f| f.path == trimmed)
-        .or_else(|| {
-            receipt
-                .files
+    let record = selection.find(&receipt.files).ok_or_else(|| {
+        let is_cache = |p: &str| {
+            let t = p.trim_start_matches("./").trim_start_matches('/');
+            t.starts_with("cache/")
+                || t.starts_with(".cache/")
+                || t.starts_with("triton/")
+                || t.starts_with(".triton/")
+                || t.starts_with("__pycache__/")
+                || t.starts_with("wandb/")
+                || t.contains("/triton/")
+                || t.contains("/__pycache__/")
+        };
+        let mut candidates: Vec<&str> = receipt.files.iter().map(|f| f.path.as_str()).collect();
+        candidates.sort_by_key(|p| {
+            let depth = p.bytes().filter(|&b| b == b'/').count();
+            (is_cache(p), depth, *p)
+        });
+        let non_cache_count = candidates.iter().filter(|p| !is_cache(p)).count();
+        let sample: Vec<&str> = if non_cache_count > 0 {
+            candidates
                 .iter()
-                .find(|f| f.path == candidate_without_outputs || f.path == candidate_with_outputs)
-        })
-        .ok_or_else(|| {
-            let is_cache = |p: &str| {
-                let t = p.trim_start_matches("./").trim_start_matches('/');
-                t.starts_with("cache/")
-                    || t.starts_with(".cache/")
-                    || t.starts_with("triton/")
-                    || t.starts_with(".triton/")
-                    || t.starts_with("__pycache__/")
-                    || t.starts_with("wandb/")
-                    || t.contains("/triton/")
-                    || t.contains("/__pycache__/")
-            };
-            let mut candidates: Vec<&str> = receipt.files.iter().map(|f| f.path.as_str()).collect();
-            candidates.sort_by_key(|p| {
-                let depth = p.bytes().filter(|&b| b == b'/').count();
-                (is_cache(p), depth, *p)
-            });
-            let non_cache_count = candidates.iter().filter(|p| !is_cache(p)).count();
-            let sample: Vec<&str> = if non_cache_count > 0 {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|p| !is_cache(p))
-                    .take(12)
-                    .collect()
+                .copied()
+                .filter(|p| !is_cache(p))
+                .take(12)
+                .collect()
+        } else {
+            candidates.iter().copied().take(12).collect()
+        };
+        let suffix = if receipt.files.len() > sample.len() {
+            format!(" (+{} more)", receipt.files.len() - sample.len())
+        } else {
+            String::new()
+        };
+        Error::Submit(format!(
+            "file '{requested_path}' not found in verified archive. Available: {}{suffix}",
+            if sample.is_empty() {
+                "(empty archive)".into()
             } else {
-                candidates.iter().copied().take(12).collect()
-            };
-            let suffix = if receipt.files.len() > sample.len() {
-                format!(" (+{} more)", receipt.files.len() - sample.len())
-            } else {
-                String::new()
-            };
-            Error::Submit(format!(
-                "file '{requested_path}' not found in verified archive. Available: {}{suffix}",
-                if sample.is_empty() {
-                    "(empty archive)".into()
-                } else {
-                    sample.join(", ")
-                }
-            ))
-        })?;
+                sample.join(", ")
+            }
+        ))
+    })?;
     let mut temp = tempfile::tempfile().map_err(|_| invalid())?;
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::copy_result_file(&mut reader, receipt, &record.path, &mut temp)
@@ -319,4 +335,75 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cat_save_preserves_spaces_before_trying_trimmed_names() {
+        use std::io::Seek;
+
+        let source = tempfile::tempdir().unwrap();
+        let root = Directory::open(source.path(), false).unwrap();
+        for (name, data) in [
+            ("score", "plain"),
+            ("score ", "trailing"),
+            (" score", "leading"),
+        ] {
+            root.publish_new(name.as_ref(), data.as_bytes()).unwrap();
+        }
+        let mut archive = tempfile::tempfile().unwrap();
+        let (sha256, bytes, files, _) =
+            ml_exp_io::artifacts::pack(&root, &mut archive, &Default::default()).unwrap();
+        let receipt = artifacts::ArchiveReceipt {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            object_key: format!("demo/train/attempt-001/{sha256}.tar"),
+            sha256,
+            bytes,
+            files,
+        };
+        // The tar member is outputs/score, but the receipt lists score.
+        let member = "outputs/score";
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("saved");
+        for miss in [Selection::Exact(member), Selection::Cat("outputs/missing")] {
+            let error =
+                save_verified(miss, &receipt, &target, false, true, || Ok(&archive)).unwrap_err();
+            let missing = "requested file is absent from the verified archive inventory";
+            assert!(matches!(error, Error::Observation(reason) if reason == missing));
+            assert!(!target.exists());
+        }
+        for (request, expected) in [
+            (member, "plain"),
+            ("outputs/score ", "trailing"),
+            ("./outputs/ score", "leading"),
+            ("./ score ", "leading"),
+            ("score ", "trailing"),
+            ("score", "plain"),
+            (" outputs/score  ", "plain"),
+        ] {
+            let selection = Selection::Cat(request);
+            selection.validate().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("saved");
+            archive.rewind().unwrap();
+            let (_, reused) =
+                save_verified(selection, &receipt, &output, false, true, || Ok(&archive)).unwrap();
+            assert!(!reused);
+            assert_eq!(std::fs::read_to_string(output).unwrap(), expected);
+        }
+
+        let prefixed =
+            ["score", "outputs/ score", "outputs/score "].map(|path| artifacts::FileReceipt {
+                path: path.into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            });
+        assert_eq!(Selection::Cat(" score").find(&prefixed), Some(&prefixed[1]));
+        assert_eq!(Selection::Cat("score ").find(&prefixed), Some(&prefixed[2]));
+    }
 }
