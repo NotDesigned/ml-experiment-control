@@ -132,7 +132,32 @@ pub fn collect_files(
             return Ok(Collection::Published(list));
         }
     }
-    let response = observe(client, action, true, health)?;
+    let response = match observe(client, action, true, health) {
+        Ok(response) => response,
+        Err(error) => {
+            // Background collection may still publish after a failed helper reply.
+            // Only inspect the same submission. Never send a second collect here.
+            let start = Instant::now();
+            let budget = Duration::from_secs(wait.unwrap_or_default()).min(client.result_wait);
+            return crate::transport::poll_archive(
+                Err(error),
+                budget,
+                || start.elapsed(),
+                std::thread::sleep,
+                || {
+                    published_files(client, action, health)?.map_or(Ok(None), |list| {
+                        if list["download_available"] == true {
+                            Ok(Some(Collection::Published(list)))
+                        } else {
+                            Err(Error::Observation(
+                                "published archive is unavailable for download",
+                            ))
+                        }
+                    })
+                },
+            );
+        }
+    };
     if response["status"] != "COLLECTING" {
         return files(client, action, health).map(Collection::Published);
     }
@@ -146,56 +171,150 @@ pub fn collect_files(
             collector_message(&summary)
         );
     }
+    let start = Instant::now();
     wait_for_publication(
         action,
         response,
-        seconds,
-        Duration::from_secs(5),
+        PublicationWait::new(seconds, client.result_wait),
+        || start.elapsed(),
+        std::thread::sleep,
         || published_files(client, action, health),
         || observe(client, action, true, health),
     )
 }
 
-/// The job behind `reply` is asked again now and then. The server never starts a second one.
+struct PublicationWait {
+    total: Duration,
+    refresh_limit: Option<Duration>,
+}
+
+impl PublicationWait {
+    fn new(seconds: u64, result_wait: Duration) -> Self {
+        Self {
+            total: Duration::from_secs(seconds),
+            // State commands keep their own timeout.
+            refresh_limit: (!result_wait.is_zero()).then_some(Duration::from_secs(180)),
+        }
+    }
+
+    fn can_refresh(&self, elapsed: Duration) -> bool {
+        self.refresh_limit.is_none_or(|limit| elapsed < limit)
+    }
+}
+
 fn wait_for_publication(
     action: &str,
     mut reply: Value,
-    seconds: u64,
-    pause: Duration,
+    wait: PublicationWait,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
     mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
     mut ask: impl FnMut() -> Result<Value, Error>,
 ) -> Result<Collection, Error> {
     const READS_PER_QUESTION: usize = 6;
-    let start = Instant::now();
     let request_id = reply["synchronization"]["request_id"].clone();
+    let mut failed = false;
     for read in 1.. {
-        // Each job publishes before it ends, so an archive missing after both ends stays so.
-        let ended = both_ended(&reply);
         if let Some(list) = read_archive()? {
             return Ok(Collection::Published(list));
         }
-        if ended {
+        if both_ended(&reply) {
             return Ok(Collection::Pending(collector(action, &reply)));
         }
-        let remaining = Duration::from_secs(seconds).saturating_sub(start.elapsed());
+        let remaining = wait.total.saturating_sub(elapsed());
         if remaining.is_zero() {
             break;
         }
-        std::thread::sleep(remaining.min(pause));
-        if read % READS_PER_QUESTION == 0 {
-            // A question without an answer says nothing about the job.
-            reply = ask().unwrap_or(reply);
+        sleep(remaining.min(Duration::from_secs(5)));
+        if !failed && read % READS_PER_QUESTION == 0 && wait.can_refresh(elapsed()) {
+            match ask() {
+                Ok(status) => reply = status,
+                // Only results switches to GET alone after a failed refresh.
+                // State keeps polling the same collector until its deadline.
+                Err(_) => failed = wait.refresh_limit.is_some(),
+            }
         }
     }
-    let status = ask();
-    // Publication can race the status read, even when that read fails.
-    if let Some(list) = read_archive()? {
-        return Ok(Collection::Published(list));
+    // State also checks once at timeout, even after a transient failure.
+    if !failed && wait.can_refresh(elapsed()) {
+        match ask() {
+            Ok(status) => reply = status,
+            Err(_) => failed = true,
+        }
+        // Publication can race the status read, even when that read fails.
+        if let Some(list) = read_archive()? {
+            return Ok(Collection::Published(list));
+        }
     }
-    Ok(Collection::Pending(match status {
-        Ok(reply) => collector(action, &reply),
-        Err(_) => json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true}),
+    Ok(Collection::Pending(if failed {
+        json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true})
+    } else {
+        collector(action, &reply)
     }))
+}
+
+#[test]
+fn collecting_results_extend_only_gets_and_never_repeat_a_failed_post() {
+    use std::cell::{Cell, RefCell};
+
+    for (seconds, fail, published) in [
+        (720, false, true),
+        (720, true, true),
+        (720, false, false),
+        (90, true, false),
+    ] {
+        let now = Cell::new(Duration::ZERO);
+        let requests = RefCell::new(Vec::new());
+        let archive = json!({"download_available":true, "files":[]});
+        let reply = json!({"status":"COLLECTING","synchronization":{"request_id":"a".repeat(32)}});
+        let result = wait_for_publication(
+            "action-0123456789abcdef",
+            reply.clone(),
+            PublicationWait::new(seconds, Duration::from_secs(seconds)),
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+            || {
+                let time = now.get().as_secs();
+                requests.borrow_mut().push((time, "GET"));
+                Ok((published && time >= 600).then(|| archive.clone()))
+            },
+            || {
+                let time = now.get().as_secs();
+                requests.borrow_mut().push((time, "POST"));
+                if fail && time == 60 {
+                    return Err(Error::Http(Box::new(
+                        ml_exp_core::diagnostic::HttpFailure::from_response(
+                            503,
+                            Some("ARTIFACTS_UNAVAILABLE"),
+                            None,
+                            b"{}",
+                            "",
+                            0,
+                        ),
+                    )));
+                }
+                Ok(reply.clone())
+            },
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        let end = if published { 600 } else { seconds };
+        for time in (0..=end).step_by(5) {
+            if [30, 60, 90, 120, 150].contains(&time) && (!fail || time <= 60) {
+                expected.push((time, "POST"));
+            }
+            expected.push((time, "GET"));
+        }
+        assert_eq!(requests.into_inner(), expected);
+        if published {
+            assert_eq!(result.require_archive().unwrap(), archive);
+        } else {
+            let error = result.require_archive().unwrap_err().to_string();
+            assert!(error.contains("timed out"));
+            assert_eq!(error.contains("status read failed"), fail);
+        }
+    }
 }
 
 #[test]
@@ -209,8 +328,9 @@ fn timeout_rechecks_publication_even_when_status_is_unreadable() {
         let result = wait_for_publication(
             "action-0123456789abcdef",
             json!({"synchronization":sync}),
-            0,
-            Duration::ZERO,
+            PublicationWait::new(0, Duration::ZERO),
+            || Duration::ZERO,
+            |_| panic!("unexpected sleep"),
             || {
                 reads.set(reads.get() + 1);
                 Ok((available && reads.get() == 3).then(|| archive.clone()))
@@ -274,6 +394,46 @@ fn collecting(state: &str, run_ended: Value) -> Value {
 }
 
 #[test]
+fn state_recovers_at_the_next_refresh_or_final_check_and_reports_the_terminal_job() {
+    use std::cell::Cell;
+
+    for (timeout, recovered_at) in [(600, 60), (45, 45)] {
+        let now = Cell::new(Duration::ZERO);
+        let mut refreshes = Vec::new();
+        let result = wait_for_publication(
+            "action-0123456789abcdef",
+            collecting("RUNNING", json!(true)),
+            PublicationWait::new(timeout, Duration::ZERO),
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+            || Ok(None),
+            || {
+                refreshes.push(now.get().as_secs());
+                if refreshes.len() == 1 {
+                    Err(Error::Transport)
+                } else {
+                    Ok(collecting("FAILED", json!(true)))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(refreshes, [30, recovered_at]);
+        assert_eq!(now.get().as_secs(), recovered_at);
+        let Collection::Pending(summary) = result else {
+            panic!("no archive was published");
+        };
+        assert_eq!(summary["state"], "FAILED");
+        assert!(summary["outcome"].is_string());
+        let error = Collection::Pending(summary).require_archive().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the collector job ended FAILED")
+        );
+    }
+}
+
+#[test]
 fn a_collector_that_failed_ends_the_wait_and_says_where_the_files_are() {
     let action = "action-0123456789abcdef";
     let request = "c".repeat(32);
@@ -283,8 +443,9 @@ fn a_collector_that_failed_ends_the_wait_and_says_where_the_files_are() {
         let ended = wait_for_publication(
             action,
             collecting(first, json!(true)),
-            600,
-            Duration::from_millis(1),
+            PublicationWait::new(600, Duration::ZERO),
+            || started.elapsed(),
+            |_| std::thread::sleep(Duration::from_millis(1)),
             || Ok(None),
             || Ok(collecting("FAILED", json!(true))),
         );
@@ -315,8 +476,9 @@ fn a_run_that_still_trains_is_awaited_after_its_collector_ended() {
         let published = wait_for_publication(
             action,
             reply.clone(),
-            600,
-            Duration::from_millis(1),
+            PublicationWait::new(600, Duration::ZERO),
+            || Duration::ZERO,
+            |_| {},
             || {
                 reads += 1;
                 Ok((reads == 20).then(|| archive.clone()))

@@ -53,6 +53,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
     let default_proj = ctx.project();
     let state_dir = submissions_directory(config);
     let health = client.health()?;
+    let client = &client.with_result_wait(timeout);
     let wait_for_collection = |submission: &str, timeout_secs: u64| {
         artifacts::collect_files(
             client,

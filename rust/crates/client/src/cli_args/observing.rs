@@ -122,8 +122,8 @@ pub(crate) struct ResultsArgs {
     /// Print complete `--cat` file with no byte limit (shorthand for `--max-bytes 0`).
     #[arg(long)]
     pub(crate) no_limit: bool,
-    /// Maximum time to wait when `--collect` triggers zero-GPU collection before `--list`, `--cat`, or `--glob` (e.g. `3m`).
-    #[arg(long, default_value = "3m", value_parser = ml_exp_client::submit::parse_timeout)]
+    /// Wait budget per collection or unavailable archive read. Use 0 to skip extended polling.
+    #[arg(long, default_value = "12m", value_parser = ml_exp_client::submit::parse_timeout)]
     pub(crate) timeout: u64,
 }
 
