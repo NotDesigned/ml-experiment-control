@@ -149,9 +149,18 @@ pub(super) fn walk(
     Ok(true)
 }
 
-/// What a removal may take without a copy.
+/// What a removal may take without a copy: the cache, and the snapshots that the scanner
+/// made for a generation whose weights the trainer deleted before their copy.
 fn disposable(pattern: &str, path: &str, files: &Inventory) -> bool {
-    path.starts_with("cache/") && !primary(pattern, path) && !files.contains_key(path)
+    let original = match path.split_once('/') {
+        Some(("cache", _)) => path,
+        Some((checkpoints::STAGING_DIRECTORY, staged)) => match staged.split_once('/') {
+            Some((_, original)) => original,
+            None => return false,
+        },
+        _ => return false,
+    };
+    !primary(pattern, original) && !files.contains_key(path)
 }
 
 // At terminal cleanup, require an archived copy of every non-cache file,

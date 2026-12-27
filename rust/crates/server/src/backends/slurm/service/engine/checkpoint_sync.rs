@@ -19,8 +19,8 @@ use std::{
 
 mod upload;
 
-/// A long automatic upload must not block an explicitly requested backfill, and the
-/// running trainers must not hold up the clean-up of ended Attempts.
+/// A long automatic upload must not block an explicitly requested backfill, and no upload
+/// may hold up the clean-up of what is archived: a copy takes minutes on a slow line.
 /// One owner per action even if discovery and the HTTP caller race. All
 /// workers use the same durable registrations and never hold the queue over I/O.
 #[derive(Default)]
@@ -29,6 +29,8 @@ pub(super) struct Queues {
     backfill: BTreeSet<String>,
     /// Attempts whose job still runs, as the last discovery saw it.
     live: BTreeSet<String>,
+    /// Attempts whose every checkpoint has its copy, so that only the clean-up is left.
+    drained: BTreeSet<String>,
     /// Actions that a worker serves now. A job can end while its last upload runs, and the
     /// worker of the ended Attempts must not begin the same Attempt beside it.
     served: BTreeSet<String>,
@@ -38,6 +40,14 @@ pub(super) struct Queues {
 enum Kind {
     Automatic,
     Backfill,
+}
+
+/// What is left to do for an automatic Attempt. Each has a worker of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Running,
+    Ended,
+    Drained,
 }
 
 /// One action in the hands of one worker.
@@ -68,17 +78,31 @@ impl Queues {
         }
     }
 
-    /// `live` picks the Attempts whose job still runs, or the ended ones.
-    fn waiting(&self, kind: Kind, live: Option<bool>) -> Vec<String> {
+    fn stage(&self, action: &str) -> Stage {
+        if self.live.contains(action) {
+            Stage::Running
+        } else if self.drained.contains(action) {
+            Stage::Drained
+        } else {
+            Stage::Ended
+        }
+    }
+
+    fn waiting(&self, kind: Kind, stage: Option<Stage>) -> Vec<String> {
         let actions = match kind {
             Kind::Automatic => &self.automatic,
             Kind::Backfill => &self.backfill,
         };
         actions
             .iter()
-            .filter(|action| live.is_none_or(|live| self.live.contains(*action) == live))
+            .filter(|action| stage.is_none_or(|stage| self.stage(action) == stage))
             .cloned()
             .collect()
+    }
+
+    fn forget(&mut self, kind: Kind, action: &str) {
+        self.actions(kind).remove(action);
+        self.drained.remove(action);
     }
 
     fn mark(&mut self, action: &str, live: bool) {
@@ -100,6 +124,9 @@ impl Queues {
             self.backfill.insert(action.to_owned());
         } else if has_glob {
             self.automatic.insert(action.to_owned());
+            if status.is_some_and(|s| s["complete"] == true) {
+                self.drained.insert(action.to_owned());
+            }
         }
     }
 }
@@ -337,30 +364,32 @@ impl Service {
         }
     }
 
-    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 3]> {
+    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 4]> {
         self.start_checkpoint_workers(Self::checkpoint_tick)
     }
 
-    fn start_checkpoint_workers<F>(self: &Arc<Self>, tick: F) -> Result<[Worker; 3]>
+    fn start_checkpoint_workers<F>(self: &Arc<Self>, tick: F) -> Result<[Worker; 4]>
     where
         F: Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Clone + Send + 'static,
     {
-        let automatic = Kind::Automatic;
         // A running trainer may delete a checkpoint before its copy exists, so nothing
         // that belongs to an ended Attempt comes before it.
-        let live =
-            self.checkpoint_worker("slurm-checkpoints", automatic, Some(true), tick.clone())?;
-        let ended = self.checkpoint_worker("slurm-ended", automatic, Some(false), tick.clone())?;
+        let automatic = |name: &str, stage: Stage| {
+            self.checkpoint_worker(name, Kind::Automatic, Some(stage), tick.clone())
+        };
+        let running = automatic("slurm-checkpoints", Stage::Running)?;
+        let ended = automatic("slurm-ended", Stage::Ended)?;
+        let drained = automatic("slurm-clean-up", Stage::Drained)?;
         let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill, None, tick)?;
         self.checkpoint_polling.store(true, Ordering::Relaxed);
-        Ok([live, ended, backfill])
+        Ok([running, ended, drained, backfill])
     }
 
     fn checkpoint_worker(
         self: &Arc<Self>,
         name: &str,
         kind: Kind,
-        live: Option<bool>,
+        stage: Option<Stage>,
         tick: impl Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Send + 'static,
     ) -> Result<Worker> {
         let service = Arc::clone(self);
@@ -370,7 +399,7 @@ impl Service {
                 let waiting = service
                     .checkpoint_queue
                     .lock()
-                    .map_or_else(|_| Vec::new(), |queue| queue.waiting(kind, live));
+                    .map_or_else(|_| Vec::new(), |queue| queue.waiting(kind, stage));
                 next.retain(|action, _| waiting.binary_search(action).is_ok());
                 for action in waiting {
                     if stop.requested() {
@@ -386,7 +415,7 @@ impl Service {
                         Ok(Some(delay)) => delay,
                         Ok(None) | Err(Error::Missing) => {
                             if let Ok(mut queue) = service.checkpoint_queue.lock() {
-                                queue.actions(kind).remove(&action);
+                                queue.forget(kind, &action);
                             }
                             next.remove(&action);
                             continue;

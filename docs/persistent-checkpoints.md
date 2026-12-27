@@ -241,7 +241,8 @@ each generation. Publish unique immutable step paths.
   local state and looks at it again once a day, and after each release.
   `STATE_FILES_PENDING` retries
   the copy of the other files, and `OSS_RECHECK_FAILED` the verification.
-  Ended Attempts have a worker of their own and do not wait for running ones.
+  Uploads of running Attempts, uploads of ended ones and the clean-up have a worker
+  each, so none waits for another.
 
 ### Restore a cloud checkpoint on Slurm
 

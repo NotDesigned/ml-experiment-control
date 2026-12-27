@@ -48,6 +48,8 @@ impl Ended {
         };
         ended.write("weights/step_10.pt", b"weights");
         ended.write("cache/compiled.so", b"disposable");
+        // The trainer deleted the weights of step 5 before their copy.
+        ended.write(".checkpoint-staging/step-5/work/config.yaml", b"a: 1");
         // A model hub keeps links in its cache. What they point to is not part of state/.
         fs::write(attempt.join("shared.bin"), b"shared").unwrap();
         for target in ["compiled.so", "missing", "../../shared.bin"] {
@@ -145,6 +147,10 @@ fn what_cannot_have_a_copy_holds_the_state() {
     };
     held(&|e| symlink("result.json", e.root.join("work/eval/latest.json")).unwrap());
     held(&|e| e.write("work/.hidden/config.yaml", b"a: 1"));
+    held(&|e| {
+        let staged = ".checkpoint-staging/step-5/weights/step_5.pt";
+        e.write(staged, b"weights");
+    });
     // Weights that nobody registered, and registered ones that somebody changed.
     held(&|e| e.write("weights/step_20.pt", b"weights"));
     held(&|e| e.write("weights/step_10.pt", b"longer weights"));

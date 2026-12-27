@@ -64,6 +64,10 @@ impl Service {
         let (now, _) = crate::projects::transition_context().map_err(|_| Error::Configuration)?;
         let report = json!({"status":status,"phase":phase,"backfill":backfill,"failures":failures,"updated_at":now,"complete":drained,"retention_pending":drained && retention.is_some(),"attempt_sha256":prepared.binding.attempt_sha256});
         self.save_checkpoint_status(&prepared, &report)?;
+        if drained {
+            let mut queue = self.checkpoint_queue.lock().map_err(|_| Error::Busy)?;
+            queue.drained.insert(action.to_owned());
+        }
         Ok(delay)
     }
 

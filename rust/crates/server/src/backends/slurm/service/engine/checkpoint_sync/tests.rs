@@ -30,6 +30,10 @@ fn independent_queues_restore_only_requested_backfills_and_never_double_dispatch
         *queues.actions(Kind::Automatic),
         BTreeSet::from(["auto".to_owned(), "prune".to_owned()])
     );
+    assert_eq!(queues.stage("auto"), Stage::Ended);
+    assert_eq!(queues.stage("prune"), Stage::Drained);
+    queues.mark("prune", true);
+    assert_eq!(queues.stage("prune"), Stage::Running);
 }
 
 #[test]
@@ -171,6 +175,35 @@ fn ended_attempts_do_not_wait_for_the_upload_of_a_running_one() {
     assert_eq!([next(), next()], ["b-ended", "c-ended"]);
     finish.send(()).unwrap();
     assert_eq!(next(), "a-running");
+    drop(workers);
+}
+
+#[test]
+fn a_clean_up_does_not_wait_for_the_upload_of_another_ended_attempt() {
+    let attempt = ModelAttempt::new("exit 0");
+    let service = queued(&attempt, &[("a-ended", false)]);
+    let archived = json!({"complete":true,"retention_pending":true});
+    service
+        .checkpoint_queue
+        .lock()
+        .unwrap()
+        .schedule("b-archived", Some(&archived), true);
+    let (sender, served) = mpsc::channel();
+    let (finish, upload) = mpsc::channel::<()>();
+    let upload = Arc::new(Mutex::new(upload));
+    let workers = service
+        .start_checkpoint_workers(move |_, action, _| {
+            if action == "a-ended" {
+                let _ = upload.lock().unwrap().recv_timeout(PATIENCE);
+            }
+            let _ = sender.send(action.to_owned());
+            Ok(None)
+        })
+        .unwrap();
+    let next = || served.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(next(), "b-archived");
+    finish.send(()).unwrap();
+    assert_eq!(next(), "a-ended");
     drop(workers);
 }
 

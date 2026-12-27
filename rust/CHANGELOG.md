@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.52 (2026-12-27)
+
+- The clean-up of ended Slurm Runs has a worker of its own. It still waited for the last uploads of other ended Runs, which take minutes each on a slow line, and got through about 5 Runs an hour.
+- Snapshots that ml-exp itself made for a checkpoint that was deleted before its copy no longer keep `state/`.
+
 ## 0.45.51 (2026-12-27)
 
 - Links in `state/cache/`, as the Hugging Face hub makes them, no longer keep the `state/` of an ended Slurm Run. They are removed with the cache, and what they point to stays.
