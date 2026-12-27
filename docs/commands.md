@@ -45,6 +45,12 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+Before reading Run status or starting a wait, `ml-exp status` for named Runs
+and `ml-exp wait` check server health. If the normal GET retries still end in
+`HTTP 503 API_ERROR`, they wait one second and repeat the health check once
+with its usual GET retries. A longer `Retry-After` stops this extra check.
+This does not repeat the command or submit a job.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
