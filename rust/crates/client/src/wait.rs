@@ -265,6 +265,31 @@ fn transient_poll_backoff(consecutive_errors: u32) -> Duration {
     }
 }
 
+fn initial_status(
+    target: &WaitTarget,
+    cached: Value,
+    refresh: impl FnOnce() -> Option<Result<Value, Error>>,
+    observe: impl FnOnce(Selection<'_>) -> Result<Value, Error>,
+) -> Value {
+    if scheduler_state(&cached) != "UNKNOWN" {
+        return cached;
+    }
+    // Another observer may have published evidence while refresh waited for the lock.
+    // Query the same Run even on contention, without repeating the refresh.
+    match refresh() {
+        Some(Ok(_)) => {}
+        Some(Err(Error::Http(failure)))
+            if failure.status == 503 && failure.error_code == "SUBMISSION_BUSY" => {}
+        _ => return cached,
+    }
+    observe(Selection {
+        project: Some(&target.project),
+        run: Some(&target.run_id),
+        attempt: target.attempt.as_deref(),
+    })
+    .unwrap_or(cached)
+}
+
 fn refresh_submission(
     cache: &mut Option<Option<String>>,
     target: &WaitTarget,

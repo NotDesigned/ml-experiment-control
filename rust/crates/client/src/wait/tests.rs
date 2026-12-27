@@ -47,6 +47,58 @@ fn busy_lookup_allows_scheduler_refresh_on_next_poll() {
 }
 
 #[test]
+fn busy_refresh_rechecks_unknown_before_timeout() {
+    let target = WaitTarget {
+        project: "sample".into(),
+        run_id: "trial".into(),
+        attempt: Some("attempt-002".into()),
+    };
+    let cached = json!({"scheduler":{"state":"UNKNOWN"}});
+    let failure = |status, code| {
+        let error = ml_exp_core::diagnostic::HttpFailure::from_response(
+            status,
+            Some(code),
+            None,
+            b"",
+            "",
+            0,
+        );
+        Some(Err(Error::Http(Box::new(error))))
+    };
+    let seen = initial_status(
+        &target,
+        cached.clone(),
+        || failure(503, "SUBMISSION_BUSY"),
+        |selection| {
+            assert_eq!(selection.project, Some("sample"));
+            assert_eq!(selection.run, Some("trial"));
+            assert_eq!(selection.attempt, Some("attempt-002"));
+            Ok(json!({"attempt_id":"attempt-002","run_state":"SUCCEEDED"}))
+        },
+    );
+    assert_eq!(
+        evaluate_target(&target, &seen, WaitUntil::Terminal),
+        RunOutcome::Satisfied
+    );
+    let unchanged = initial_status(
+        &target,
+        cached.clone(),
+        || failure(503, "SUBMISSION_BUSY"),
+        |_| Err(Error::Transport),
+    );
+    assert_eq!(unchanged, cached);
+    for (status, code) in [(503, "AGENT_OFFLINE"), (403, "SUBMISSION_BUSY")] {
+        let seen = initial_status(
+            &target,
+            cached.clone(),
+            || failure(status, code),
+            |_| panic!("unexpected status read"),
+        );
+        assert_eq!(seen, cached);
+    }
+}
+
+#[test]
 fn parses_until_conditions() {
     assert_eq!(WaitUntil::parse("running").unwrap(), WaitUntil::Running);
     assert_eq!(WaitUntil::parse("terminal").unwrap(), WaitUntil::Terminal);
