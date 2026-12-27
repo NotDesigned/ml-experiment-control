@@ -92,6 +92,20 @@ impl Service {
         saved.code_source_id
     }
 
+    /// Use the same adapter as run_data_sync_job. Only non-PAI jobs skip the CPFS check.
+    pub(crate) fn data_sync_mounts(&self, executor: &str) -> cloud::Result<Option<Vec<Value>>> {
+        let backend = self.backend(executor)?;
+        let adapter = backend.collector.as_ref().unwrap_or(&backend.adapter);
+        Ok(adapter.profile.try_pai().map(|profile| {
+            profile
+                .storage
+                .as_ref()
+                // Match Profile::create_request for the download job (read_only_storage = false).
+                .map(|storage| storage.mounts("RW"))
+                .unwrap_or_default()
+        }))
+    }
+
     /// Submit a 0-GPU PAI DLC job (RO or RW CPFS) for data sync staging/download, and wait
     /// for it. Returns the job, its state, and why it failed as far as anyone says.
     #[allow(clippy::too_many_arguments)]
