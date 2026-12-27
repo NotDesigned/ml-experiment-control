@@ -70,6 +70,13 @@ fn dsw_name_meets_actual_api_constraints_and_full_ownership_is_still_required() 
             .iter()
             .all(|mount| mount["MountPath"] != "/mnt/workspace")
     );
+    // Only the personal directory is writable on a machine that a person works on.
+    let writable = |mount: &&serde_json::Value| mount["MountAccess"] == "RW";
+    let mounts = body["Datasets"].as_array().unwrap();
+    assert_eq!(
+        (mounts.len(), mounts.iter().filter(writable).count()),
+        (3, 1)
+    );
     assert_eq!(
         profile.get(&recipe, None).unwrap().query["InstanceName"],
         recipe.name

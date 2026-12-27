@@ -70,11 +70,22 @@ impl Storage {
         }
         Ok(())
     }
-    pub fn mounts(&self) -> Vec<Value> {
+    /// `public` is the access to the directories that all users of the file system share.
+    pub fn mounts(&self, public: &str) -> Vec<Value> {
         [
-        (format!("users/{}/",self.workspace_user),"/mnt/workspace","RW"),
-        ("public/models/".into(),"/mnt/models","RO"),("public/datasets/".into(),"/mnt/datasets","RO"),
-    ].into_iter().map(|(path,mount,access)|json!({"Uri":format!("{}{path}",self.cpfs_uri),"MountPath":mount,"MountAccess":access})).collect()
+            (
+                format!("users/{}/", self.workspace_user),
+                "/mnt/workspace",
+                "RW",
+            ),
+            ("public/models/".into(), "/mnt/models", public),
+            ("public/datasets/".into(), "/mnt/datasets", public),
+        ]
+        .into_iter()
+        .map(|(path, mount, access)| {
+            json!({"Uri":format!("{}{path}",self.cpfs_uri),"MountPath":mount,"MountAccess":access})
+        })
+        .collect()
     }
     pub fn credential_config(&self) -> Result<Value> {
         let account = self
@@ -176,7 +187,7 @@ impl Profile {
         let mut mounts = self
             .storage
             .as_ref()
-            .map(Storage::mounts)
+            .map(|storage| storage.mounts("RW"))
             .unwrap_or_default();
         if job.read_only_storage {
             for mount in &mut mounts {

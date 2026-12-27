@@ -262,7 +262,11 @@ fn dlc_resources_idle_permission_personal_mounts_and_frozen_ownership_are_explic
         );
         assert_eq!(body["DataSources"].as_array().unwrap().len(), 3);
         assert_eq!(body["DataSources"][0]["MountPath"], "/mnt/workspace");
-        assert_eq!(body["DataSources"][1]["MountAccess"], "RO");
+        // A job may publish a model or a dataset for all users.
+        for (index, path) in [(1, "/mnt/models"), (2, "/mnt/datasets")] {
+            assert_eq!(body["DataSources"][index]["MountPath"], path);
+            assert_eq!(body["DataSources"][index]["MountAccess"], "RW");
+        }
     }
     // Find asks for the exact name, not the default fuzzy match, and all of history.
     let list = p.list(&job, 1).unwrap();

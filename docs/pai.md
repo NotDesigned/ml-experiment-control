@@ -187,12 +187,18 @@ personal path, role and endpoint:
 | Container path | CPFS directory | Access |
 | --- | --- | --- |
 | `/mnt/workspace` | `/users/YOUR_RAM_USER/` | RW |
-| `/mnt/models` | `/public/models/` | RO |
-| `/mnt/datasets` | `/public/datasets/` | RO |
+| `/mnt/models` | `/public/models/` | RW |
+| `/mnt/datasets` | `/public/datasets/` | RW |
+
+All users of the file system share the two public directories, and a job works there as
+root: it can change or delete what other people stored. Write only below a directory of
+your own. A read-only job (`ml-exp exec` and the diagnostics) mounts everything read-only,
+and a debug machine or an image build mounts the public directories read-only.
 
 A job that names a [public OSS directory](data.md#directories-of-the-oss-bucket) gets one
 more read-only mount for each, at `/mnt/oss/NAME`. OSS `public/datasets/` and CPFS
-`/public/datasets/` are different stores.
+`/public/datasets/` are different stores. The personal role may not write to the OSS one:
+a job on 2026-12-27 had it mounted read-write and its write failed.
 
 The platform mounts no root, other user's directory or project directory. Set
 matching `user_vpc` values (`VpcId`, `VSwitchId`, `SecurityGroupId`) when required

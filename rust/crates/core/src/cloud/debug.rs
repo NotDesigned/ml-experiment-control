@@ -271,7 +271,7 @@ impl Profile {
                     .strip_prefix("acs:ram::")
                     .and_then(|s| s.split(':').next())
                     .ok_or(Error("debug role"))?;
-                let mut mounts = storage.mounts();
+                let mut mounts = storage.mounts("RO");
                 // DSW also mounts WorkspaceSource at /mnt/workspace. Its explicit
                 // dataset mount must have a different name; DLC keeps the
                 // ordinary /mnt/workspace mount convention.

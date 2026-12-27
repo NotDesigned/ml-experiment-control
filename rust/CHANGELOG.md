@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.49 (2026-12-27)
+
+- **Changed:** a PAI job can write to the public directories `/mnt/models` and `/mnt/datasets`, which were read-only. All users share them and a job works there as root, so it can also change or delete what other people stored. This holds for jobs that start after the upgrade, also for a retry of an older Run. `/mnt/oss/NAME`, `ml-exp exec`, debug machines and image builds stay read-only.
+
 ## 0.45.48 (2026-12-26)
 
 The server needs less network traffic. Nothing changes in what is shown or how soon.
