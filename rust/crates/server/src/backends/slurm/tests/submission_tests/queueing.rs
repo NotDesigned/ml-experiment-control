@@ -62,6 +62,113 @@ impl Queue {
         self.d.f.settings.registry_root.join("submissions")
     }
 }
+fn artifact_slot(prepared: &Prepared) -> String {
+    let b = &prepared.binding;
+    native::attempt_slot(&b.project, &b.run_id, &b.attempt_id).unwrap()
+}
+
+fn hold_results(q: &Queue, prepared: &Prepared) -> ml_exp_io::directory::FileLock {
+    let name = format!(".{}.artifacts.lock", artifact_slot(prepared));
+    ml_exp_io::directory::Directory::open(&q.directory(), false)
+        .unwrap()
+        .lock(
+            std::ffi::OsStr::new(&name),
+            ml_exp_io::directory::LockOptions {
+                create: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+}
+
+fn acknowledgement_proof() -> ml_exp_core::artifacts::DownloadProof {
+    ml_exp_core::artifacts::DownloadProof {
+        archive_sha256: helper::sha256_bytes(b"synthetic"),
+        archive_bytes: 9,
+        files: Default::default(),
+    }
+}
+
+#[test]
+fn result_writer_excludes_collect_and_ack_but_leaves_creation_and_other_results_free() {
+    let q = Queue::new();
+    let stop = AtomicBool::new(false);
+    let (first, prepared) = q.prepared("first");
+    let held = hold_results(&q, &prepared);
+    // This passes through publish_run and prepare while the writer is active.
+    let (second, other) = q.prepared("second");
+    let collect = |id: &str| q.service.collect_artifacts(id, &stop);
+    let ack = || {
+        q.service
+            .acknowledge_artifacts(&first, acknowledgement_proof(), false, &q.now, &stop)
+    };
+    assert!(matches!(collect(&first), Err(ServiceError::Busy)));
+    assert!(matches!(ack(), Err(ServiceError::Busy)));
+
+    let global = ml_exp_io::directory::Directory::open(&q.directory(), false)
+        .unwrap()
+        .lock(
+            std::ffi::OsStr::new(".submissions.lock"),
+            Default::default(),
+        )
+        .unwrap();
+    // PREPARED reaches the verification gate without starting a helper.
+    // Neither the first writer nor a concurrent submission may block it.
+    assert!(matches!(collect(&second), Err(ServiceError::Conflict)));
+    drop(held);
+    assert!(matches!(collect(&first), Err(ServiceError::Conflict)));
+    assert!(matches!(ack(), Err(ServiceError::ArtifactsPending)));
+    drop(global);
+    for record in [&prepared, &other] {
+        assert!(
+            !q.directory()
+                .join("slots")
+                .join(format!("{}.artifacts.json", artifact_slot(record)))
+                .exists()
+        );
+    }
+    assert!(!q.d.f.root.path().join("calls").exists());
+}
+
+#[test]
+fn result_wait_reloads_the_slot_before_collection_or_ack_intent() {
+    let q = Queue::new();
+    let (first, prepared) = q.prepared("first");
+    let (_, other) = q.prepared("second");
+    let slots = q.directory().join("slots");
+    let slot = artifact_slot(&prepared);
+    let path = slots.join(format!("{slot}.json"));
+    let original = fs::read(&path).unwrap();
+    let stop = AtomicBool::new(false);
+    for replace_request in [false, true] {
+        let held = hold_results(&q, &prepared);
+        let mut changed = prepared.clone();
+        if replace_request {
+            changed.request = other.request.clone();
+        } else {
+            changed.binding = other.binding.clone();
+        }
+        let replacement = serde_json::to_vec(&changed).unwrap();
+        let expected = replacement.clone();
+        let target = path.clone();
+        Service::after_artifact_wait(move || {
+            fs::write(target, replacement).unwrap();
+            drop(held);
+        });
+        let result = if replace_request {
+            q.service.collect_artifacts(&first, &stop)
+        } else {
+            q.service
+                .acknowledge_artifacts(&first, acknowledgement_proof(), false, &q.now, &stop)
+        };
+        assert!(matches!(result, Err(ServiceError::Admission(_))));
+        assert!(fs::read(&path).unwrap() == expected);
+        assert!(!slots.join(format!("{slot}.artifacts.json")).exists());
+        assert!(!q.d.f.root.path().join("calls").exists());
+        fs::write(&path, &original).unwrap();
+    }
+}
+
 fn until(what: &str, reached: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !reached() {
