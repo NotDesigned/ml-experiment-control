@@ -140,6 +140,14 @@ fn a_file_without_a_possible_copy_holds_the_state_until_it_is_gone() {
     let p = &f.attempt.prepared;
     let held = |service: &Service| service.copied(p).unwrap().held;
     assert!(!held(&service));
+    // Another worker may know a way, so what this one found holds only for this one.
+    let looked = Copied {
+        held: true,
+        held_by: Some("sha256:old".into()),
+        ..Copied::default()
+    };
+    assert!(looked.held_for(Some("sha256:old")));
+    assert!(!looked.held_for(Some("sha256:new")) && !looked.held_for(None));
     let (look, uploads) = f.look(&service, "\"Protected\"", 7);
     assert_eq!(look.unwrap(), None);
     assert_eq!(uploads, 0);

@@ -109,11 +109,13 @@ pub(super) fn inventory(
     Ok((files, generations))
 }
 
-/// Shows `visit` the directory, the name and the path of every regular file. False as soon
-/// as it refuses one, or for a symlink or any other entry.
+/// Shows `visit` the directory, the name and the path of every regular file that a removal
+/// may not take without a copy. False as soon as it refuses one, or for any other entry.
+/// A link in the cache goes like a file there, and what it points to stays.
 pub(super) fn walk(
     dir: &Directory,
     prefix: &str,
+    (pattern, files): (&str, &Inventory),
     budget: &mut usize,
     visit: &mut dyn FnMut(&Directory, &str, &str) -> io::Result<bool>,
 ) -> io::Result<bool> {
@@ -128,9 +130,15 @@ pub(super) fn walk(
             Some(EntryType::Directory) => walk(
                 &dir.child(&name, false)?,
                 &format!("{path}/"),
+                (pattern, files),
                 budget,
                 visit,
             )?,
+            Some(EntryType::Regular | EntryType::SymbolicLink)
+                if disposable(pattern, &path, files) =>
+            {
+                true
+            }
             Some(EntryType::Regular) => visit(dir, leaf, &path)?,
             _ => false,
         };
@@ -141,8 +149,8 @@ pub(super) fn walk(
     Ok(true)
 }
 
-/// A file that a removal may take without a copy.
-pub(super) fn disposable(pattern: &str, path: &str, files: &Inventory) -> bool {
+/// What a removal may take without a copy.
+fn disposable(pattern: &str, path: &str, files: &Inventory) -> bool {
     path.starts_with("cache/") && !primary(pattern, path) && !files.contains_key(path)
 }
 
@@ -150,17 +158,20 @@ pub(super) fn disposable(pattern: &str, path: &str, files: &Inventory) -> bool {
 // including mutable companions and staged snapshots. Refuse unknown files,
 // symlinks, partial writes, unreadable paths and changing generations.
 fn covered(root: &Directory, pattern: &str, files: &Inventory) -> io::Result<bool> {
-    walk(root, "", &mut 100_000, &mut |dir, leaf, path| {
-        if disposable(pattern, path, files) {
-            return Ok(true);
-        }
-        for record in files.get(path).into_iter().flatten() {
-            if matches_record(dir, leaf, record)? {
-                return Ok(true);
+    walk(
+        root,
+        "",
+        (pattern, files),
+        &mut 100_000,
+        &mut |dir, leaf, path| {
+            for record in files.get(path).into_iter().flatten() {
+                if matches_record(dir, leaf, record)? {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
-    })
+            Ok(false)
+        },
+    )
 }
 
 pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {

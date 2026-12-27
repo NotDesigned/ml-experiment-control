@@ -1,5 +1,5 @@
 //! Names what a removal of state/ would find outside every archive.
-use super::reclaim::{disposable, invalid, inventory, primary, walk};
+use super::reclaim::{invalid, inventory, primary, walk};
 use crate::checkpoint_scanner::{HashOutcome, hash_stable_file, matches_record};
 use ml_exp_core::{
     checkpoints,
@@ -21,10 +21,8 @@ pub(super) fn list(request: &StateFiles) -> io::Result<SyncResult> {
     };
     let mut found = Vec::new();
     let mut total = 0u64;
-    let complete = walk(&root, "", &mut 100_000, &mut |dir, leaf, path| {
-        if disposable(&request.pattern, path, &files) {
-            return Ok(true);
-        }
+    let rules = (request.pattern.as_str(), &files);
+    let complete = walk(&root, "", rules, &mut 100_000, &mut |dir, leaf, path| {
         let known = files.get(path).map_or(&[][..], Vec::as_slice);
         if primary(&request.pattern, path) {
             // Weights take minutes to hash, and the removal hashes them before it takes

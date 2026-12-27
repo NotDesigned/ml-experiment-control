@@ -225,8 +225,8 @@ each generation. Publish unique immutable step paths.
   view below lists them. `ml-exp checkpoints PROJECT/RUN --checkpoint ID --json`
   with its ID gives links in `downloads` that work for twenty minutes. A file in
   several parts has several links, in order.
-- A link, a hidden name, unregistered weights, more than 1000 such files or more
-  than 1 GiB of them hold the workspace.
+- Outside the cache, a link, a hidden name, unregistered weights, more than 1000
+  such files or more than 1 GiB of them hold the workspace.
   Outputs, worker evidence, source, registry and OSS copies remain available.
 - Local dependencies including mounts, forks and local retries hold cleanup
   until their scheduler state is terminal. Missing reader evidence also
@@ -238,7 +238,8 @@ each generation. Publish unique immutable step paths.
   anything. `state_purge` reports the policy, protected steps, candidates,
   pruned IDs, pruning bytes, active readers, due time and status. A completed
   checkpoint scan can still have pending cleanup. `UNARCHIVED_FILES` keeps
-  local state and looks at it again once a day. `STATE_FILES_PENDING` retries
+  local state and looks at it again once a day, and after each release.
+  `STATE_FILES_PENDING` retries
   the copy of the other files, and `OSS_RECHECK_FAILED` the verification.
   Ended Attempts have a worker of their own and do not wait for running ones.
 

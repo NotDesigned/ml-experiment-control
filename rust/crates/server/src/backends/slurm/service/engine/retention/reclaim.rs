@@ -90,16 +90,22 @@ impl Service {
                 receipt.clone().ok_or(Error::CheckpointConflict)?,
             ));
         }
+        // The worker that the Run froze may refuse what the current one can remove.
+        let mut worker = frozen.worker_path();
+        if purge && self.supports_scanning(backend) {
+            worker = match self.current_worker(backend, stop) {
+                Ok(worker) => worker,
+                Err(_) => return wait(&mut state, "STATE_FILES_PENDING", Some(300)),
+            };
+        }
         if purge {
             let cover = if state.purging {
                 // That removal may have taken some of the files, so it goes on with what it had.
                 self.copied(p)
                     .map(|copied| Some(copied.copy.into_iter().collect()))
             } else if self.supports_scanning(backend) {
-                self.current_worker(backend, stop).and_then(|worker| {
-                    self.cover_state(p, &context, pattern, &archives, &mut |request| {
-                        self.sync_gateway(backend, &worker, request, stop)
-                    })
+                self.cover_state(p, &context, pattern, &archives, &mut |request| {
+                    self.sync_gateway(backend, &worker, request, stop)
                 })
             } else {
                 Ok(Some(Vec::new()))
@@ -161,7 +167,7 @@ impl Service {
         if !self.claim_removal(p, &mut state, purge)? {
             return wait(&mut state, "IN_USE", Some(120));
         }
-        let result = self.sync_gateway(backend, &frozen.worker_path(), request, stop);
+        let result = self.sync_gateway(backend, &worker, request, stop);
         match result {
             Ok(SyncResult::Reclaimed {
                 request_id: id,

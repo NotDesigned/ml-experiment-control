@@ -285,8 +285,8 @@ impl Service {
         let Some(looked_at) = looked_at.as_str() else {
             return Ok(None);
         };
-        // A state/ that an earlier release held was not asked for the files that hold it.
-        if !self.copied(p)?.held {
+        let worker = self.looking_worker(p);
+        if !self.copied(p)?.held_for(worker.as_deref()) {
             return Ok(None);
         }
         let state = self.retention_state(p)?;

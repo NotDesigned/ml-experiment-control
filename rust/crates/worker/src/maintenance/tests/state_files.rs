@@ -48,6 +48,12 @@ impl Ended {
         };
         ended.write("weights/step_10.pt", b"weights");
         ended.write("cache/compiled.so", b"disposable");
+        // A model hub keeps links in its cache. What they point to is not part of state/.
+        fs::write(attempt.join("shared.bin"), b"shared").unwrap();
+        for target in ["compiled.so", "missing", "../../shared.bin"] {
+            let name = format!("cache/{}.link", target.replace('/', "-"));
+            symlink(target, ended.root.join(name)).unwrap();
+        }
         let sha256 = ml_exp_io::sha256_file(&ended.root.join("weights/step_10.pt")).unwrap();
         let ready = json!({"step":10,"files":[
             {"path":"weights/step_10.pt","bytes":7,"sha256":sha256}]});
@@ -121,6 +127,8 @@ fn a_leftover_goes_with_the_state_only_after_its_copy() {
     ended.archive(&ready);
     assert!(matches!(ended.purge(), SyncResult::Reclaimed { .. }));
     assert!(!ended.root.exists());
+    let shared = ended.root.parent().unwrap().join("shared.bin");
+    assert_eq!(fs::read(shared).unwrap(), b"shared");
     // The answer of that removal was lost, and the server looks again.
     assert!(matches!(ended.look(), SyncResult::Idle));
 }

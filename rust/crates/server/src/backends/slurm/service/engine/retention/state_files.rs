@@ -15,6 +15,9 @@ pub(super) struct Copied {
     attempt_sha256: String,
     /// The last look found a file that cannot have a copy.
     pub(super) held: bool,
+    /// The worker that looked. The next one may know a way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_by: Option<String>,
     /// The document of the files and the receipt of their copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) copy: Option<(Value, Receipt)>,
@@ -23,6 +26,13 @@ pub(super) struct Copied {
 /// The archives that a removal needs beside those of the checkpoints: none or one. `None`
 /// when a file cannot have a copy, so that nothing may be removed.
 pub(super) type Cover = Option<Vec<(Value, Receipt)>>;
+
+impl Copied {
+    /// Nothing but a person can change what `worker` found, so it need not look again soon.
+    pub(super) fn held_for(&self, worker: Option<&str>) -> bool {
+        self.held && self.held_by.as_deref() == worker
+    }
+}
 
 fn name(p: &Prepared) -> Result<String> {
     let b = &p.binding;
@@ -61,17 +71,19 @@ impl Service {
             .map_err(|_| Error::Authority)
     }
 
-    /// Nothing but a person can change what holds this state/, so it is looked at once a day.
+    /// The hash of the worker that looks for the other files of this Attempt.
+    pub(super) fn looking_worker(&self, p: &Prepared) -> Option<String> {
+        let backend = self.backends.get(&p.request.intent().target.backend_id)?;
+        self.delivery_offer(backend).map(|(_, sha256)| sha256)
+    }
+
     pub(super) fn hold_state(&self, p: &Prepared) -> Result<()> {
-        let copied = self.copied(p)?;
-        if !copied.held {
-            self.save_copied(
-                p,
-                &Copied {
-                    held: true,
-                    ..copied
-                },
-            )?;
+        let mut copied = self.copied(p)?;
+        let worker = self.looking_worker(p);
+        if !copied.held_for(worker.as_deref()) {
+            copied.held = true;
+            copied.held_by = worker;
+            self.save_copied(p, &copied)?;
         }
         Ok(())
     }
@@ -99,6 +111,7 @@ impl Service {
         let mut copied = self.copied(p)?;
         if copied.held {
             copied.held = false;
+            copied.held_by = None;
             self.save_copied(p, &copied)?;
         }
         let ready = match answer {
@@ -135,8 +148,8 @@ impl Service {
             p,
             &Copied {
                 attempt_sha256: p.binding.attempt_sha256.clone(),
-                held: false,
                 copy: Some(copy.clone()),
+                ..Copied::default()
             },
         )?;
         Ok(Some(vec![copy]))
