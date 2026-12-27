@@ -167,6 +167,10 @@ command = ["train.py", "--batch-size", "32"]
 TOKENIZERS_PARALLELISM = "false"
 ```
 
+Automatic feedback for `submit` distinguishes invalid JSON or a non-object root (`SUBMIT_FILE_INVALID_JSON_OBJECT`) from a file that fails schema validation (`SUBMIT_FILE_INVALID_SCHEMA`). When validation rejects a non-object `run.scheduling`, `run.mlflow` or `run.wandb`, it reports `SUBMIT_SCHEDULING_INVALID`, `SUBMIT_MLFLOW_INVALID` or `SUBMIT_WANDB_INVALID`, respectively. These categories contain no file contents or parser messages.
+
+For Slurm, baremetal and agent executors, `submit` and `submit --preflight` accept an empty `run.scheduling` object in an experiment file. The request omits that object even on a zero-GPU agent with a PAI-only `allocation` inherited from `ml-exp.toml`. An explicit `run.scheduling.priority` still fails validation.
+
 When targeting a Slurm executor, any PAI-only `allocation` (whether from `ml-exp.toml` or CLI `--allocation`) is ignored with a one-line `note:` on `stderr` rather than aborting submission. Only PAI executors retry, continue or enlarge a Run by themselves (Slurm only replaces a queued job with a smaller one, for `min_gpus`): elsewhere a note names `retry_on_preempt` and any `max_continuations`, `target_gpus` or `auto_upscale` from `ml-exp.toml`, and `submit`, `resume`, `retry` and `rescale` refuse `--max-continuations`, `--total-time`, `--target-gpus` and `--auto-upscale`, also from a batch or experiment file. Profiles compose cleanly with `[executors.<name>]` overrides; trailing CLI flags starting with `-` (e.g. `-- --lr 1e-4`) append to the `command` of the experiment file or, without one, of the profile, while an explicit program overrides it.
 
 `ml-exp check` validates the authenticated connection and returns the
