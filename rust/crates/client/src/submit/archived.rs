@@ -290,6 +290,11 @@ pub(super) fn run_with_archive(
         })?;
         crate::projects::execute(client, &create, health)?;
     }
+    let recovery = format!(
+        "If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+        spec.project, plan.run_id
+    );
+    (hooks.progress)(&format!("Preparing run. {recovery}"));
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
@@ -360,7 +365,7 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    (hooks.progress)(&format!("Requesting submission. {recovery}"));
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));

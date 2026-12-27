@@ -157,14 +157,122 @@ pub(super) fn delivering() -> Fake {
 
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
+pub(super) fn with_cached_context(files: &Files, reuse_code: bool) -> World {
+    files.dependencies_only();
+    let source = files.spec().directory;
+    let dockerfile = std::fs::read_to_string(source.join("Dockerfile")).unwrap();
+    let code = ml_exp_client::sources::pack_directory(&source).unwrap();
+    let context = ml_exp_client::sources::pack_subset(
+        &code,
+        &["Dockerfile".to_owned(), "uv.lock".to_owned()],
+        ("Dockerfile", dockerfile.as_str()),
+    )
+    .unwrap();
+    let mut world = World::new();
+    world.code_delivery = true;
+    for archive in std::iter::once(context).chain(reuse_code.then_some(code)) {
+        let digest = archive.sha256;
+        let tree = archive.content_sha256;
+        let receipt = json!({
+            "project": "demo",
+            "source_id": format!("source.{tree}"),
+            "tree_digest": format!("sha256:{tree}"),
+            "observation": {"kind": "archive", "sha256": digest},
+            "registration": {"existing": true}
+        });
+        world.pages.insert(
+            format!("/api/projects/demo/source-imports/{digest}"),
+            (200, receipt),
+        );
+    }
+    world
+}
+
+#[test]
+fn interrupted_preparation_shows_the_run_before_reusing_both_archives() {
+    let files = Files::new();
+    let mut world = with_cached_context(&files, true);
+    world.prepare_never_arrives = true;
+    let fake = Fake::start(world);
+    let mut progress = Vec::new();
+    files
+        .drive(&fake, true, &mut Vec::new(), false, &mut progress)
+        .unwrap_err();
+
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    assert!(latest.submission_id.is_none());
+    let hint = format!(
+        "Preparing run. If interrupted, check `ml-exp status demo/{}` before resubmitting.",
+        latest.run_id
+    );
+    let mut lines = progress.iter();
+    assert!(lines.any(|line| line == &hint));
+    assert!(lines.any(|line| line.starts_with("Code: reused existing source.")));
+    assert!(lines.any(|line| line.starts_with("Dockerfile context: reused existing source.")));
+    assert!(
+        !progress
+            .iter()
+            .any(|line| line.starts_with("Requesting submission."))
+    );
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
+}
+
+#[test]
+fn lost_execute_request_repeats_the_run_lookup_after_uploading_code() {
+    let files = Files::new();
+    let mut world = with_cached_context(&files, false);
+    world.execute_never_arrives = true;
+    let fake = Fake::start(world);
+    let mut progress = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut progress)
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("no job has been sent"),
+        "{error}"
+    );
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    assert!(latest.unsettled);
+    let recovery = format!(
+        "If interrupted, check `ml-exp status demo/{}` before resubmitting.",
+        latest.run_id
+    );
+    let mut lines = progress.iter();
+    assert!(lines.any(|line| line.ends_with(&recovery)));
+    assert!(lines.any(|line| line.starts_with("Code: uploaded new source.")));
+    assert!(lines.any(|line| line.starts_with("Dockerfile context: reused existing source.")));
+    let request = format!("Requesting submission. {recovery}");
+    assert!(lines.any(|line| line == &request));
+    assert_eq!(fake.count("POST", ARCHIVE), 1);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+}
+
 #[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();
     files.dependencies_only();
     let fake = delivering();
     let mut asked = Vec::new();
-    let value = files.run(&fake, true, &mut asked).unwrap();
+    let mut progress = Vec::new();
+    let value = files
+        .drive(&fake, true, &mut asked, false, &mut progress)
+        .unwrap();
     assert_eq!(value["status"], "VERIFIED");
+    // Either archive progress or the request can be the last line before interruption.
+    let recovery = format!(
+        "If interrupted, check `ml-exp status demo/{}` before resubmitting.",
+        value["run_id"].as_str().unwrap()
+    );
+    let mut lines = progress.iter();
+    assert!(lines.any(|line| line.starts_with("Preparing run.") && line.ends_with(&recovery)));
+    assert!(lines.any(|line| line.starts_with("Code:")));
+    assert!(lines.any(|line| line.starts_with("Dockerfile context:")));
+    assert!(
+        lines.any(|line| line.starts_with("Requesting submission.") && line.ends_with(&recovery))
+    );
+    assert_eq!(fake.count("POST", "/execute"), 1);
     assert!(
         asked[0].contains("will be built if needed from 2 files; 3 code files go with the job"),
         "{}",

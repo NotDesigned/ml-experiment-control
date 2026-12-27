@@ -146,7 +146,17 @@ impl World {
                 (200, self.view(r))
             }
             ("GET", r) if r.starts_with("/api/submissions/") && r.matches('/').count() == 3 => {
-                let mut value = self.submission();
+                let mut value = if self.delayed_commit && self.status == "EXECUTING" {
+                    // The first read still sees the pre-claim snapshot.
+                    self.status = "PREPARED";
+                    self.next_action = "EXECUTE";
+                    let stale = self.submission();
+                    self.status = "VERIFIED";
+                    self.next_action = "NONE";
+                    stale
+                } else {
+                    self.submission()
+                };
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);
                 value["confirmation"] = json!(format!("EXECUTE {id}"));
