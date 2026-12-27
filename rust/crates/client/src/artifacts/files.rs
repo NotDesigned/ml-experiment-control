@@ -345,18 +345,32 @@ mod tests {
     fn cat_save_preserves_spaces_before_trying_trimmed_names() {
         use std::io::Seek;
 
-        let source = tempfile::tempdir().unwrap();
-        let root = Directory::open(source.path(), false).unwrap();
+        use ml_exp_io::artifacts::{hash, result_member_header};
+
+        // A remote tar member can end in a space even when a local Windows leaf cannot.
+        let mut builder = tar::Builder::new(tempfile::tempfile().unwrap());
+        let mut files = Vec::new();
         for (name, data) in [
+            (" score", "leading"),
             ("score", "plain"),
             ("score ", "trailing"),
-            (" score", "leading"),
         ] {
-            root.publish_new(name.as_ref(), data.as_bytes()).unwrap();
+            let (sha256, bytes) = hash(&mut data.as_bytes()).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header
+                .as_mut_bytes()
+                .copy_from_slice(&result_member_header(name, bytes).unwrap());
+            builder.append(&header, data.as_bytes()).unwrap();
+            files.push(artifacts::FileReceipt {
+                path: name.into(),
+                bytes,
+                sha256,
+            });
         }
-        let mut archive = tempfile::tempfile().unwrap();
-        let (sha256, bytes, files, _) =
-            ml_exp_io::artifacts::pack(&root, &mut archive, &Default::default()).unwrap();
+        let mut archive = builder.into_inner().unwrap();
+        archive.rewind().unwrap();
+        let (sha256, bytes) = hash(&mut archive).unwrap();
+        archive.rewind().unwrap();
         let receipt = artifacts::ArchiveReceipt {
             project: "demo".into(),
             run_id: "train".into(),
