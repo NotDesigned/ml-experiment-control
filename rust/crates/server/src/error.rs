@@ -149,6 +149,26 @@ impl From<crate::backends::slurm::service::Error> for Error {
             E::ArtifactTimeout => (503,"ARTIFACT_CONTROL_TIMEOUT","Timed out waiting for the archive helper. Retry the read."),
             E::ArtifactIncomplete => (503,"ARTIFACT_CONTROL_INCOMPLETE","The archive helper disconnected before sending a complete response. Retry the read."),
             E::ArtifactTransport => (503,"ARTIFACT_TRANSPORT_FAILED","Could not open the SSH archive stream. Retry the read."),
+            E::CollectionTimeout => (
+                503,
+                "ARTIFACT_COLLECTION_TIMEOUT",
+                "The archive helper deadline elapsed. Check publication for the same submission before retrying collection.",
+            ),
+            E::CollectionSsh => (
+                503,
+                "ARTIFACT_COLLECTION_SSH_FAILED",
+                "The SSH command for archive collection failed. Check publication for the same submission before retrying collection.",
+            ),
+            E::CollectionIncomplete => (
+                503,
+                "ARTIFACT_COLLECTION_INCOMPLETE",
+                "The archive helper exchange was incomplete. Check publication for the same submission before retrying collection.",
+            ),
+            E::CollectionUnavailable => (
+                503,
+                "ARTIFACT_COLLECTION_UNAVAILABLE",
+                "The helper could not verify or store the archive. Check the worker exit receipt and backend storage before retrying collection.",
+            ),
             E::ArtifactsUnavailable => (
                 503,
                 "ARTIFACTS_UNAVAILABLE",
