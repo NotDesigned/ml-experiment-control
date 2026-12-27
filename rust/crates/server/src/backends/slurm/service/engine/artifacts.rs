@@ -67,6 +67,71 @@ fn result_lock_retries_only_pre_effect_contention() {
     }
 }
 
+fn artifact_reply(
+    outcome: crate::backends::slurm::CallOutcome,
+    command: Option<&Command>,
+) -> Result<helper::Reply> {
+    use crate::backends::slurm::{CallOutcome, Uncertainty};
+    // Preserve the transport's diagnostic log and the original ACK error contract.
+    let failure = match (&outcome, command) {
+        (CallOutcome::Uncertain { reason, .. }, Some(Command::Collect)) => match reason {
+            Uncertainty::DeadlineExceeded => Error::CollectionTimeout,
+            Uncertainty::SshExit { .. } => Error::CollectionSsh,
+            Uncertainty::IncompleteInput | Uncertainty::IncompleteOutput => {
+                Error::CollectionIncomplete
+            }
+            Uncertainty::Remote {
+                reason: helper::UnknownReason::StorageUnavailable,
+            } => Error::CollectionUnavailable,
+            _ => Error::ArtifactsUnavailable,
+        },
+        _ => Error::ArtifactsUnavailable,
+    };
+    outcome.reply().ok_or(failure)
+}
+
+#[test]
+fn collection_reports_helper_failures_without_claiming_publication() {
+    use crate::backends::slurm::{CallOutcome, SshDiagnostic, Uncertainty};
+    for (reason, code) in [
+        (Uncertainty::DeadlineExceeded, "ARTIFACT_COLLECTION_TIMEOUT"),
+        (
+            Uncertainty::SshExit {
+                diagnostic: SshDiagnostic::ConnectionFailed,
+            },
+            "ARTIFACT_COLLECTION_SSH_FAILED",
+        ),
+        (
+            Uncertainty::IncompleteInput,
+            "ARTIFACT_COLLECTION_INCOMPLETE",
+        ),
+        (
+            Uncertainty::IncompleteOutput,
+            "ARTIFACT_COLLECTION_INCOMPLETE",
+        ),
+        (
+            Uncertainty::Remote {
+                reason: helper::UnknownReason::StorageUnavailable,
+            },
+            "ARTIFACT_COLLECTION_UNAVAILABLE",
+        ),
+        (Uncertainty::ForeignReply, "ARTIFACTS_UNAVAILABLE"),
+    ] {
+        let outcome = CallOutcome::Uncertain {
+            reason,
+            local: Default::default(),
+        };
+        let failure = artifact_reply(outcome.clone(), Some(&Command::Collect)).unwrap_err();
+        let response = crate::error::Error::from(failure);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.code, code);
+        assert!(matches!(
+            artifact_reply(outcome, None),
+            Err(Error::ArtifactsUnavailable)
+        ));
+    }
+}
+
 impl Service {
     fn artifact_name(prepared: &Prepared) -> Result<String> {
         Ok(format!(
@@ -227,7 +292,7 @@ impl Service {
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
-        let reply = outcome.reply().ok_or(Error::ArtifactsUnavailable)?;
+        let reply = artifact_reply(outcome, request.artifact_command())?;
         let helper::ReplyOutcome::Artifacts { publication: state } = reply.outcome else {
             return Err(Error::ArtifactsUnavailable);
         };
