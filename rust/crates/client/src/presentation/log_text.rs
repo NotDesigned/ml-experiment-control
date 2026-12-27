@@ -44,6 +44,19 @@ pub fn checkpoints(value: &Value, named: bool) -> String {
         }
         lines.push(line);
     }
+    let others = &purge["state_files"];
+    if let Some(id) = others["checkpoint_id"].as_str() {
+        lines.push(format!(
+            "Other files of state/ · {} · {} bytes · object-store copy verified · download links: ml-exp checkpoints {}/{} --checkpoint {id} --json",
+            others["files"].as_array().map_or(0, Vec::len),
+            show(&others["bytes"]),
+            show(&value["project"]),
+            show(&value["run_id"]),
+        ));
+    }
+    if others["held"] == true && purge["status"] != "PURGED" {
+        lines.push("Slurm state is kept: it holds a link, a hidden name, unregistered weights, or more than 1000 other files or 1 GiB. Remove those from state/ to release it.".into());
+    }
     match get(value, "checkpoints").as_array() {
         // One exact checkpoint is its own document.
         None => lines.push(format!("Checkpoint: {}", row(value, false))),

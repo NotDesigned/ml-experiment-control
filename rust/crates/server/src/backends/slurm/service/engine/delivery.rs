@@ -337,6 +337,15 @@ impl Service {
             _ => Err(Error::DeliveryUnavailable),
         }
     }
+    /// The path of this server's worker on the gateway, placed there if it is absent.
+    pub(super) fn current_worker(&self, backend: &Backend, stop: &AtomicBool) -> Result<String> {
+        let (settings, sha) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
+        let current = settings
+            .freeze(&sha, None)
+            .map_err(|_| Error::Configuration)?;
+        self.ensure_worker(backend, &current, false, stop)?;
+        Ok(current.worker_path())
+    }
     /// This server's worker, and the gateway's helper with it, so that a release needs
     /// nothing uploaded by hand. Only where a delivery root is configured.
     pub(super) fn refresh_helper(&self, backend: &Backend, cancelled: &AtomicBool) -> Result<()> {

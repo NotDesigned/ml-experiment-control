@@ -5,11 +5,12 @@ use crate::{
     maintenance,
 };
 use ml_exp_core::{
-    checkpoints::{self, FileRecord},
+    checkpoints::{self, Context, FileRecord, archive::Receipt},
     maintenance::Selection,
     slurm::staging::{Reclaim, ReclaimOperation, SyncResult},
 };
 use ml_exp_io::directory::{Directory, EntryType};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -17,11 +18,11 @@ use std::{
     path::Path,
 };
 
-fn invalid() -> io::Error {
+pub(super) fn invalid() -> io::Error {
     io::Error::other("Slurm state inventory or archive binding changed")
 }
 
-fn primary(pattern: &str, path: &str) -> bool {
+pub(super) fn primary(pattern: &str, path: &str) -> bool {
     Path::new(path)
         .ancestors()
         .filter_map(Path::to_str)
@@ -65,17 +66,56 @@ fn prune(root: &Directory, record: &FileRecord) -> io::Result<u64> {
     Ok(record.bytes)
 }
 
-type Inventory = BTreeMap<String, Vec<FileRecord>>;
+pub(super) type Inventory = BTreeMap<String, Vec<FileRecord>>;
+/// The checkpoint id and the files of each generation, by step.
+type Generations = BTreeMap<u64, (String, Vec<FileRecord>)>;
 
-// At terminal cleanup, require an archived copy of every non-cache file,
-// including mutable companions and staged snapshots. Refuse unknown files,
-// symlinks, partial writes, unreadable paths and changing generations.
-fn covered(
+/// Every path that the archives cover, staged copies included.
+pub(super) fn inventory(
+    archives: &[(Value, Receipt)],
+    admitted: impl Fn(&Context) -> bool,
+) -> io::Result<(Inventory, Generations)> {
+    let mut files = Inventory::new();
+    let mut generations = Generations::new();
+    for (doc, receipt) in archives {
+        receipt.validate(doc).map_err(|_| invalid())?;
+        let (context, manifest) =
+            checkpoints::validate_document(doc, None, Some(&receipt.checkpoint_id))
+                .map_err(|_| invalid())?;
+        if !admitted(&context) || doc["status"] != "REGISTERED" {
+            return Err(invalid());
+        }
+        for file in &manifest.files {
+            let staged = format!(
+                "{}/{}/{}",
+                checkpoints::STAGING_DIRECTORY,
+                manifest.generation,
+                file.path
+            );
+            for path in [file.path.clone(), staged] {
+                files.entry(path).or_default().push(file.clone());
+            }
+        }
+        if generations
+            .insert(
+                manifest.step,
+                (receipt.checkpoint_id.clone(), manifest.files),
+            )
+            .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok((files, generations))
+}
+
+/// Shows `visit` the directory, the name and the path of every regular file. False as soon
+/// as it refuses one, or for a symlink or any other entry.
+pub(super) fn walk(
     dir: &Directory,
     prefix: &str,
-    pattern: &str,
-    files: &Inventory,
     budget: &mut usize,
+    visit: &mut dyn FnMut(&Directory, &str, &str) -> io::Result<bool>,
 ) -> io::Result<bool> {
     if prefix.matches('/').count() > 96 {
         return Err(invalid());
@@ -84,43 +124,43 @@ fn covered(
         *budget = budget.checked_sub(1).ok_or_else(invalid)?;
         let leaf = name.to_str().ok_or_else(invalid)?;
         let path = format!("{prefix}{leaf}");
-        match dir.entry_type(&name)? {
-            Some(EntryType::Directory) => {
-                if !covered(
-                    &dir.child(&name, false)?,
-                    &format!("{path}/"),
-                    pattern,
-                    files,
-                    budget,
-                )? {
-                    return Ok(false);
-                }
-            }
-            Some(EntryType::Regular) => {
-                if path.starts_with("cache/")
-                    && !primary(pattern, &path)
-                    && !files.contains_key(&path)
-                {
-                    continue;
-                }
-                let Some(versions) = files.get(&path) else {
-                    return Ok(false);
-                };
-                let mut found = false;
-                for record in versions {
-                    if matches_record(dir, leaf, record)? {
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(false),
+        let go_on = match dir.entry_type(&name)? {
+            Some(EntryType::Directory) => walk(
+                &dir.child(&name, false)?,
+                &format!("{path}/"),
+                budget,
+                visit,
+            )?,
+            Some(EntryType::Regular) => visit(dir, leaf, &path)?,
+            _ => false,
+        };
+        if !go_on {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A file that a removal may take without a copy.
+pub(super) fn disposable(pattern: &str, path: &str, files: &Inventory) -> bool {
+    path.starts_with("cache/") && !primary(pattern, path) && !files.contains_key(path)
+}
+
+// At terminal cleanup, require an archived copy of every non-cache file,
+// including mutable companions and staged snapshots. Refuse unknown files,
+// symlinks, partial writes, unreadable paths and changing generations.
+fn covered(root: &Directory, pattern: &str, files: &Inventory) -> io::Result<bool> {
+    walk(root, "", &mut 100_000, &mut |dir, leaf, path| {
+        if disposable(pattern, path, files) {
+            return Ok(true);
+        }
+        for record in files.get(path).into_iter().flatten() {
+            if matches_record(dir, leaf, record)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
 }
 
 pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {
@@ -137,50 +177,19 @@ pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {
         ml_exp_core::launch::MAX_BYTES as u64,
     )?;
     ml_exp_core::launch::verify_binding(&launch, &binding).map_err(|_| invalid())?;
-    let mut files = Inventory::new();
-    let mut generations = BTreeMap::new();
-    for (doc, receipt) in &request.archives {
-        receipt.validate(doc).map_err(|_| invalid())?;
-        let (context, manifest) =
-            checkpoints::validate_document(doc, None, Some(&receipt.checkpoint_id))
-                .map_err(|_| invalid())?;
-        if context.project != binding.identity.project
-            || context.run_id != binding.identity.run_id
-            || context.attempt_id != binding.identity.attempt_id
-            || Path::new(&context.state_root) != plan.state_root()
-            || doc["status"] != "REGISTERED"
-        {
-            return Err(invalid());
-        }
-        for file in &manifest.files {
-            files
-                .entry(file.path.clone())
-                .or_default()
-                .push(file.clone());
-            files
-                .entry(format!(
-                    "{}/{}/{}",
-                    checkpoints::STAGING_DIRECTORY,
-                    manifest.generation,
-                    file.path
-                ))
-                .or_default()
-                .push(file.clone());
-        }
-        if generations
-            .insert(manifest.step, (&receipt.checkpoint_id, manifest.files))
-            .is_some()
-        {
-            return Err(invalid());
-        }
-    }
+    let (files, generations) = inventory(&request.archives, |context| {
+        context.project == binding.identity.project
+            && context.run_id == binding.identity.run_id
+            && context.attempt_id == binding.identity.attempt_id
+            && Path::new(&context.state_root) == plan.state_root()
+    })?;
     let mut removed_bytes = 0u64;
     match &request.operation {
         ReclaimOperation::Prune(ids) => {
             let root = Directory::open(&plan.state_root(), false)?;
             let mut selected = BTreeSet::new();
             for (id, records) in generations.values().rev().skip(2) {
-                if ids.contains(*id) {
+                if ids.contains(id) {
                     let mut any = false;
                     for file in records
                         .iter()
@@ -198,13 +207,9 @@ pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {
                 }
             }
             if ids.is_empty()
-                || ids.iter().any(|id| {
-                    !generations
-                        .values()
-                        .rev()
-                        .skip(2)
-                        .any(|(key, _)| *key == id)
-                })
+                || ids
+                    .iter()
+                    .any(|id| !generations.values().rev().skip(2).any(|(key, _)| key == id))
             {
                 return Err(invalid());
             }
@@ -215,7 +220,7 @@ pub(super) fn execute(request: &Reclaim) -> io::Result<SyncResult> {
         ReclaimOperation::PurgeState => {
             let protected = std::cell::Cell::new(false);
             let check = |root: &Directory| {
-                if !covered(root, "", &request.pattern, &files, &mut 100_000)? {
+                if !covered(root, &request.pattern, &files)? {
                     protected.set(true);
                     return Err(invalid());
                 }

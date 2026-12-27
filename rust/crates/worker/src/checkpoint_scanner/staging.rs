@@ -110,7 +110,7 @@ pub(super) fn ensure_parent(root: &Directory, rel_path: &str) -> io::Result<(Dir
     Ok((dir, name))
 }
 
-pub(super) enum HashOutcome {
+pub(crate) enum HashOutcome {
     Stable { bytes: u64, sha256: String },
     Vanished,
     Changed,
@@ -127,7 +127,7 @@ pub(crate) fn matches_record(
     )
 }
 
-pub(super) fn hash_stable_file(root: &Directory, rel_path: &str) -> io::Result<HashOutcome> {
+pub(crate) fn hash_stable_file(root: &Directory, rel_path: &str) -> io::Result<HashOutcome> {
     let mut file = match open_relative(root, rel_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashOutcome::Vanished),

@@ -18,6 +18,7 @@ use std::{collections::BTreeSet, sync::atomic::Ordering};
 use time::OffsetDateTime;
 
 mod reclaim;
+mod state_files;
 
 const DAY: i64 = 86400;
 const KEEP: usize = 2;
@@ -284,6 +285,10 @@ impl Service {
         let Some(looked_at) = looked_at.as_str() else {
             return Ok(None);
         };
+        // A state/ that an earlier release held was not asked for the files that hold it.
+        if !self.copied(p)?.held {
+            return Ok(None);
+        }
         let state = self.retention_state(p)?;
         Ok(state.protected_for(looked_at, OffsetDateTime::now_utc()))
     }
@@ -318,6 +323,9 @@ impl Service {
         view["local_readers"] = json!(state.readers.len());
         view["delay_seconds"] = json!(seconds);
         view["keep_latest"] = json!(KEEP);
+        if let Some(files) = self.state_files_view(p)? {
+            view["state_files"] = files;
+        }
         if let Some(ts) = state.purge_after {
             let due = OffsetDateTime::from_unix_timestamp(ts).map_err(|_| Error::Authority)?;
             view["purge_at"] = json!(

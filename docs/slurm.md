@@ -17,6 +17,12 @@ partition set `"launcher": "ht-run", "gpu_request": "gpus-per-node"` inside
 jump host in deployment configuration. Use a partition dedicated to that model
 when requesting GPUs by count.
 
+Some sites allow little data in the local `/tmp` of a node. If the `base_environment`
+of a Runtime's `worker` sets `XDG_CACHE_HOME`, its jobs share the caches of Triton and
+TorchInductor in `triton/` and `torchinductor/` there. Otherwise each Attempt keeps them
+in `/tmp`, so that a shared filesystem does not fill with small files. A job that sets
+`TRITON_CACHE_DIR` or `TORCHINDUCTOR_CACHE_DIR` itself keeps its own choice.
+
 ## Submission and scheduling
 
 On Slurm executors with code delivery, the daemon pre-stages the versioned

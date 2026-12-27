@@ -1,6 +1,6 @@
 use super::*;
 use crate::backends::slurm::tests::ModelAttempt;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 #[test]
 fn independent_queues_restore_only_requested_backfills_and_never_double_dispatch() {
@@ -135,31 +135,74 @@ fn deleted_older_weights_leave_the_queue_but_the_newest_never_does() {
     assert_eq!(rows().len(), 1);
 }
 
-#[test]
-fn a_running_attempt_gets_a_turn_between_the_ended_ones() {
-    let attempt = ModelAttempt::new("exit 0");
+/// A service whose queue holds these actions, and whether the job of each still runs.
+fn queued(attempt: &ModelAttempt, actions: &[(&str, bool)]) -> Arc<Service> {
     let service = Arc::new(attempt.reopen());
-    {
-        let mut queues = service.checkpoint_queue.lock().unwrap();
-        for (action, live) in [("a-ended", false), ("b-ended", false), ("c-running", true)] {
-            queues.schedule(action, None, true);
-            queues.mark(action, live);
-        }
+    let mut queues = service.checkpoint_queue.lock().unwrap();
+    for (action, live) in actions {
+        queues.schedule(action, None, true);
+        queues.mark(action, *live);
     }
+    drop(queues);
+    service
+}
+const PATIENCE: Duration = Duration::from_secs(15);
+
+#[test]
+fn ended_attempts_do_not_wait_for_the_upload_of_a_running_one() {
+    let attempt = ModelAttempt::new("exit 0");
+    let service = queued(
+        &attempt,
+        &[("a-running", true), ("b-ended", false), ("c-ended", false)],
+    );
     let (sender, served) = mpsc::channel();
+    let (finish, upload) = mpsc::channel::<()>();
+    let upload = Arc::new(Mutex::new(upload));
     let workers = service
         .start_checkpoint_workers(move |_, action, _| {
+            if action == "a-running" {
+                let _ = upload.lock().unwrap().recv_timeout(PATIENCE);
+            }
             let _ = sender.send(action.to_owned());
-            // The running one always has another checkpoint to copy.
-            Ok((action == "c-running").then_some(0))
+            Ok(None)
         })
         .unwrap();
-    let order: Vec<_> = (0..5)
-        .map(|_| served.recv_timeout(Duration::from_secs(15)).unwrap())
-        .collect();
-    let live = "c-running";
-    assert_eq!(order, [live, "a-ended", live, "b-ended", live]);
-    drop(served);
+    let next = || served.recv_timeout(PATIENCE).unwrap();
+    assert_eq!([next(), next()], ["b-ended", "c-ended"]);
+    finish.send(()).unwrap();
+    assert_eq!(next(), "a-running");
+    drop(workers);
+}
+
+#[test]
+fn an_attempt_that_ends_during_its_upload_is_never_served_twice_at_once() {
+    let attempt = ModelAttempt::new("exit 0");
+    let service = queued(&attempt, &[("a-job", true)]);
+    let (sender, events) = mpsc::channel();
+    let (finish, upload) = mpsc::channel::<()>();
+    let upload = Arc::new(Mutex::new(upload));
+    let workers = service
+        .start_checkpoint_workers(move |_, action, _| {
+            let _ = sender.send(format!("{action} begins"));
+            if action == "a-job" {
+                let _ = upload.lock().unwrap().recv_timeout(PATIENCE);
+                let _ = sender.send(format!("{action} ends"));
+            }
+            Ok((action == "a-job").then_some(0))
+        })
+        .unwrap();
+    let next = || events.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(next(), "a-job begins");
+    {
+        // The job ends. The worker of the ended ones meets it first, then the other one.
+        let mut queues = service.checkpoint_queue.lock().unwrap();
+        queues.mark("a-job", false);
+        queues.schedule("b-ended", None, true);
+    }
+    assert_eq!(next(), "b-ended begins");
+    finish.send(()).unwrap();
+    assert_eq!([next(), next()], ["a-job ends", "a-job begins"]);
+    finish.send(()).unwrap();
     drop(workers);
 }
 
@@ -178,6 +221,18 @@ fn state_with_unarchived_files_is_looked_at_once_a_day_across_restarts() {
         .replace_regular(
             OsStr::new(&format!("{slot}.retention.json")),
             state.to_string().as_bytes(),
+        )
+        .unwrap();
+    // An earlier release held this state/ and never asked which files hold it.
+    let looked_at = json!("2026-12-27T00:00:00Z");
+    let pause = |service: &Service| service.retention_pause(&attempt.prepared, &looked_at);
+    assert_eq!(pause(&service).unwrap(), None);
+    let held = json!({"attempt_sha256":binding.attempt_sha256,"held":true});
+    service
+        .slots
+        .replace_regular(
+            OsStr::new(&format!("{slot}.state-files.json")),
+            held.to_string().as_bytes(),
         )
         .unwrap();
     let next = |hours: i64| {

@@ -394,3 +394,24 @@ fn logs_summary_prioritizes_eval_val_loss_and_acc_mean_over_submetrics() {
     );
     assert!(summary.contains("val/loss=3.7225 (@s=1500)"), "{summary}");
 }
+
+#[test]
+fn the_other_files_of_a_slurm_state_name_their_copy_or_what_keeps_the_state() {
+    let view = |state_files: Value| {
+        checkpoints(
+            &json!({"project":"demo","run_id":"train","attempt_id":"attempt-001","checkpoints":[],
+                "archives":{},"state_purge":{"status":"PURGED","keep_latest":2,"pruned":[],
+                    "removed_bytes":0,"state_files":state_files}}),
+            false,
+        )
+    };
+    let id = format!("checkpoint.{}", "a".repeat(64));
+    let text = view(json!({"held":false,"checkpoint_id":id,"bytes":64,"files":[{},{}]}));
+    assert!(
+        text.contains("Other files of state/ · 2 · 64 bytes"),
+        "{text}"
+    );
+    let command = format!("ml-exp checkpoints demo/train --checkpoint {id} --json");
+    assert!(text.contains(&command), "{text}");
+    assert!(!view(json!({"held":true})).contains("is kept"));
+}

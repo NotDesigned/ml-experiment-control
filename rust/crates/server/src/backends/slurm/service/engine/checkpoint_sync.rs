@@ -19,8 +19,9 @@ use std::{
 
 mod upload;
 
-/// A long automatic upload must not block an explicitly requested backfill.
-/// One owner per action even if discovery and the HTTP caller race. Both
+/// A long automatic upload must not block an explicitly requested backfill, and the
+/// running trainers must not hold up the clean-up of ended Attempts.
+/// One owner per action even if discovery and the HTTP caller race. All
 /// workers use the same durable registrations and never hold the queue over I/O.
 #[derive(Default)]
 pub(super) struct Queues {
@@ -28,12 +29,35 @@ pub(super) struct Queues {
     backfill: BTreeSet<String>,
     /// Attempts whose job still runs, as the last discovery saw it.
     live: BTreeSet<String>,
+    /// Actions that a worker serves now. A job can end while its last upload runs, and the
+    /// worker of the ended Attempts must not begin the same Attempt beside it.
+    served: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Automatic,
     Backfill,
+}
+
+/// One action in the hands of one worker.
+struct Turn<'a> {
+    queue: &'a std::sync::Mutex<Queues>,
+    action: String,
+}
+impl<'a> Turn<'a> {
+    fn take(queue: &'a std::sync::Mutex<Queues>, action: &str) -> Option<Self> {
+        let action = action.to_owned();
+        let taken = queue.lock().ok()?.served.insert(action.clone());
+        taken.then_some(Self { queue, action })
+    }
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.served.remove(&self.action);
+        }
+    }
 }
 
 impl Queues {
@@ -44,14 +68,15 @@ impl Queues {
         }
     }
 
-    fn waiting(&self, kind: Kind, live: bool) -> Vec<String> {
+    /// `live` picks the Attempts whose job still runs, or the ended ones.
+    fn waiting(&self, kind: Kind, live: Option<bool>) -> Vec<String> {
         let actions = match kind {
             Kind::Automatic => &self.automatic,
             Kind::Backfill => &self.backfill,
         };
         actions
             .iter()
-            .filter(|action| self.live.contains(*action) == live)
+            .filter(|action| live.is_none_or(|live| self.live.contains(*action) == live))
             .cloned()
             .collect()
     }
@@ -147,7 +172,7 @@ fn pending(rows: &[(Value, Option<Receipt>)], mode: Mode, final_scan: bool) -> O
 
 // A gateway report alone cannot authorize a receipt. The worker must hash
 // the registered files and the store must independently confirm every part.
-fn verified_receipt(
+pub(super) fn verified_receipt(
     doc: &Value,
     context: &checkpoints::Context,
     id: &str,
@@ -312,67 +337,63 @@ impl Service {
         }
     }
 
-    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 2]> {
+    pub(super) fn start_checkpoint_sync(self: &Arc<Self>) -> Result<[Worker; 3]> {
         self.start_checkpoint_workers(Self::checkpoint_tick)
     }
 
-    fn start_checkpoint_workers<F>(self: &Arc<Self>, tick: F) -> Result<[Worker; 2]>
+    fn start_checkpoint_workers<F>(self: &Arc<Self>, tick: F) -> Result<[Worker; 3]>
     where
         F: Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Clone + Send + 'static,
     {
-        let automatic =
-            self.checkpoint_worker("slurm-checkpoints", Kind::Automatic, tick.clone())?;
-        let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill, tick)?;
+        let automatic = Kind::Automatic;
+        // A running trainer may delete a checkpoint before its copy exists, so nothing
+        // that belongs to an ended Attempt comes before it.
+        let live =
+            self.checkpoint_worker("slurm-checkpoints", automatic, Some(true), tick.clone())?;
+        let ended = self.checkpoint_worker("slurm-ended", automatic, Some(false), tick.clone())?;
+        let backfill = self.checkpoint_worker("slurm-backfill", Kind::Backfill, None, tick)?;
         self.checkpoint_polling.store(true, Ordering::Relaxed);
-        Ok([automatic, backfill])
+        Ok([live, ended, backfill])
     }
 
     fn checkpoint_worker(
         self: &Arc<Self>,
         name: &str,
         kind: Kind,
+        live: Option<bool>,
         tick: impl Fn(&Self, &str, &AtomicBool) -> Result<Option<u64>> + Send + 'static,
     ) -> Result<Worker> {
         let service = Arc::clone(self);
         Worker::spawn(name, move |stop| {
             let mut next = BTreeMap::<String, Instant>::new();
-            // Whether the Attempt was due. One tick can take minutes.
-            let mut serve = |action: &str| {
-                if stop.requested() || next.get(action).is_some_and(|due| *due > Instant::now()) {
-                    return false;
-                }
-                let delay = match tick(&service, action, stop.flag()) {
-                    Ok(Some(delay)) => delay,
-                    Ok(None) | Err(Error::Missing) => {
-                        if let Ok(mut queue) = service.checkpoint_queue.lock() {
-                            queue.actions(kind).remove(action);
-                        }
-                        next.remove(action);
-                        return true;
-                    }
-                    Err(_) => 60,
-                };
-                let due = Instant::now() + Duration::from_secs(delay);
-                next.insert(action.to_owned(), due);
-                true
-            };
-            let waiting = |live| {
-                let queue = service.checkpoint_queue.lock();
-                queue.map_or_else(|_| Vec::new(), |q| q.waiting(kind, live))
-            };
-            // A running trainer may delete a checkpoint before its copy exists, and an ended
-            // Attempt loses nothing by waiting. So the live ones go first, and again after
-            // each ended one. An ended Attempt still gets its turn in every round.
             while !stop.requested() {
-                for live in waiting(true) {
-                    serve(&live);
-                }
-                for ended in waiting(false) {
-                    if serve(&ended) {
-                        for live in waiting(true) {
-                            serve(&live);
-                        }
+                let waiting = service
+                    .checkpoint_queue
+                    .lock()
+                    .map_or_else(|_| Vec::new(), |queue| queue.waiting(kind, live));
+                next.retain(|action, _| waiting.binary_search(action).is_ok());
+                for action in waiting {
+                    if stop.requested() {
+                        break;
                     }
+                    if next.get(&action).is_some_and(|due| *due > Instant::now()) {
+                        continue;
+                    }
+                    let Some(_turn) = Turn::take(&service.checkpoint_queue, &action) else {
+                        continue;
+                    };
+                    let delay = match tick(&service, &action, stop.flag()) {
+                        Ok(Some(delay)) => delay,
+                        Ok(None) | Err(Error::Missing) => {
+                            if let Ok(mut queue) = service.checkpoint_queue.lock() {
+                                queue.actions(kind).remove(&action);
+                            }
+                            next.remove(&action);
+                            continue;
+                        }
+                        Err(_) => 60,
+                    };
+                    next.insert(action, Instant::now() + Duration::from_secs(delay));
                 }
                 if !stop.pause() {
                     break;

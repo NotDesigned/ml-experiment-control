@@ -3,6 +3,14 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.50 (2026-12-27)
+
+The clean-up of `state/` on Slurm works through its backlog. On one cluster 177 ended Runs kept 0.5 TB of archived weights.
+
+- **Changed:** files that no checkpoint names no longer keep the `state/` of an ended Run for ever. An evaluation that wrote a few small files there did. They get a verified OSS copy first, and `ml-exp checkpoints RUN --checkpoint ID --json` gives links to download them. This holds for older Runs with a retention policy too. A link, a hidden name, unregistered weights, more than 1000 such files or more than 1 GiB still keep `state/`.
+- Ended Runs have a worker of their own. They used to wait for the uploads of all running Runs, some for more than a day after they were due.
+- If a Slurm Runtime sets `XDG_CACHE_HOME`, the compiler cache of `torch.compile` goes there and not to the local `/tmp`.
+
 ## 0.45.49 (2026-12-27)
 
 - **Changed:** a PAI job can write to the public directories `/mnt/models` and `/mnt/datasets`, which were read-only. All users share them and a job works there as root, so it can also change or delete what other people stored. This holds for jobs that start after the upgrade, also for a retry of an older Run. `/mnt/oss/NAME`, `ml-exp exec`, debug machines and image builds stay read-only.

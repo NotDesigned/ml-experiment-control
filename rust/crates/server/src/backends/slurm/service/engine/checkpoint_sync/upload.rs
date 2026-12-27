@@ -141,13 +141,9 @@ impl Service {
             // report a deleted file. Use the current verified helper without
             // changing the training binding.
             *phase = "WORKER";
-            let (settings, sha) = self.delivery_offer(backend).ok_or(Error::Configuration)?;
-            let current = settings
-                .freeze(&sha, None)
-                .map_err(|_| Error::Configuration)?;
-            self.ensure_worker(backend, &current, false, stop)?;
+            let worker = self.current_worker(backend, stop)?;
             *phase = "SCAN";
-            current.worker_path()
+            worker
         } else {
             frozen.worker_path()
         };

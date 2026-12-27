@@ -1,6 +1,7 @@
 //! Short-lived SSH gateway operation. No scheduler credentials or cloud keys.
 //! Only a verified document supplies paths, part ranges and expected hashes.
 mod reclaim;
+mod state_files;
 use super::*;
 use ml_exp_core::slurm::staging::{CheckpointSync, SyncResult, TRANSFER_LIMIT};
 
@@ -46,6 +47,9 @@ pub fn sync_slurm_guarded<G>(
         } => {
             let _guard = watch_upload().map_err(|_| Error::Uncertain)?;
             upload_slurm(&document, &urls, &headers)?
+        }
+        CheckpointSync::StateFiles(request) => {
+            state_files::list(&request).map_err(crate::managed::storage_failure!())?
         }
     };
     serde_json::to_writer(writer, &reply).map_err(|_| Error::Binding)

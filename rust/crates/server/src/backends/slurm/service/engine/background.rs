@@ -108,7 +108,7 @@ struct Sample {
 struct Polling {
     service: Arc<Service>,
     pending: PendingRounds,
-    _checkpoints: [Worker; 2],
+    _checkpoints: [Worker; 3],
     limit: std::time::Duration,
 }
 impl Polled for Polling {

@@ -24,8 +24,10 @@ mod scanner;
 mod staging;
 pub use scanner::{Scanner, enqueue_async, scan_final};
 pub use staging::cleanup_staging;
-use staging::{HashOutcome, Outcome, discover_companions, hash_stable_file, publish_checkpoint};
-pub(crate) use staging::{matches_record, remove_readonly_tree, scan_slurm};
+pub(crate) use staging::{
+    HashOutcome, hash_stable_file, matches_record, remove_readonly_tree, scan_slurm,
+};
+use staging::{Outcome, discover_companions, publish_checkpoint};
 
 /// In `$STATE_DIR` while files that should be registered are not, with the reason. The
 /// exchange then reports a checkpoint problem, and the server keeps `state/`.

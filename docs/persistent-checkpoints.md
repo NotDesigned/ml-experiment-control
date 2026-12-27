@@ -220,7 +220,13 @@ each generation. Publish unique immutable step paths.
   delay starts. `--auto-purge-state` sets the delay to zero. A final OSS
   recheck and an inventory under the worker lock guard removal of this
   Attempt's `state/` only. Reserve `state/cache/` for disposable files.
-  Unknown files or changed metadata outside the cache hold the workspace.
+- Files outside the cache that no checkpoint names, such as the output of an
+  evaluation, first get a verified OSS copy of their own. `state_files` in the
+  view below lists them. `ml-exp checkpoints PROJECT/RUN --checkpoint ID --json`
+  with its ID gives links in `downloads` that work for twenty minutes. A file in
+  several parts has several links, in order.
+- A link, a hidden name, unregistered weights, more than 1000 such files or more
+  than 1 GiB of them hold the workspace.
   Outputs, worker evidence, source, registry and OSS copies remain available.
 - Local dependencies including mounts, forks and local retries hold cleanup
   until their scheduler state is terminal. Missing reader evidence also
@@ -232,8 +238,9 @@ each generation. Publish unique immutable step paths.
   anything. `state_purge` reports the policy, protected steps, candidates,
   pruned IDs, pruning bytes, active readers, due time and status. A completed
   checkpoint scan can still have pending cleanup. `UNARCHIVED_FILES` keeps
-  local state and looks at it again once a day. `OSS_RECHECK_FAILED` retries
-  verification.
+  local state and looks at it again once a day. `STATE_FILES_PENDING` retries
+  the copy of the other files, and `OSS_RECHECK_FAILED` the verification.
+  Ended Attempts have a worker of their own and do not wait for running ones.
 
 ### Restore a cloud checkpoint on Slurm
 

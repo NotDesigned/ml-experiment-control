@@ -46,10 +46,15 @@ impl Service {
         let store = crate::checkpoints::Store::open_existing(&self.settings.registry_root)
             .map_err(why!(Error::CheckpointConflict))?;
         match id {
-            Some(id) => store
+            Some(id) => match store
                 .read(&context, id)
                 .map_err(why!(Error::CheckpointConflict))?
-                .ok_or(Error::CheckpointMissing),
+            {
+                Some(document) => Ok(document),
+                None => self
+                    .state_files_download(&prepared, id)?
+                    .ok_or(Error::CheckpointMissing),
+            },
             None => {
                 let rows = store
                     .list_archived(&context)
@@ -93,7 +98,9 @@ impl Service {
                 )
                 .map_err(why!(Error::CheckpointConflict))?
                 {
-                    return Err(Error::CheckpointMissing);
+                    // No registry lists the copy of an Attempt's other files.
+                    let current = self.saved(project, run)?.ok_or(Error::CheckpointMissing)?;
+                    reference.attempt_id = current.binding.attempt_id;
                 }
                 reference.attempt_id
             }

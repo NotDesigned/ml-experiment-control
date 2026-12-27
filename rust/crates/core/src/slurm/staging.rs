@@ -41,6 +41,33 @@ pub enum CheckpointSync {
         urls: Vec<String>,
         headers: Value,
     },
+    /// Only for the current worker of a server. The one that a Run froze may not know it.
+    StateFiles(Box<StateFiles>),
+}
+
+/// Asks for the files of an ended Attempt's state/ that no archive covers. The answer is
+/// `Idle` for none, `Ready` with one manifest of them all, or `Protected` when one of them
+/// cannot have a copy.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateFiles {
+    pub state_root: String,
+    pub pattern: String,
+    pub archives: Vec<(Value, crate::checkpoints::archive::Receipt)>,
+}
+/// More than this is no leftover of a program, and a person decides about it.
+pub const STATE_FILES_LIMIT: usize = 1000;
+pub const STATE_FILES_BYTES: u64 = 1 << 30;
+
+/// The document of those files. It has the form of a checkpoint, so that every worker can
+/// copy and remove its files, but no registry lists it and nothing resumes from it.
+pub fn state_files_document(
+    context: &crate::checkpoints::Context,
+    ready: &Value,
+) -> crate::checkpoints::Result<Value> {
+    let mut document = crate::checkpoints::document(context, ready)?;
+    document["status"] = "REGISTERED".into();
+    Ok(document)
 }
 
 #[derive(Serialize, Deserialize)]

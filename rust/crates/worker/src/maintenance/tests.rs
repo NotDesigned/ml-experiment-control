@@ -13,6 +13,8 @@ use std::{
     path::Path,
 };
 
+mod state_files;
+
 fn config(attempt: &Path) -> Config {
     let identity = launch::Identity {
         project: "demo".into(),

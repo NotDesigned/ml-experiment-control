@@ -1,5 +1,5 @@
 //! Remove state that is archived and has no reader.
-use super::*;
+use super::{state_files::Look, *};
 
 impl Service {
     pub(in super::super) fn reconcile_retention(
@@ -63,21 +63,6 @@ impl Service {
             ReclaimDecision::Verify { purge } => purge,
         };
         let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
-        let mut archives = Vec::new();
-        state.status = "VERIFYING_OSS".into();
-        self.save_retention(p, &state)?;
-        for (doc, receipt) in &rows {
-            let receipt = receipt.as_ref().ok_or(Error::CheckpointConflict)?;
-            if stop.load(Ordering::Relaxed) {
-                return Ok(Some(60));
-            }
-            if !state.archive_available(purge, &receipt.checkpoint_id, || {
-                builder.verify_upload(doc, &receipt.part_crc64)
-            }) {
-                return wait(&mut state, "OSS_RECHECK_FAILED", Some(300));
-            }
-            archives.push((doc.clone(), receipt.clone()));
-        }
         let intent = p.request.intent();
         let backend = self
             .backends
@@ -94,6 +79,47 @@ impl Service {
                 .is_none_or(|d| d.root != frozen.root)
         {
             return Err(Error::Authority);
+        }
+        let pattern = manifest["native_creation"]["checkpoint_glob"]
+            .as_str()
+            .ok_or(Error::Authority)?;
+        let mut archives = Vec::new();
+        for (doc, receipt) in &rows {
+            archives.push((
+                doc.clone(),
+                receipt.clone().ok_or(Error::CheckpointConflict)?,
+            ));
+        }
+        if purge {
+            let look = if state.purging {
+                // That removal may have taken some of the files, so it goes on with what it had.
+                self.copied(p).map(|copied| Look::Covered(copied.copy))
+            } else if self.supports_scanning(backend) {
+                self.current_worker(backend, stop).and_then(|worker| {
+                    self.cover_state(p, &context, pattern, &archives, &mut |request| {
+                        self.sync_gateway(backend, &worker, request, stop)
+                    })
+                })
+            } else {
+                Ok(Look::Covered(None))
+            };
+            match look {
+                Ok(Look::Covered(copy)) => archives.extend(copy),
+                Ok(Look::Held) => return wait(&mut state, UNARCHIVED_FILES, Some(DAY as u64)),
+                Err(_) => return wait(&mut state, "STATE_FILES_PENDING", Some(300)),
+            }
+        }
+        state.status = "VERIFYING_OSS".into();
+        self.save_retention(p, &state)?;
+        for (doc, receipt) in &archives {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(Some(60));
+            }
+            if !state.archive_available(purge, &receipt.checkpoint_id, || {
+                builder.verify_upload(doc, &receipt.part_crc64)
+            }) {
+                return wait(&mut state, "OSS_RECHECK_FAILED", Some(300));
+            }
         }
         let (raw, _) = p.request.prepared_content().ok_or(Error::Authority)?;
         let config = staging::admit(intent, raw.as_bytes())
@@ -117,13 +143,9 @@ impl Service {
             request_id: request_id.clone(),
         };
         plan.validate().map_err(|_| Error::Authority)?;
-        let pattern = manifest["native_creation"]["checkpoint_glob"]
-            .as_str()
-            .ok_or(Error::Authority)?
-            .into();
         let request = CheckpointSync::Reclaim(Box::new(Reclaim {
             plan,
-            pattern,
+            pattern: pattern.into(),
             archives,
             operation,
         }));
@@ -155,6 +177,7 @@ impl Service {
             }
             Ok(SyncResult::Protected) if purge => {
                 state.purging = false;
+                self.hold_state(p)?;
                 wait(&mut state, UNARCHIVED_FILES, Some(DAY as u64))
             }
             _ => wait(&mut state, "RECLAIM_UNCONFIRMED", Some(120)),
