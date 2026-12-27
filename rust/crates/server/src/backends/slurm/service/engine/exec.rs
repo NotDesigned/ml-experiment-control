@@ -220,8 +220,11 @@ impl Service {
         .map_err(why!(Error::Authority))?;
 
         let mut ssh = backend.ssh.clone();
-        // The launcher ends the command in time, and then still sends the end of its output.
-        ssh.budget.timeout = std::time::Duration::from_secs(timeout_secs + 15);
+        ssh.budget = exec_budget(
+            ssh.budget,
+            timeout_secs,
+            !evaluation && !backend.profile.kind.is_baremetal(),
+        );
         let result = ssh
             .run(
                 [SLURM_EXEC_LAUNCHER.to_owned()],
@@ -273,6 +276,50 @@ impl Service {
             "exit_code": exit_code,
         }))
     }
+}
+
+fn exec_budget(
+    mut budget: crate::backends::slurm::Budget,
+    command_seconds: u64,
+    slurm_diagnostic: bool,
+) -> crate::backends::slurm::Budget {
+    // The remote timer starts after SSH exchanges banners. Of the existing
+    // 15 extra seconds, leave 3 for expire() and 2 for the final output.
+    const OVERHEAD: u64 = 15;
+    if slurm_diagnostic {
+        let handshake = budget.timeout.as_secs().min(OVERHEAD - 3 - 2);
+        budget.connect_timeout_seconds = budget.connect_timeout_seconds.max(handshake as u32);
+    }
+    budget.timeout = std::time::Duration::from_secs(command_seconds + OVERHEAD);
+    budget
+}
+
+#[test]
+fn slurm_diagnostic_allows_a_slow_banner_without_extending_the_process_deadline() {
+    use crate::backends::slurm::Budget;
+    use std::time::Duration;
+
+    let backend = Budget {
+        timeout: Duration::from_secs(30),
+        connect_timeout_seconds: 4,
+        termination_grace: Duration::from_secs(2),
+        drain_grace: Duration::from_secs(2),
+    };
+    let diagnostic = exec_budget(backend, 60, true);
+    assert_eq!(diagnostic.connect_timeout_seconds, 10);
+    assert_eq!(diagnostic.timeout, Duration::from_secs(75));
+    assert_eq!(exec_budget(backend, 60, false).connect_timeout_seconds, 4);
+
+    let short = Budget {
+        timeout: Duration::from_secs(7),
+        ..backend
+    };
+    assert_eq!(exec_budget(short, 60, true).connect_timeout_seconds, 7);
+    let long = Budget {
+        connect_timeout_seconds: 20,
+        ..backend
+    };
+    assert_eq!(exec_budget(long, 60, true).connect_timeout_seconds, 20);
 }
 
 // Evaluation data belongs on the configured filesystem. Keep it separate
