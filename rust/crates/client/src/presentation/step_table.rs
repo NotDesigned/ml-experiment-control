@@ -38,7 +38,8 @@ pub fn metrics_compare_at_steps(
 
     // Strip shared run prefix (at `-`/`_` boundary) when comparing >= 2 long Run names
     // so headers stay compact and never collide after truncation.
-    let shared_prefix = if runs.len() >= 2 {
+    // Qualified names distinguish same-named Runs across Projects.
+    let shared_prefix = if runs.len() >= 2 && runs.iter().all(|(name, _)| !name.contains('/')) {
         let first = runs[0].0.as_bytes();
         let mut common_len = first.len();
         for (name, _) in &runs[1..] {
@@ -85,7 +86,7 @@ pub fn metrics_compare_at_steps(
         header_notes.push(format!("Metric: {}", keys[0]));
         for (run_name, _) in runs {
             let label = short_run(run_name, shared_prefix);
-            headers.push(if is_markdown {
+            headers.push(if is_markdown || label.contains('/') {
                 label.to_owned()
             } else {
                 truncate_cell(label, 36)
@@ -95,7 +96,7 @@ pub fn metrics_compare_at_steps(
         for (run_name, _) in runs {
             let label = short_run(run_name, shared_prefix);
             for k in &keys {
-                if is_markdown {
+                if is_markdown || label.contains('/') {
                     headers.push(format!("{label}:{k}"));
                 } else {
                     // Never truncate the metric name; only shorten the run part if needed.
