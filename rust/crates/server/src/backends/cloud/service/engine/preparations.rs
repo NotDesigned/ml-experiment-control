@@ -300,6 +300,45 @@ impl Service {
         }
         Ok(value)
     }
+    // Called under the preparation lock after checking for an exact replay.
+    // The Run status file selects the current Attempt. Only its retained
+    // provider observation can establish that this PAI job succeeded.
+    fn check_pai_run_name(&self, project: &str, request: &Request) -> cloud::Result<()> {
+        let field = |key: &str| {
+            request
+                .run
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(cloud::Error::configuration)
+        };
+        let Some(backend) = self.try_backend(field("executor")?) else {
+            return Ok(());
+        };
+        if backend.adapter.profile.is_agent() {
+            return Ok(());
+        }
+        let run = field("run_id")?;
+        let root = self.authority(project, run)?;
+        if !root.entry_exists(OsStr::new(run)).map_err(io)? {
+            return Ok(());
+        }
+        let Some(prepared) = self.saved(project, run)? else {
+            return Ok(());
+        };
+        if self
+            .outbox
+            .optional_status(&prepared.execution.job)?
+            .is_some_and(|state| state["observation"]["state"] == "SUCCEEDED")
+        {
+            return Err(cloud::Error {
+                code: "RUN_ALREADY_EXISTS".into(),
+                http_status: Some(409),
+                uncertain: false,
+            });
+        }
+        Ok(())
+    }
+
     pub fn experiment_prepare(
         &self,
         project: &str,
@@ -328,6 +367,7 @@ impl Service {
                 }
                 return self.setup_view(&saved);
             }
+            self.check_pai_run_name(project, &request)?;
         }
         let worker = self
             .builds

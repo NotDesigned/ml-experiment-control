@@ -315,7 +315,7 @@ impl From<crate::backends::cloud::Error> for Error {
                 ("RUN_ALREADY_EXISTS", _) => (
                     409,
                     "RUN_ALREADY_EXISTS",
-                    "a Run with this name already exists in the Project with a different frozen configuration (code, resources, walltime, or flags changed); choose a new Run name (e.g. `<run>-v2`) or use `ml-exp resume <run> --update-code`",
+                    "a Run with this name already exists in the Project and has succeeded or has a different frozen configuration (code, resources, walltime, or flags changed); choose a new Run name (e.g. `<run>-v2`) or use `ml-exp resume <run> --update-code`",
                 ),
                 ("EXEC_IMAGE_REQUIRED", _) => (
                     422,

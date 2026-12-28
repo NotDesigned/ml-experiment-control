@@ -97,6 +97,53 @@ fn a_stop_between_the_run_and_its_submission_is_finished_by_the_next_pass() {
 }
 
 #[test]
+fn a_succeeded_pai_run_rejects_a_new_preparation_but_keeps_its_receipt() {
+    let c = CopyFixture::new(Kind::Pai, 3);
+    let service = c.open();
+    let original = on_pai(&c, REQUEST_A, "finished");
+    let id = armed(&service, original.clone(), None);
+    AutoSubmit::default().pass(&routing_api(&c.f, None, Some(service.clone())));
+    let receipt = show(&service, &id);
+    let action = receipt["submission"]["submission_id"].as_str().unwrap();
+    // A second preparation can already be waiting when the first job ends.
+    let waiting = armed(&service, on_pai(&c, REQUEST_C, "finished"), None);
+    c.provider.set_state("SUCCEEDED");
+    let current = service
+        .refresh(action, &now(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(
+        current["cloud_observation"]["observation"]["state"],
+        "SUCCEEDED"
+    );
+
+    // Approval belongs to the preparation, outside the frozen Run configuration.
+    let mut changed = original.clone();
+    changed.request_id = REQUEST_B.into();
+    changed.approval.max_gpu_hours = 2.0;
+    let other = changed.id("demo").unwrap();
+    let error = service
+        .experiment_prepare("demo", changed, None)
+        .unwrap_err();
+    assert_eq!(error.http_status, Some(409));
+    assert_eq!(error.code, "RUN_ALREADY_EXISTS");
+    assert!(!error.uncertain);
+    assert_eq!(
+        service
+            .experiment_status("demo", &other)
+            .unwrap_err()
+            .http_status,
+        Some(404)
+    );
+    AutoSubmit::default().pass(&routing_api(&c.f, None, Some(service.clone())));
+    given_up(&show(&service, &waiting), "RUN_ALREADY_EXISTS");
+    assert_eq!(
+        service.experiment_prepare("demo", original, None).unwrap(),
+        receipt
+    );
+    assert_eq!(c.provider.creates(), 1);
+}
+
+#[test]
 fn a_run_name_taken_by_another_request_ends_the_preparation_with_that_reason() {
     let c = CopyFixture::new(Kind::Pai, 3);
     let service = c.open();

@@ -141,6 +141,7 @@ impl Service {
             if saved.submission.is_some() || saved.is_abandoned() {
                 return self.setup_view(&saved).map(Continue::View);
             }
+            self.check_pai_run_name(project, &saved.request)?;
             if self.follow_current_worker(&mut saved)? {
                 saved.request.runtime.clone()
             } else {
