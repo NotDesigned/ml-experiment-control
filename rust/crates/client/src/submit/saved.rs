@@ -103,19 +103,62 @@ pub fn run_directory(directory: &Path, project: Option<&str>, run: &str) -> Resu
             Err(unknown())
         };
     }
-    let mut found: Vec<PathBuf> = std::fs::read_dir(&runs)
-        .map_err(|_| unknown())?
-        .flatten()
-        .map(|entry| entry.path().join(run))
-        .filter(|path| path.join(LATEST).is_file())
-        .collect();
-    match found.len() {
-        0 => Err(unknown()),
-        1 => Ok(found.remove(0)),
-        _ => Err(Error::Submit(format!(
-            "more than one Project has a Run named {run}; say which with --project"
-        ))),
+    let entries = std::fs::read_dir(&runs).map_err(|_| unknown())?;
+    let paths = entries.flatten().map(|entry| entry.path().join(run));
+    unique_record(
+        paths.filter(|path| path.join(LATEST).is_file()).map(Ok),
+        run,
+    )?
+    .ok_or_else(unknown)
+}
+
+fn unique_record(
+    paths: impl Iterator<Item = Result<PathBuf, Error>>,
+    run: &str,
+) -> Result<Option<PathBuf>, Error> {
+    let mut found = None;
+    for path in paths {
+        if found.replace(path?).is_some() {
+            return Err(Error::Submit(format!(
+                "more than one Project has a Run named {run}; say which with --project"
+            )));
+        }
     }
+    Ok(found)
+}
+
+/// Resolve a bare observation name without updating either submission pointer.
+pub fn remembered_project(directory: &Path, run: &str) -> Result<Option<String>, Error> {
+    ml_exp_core::identity::validate_observation_id(run)
+        .map_err(|_| Error::Observation("invalid Run name"))?;
+    let unavailable = || Error::Observation("cannot verify local Run records; specify PROJECT/RUN");
+    let entries = match std::fs::read_dir(directory.join(RUNS)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    let paths = entries.filter_map(|entry| {
+        let Ok(entry) = entry else {
+            return Some(Err(unavailable()));
+        };
+        let path = entry.path().join(run);
+        match path.join(LATEST).try_exists() {
+            Ok(true) => Some(Ok(path)),
+            Ok(false) => None,
+            Err(_) => Some(Err(unavailable())),
+        }
+    });
+    let Some(path) = unique_record(paths, run)? else {
+        return Ok(None);
+    };
+    let record = latest(&path).map_err(|_| unavailable())?;
+    if record.run_id != run
+        || ml_exp_core::identity::validate_id(&record.project).is_err()
+        || path != run_records(directory, &record.project, run)
+    {
+        return Err(unavailable());
+    }
+    Ok(Some(record.project))
 }
 
 pub fn latest(directory: &Path) -> Result<Latest, Error> {

@@ -242,6 +242,34 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
 }
 
 #[test]
+fn missing_experiment_feedback_keeps_the_server_side_cause() {
+    for (detail, expected) in [
+        (
+            "this Project has no Run with that exact name; query the project",
+            "EXPERIMENT_RUN_NOT_FOUND",
+        ),
+        (
+            "no Project with that name is registered here; check the project",
+            "EXPERIMENT_PROJECT_NOT_REGISTERED",
+        ),
+    ] {
+        let body = serde_json::to_vec(&serde_json::json!({ "detail": detail })).unwrap();
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            404,
+            Some("EXPERIMENT_NOT_FOUND"),
+            None,
+            &body,
+            "",
+            0,
+        );
+        assert_eq!(
+            classify("compare", None, Some(&Error::Http(Box::new(failure)))),
+            Some(("friction", expected.into()))
+        );
+    }
+}
+
+#[test]
 fn attach_eval_causes_have_their_own_category_and_hide_the_file() {
     for (detail, label) in [
         (
