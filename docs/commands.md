@@ -45,6 +45,11 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+For Slurm archive downloads, `ml-exp results` uses the backend's SSH timeout
+(up to 90 seconds) for each opening handshake. On HTTP 503
+`ARTIFACT_CONTROL_TIMEOUT`, the client retries the archive GET up to twice
+before streaming begins. These retries never repeat collection or acknowledgement.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a

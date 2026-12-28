@@ -67,6 +67,19 @@ fn result_lock_retries_only_pre_effect_contention() {
     }
 }
 
+impl Error {
+    pub(in crate::backends::slurm) fn artifact_open(err: std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::TimedOut => Self::ArtifactTimeout,
+            std::io::ErrorKind::UnexpectedEof => Self::ArtifactIncomplete,
+            std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData => {
+                Self::ArtifactsUnavailable
+            }
+            _ => Self::ArtifactTransport,
+        }
+    }
+}
+
 impl Service {
     fn artifact_name(prepared: &Prepared) -> Result<String> {
         Ok(format!(
@@ -267,14 +280,7 @@ impl Service {
         )?;
         let stream =
             crate::backends::slurm::artifact_stream::Download::open(&ssh, &request, &state)
-                .map_err(|err| match err.kind() {
-                    std::io::ErrorKind::TimedOut => Error::ArtifactTimeout,
-                    std::io::ErrorKind::UnexpectedEof => Error::ArtifactIncomplete,
-                    std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData => {
-                        Error::ArtifactsUnavailable
-                    }
-                    _ => Error::ArtifactTransport,
-                })?;
+                .map_err(Error::artifact_open)?;
         guard
             .require_observed_live(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
