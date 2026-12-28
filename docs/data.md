@@ -367,6 +367,16 @@ mounts the same directory and asks nobody.
 | A registered shared dataset of the same name wins | Give the directory another name |
 | `ml-exp data sync` does not copy it, and gives no other dataset its name on that executor | Use `--src-path` with a directory on CPFS and another name |
 
+## Syncing to PAI
+
+For `ml-exp data sync`, omit `--dst-path` to use the default dataset directory,
+or choose a directory below a writable CPFS mount in the download job.
+Use the path visible inside the job, not the path on the storage server.
+Before staging any data, the server rejects unmounted paths, read-only
+mounts and mount roots. The download job checks that the mount is present
+and writable and rejects symbolic links in the destination path before
+writing. Container-local directories disappear when the job exits.
+
 ## Native HTTP endpoints
 
 - `GET /api/oss-datasets`: one level of a bucket directory; optional `prefix` and `page`,

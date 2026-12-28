@@ -204,6 +204,14 @@ pub(super) async fn start_sync(
                     .and_then(|s| s.slurm_shared_dataset_path(&req.to_executor, &req.name))
             };
             let dst_path = req.dst_path.clone().unwrap_or_else(|| default_path.clone());
+            let pai_mount = if to_is_cloud {
+                cloud_svc.data_sync_mounts(&req.to_executor)
+                    .map_err(|_| invalid("cannot verify destination storage"))?
+                    .map(|mounts| pai_destination_mount(&dst_path, &mounts))
+                    .transpose()?
+            } else {
+                None
+            };
             // Anything else at the destination belongs to somebody, and is never deleted.
             let replace = dst_path == default_path || registered.as_ref() == Some(&dst_path);
 
@@ -332,6 +340,7 @@ pub(super) async fn start_sync(
                     "sync_id": st.sync_id,
                     "dst_path": st.dst_path,
                     "replace": replace,
+                    "pai_mount": pai_mount,
                     "get_urls": get_urls,
                 }))
                 .unwrap_or_default();
