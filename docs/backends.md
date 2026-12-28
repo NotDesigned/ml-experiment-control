@@ -164,6 +164,12 @@ seconds, and sends the job once. `ml-exp status` shows the reason when it gives 
 | The build fails, the Run is refused, or another request took the Run name | Gives up |
 | 24 hours pass since a client last armed it | Gives up |
 
+When continuing a preparation returns HTTP 500 `RUN_CREATION_UNCERTAIN`,
+`ml-exp submit` reads the original preparation and checks its Submission ledger.
+Only a verified match for the same project, Run and Attempt confirms submission.
+Otherwise the original error remains. Check `ml-exp status` for that Run before
+retrying. The server may still be working. These checks never resend a job.
+
 `ml-exp cancel RUN` ends this as long as no job was sent. A Submission that is prepared but
 not sent answers `SUBMISSION_NOT_SENT`: nothing runs, and the server no longer sends it.
 This includes a Slurm submission whose worker or code is still on its way to the gateway.

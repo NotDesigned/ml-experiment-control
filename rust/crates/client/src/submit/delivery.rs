@@ -246,6 +246,119 @@ pub(super) fn arm_auto_submit(
         .is_ok_and(|view| view["auto_submit"] == true && view["abandoned"] != true)
 }
 
+/// A background worker can finish while continue loses its reply. Only the live
+/// ledger proves delivery. Never feed a recovered preparation back into send.
+pub(super) fn verified_after_uncertainty(
+    error: Error,
+    project: &str,
+    run: &str,
+    preparation: &str,
+    read_preparation: impl FnOnce() -> Result<Value, Error>,
+    read_submission: impl FnOnce(&str) -> Result<Value, Error>,
+) -> Result<(String, Value), Error> {
+    if !matches!(&error, Error::Http(f) if f.status == 500 && f.error_code == "RUN_CREATION_UNCERTAIN")
+    {
+        return Err(error);
+    }
+    let verified = || {
+        let view = read_preparation().ok()?;
+        let saved = &view["submission"];
+        let id = saved["submission_id"].as_str()?;
+        if view["project"] != project
+            || view["run_id"] != run
+            || view["preparation_id"] != preparation
+            || view["status"] != "READY"
+            || view["abandoned"] == true
+            || view["cancelled"] == true
+            || view["attempt_id"] != "attempt-001"
+            || saved["project"] != project
+            || saved["run_id"] != run
+            || saved["attempt_id"] != view["attempt_id"]
+        {
+            return None;
+        }
+        let current = read_submission(id).ok()?;
+        let revision = saved["execution"]["revision"].as_u64()?;
+        let observed = current["execution"]["revision"].as_u64()?;
+        if ["submission_id", "project", "run_id", "attempt_id"]
+            .iter()
+            .any(|key| current[*key] != saved[*key])
+            || current["status"] != "VERIFIED"
+            || observed < revision
+            || (observed == revision && saved["status"] != current["status"])
+        {
+            return None;
+        }
+        Some((id.to_owned(), current))
+    };
+    verified().ok_or(error)
+}
+
+#[test]
+fn uncertain_creation_requires_a_verified_original_submission() {
+    let preparation = "preparation-0123456789abcdef0123456789abcdef";
+    let id = "action-0123456789abcdef";
+    let saved = json!({
+        "submission_id":id, "project":"demo", "run_id":"train",
+        "attempt_id":"attempt-001", "status":"PREPARED",
+        "execution":{"status":"PREPARED","revision":0}
+    });
+    let view = json!({
+        "project":"demo","run_id":"train","preparation_id":preparation,
+        "attempt_id":"attempt-001","status":"READY","submission":saved
+    });
+    let mut verified = saved.clone();
+    verified["status"] = json!("VERIFIED");
+    verified["execution"] = json!({"status":"VERIFIED","revision":2});
+    let recover = |view: &Value, ledger: Result<Value, Error>| {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            500,
+            Some("RUN_CREATION_UNCERTAIN"),
+            None,
+            b"{}",
+            "",
+            0,
+        );
+        verified_after_uncertainty(
+            Error::Http(Box::new(failure)),
+            "demo",
+            "train",
+            preparation,
+            || Ok(view.clone()),
+            |requested| {
+                assert_eq!(requested, id);
+                ledger
+            },
+        )
+    };
+    assert_eq!(
+        recover(&view, Ok(verified.clone())).unwrap(),
+        (id.to_owned(), verified.clone())
+    );
+    let uncertain = |result| {
+        assert!(matches!(result, Err(Error::Http(f))
+            if f.status == 500 && f.error_code == "RUN_CREATION_UNCERTAIN"));
+    };
+    uncertain(recover(&view, Err(Error::Transport)));
+    uncertain(recover(&view, Ok(saved)));
+    for key in ["project", "run_id", "attempt_id", "submission_id"] {
+        let mut other = verified.clone();
+        other[key] = json!("other");
+        uncertain(recover(&view, Ok(other)));
+    }
+    for key in [
+        "project",
+        "run_id",
+        "attempt_id",
+        "preparation_id",
+        "status",
+    ] {
+        let mut other = view.clone();
+        other[key] = json!("other");
+        uncertain(recover(&other, Ok(verified.clone())));
+    }
+}
+
 pub(super) fn prepared(
     client: &Client,
     spec: &Spec,

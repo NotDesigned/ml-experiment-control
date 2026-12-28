@@ -107,14 +107,14 @@ pub(super) fn run_with_archive(
     } else {
         false
     };
+    let preparation_path = format!(
+        "/api/projects/{}/experiment-preparations/{}",
+        spec.project, identity.preparation_id
+    );
     let saved = if new_project {
         None
     } else {
-        let path = format!(
-            "/api/projects/{}/experiment-preparations/{}",
-            spec.project, identity.preparation_id
-        );
-        match client.get(&path) {
+        match client.get(&preparation_path) {
             Ok(view) => Some(view),
             Err(Error::Http(failure)) if failure.status == 404 => None,
             Err(error) => return Err(error),
@@ -355,15 +355,33 @@ pub(super) fn run_with_archive(
         );
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
-    let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, Some(&id), true),
-    );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
-    let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
-        || (saved.is_some() && over(&current));
+    let (id, current, was_already_submitted) =
+        match prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks) {
+            Ok(id) => {
+                remember(
+                    state_directory,
+                    &latest_for(spec, &plan.run_id, Some(&id), true),
+                );
+                (hooks.progress)(
+                    "Requesting submission. If interrupted, check this run before resubmitting.",
+                );
+                let current = send(client, &id, health)?;
+                let existing = current.get("scheduler_mutation_performed") == Some(&json!(false))
+                    || (saved.is_some() && over(&current));
+                (id, current, existing)
+            }
+            Err(error) => {
+                let (id, current) = delivery::verified_after_uncertainty(
+                    error,
+                    &spec.project,
+                    &plan.run_id,
+                    &plan.preparation_id,
+                    || client.get(&preparation_path),
+                    |id| show(client, id, health),
+                )?;
+                (id, current, true)
+            }
+        };
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), unlearned(&current)),
