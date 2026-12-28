@@ -70,6 +70,17 @@ that is NaN or infinite is named and left out.
 | `ml-exp state ls` | List small collected files of a Run |
 | `ml-exp state pull` | Print or save one collected file |
 
+On Slurm, listing unpublished files can start collection. A collection 503
+distinguishes a helper timeout, SSH failure, incomplete exchange or failure
+to verify or store the archive when the helper provides that evidence.
+If an initial inventory read confirmed that the archive was unpublished,
+the client checks the same submission once after a collection 503 without
+repeating collection. It returns the original error unless the check verifies
+an available archive. Both `state ls --collect` and `state pull --collect`
+skip the initial read and preserve the collection error because a saved
+inventory may predate the request. Check publication before repeating
+collection.
+
 ## Agents
 
 | Command | Purpose |

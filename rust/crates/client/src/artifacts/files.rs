@@ -4,8 +4,16 @@ use super::*;
 use std::io::{self, Read};
 
 pub fn list(client: &Client, action: &str, health: &Value) -> Result<Value, Error> {
-    let value = observe(client, action, false, health)?;
-    let (_, state) = validate(&plan(action, "artifacts", None)?, value)?;
+    enabled(health)?;
+    list_with(action, |request| client.send_artifact(request))
+}
+
+pub(super) fn list_with(
+    action: &str,
+    send: impl FnOnce(&Plan) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let request = plan(action, "artifacts", None)?;
+    let (_, state) = validate(&request, send(&request)?)?;
     Ok(
         json!({"submission_id":action,"source":"verified_result_archive", "files":state.bundle.archive.files,"skipped":state.bundle.skipped,
         "archive_sha256":state.bundle.archive.sha256,"download_available":state.available().map_err(|_| invalid())?,

@@ -95,12 +95,20 @@ pub fn observe(
     health: &Value,
 ) -> Result<Value, Error> {
     enabled(health)?;
+    observe_with(action, collect, |request| client.send_artifact(request))
+}
+
+fn observe_with(
+    action: &str,
+    collect: bool,
+    send: impl FnOnce(&Plan) -> Result<Value, Error>,
+) -> Result<Value, Error> {
     let plan = plan(
         action,
         if collect { "collect" } else { "artifacts" },
         if collect { Some(json!({})) } else { None },
     )?;
-    let result = client.send_artifact(&plan)?;
+    let result = send(&plan)?;
     if collect
         && result["submission_id"] == action
         && result["status"] == "COLLECTING"
