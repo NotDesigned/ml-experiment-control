@@ -15,7 +15,11 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Run, inputs: RunInputs) -> Comm
         watch_duration,
     } = inputs;
 
-    let health = client.health()?;
+    let health = if matches!(&command, Run::Status(_)) {
+        super::status::observation_health(|| client.health(), std::thread::sleep)?
+    } else {
+        client.health()?
+    };
     Ok(match command {
         Run::Batch {
             project, state_dir, ..

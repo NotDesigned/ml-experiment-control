@@ -1,5 +1,25 @@
 //! Status of one or several Runs.
 use super::*;
+use std::time::Duration;
+
+// A gateway reload can outlast all three GET attempts before polling even starts.
+// Only repeat the validated health read, never the command that follows it.
+pub(super) fn observation_health(
+    mut health: impl FnMut() -> Result<serde_json::Value, ml_exp_client::Error>,
+    sleep: impl FnOnce(Duration),
+) -> Result<serde_json::Value, ml_exp_client::Error> {
+    match health() {
+        Err(ml_exp_client::Error::Http(failure))
+            if failure.status == 503
+                && failure.error_code == "API_ERROR"
+                && failure.retry_after.is_none_or(|seconds| seconds <= 1) =>
+        {
+            sleep(Duration::from_secs(1));
+            health()
+        }
+        result => result,
+    }
+}
 
 pub(crate) fn handle(ctx: &Context<'_>, command: StatusArgs) -> CommandResult {
     let Context {
@@ -32,7 +52,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: StatusArgs) -> CommandResult {
                 .ok()
                 .map(|l| l.project)
         });
-    let health = client.health()?;
+    let health = observation_health(|| client.health(), std::thread::sleep)?;
     let mut cached_lists: std::collections::BTreeMap<(String, String), Vec<String>> =
         std::collections::BTreeMap::new();
     let mut resolved: Vec<(String, String)> = Vec::new();
