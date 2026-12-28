@@ -1,6 +1,62 @@
 //! Poll the targets until the condition holds.
 use super::*;
 
+#[derive(Clone, Default)]
+struct ObservationWarnings(std::collections::BTreeSet<&'static str>);
+
+impl ObservationWarnings {
+    fn record(&mut self, err: &Error) {
+        let Error::Http(failure) = err else { return };
+        if failure.status != 503 {
+            return;
+        }
+        match failure.error_code.as_str() {
+            "SUBMISSION_BUSY" => self.0.insert("SUBMISSION_BUSY"),
+            "WORKER_OBSERVATION_UNAVAILABLE" => self.0.insert("WORKER_OBSERVATION_UNAVAILABLE"),
+            _ => false,
+        };
+    }
+
+    fn attach(&self, row: &mut Value) {
+        if !self.0.is_empty() {
+            row["observation_503"] = json!(self.0);
+        }
+    }
+}
+
+fn failure_logs<'a>(target: &'a WaitTarget, status: &'a Value) -> Option<Selection<'a>> {
+    let attempt = status["attempt_id"].as_str()?;
+    if status["project"] != target.project
+        || status["run_id"] != target.run_id
+        || target.attempt.as_deref().is_some_and(|id| id != attempt)
+        || ml_exp_core::identity::validate_attempt(attempt).is_err()
+    {
+        return None;
+    }
+    Some(Selection {
+        project: Some(&target.project),
+        run: Some(&target.run_id),
+        attempt: Some(attempt),
+    })
+}
+
+fn observe_round(
+    target: &WaitTarget,
+    refresh: bool,
+    warnings: &mut ObservationWarnings,
+    refresh_target: impl FnOnce(&mut ObservationWarnings) -> bool,
+    observe: impl FnOnce(Selection<'_>) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    if refresh {
+        let _ = refresh_target(warnings);
+    }
+    observe(Selection {
+        project: Some(&target.project),
+        run: Some(&target.run_id),
+        attempt: target.attempt.as_deref(),
+    })
+}
+
 pub fn run(
     client: &Client,
     health: &Value,
@@ -26,19 +82,25 @@ pub fn run(
     // Per Run, so a healthy sibling cannot hide one that never recovers.
     let mut transient_errors: Vec<u32> = vec![0; targets.len()];
 
-    let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
+    let mut warnings = vec![ObservationWarnings::default(); targets.len()];
+    let mut refresh_target = |idx: usize,
+                              target: &WaitTarget,
+                              seen: &mut ObservationWarnings|
+     -> bool {
         if !can_refresh || (options.until == WaitUntil::ResultsReady && target.attempt.is_none()) {
             return false;
         }
-        let Some(id) =
-            refresh_submission(&mut submission_ids[idx], target, |path| client.get(path))
-        else {
+        let Some(id) = refresh_submission(&mut submission_ids[idx], target, |path| {
+            client.get(path).inspect_err(|err| seen.record(err))
+        }) else {
             return false;
         };
         let Ok(plan) = submissions::plan(submissions::Command::Refresh { submission: &id }) else {
             return false;
         };
-        submissions::execute(client, &plan, health).is_ok()
+        submissions::execute(client, &plan, health)
+            .inspect_err(|err| seen.record(err))
+            .is_ok()
     };
 
     loop {
@@ -49,15 +111,13 @@ pub fn run(
             }
             let waiting_for_publication = options.until == WaitUntil::ResultsReady
                 && scheduler_state(&latest_status[idx]) == "SUCCEEDED";
-            if poll_round > 0 && !waiting_for_publication {
-                let _ = refresh_target(idx, target);
-            }
-            let sel = Selection {
-                project: Some(target.project.as_str()),
-                run: Some(target.run_id.as_str()),
-                attempt: target.attempt.as_deref(),
-            };
-            let mut val = match status::observe(client, health, None, sel, false) {
+            let mut val = match observe_round(
+                target,
+                poll_round > 0 && !waiting_for_publication,
+                &mut warnings[idx],
+                |seen| refresh_target(idx, target, seen),
+                |sel| status::observe(client, health, None, sel, false),
+            ) {
                 Ok(val) => {
                     if transient_errors[idx] > 0 {
                         on_event(&format!(
@@ -69,6 +129,7 @@ pub fn run(
                     val
                 }
                 Err(err) => {
+                    warnings[idx].record(&err);
                     let within_timeout =
                         options.timeout == Duration::ZERO || started.elapsed() < options.timeout;
                     if crate::transport::is_transient_poll_error(&err)
@@ -106,14 +167,18 @@ pub fn run(
             // If cached status is UNKNOWN on the first poll (e.g. immediately
             // after cancel while the backend was still Stopping), trigger one
             // read-only scheduler refresh and re-read before printing/waiting.
-            if poll_round == 0 && scheduler_state(&val) == "UNKNOWN" && refresh_target(idx, target)
+            if poll_round == 0
+                && scheduler_state(&val) == "UNKNOWN"
+                && refresh_target(idx, target, &mut warnings[idx])
             {
                 let sel_again = Selection {
                     project: Some(target.project.as_str()),
                     run: Some(target.run_id.as_str()),
                     attempt: target.attempt.as_deref(),
                 };
-                if let Ok(refreshed) = status::observe(client, health, None, sel_again, false) {
+                if let Ok(refreshed) = status::observe(client, health, None, sel_again, false)
+                    .inspect_err(|err| warnings[idx].record(err))
+                {
                     val = refreshed;
                 }
             }
@@ -174,14 +239,14 @@ pub fn run(
                         RunOutcome::Pending => "PENDING",
                     },
                 });
+                warnings[idx].attach(&mut row);
                 if options.until == WaitUntil::ResultsReady {
                     row["publication"] = st["publication"].clone();
                 }
                 if outcomes[idx] == RunOutcome::FailedEarly && options.tail_lines > 0 {
-                    let sel = Selection {
-                        project: Some(target.project.as_str()),
-                        run: Some(target.run_id.as_str()),
-                        attempt: target.attempt.as_deref(),
+                    let Some(sel) = failure_logs(target, st) else {
+                        rows.push(row);
+                        continue;
                     };
                     if let Ok(logs) = read::observe(
                         client,
@@ -236,5 +301,158 @@ pub fn run(
             interval
         };
         std::thread::sleep(sleep_for);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_unavailable_is_poll_history_even_when_the_run_fails() {
+        let mut seen = ObservationWarnings::default();
+        for code in [
+            "WORKER_OBSERVATION_UNAVAILABLE",
+            "WORKER_OBSERVATION_UNAVAILABLE",
+            "SUBMISSION_BUSY",
+            "OTHER_ERROR",
+        ] {
+            let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+                503,
+                Some(code),
+                None,
+                br#"{"detail":"synthetic detail"}"#,
+                "",
+                0,
+            );
+            seen.record(&Error::Http(Box::new(failure)));
+        }
+        let mut sibling = json!({"run_id":"other"});
+        ObservationWarnings::default().attach(&mut sibling);
+        assert!(sibling.get("observation_503").is_none());
+        let until = WaitUntil::Terminal;
+        for (state, outcome, expected) in [
+            ("FAILED", "FAILED", (false, true)),
+            ("SUCCEEDED", "SATISFIED", (true, false)),
+        ] {
+            let observed = evaluate_run(&json!({"run_state":state}), until);
+            assert_eq!(decide_batch(until, false, &[observed]), expected);
+            let mut row = json!({"run_id":"trial","state":state,"outcome":outcome});
+            seen.attach(&mut row);
+            assert_eq!(
+                row["observation_503"],
+                json!(["SUBMISSION_BUSY", "WORKER_OBSERVATION_UNAVAILABLE"])
+            );
+            let summary =
+                presentation::wait_summary(&json!({"status":outcome,"runs":[row,sibling]}));
+            assert!(summary.contains(&format!("trial: {outcome} ({state})")));
+            assert_eq!(
+                summary
+                    .matches("During polling: HTTP 503 WORKER_OBSERVATION_UNAVAILABLE")
+                    .count(),
+                1
+            );
+            assert!(!summary.contains("synthetic detail"));
+        }
+    }
+
+    #[test]
+    fn slurm_receipt_arriving_between_reads_after_worker_503_decides_wait() {
+        let target = WaitTarget {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt: None,
+        };
+        let until = WaitUntil::Terminal;
+        let mut warnings = ObservationWarnings::default();
+        let mut poll = |refresh: bool,
+                        verdict: &str,
+                        training: &str,
+                        exit: i32,
+                        submission: &str| {
+            let status = observe_round(
+                &target,
+                refresh,
+                &mut warnings,
+                |seen| {
+                    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+                        503, Some("WORKER_OBSERVATION_UNAVAILABLE"), None, b"", "", 0,
+                    );
+                    seen.record(&Error::Http(Box::new(failure)));
+                    false
+                },
+                |selection| {
+                    let mut step = status::begin("", &json!({}), None, selection, false)?;
+                    let mut scheduler = json!({"attempt_id":"attempt-001","state":"SUCCEEDED",
+                        "detail":{"backend":"slurm","backend_job_id":"42","raw_state":"COMPLETED",
+                            "submission_id":"action-0123456789abcdef",
+                            "run_state":if refresh {"UNVERIFIED"} else {"FINALIZING"}}});
+                    let run = json!({"project":"sample","run_id":"trial","current_attempt_id":"attempt-001",
+                        "evidence":{"scheduler":scheduler}});
+                    let listing = json!({"project":"sample","run_id":"trial","current_attempt_id":"attempt-001",
+                        "attempts":[{"attempt_id":"attempt-001","identity":"trial::attempt-001"}]});
+                    scheduler["detail"]["run_state"] = json!(verdict);
+                    scheduler["detail"]["submission_id"] = json!(submission);
+                    let collection = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+                        "run_state":verdict,"status":"NOT_OBSERVED","download_available":false,
+                        "training":{"status":training,"exit_code":exit},
+                        "evidence":{"scheduler":scheduler,
+                            "worker":{"attempt_id":"attempt-001","state":if refresh {"FINISHED"} else {"STARTED"}},
+                            "process":{"attempt_id":"attempt-001","state":training}}});
+                    for response in [run, listing, collection] {
+                        let status::Step::Read(read) = step else { panic!("missing read") };
+                        step = read.accept(Ok(response))?;
+                    }
+                    let status::Step::Complete(value) = step else { panic!("incomplete status") };
+                    Ok(value)
+                },
+            ).unwrap();
+            let outcome = evaluate_target(&target, &status, until);
+            (
+                scheduler_state(&status),
+                decide_batch(until, false, &[outcome]),
+            )
+        };
+        let id = "action-0123456789abcdef";
+        assert_eq!(
+            poll(false, "FINALIZING", "UNKNOWN", 0, id),
+            ("FINALIZING".into(), (false, false))
+        );
+        assert_eq!(
+            poll(true, "SUCCEEDED", "COMPLETED", 0, id),
+            ("SUCCEEDED".into(), (true, false))
+        );
+        assert_eq!(
+            poll(true, "FAILED", "FAILED", 1, id),
+            ("FAILED".into(), (false, true))
+        );
+        assert_eq!(
+            poll(true, "SUCCEEDED", "COMPLETED", 1, id),
+            ("UNVERIFIED".into(), (false, true))
+        );
+        assert_eq!(
+            poll(true, "SUCCEEDED", "COMPLETED", 0, "action-fedcba9876543210"),
+            ("UNVERIFIED".into(), (false, true))
+        );
+        assert!(warnings.0.contains("WORKER_OBSERVATION_UNAVAILABLE"));
+    }
+
+    #[test]
+    fn failure_tail_never_resolves_a_new_current_attempt() {
+        let mut target = WaitTarget {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt: None,
+        };
+        let status = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001","run_state":"FAILED"});
+        let sel = failure_logs(&target, &status).unwrap();
+        assert_eq!(sel.attempt, Some("attempt-001"));
+        for field in ["project", "run_id", "attempt_id"] {
+            let mut invalid = status.clone();
+            invalid[field] = Value::Null;
+            assert!(failure_logs(&target, &invalid).is_none());
+        }
+        target.attempt = Some("attempt-002".into());
+        assert!(failure_logs(&target, &status).is_none());
     }
 }

@@ -257,7 +257,10 @@ ml-exp results PROJECT/RUN --attempt ATTEMPT
 
 `results-ready` waits for a verified download without starting collection.
 With several Runs, `wait` watches all of them through failures unless you use
-`--any` or the timeout expires.
+`--any` or the timeout expires. Failure logs belong to the reported Attempt.
+HTTP 503 warnings (`runs[].observation_503`) do not decide the outcome. Query the Run before retrying.
+For Slurm, a final worker receipt from the subsequent Collection read supersedes
+`UNVERIFIED` only for the same Attempt, submission and job with matching training evidence.
 
 After some ends the server sends the next Attempt of a PAI Run by itself, for example
 after a preemption with `--retry-on-preempt`. `wait` then says so and follows the next

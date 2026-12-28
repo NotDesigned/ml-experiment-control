@@ -382,6 +382,11 @@ pub fn wait_summary(value: &Value) -> String {
                 .map(|s| format!(" · step {s}"))
                 .unwrap_or_default();
             lines.push(format!("  {run_id}: {outcome} ({state}{step})"));
+            if let Some(codes) = r["observation_503"].as_array() {
+                for code in codes.iter().filter_map(Value::as_str) {
+                    lines.push(format!("    During polling: HTTP 503 {code}"));
+                }
+            }
         }
     }
     lines.join("\n")

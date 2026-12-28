@@ -315,7 +315,7 @@ impl Flow {
     }
 
     // The final exchange can land between the Run and Collection GETs.
-    // Take the receipt layers together only when the same cloud job now has
+    // Take the receipt layers together only when the same job now has
     // a terminal verdict and matching worker and training evidence.
     pub(super) fn receipt_layers(&self) -> (Value, Value, Value) {
         let scheduler = self.layer("scheduler");
@@ -331,17 +331,24 @@ impl Flow {
             | (Some("CANCELLED"), Some("CANCELLED")) => true,
             _ => false,
         };
+        let same_cloud_job = [old, detail].iter().all(|d| {
+            matches!(
+                d["raw_state"].as_str(),
+                Some("Succeeded" | "SucceededReserving")
+            )
+        });
+        let same_slurm_job = old["raw_state"] == "COMPLETED"
+            && detail["raw_state"] == "COMPLETED"
+            && old["submission_id"].as_str().is_some_and(|id| {
+                ml_exp_core::operations::validate_action_id(id).is_ok()
+                    && detail["submission_id"] == id
+            });
         if confirmed
             && scheduler["state"] == "SUCCEEDED"
             && old["run_state"] == "UNVERIFIED"
             && current["state"] == "SUCCEEDED"
             && self.collection["run_state"] == detail["run_state"]
-            && [old, detail].iter().all(|d| {
-                matches!(
-                    d["raw_state"].as_str(),
-                    Some("Succeeded" | "SucceededReserving")
-                )
-            })
+            && (same_cloud_job || same_slurm_job)
             && ["backend", "backend_job_id"].iter().all(|&key| {
                 old[key].as_str().is_some_and(|id| !id.is_empty()) && old[key] == detail[key]
             })
