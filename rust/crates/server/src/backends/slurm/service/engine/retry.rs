@@ -19,21 +19,34 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        self.retry_with_resources(action, request, None, now, cancelled)
+        self.retry_with_resources(action, request, None, now, cancelled)?
+            .ok_or(Error::Conflict)
     }
 
-    pub(super) fn retry_with_resources(
+    fn retry_with_resources(
         &self,
         action: &str,
         request: retry::Request,
-        fallback_resources: Option<ml_exp_core::slurm::Resources>,
+        fallback: Option<(ml_exp_core::slurm::Resources, &Value)>,
         now: &str,
         cancelled: &AtomicBool,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         let _admission = self.authorship()?;
         request.validate_received(action)?;
         let _lock = self.lock()?;
         let parent = self.load(action)?;
+        // Serialize the parent's terminal check with cancellation of that exact job.
+        let _job = self.lock_job(&parent, cancelled)?;
+        // A user can revoke this fallback while the observer waits for either lock.
+        // Check before publishing an Attempt or repairing the current Attempt mirror.
+        let fallback_resources = if let Some((resources, marker)) = fallback {
+            if self.step_down_marker(&parent)?.as_ref() != Some(marker) {
+                return Ok(None);
+            }
+            Some(resources)
+        } else {
+            None
+        };
         let project = &parent.binding.project;
         let run = &parent.binding.run_id;
         // A left-out Attempt is filled in first, so what is hashed and frozen is the
@@ -220,13 +233,13 @@ impl Service {
         }
         let binding = self.facts_for(project, run, Some(&next))?.binding;
         retry::validate_attempt(&run_document, &attempt, &binding)?;
-        Ok(
+        Ok(Some(
             json!({"project":project,"run_id":run,"attempt_id":next,"parent_submission_id":action,
             "retry_state":"CREATED","reused":exists,"request_sha256":request.identity(action)?,
             "run_sha256":binding.run_sha256,"attempt_sha256":binding.attempt_sha256,
             "resume_from":request.resume_from,"restart_from":request.restart_from,"reserved_gpu_seconds":attempt["native_retry"]["reserved_gpu_seconds"],
             "max_gpu_hours":request.max_gpu_hours,"scheduler_mutation_performed":false,"next_action":"PREPARE_NEW_ACTION"}),
-        )
+        ))
     }
 
     /// The newest Attempt of this Run, up to `last`, that ran and still has its `state/`.

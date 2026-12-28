@@ -33,7 +33,10 @@ impl Service {
         ))
     }
 
-    fn step_down_marker(&self, prepared: &Prepared) -> Result<Option<Value>> {
+    pub(in crate::backends::slurm) fn step_down_marker(
+        &self,
+        prepared: &Prepared,
+    ) -> Result<Option<Value>> {
         let name = Self::step_down_name(prepared)?;
         let name = OsStr::new(&name);
         if !self
@@ -150,8 +153,24 @@ impl Service {
                 return Ok(false);
             }
         }
-        let next_gpus = gpus(marker.get("next_gpus")).unwrap_or(min_gpus).max(1);
-        self.send_smaller(action, &prepared, (cur_gpus, next_gpus), now, cancelled)
+        let next_gpus = (cur_gpus / 2).max(min_gpus);
+        if marker["project"] != b.project
+            || marker["run_id"] != b.run_id
+            || marker["attempt_id"] != b.attempt_id
+            || marker["from_gpus"] != cur_gpus
+            || marker["next_gpus"] != next_gpus
+            || next_gpus == 0
+            || next_gpus >= cur_gpus
+        {
+            return Err(Error::Authority);
+        }
+        self.send_smaller(
+            action,
+            &prepared,
+            (cur_gpus, next_gpus, &marker),
+            now,
+            cancelled,
+        )
     }
 
     /// The manifest of a Run in a directory where this service creates Runs.
@@ -247,11 +266,11 @@ impl Service {
 
     /// Author the next Attempt with fewer GPUs, and CPUs and memory in proportion, then
     /// prepare and send it once.
-    fn send_smaller(
+    pub(in crate::backends::slurm) fn send_smaller(
         &self,
         action: &str,
         prepared: &Prepared,
-        (cur_gpus, next_gpus): (u32, u32),
+        (cur_gpus, next_gpus, marker): (u32, u32, &Value),
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<bool> {
@@ -280,7 +299,12 @@ impl Service {
                 memory_gb: Some(scaled("memory_gb")),
                 nodes: 1,
             };
-            self.retry_with_resources(action, request, Some(resources), now, cancelled)?;
+            if self
+                .retry_with_resources(action, request, Some((resources, marker)), now, cancelled)?
+                .is_none()
+            {
+                return Ok(false);
+            }
         }
         if self.facts(&b.project, &b.run_id)?.binding.attempt_id != next {
             return Ok(false);
@@ -300,7 +324,8 @@ impl Service {
             },
         )?;
         // A person may have cancelled the Run since.
-        if view["status"] != "PREPARED" || self.step_down_marker(prepared)?.is_none() {
+        if view["status"] != "PREPARED" || self.step_down_marker(prepared)?.as_ref() != Some(marker)
+        {
             return Ok(false);
         }
         let next_action = view["submission_id"].as_str().ok_or(Error::Authority)?;

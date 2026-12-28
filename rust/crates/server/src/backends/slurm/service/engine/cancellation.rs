@@ -38,6 +38,36 @@ impl Service {
         Err(Error::Busy)
     }
 
+    /// A verified job cannot be renewed. Its existing Attempt slot stays in place
+    /// even when the cancellation record beside it is atomically replaced.
+    pub(super) fn lock_job(&self, prepared: &Prepared, cancelled: &AtomicBool) -> Result<FileLock> {
+        let b = &prepared.binding;
+        let name = Self::slot_name(&b.project, &b.run_id, &b.attempt_id)?;
+        let lock = self
+            .slots
+            .lock(
+                OsStr::new(&name),
+                LockOptions {
+                    wait: ml_exp_io::directory::Wait::Until {
+                        deadline: std::time::Instant::now() + self.lock_wait,
+                        cancelled: Some(cancelled),
+                    },
+                    ..Default::default()
+                },
+            )
+            .map_err(why_lock!(Error::Busy, Error::Authority))?;
+        let saved = self
+            .saved_attempt(&b.project, &b.run_id, &b.attempt_id)?
+            .ok_or(Error::Authority)?;
+        if saved.binding != *b
+            || saved.plan["action_id"] != prepared.plan["action_id"]
+            || saved.request != prepared.request
+        {
+            return Err(Error::Authority);
+        }
+        Ok(lock)
+    }
+
     fn cancellation_request(&self, prepared: &Prepared) -> Result<helper::Request> {
         let snapshot = self.actions.observe(
             prepared.plan["action_id"]
@@ -107,13 +137,20 @@ impl Service {
         cancelled: &AtomicBool,
     ) -> Result<Value> {
         self.wait_for_dispatch(action, &asked)?;
-        let _lock = self.lock()?;
+        // Only an unfinished claim needs to wait for the executor. Once verified,
+        // unrelated gateway calls must not keep a queued job from being cancelled.
+        let _execution = if self.actions.observe(action)?["execution"]["status"] == "VERIFIED" {
+            None
+        } else {
+            Some(self.lock_cancellable(Some(cancelled))?)
+        };
         let prepared = self.load(action)?;
         let guard = self
             .fence
             .existing_observation_guard(&prepared.binding.project, &prepared.binding.run_id)
             .map_err(why!(Error::Authority))?;
         let request = self.cancellation_request(&prepared)?;
+        let _job = self.lock_job(&prepared, cancelled)?;
         let saved = self.cancellation_state(&prepared)?;
         match asked {
             Asked::User => self.forget_step_down(&prepared)?,
