@@ -115,6 +115,15 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
 
 #[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
+    check_execution_recovery(uncertain);
+}
+
+#[test]
+fn lost_execute_reply_confirms_only_a_matching_newer_record_without_replaying() {
+    check_execution_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+}
+
+fn check_execution_recovery(failure: fn() -> Error) {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -129,9 +138,11 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
             |request| {
                 if request.is_mutation() {
                     writes += 1;
-                    return Err(uncertain());
+                    assert_eq!(request.path(), format!("/api/submissions/{ID}/execute"));
+                    return Err(failure());
                 }
-                assert!(request.path().ends_with(ID));
+                assert_eq!(request.path(), format!("/api/submissions/{ID}"));
+                assert!(request.body().is_none());
                 response(request, reads.next().unwrap())
             },
             |delay| delays.push(delay.as_secs()),
@@ -142,25 +153,40 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
         outcome
     };
     let verified = snapshot("VERIFIED", 4);
+    let recovered = poll(
+        vec![
+            snapshot("PREPARED", 1),
+            snapshot("EXECUTING", 2),
+            verified.clone(),
+        ],
+        &[3, 6],
+    )
+    .unwrap();
+    assert_eq!(recovered, verified);
     assert_eq!(
-        poll(
-            vec![
-                snapshot("PREPARED", 1),
-                snapshot("EXECUTING", 2),
-                verified.clone()
-            ],
-            &[3, 6]
-        )
-        .unwrap(),
-        verified
+        crate::submit::report_any(&recovered),
+        "Submitted train: VERIFIED"
     );
     let pending = snapshot("EXECUTING", 3);
     assert_eq!(poll(vec![pending.clone(); 4], &[3, 6, 9]).unwrap(), pending);
     let error = poll(vec![snapshot("PREPARED", 1); 4], &[3, 6, 9]).unwrap_err();
     assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
+    assert!(matches!(
+        error,
+        Error::SubmissionUnconfirmed {
+            source: Some(_),
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("Do not resubmit"));
     let mut other = verified;
     other["attempt_id"] = json!("attempt-002");
-    for stale in [other, snapshot("VERIFIED", 2), snapshot("PREPARED", 4)] {
+    for stale in [
+        other,
+        snapshot("VERIFIED", 2),
+        snapshot("VERIFIED", 3),
+        snapshot("PREPARED", 4),
+    ] {
         assert!(matches!(
             poll(vec![pending.clone(), stale], &[3]),
             Err(Error::SubmissionUnconfirmed { .. })

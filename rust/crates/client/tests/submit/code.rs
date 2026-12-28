@@ -158,6 +158,43 @@ pub(super) fn delivering() -> Fake {
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
 #[test]
+fn reused_archives_leave_a_run_lookup_even_if_preparation_never_arrives() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.prepare_never_arrives = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    assert!(
+        files
+            .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+            .is_err()
+    );
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
+    let request = fake.prepared_request();
+    let run = request["run"]["run_id"].as_str().unwrap();
+    let hint = format!(
+        "Preparing run. If interrupted, check `ml-exp status demo/{run}` before resubmitting."
+    );
+    assert!(
+        shown.windows(3).any(|lines| {
+            lines[0].starts_with("Code: reused existing source.")
+                && lines[1].starts_with("Dockerfile context: reused existing source.")
+                && lines[2] == hint
+        }),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Requesting submission"))
+    );
+}
+
+#[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();
     files.dependencies_only();

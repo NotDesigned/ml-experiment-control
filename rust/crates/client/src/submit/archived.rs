@@ -347,6 +347,10 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
+        (hooks.progress)(&format!(
+            "Preparing run. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+            spec.project, plan.run_id
+        ));
         preparations::prepare(client, &spec.project, &request, &state, health)?;
     } else {
         remember(
