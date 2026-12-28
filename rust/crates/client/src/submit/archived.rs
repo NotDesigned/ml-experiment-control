@@ -355,15 +355,47 @@ pub(super) fn run_with_archive(
         );
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
-    let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, Some(&id), true),
-    );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
-    let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
-        || (saved.is_some() && over(&current));
+    let (id, current, was_already_submitted) = match prepared(
+        client,
+        spec,
+        &plan,
+        health,
+        auto_submit_armed,
+        &mut hooks,
+    ) {
+        Ok(id) => {
+            remember(
+                state_directory,
+                &latest_for(spec, &plan.run_id, Some(&id), true),
+            );
+            (hooks.progress)(
+                "Requesting submission. If interrupted, check this run before resubmitting.",
+            );
+            let current = send(client, &id, health)?;
+            let existing = current.get("scheduler_mutation_performed") == Some(&json!(false))
+                || (saved.is_some() && over(&current));
+            (id, current, existing)
+        }
+        Err(error) => {
+            let path = format!(
+                "/api/projects/{}/experiment-preparations/{}",
+                spec.project, plan.preparation_id
+            );
+            let (id, current) = delivery::recover_busy(
+                error,
+                &spec.project,
+                &plan.run_id,
+                &plan.preparation_id,
+                || client.get(&path),
+                |id| show(client, id, health),
+                || std::thread::sleep(Duration::from_secs(4)),
+            )?;
+            (hooks.progress)(
+                "HTTP 503 RUN_CREATION_BUSY: found the original submission. Check its status before resubmitting.",
+            );
+            (id, current, true)
+        }
+    };
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), unlearned(&current)),

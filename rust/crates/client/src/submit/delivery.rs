@@ -246,6 +246,78 @@ pub(super) fn arm_auto_submit(
         .is_ok_and(|view| view["auto_submit"] == true && view["abandoned"] != true)
 }
 
+/// The worker can finish the original preparation while continue returns busy.
+/// Read its durable binding and live Action only. Never send or reconcile here.
+pub(super) fn recover_busy(
+    error: Error,
+    project: &str,
+    run: &str,
+    preparation: &str,
+    mut read: impl FnMut() -> Result<Value, Error>,
+    mut show_action: impl FnMut(&str) -> Result<Value, Error>,
+    mut wait: impl FnMut(),
+) -> Result<(String, Value), Error> {
+    if !matches!(&error, Error::Http(f) if f.status == 503 && f.error_code == "RUN_CREATION_BUSY") {
+        return Err(error);
+    }
+    let owns = |record: &Value| {
+        record["project"] == project
+            && record["run_id"] == run
+            && record["attempt_id"] == "attempt-001"
+    };
+    let mut bound = None;
+    for poll in 0..4 {
+        if poll > 0 {
+            wait();
+        }
+        let Ok(view) = read() else { break };
+        if view["project"] != project
+            || view["run_id"] != run
+            || view["preparation_id"] != preparation
+            || view["abandoned"] == true
+            || view["cancelled"] == true
+        {
+            break;
+        }
+        let pending = view["auto_submit"] == true && view["auto_submitted"] == false;
+        let saved = &view["submission"];
+        if pending
+            && bound.is_none()
+            && saved.is_null()
+            && view["attempt_id"].is_null()
+            && matches!(view["status"].as_str(), Some("PREPARING" | "PREPARED"))
+        {
+            continue;
+        }
+        let Some(id) = saved["submission_id"].as_str() else {
+            break;
+        };
+        if view["status"] != "READY"
+            || !owns(&view)
+            || !owns(saved)
+            || bound.as_deref().is_some_and(|old| old != id)
+        {
+            break;
+        }
+        let Ok(current) = show_action(id) else { break };
+        if !owns(&current) || current["submission_id"] != id {
+            break;
+        }
+        if current["status"] == "VERIFIED" || submissions::dispatch_phase(&current).is_some() {
+            return Ok((id.to_owned(), current));
+        }
+        if !pending
+            || !matches!(current["status"].as_str(), Some("PREPARED" | "EXECUTING"))
+            || current["next_action"] == "REPREPARE"
+            || !current["delivery_failure"].is_null()
+        {
+            break;
+        }
+        bound = Some(id.to_owned());
+    }
+    Err(error)
+}
+
 pub(super) fn prepared(
     client: &Client,
     spec: &Spec,
