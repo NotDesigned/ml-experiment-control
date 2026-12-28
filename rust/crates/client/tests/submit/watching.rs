@@ -28,6 +28,28 @@ fn declining_a_retry_creates_nothing() {
 }
 
 #[test]
+fn a_lost_cloud_reply_recovers_the_final_confirmation_from_the_original_commit() {
+    let files = Files::new();
+    let mut world = code::with_cached_context(&files, false);
+    world.lose_execute_reply = true;
+    world.delayed_commit = true;
+    let fake = Fake::start(world);
+    let value = files.run(&fake, true, &mut Vec::new()).unwrap();
+
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    assert!(!latest.unsettled);
+    assert_eq!(value["submission_id"], ID);
+    assert_eq!(value["status"], "VERIFIED");
+    assert!(submit::failure(&value).is_none());
+    assert_eq!(
+        submit::report_any(&value).lines().next().unwrap(),
+        format!("Submitted {}: RUNNING", latest.run_id)
+    );
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+}
+
+#[test]
 fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let files = Files::new();
     let mut world = World::new();
@@ -38,6 +60,11 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
         error.to_string().contains("no job has been sent"),
         "{error}"
     );
+    let document = ml_exp_client::error_document(&error);
+    assert_eq!(document["error"]["status"], "UNCONFIRMED");
+    assert_eq!(document["error"]["submission_id"], ID);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
     // Repeating after the network recovers finishes it, with one job.
     fake.world.lock().unwrap().execute_never_arrives = false;
     let value = files.run(&fake, true, &mut Vec::new()).unwrap();
