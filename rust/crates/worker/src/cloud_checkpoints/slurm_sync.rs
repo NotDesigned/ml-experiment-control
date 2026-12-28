@@ -55,6 +55,21 @@ pub fn sync_slurm_guarded<G>(
     serde_json::to_writer(writer, &reply).map_err(|_| Error::Binding)
 }
 
+/// A gateway can be an ocean away from the store. One connection then carries about 5 MB/s,
+/// and eight carried 25 in a test. It has a whole login node's memory for them.
+const GATEWAY_PARTS: usize = 8;
+
+/// Send what is ready. A part that the store refused ends this upload.
+fn flush(http: &reqwest::blocking::Client, batch: &mut Vec<upload::Outgoing<()>>) -> Result<()> {
+    for accepted in upload::put_all(http, batch) {
+        if !accepted? {
+            return Err(Error::Uncertain);
+        }
+    }
+    batch.clear();
+    Ok(())
+}
+
 fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<SyncResult> {
     let (context, manifest) =
         checkpoints::validate_document(document, None, None).map_err(|_| Error::Binding)?;
@@ -78,6 +93,7 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
     let mut part_crc64 = Vec::with_capacity(parts.len());
     let mut file_sha256 = Vec::with_capacity(manifest.files.len());
     let mut parts = parts.into_iter().peekable();
+    let mut batch = Vec::with_capacity(GATEWAY_PARTS);
     for (index, record) in manifest.files.iter().enumerate() {
         let mut file = open_for_upload(&root, &manifest, &record.path)?.ok_or(Error::Binding)?;
         let before = file
@@ -97,10 +113,11 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
                 .map_err(crate::managed::storage_failure!())?;
             digest.update(&bytes);
             let crc = archive::crc64(&bytes);
-            if !put(&http, &uri, kind, &bytes, crc)? {
-                return Err(Error::Uncertain);
-            }
             part_crc64.push(crc);
+            batch.push(((), uri, kind, bytes, crc));
+            if batch.len() == GATEWAY_PARTS {
+                flush(&http, &mut batch)?;
+            }
         }
         let sha = format!("{:x}", digest.finalize());
         let after = file
@@ -114,6 +131,7 @@ fn upload_slurm(document: &Value, urls: &[String], headers: &Value) -> Result<Sy
         }
         file_sha256.push(sha);
     }
+    flush(&http, &mut batch)?;
     Ok(SyncResult::Uploaded {
         part_crc64,
         file_sha256,
@@ -167,6 +185,45 @@ mod tests {
             .unwrap()
         );
         server.join().unwrap();
+    }
+    #[test]
+    fn parts_go_out_side_by_side_and_one_refusal_is_seen() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Answers nobody before every part has arrived, so parts in turn would never end.
+        let server = std::thread::spawn(move || {
+            let mut waiting = Vec::new();
+            while waiting.len() < 3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut data = Vec::new();
+                while !data.ends_with(b"\r\n\r\nabc") {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0 && data.len() < 8192);
+                    data.extend_from_slice(&buf[..n]);
+                }
+                waiting.push((stream, data.starts_with(b"PUT /1 ")));
+            }
+            for (mut stream, refused) in waiting {
+                let status = if refused { "403 Forbidden" } else { "200 OK" };
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let http = client_with_timeout(Duration::from_secs(20)).unwrap();
+        let parts: Vec<_> = (0..3)
+            .map(|index| {
+                let uri = reqwest::Url::parse(&format!("http://{address}/{index}")).unwrap();
+                let bytes = b"abc".to_vec();
+                let crc = archive::crc64(&bytes);
+                ((), uri, ObjectTicketKind::AlibabaOss, bytes, crc)
+            })
+            .collect();
+        let outcomes = upload::put_all(&http, &parts);
+        server.join().unwrap();
+        assert!(matches!(outcomes[0], Ok(true)) && matches!(outcomes[2], Ok(true)));
+        assert!(!matches!(outcomes[1], Ok(true)));
     }
     #[test]
     fn missing_registered_weights_are_reported_before_any_upload() {

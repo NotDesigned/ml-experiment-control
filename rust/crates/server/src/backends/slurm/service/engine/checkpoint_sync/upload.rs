@@ -188,6 +188,12 @@ impl Service {
         let final_scan = terminal && !found;
         if let Some(doc) = pending(&rows, mode, final_scan) {
             *phase = "UPLOAD";
+            // The current worker copies faster than those that older Runs froze.
+            let worker = if self.supports_scanning(backend) {
+                self.current_worker(backend, stop)?
+            } else {
+                worker
+            };
             let builder = self.runtime_builder.as_ref().ok_or(Error::Configuration)?;
             let id = doc["checkpoint_id"]
                 .as_str()

@@ -1,6 +1,28 @@
 //! Copy registered checkpoints to the object store.
 use super::*;
 
+/// What the caller keeps about a part, then where it goes, its bytes and their CRC-64.
+pub(super) type Outgoing<P> = (P, reqwest::Url, ObjectTicketKind, Vec<u8>, u64);
+
+/// Send these parts side by side. One connection to a distant store carries only a few
+/// megabytes a second. The outcomes keep the order of the parts.
+pub(super) fn put_all<P: Sync>(
+    http: &reqwest::blocking::Client,
+    parts: &[Outgoing<P>],
+) -> Vec<Result<bool>> {
+    std::thread::scope(|scope| {
+        let sent: Vec<_> = parts
+            .iter()
+            .map(|(_, uri, kind, bytes, crc)| {
+                scope.spawn(move || put(http, uri, *kind, bytes, *crc))
+            })
+            .collect();
+        sent.into_iter()
+            .map(|part| part.join().unwrap_or(Err(Error::Uncertain)))
+            .collect()
+    })
+}
+
 /// Send every part of one registered checkpoint, computing each part's CRC-64 and each
 /// file's SHA256 from the bytes sent, then have the server check them against the
 /// object store and the registered document.
@@ -99,27 +121,7 @@ pub(super) fn upload(
                 let crc = archive::crc64(&chunk);
                 prepared_batch.push((part, uri, kind, chunk, crc));
             }
-            let outcomes: Vec<Result<bool>> = if prepared_batch.len() <= 1 {
-                prepared_batch
-                    .iter()
-                    .map(|(_, uri, kind, chunk, crc)| put(http, uri, *kind, chunk, *crc))
-                    .collect()
-            } else {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = prepared_batch
-                        .iter()
-                        .map(|(_, uri, kind, chunk, crc)| {
-                            let kind = *kind;
-                            let crc = *crc;
-                            scope.spawn(move || put(http, uri, kind, chunk, crc))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or(Err(Error::Uncertain)))
-                        .collect()
-                })
-            };
+            let outcomes = put_all(http, &prepared_batch);
             let mut batch_expired = false;
             for ((part, _, _, chunk, crc), outcome) in prepared_batch.into_iter().zip(outcomes) {
                 if !outcome? {

@@ -3,6 +3,10 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.53 (2026-12-27)
+
+- A Slurm gateway sends up to 8 parts of a checkpoint to the object store at once, as PAI jobs already do. From one cluster a test went from 5 to 25 MB/s. Older Runs use it too, so their last checkpoints no longer wait for hours and hold up the clean-up of `state/`.
+
 ## 0.45.52 (2026-12-27)
 
 - The clean-up of ended Slurm Runs has a worker of its own. It still waited for the last uploads of other ended Runs, which take minutes each on a slow line, and got through about 5 Runs an hour.
