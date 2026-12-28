@@ -240,14 +240,14 @@ fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
 }
 
 #[test]
-fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
-    let poll = |reads: Vec<Value>, expected: &[u64]| {
+fn uncertain_reconciliation_of_a_pending_claim_waits_for_commit() {
+    let poll_from = |current: &Value, reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
         let mut writes = 0;
         let result = observe_polling(
             Command::Reconcile { submission: ID },
-            &snapshot("EXECUTING", 2),
+            current,
             |request| {
                 if request.is_mutation() {
                     assert!(request.path().ends_with("/reconcile"));
@@ -267,6 +267,25 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
     let executing = snapshot("EXECUTING", 2);
     let pending = snapshot("RECONCILE_REQUIRED", 3);
     let verified = snapshot("VERIFIED", 4);
+    let poll = |reads, expected: &[u64]| poll_from(&snapshot("EXECUTING", 2), reads, expected);
+    assert_eq!(
+        poll_from(&pending, vec![pending.clone(), verified.clone()], &[3]).unwrap(),
+        verified
+    );
+    for stale in [
+        snapshot("VERIFIED", 2),
+        snapshot("VERIFIED", 3),
+        snapshot("EXECUTING", 4),
+    ] {
+        assert!(matches!(
+            poll_from(&pending, vec![pending.clone(), stale], &[3]),
+            Err(Error::SubmissionUnconfirmed { .. })
+        ));
+    }
+    let error = poll_from(&pending, vec![pending.clone(); 4], &[3, 6, 9]).unwrap_err();
+    assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+    assert_eq!(error.http().unwrap().status, 500);
+    assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
     assert_eq!(
         poll(
             vec![executing.clone(), pending.clone(), verified.clone()],
@@ -363,10 +382,19 @@ fn uncertain_execute_and_reconcile_stop_the_batch_on_untrusted_ledger_reads() {
                 &snapshot("PREPARED", 1),
                 &mut send,
             )?;
-            observe_with(Command::Reconcile { submission: ID }, &pending, send)
+            observe_polling(
+                Command::Reconcile { submission: ID },
+                &pending,
+                send,
+                |_| {},
+            )
         })
         .collect();
-        assert_eq!(requests, ["execute", ID, "reconcile", ID]);
+        if field == "status" {
+            assert_eq!(requests, ["execute", ID, "reconcile", ID, ID, ID, ID]);
+        } else {
+            assert_eq!(requests, ["execute", ID, "reconcile", ID]);
+        }
         assert_eq!(outcomes.len(), 1);
         let error = outcomes[0].1.as_ref().unwrap_err();
         let document = crate::error_document(error);
