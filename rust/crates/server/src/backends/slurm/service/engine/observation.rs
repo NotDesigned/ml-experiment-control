@@ -218,14 +218,35 @@ impl Service {
     /// A job that waits in the queue has no worker to read. The scheduler answers for it.
     pub fn refresh(&self, action: &str, now: &str, cancelled: &AtomicBool) -> Result<Value> {
         let prepared = self.load(action)?;
-        if self.observation(&prepared)?.is_none() {
-            self.refresh_scheduler(action, now, cancelled)?;
-            let scheduled = self.scheduler_observation(&prepared)?;
-            if scheduled.is_some_and(|saved| saved.observation.status.is_pending()) {
-                return self.get(action, now);
-            }
-        }
-        self.refresh_with_limit(action, now, cancelled, Some(super::preparation::READ_WAIT))
+        let has_worker = self.observation(&prepared)?.is_some();
+        let scheduler = self
+            .scheduler_observation(&prepared)?
+            .map(|s| s.observation.status.state);
+        ml_exp_core::polling::refresh_slurm(
+            scheduler,
+            has_worker,
+            || {
+                use ml_exp_core::polling::JobProbe;
+                if self
+                    .sample_scheduler(action, cancelled, Some(super::preparation::READ_WAIT))?
+                    .is_none()
+                {
+                    return Ok(JobProbe::Unavailable(Error::SchedulerUnavailable {
+                        worker_refreshed: has_worker,
+                    }));
+                }
+                let saved = self
+                    .scheduler_observation(&prepared)?
+                    .ok_or(Error::Authority)?;
+                Ok(if saved.observation.status.is_pending() {
+                    JobProbe::Pending
+                } else {
+                    JobProbe::ActiveOrFinished
+                })
+            },
+            || self.get(action, now),
+            || self.refresh_with_limit(action, now, cancelled, Some(super::preparation::READ_WAIT)),
+        )
     }
     pub(super) fn refresh_with_limit(
         &self,
