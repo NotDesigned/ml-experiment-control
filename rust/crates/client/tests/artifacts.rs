@@ -88,8 +88,15 @@ fn reply(socket: &mut TcpStream, state: &State) {
     socket.write_all(&b).unwrap();
 }
 fn fixture() -> (Vec<u8>, State) {
+    selected_fixture(false)
+}
+fn selected_fixture(with_sibling: bool) -> (Vec<u8>, State) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("weights.bin"), b"weights").unwrap();
+    if with_sibling {
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/weights.bin"), b"other").unwrap();
+    }
     let directory = ml_exp_io::directory::Directory::open(root.path(), false).unwrap();
     let mut file = tempfile::tempfile().unwrap();
     let (sha256, bytes, files, mut skipped) =
@@ -144,8 +151,26 @@ fn the_file_listing_shows_what_the_archive_left_out() {
 }
 #[test]
 fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks() {
-    for corrupt in [false, true] {
-        let (mut body, state) = fixture();
+    for ((corrupt, listing, missing_parent, member, contents), cuts) in [
+        (false, None, false, "weights.bin", "weights"),
+        (true, None, false, "weights.bin", "weights"),
+        (false, Some(false), true, "weights.bin", "weights"),
+        (false, Some(true), true, "weights.bin", "weights"),
+        (false, Some(false), true, "nested/weights.bin", "other"),
+        (false, Some(true), true, "nested/weights.bin", "other"),
+        (false, Some(false), false, "weights.bin", "weights"),
+        (false, Some(true), false, "weights.bin", "weights"),
+        (false, Some(false), false, "nested/weights.bin", "other"),
+        (false, Some(true), false, "nested/weights.bin", "other"),
+    ]
+    .into_iter()
+    .map(|case| (case, 0))
+    .chain([
+        ((false, Some(false), false, "weights.bin", "weights"), 1),
+        ((false, Some(true), false, "weights.bin", "weights"), 1),
+        ((false, Some(false), false, "weights.bin", "weights"), 2),
+    ]) {
+        let (mut body, state) = selected_fixture(listing.is_some());
         if corrupt {
             *body.last_mut().unwrap() = 42;
         }
@@ -153,6 +178,24 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
         let addr = listener.local_addr().unwrap();
         let expected = state.clone();
         let worker = std::thread::spawn(move || {
+            if let Some(force) = listing {
+                if force {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let (headers, request) = read(&mut socket);
+                    assert!(
+                        headers.starts_with(&format!("post /api/submissions/{ACTION}/collect "))
+                    );
+                    assert_eq!(request, json!({}));
+                    reply(&mut socket, &expected);
+                }
+                let (mut socket, _) = listener.accept().unwrap();
+                assert!(
+                    read(&mut socket)
+                        .0
+                        .starts_with(&format!("get /api/submissions/{ACTION}/artifacts "))
+                );
+                reply(&mut socket, &expected);
+            }
             let (mut socket, _) = listener.accept().unwrap();
             assert!(
                 read(&mut socket)
@@ -160,15 +203,54 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
                     .starts_with(&format!("get /api/submissions/{ACTION}/artifacts "))
             );
             reply(&mut socket, &expected);
-            let (mut socket, _) = listener.accept().unwrap();
-            assert!(read(&mut socket).0.starts_with(&format!(
+            let archive = format!(
                 "get /api/submissions/{ACTION}/artifacts/{} ",
                 expected.bundle.archive.sha256
-            )));
-            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
-            socket.write_all(&body).unwrap();
-            drop(socket);
-            if !corrupt {
+            );
+            let send = |mut socket: TcpStream, bytes: &[u8]| {
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                socket.write_all(bytes).unwrap();
+            };
+            let mut attempts = 0;
+            if cuts > 0 {
+                // End the first stream inside the top-level member. A following
+                // metadata GET starts the independent nested pull, even on a
+                // client that gave up immediately after the broken response.
+                let mid = ml_exp_io::artifacts::result_member_offset(
+                    &expected.bundle.archive.files,
+                    "weights.bin",
+                )
+                .unwrap() as usize
+                    + 512
+                    + 3;
+                assert_eq!(&body[mid - 3..mid], b"wei");
+                loop {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let headers = read(&mut socket).0;
+                    if headers.starts_with(&format!("get /api/submissions/{ACTION}/artifacts ")) {
+                        reply(&mut socket, &expected);
+                        break;
+                    }
+                    assert!(headers.starts_with(&archive));
+                    attempts += 1;
+                    assert!(attempts <= 2);
+                    send(
+                        socket,
+                        if attempts <= cuts {
+                            &body[..mid]
+                        } else {
+                            &body
+                        },
+                    );
+                }
+            }
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(read(&mut socket).0.starts_with(&archive));
+            send(socket, &body);
+            if cuts > 0 {
+                assert_eq!(attempts, 2, "one retry of the same archive GET");
+            }
+            if !corrupt && cuts != 2 {
                 let (mut socket, _) = listener.accept().unwrap();
                 assert!(read(&mut socket).0.starts_with("get "));
                 reply(&mut socket, &expected);
@@ -181,22 +263,71 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
         });
         let client = Client::new(&format!("http://{addr}"), "synthetic-token".into()).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("model.bin");
-        let result = artifacts::download_file(&client, ACTION, "weights.bin", &target, &health());
+        if let Some(force) = listing {
+            let listed = artifacts::collect_files(&client, ACTION, &health(), force, None, true)
+                .unwrap()
+                .require_archive()
+                .unwrap();
+            assert_eq!(listed["files"], json!(state.bundle.archive.files));
+            assert_eq!(listed["files"].as_array().unwrap().len(), 2);
+        }
+        let target = if missing_parent {
+            let target = root.path().join("new/subdir/model.bin");
+            assert!(!target.parent().unwrap().exists());
+            target
+        } else {
+            root.path().join("model.bin")
+        };
+        let result = artifacts::download_file(&client, ACTION, member, &target, &health());
+        if cuts > 0 {
+            let sibling = root.path().join("sibling.bin");
+            let nested = artifacts::download_file(
+                &client,
+                ACTION,
+                "nested/weights.bin",
+                &sibling,
+                &health(),
+            )
+            .unwrap();
+            assert_eq!(nested["acknowledgement_sent"], false);
+            assert_eq!(std::fs::read(&sibling).unwrap(), b"other");
+            if cuts == 2 {
+                assert!(matches!(result, Err(ml_exp_client::Error::Transport)));
+                assert!(!target.exists());
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+                worker.join().unwrap();
+                continue;
+            }
+        }
         if corrupt {
             assert!(result.is_err());
+            assert!(matches!(
+                result,
+                Err(ml_exp_client::Error::Observation(message))
+                    if message.contains("archive proof") && message.contains("no acknowledgement")
+            ));
             assert!(!target.exists());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         } else {
             let result = result.unwrap();
             assert_eq!(result["acknowledgement_sent"], false);
             assert_skip_list(&result["archive_skipped"]);
-            assert_eq!(std::fs::read(&target).unwrap(), b"weights");
-            assert_eq!(
-                artifacts::download_file(&client, ACTION, "weights.bin", &target, &health())
-                    .unwrap()["reused_existing_file"],
-                true
-            );
+            let record = state
+                .bundle
+                .archive
+                .files
+                .iter()
+                .find(|f| f.path == member)
+                .unwrap();
+            assert_eq!(result["file"], json!(record));
+            assert_eq!(result["local_file_verified"], true);
+            assert_eq!(result["reused_existing_file"], false);
+            assert_eq!(result["scheduler_mutation_performed"], false);
+            assert_eq!(std::fs::read(&target).unwrap(), contents.as_bytes());
+            let repeated =
+                artifacts::download_file(&client, ACTION, member, &target, &health()).unwrap();
+            assert_eq!(repeated["reused_existing_file"], true);
+            assert_eq!(repeated["acknowledgement_sent"], false);
         }
         worker.join().unwrap();
     }
