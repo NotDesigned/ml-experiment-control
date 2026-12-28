@@ -41,9 +41,30 @@ impl Files {
         follow: bool,
         shown: &mut Vec<String>,
     ) -> Result<Value, Error> {
+        self.drive_spec(fake, &self.spec(), answer, asked, follow, shown)
+    }
+    pub(super) fn capture_train(
+        &self,
+        fake: &Fake,
+        asked: &mut Vec<String>,
+        shown: &mut Vec<String>,
+    ) -> Result<Value, Error> {
+        let mut spec = self.spec();
+        spec.run_id = Some("train".into());
+        self.drive_spec(fake, &spec, true, asked, false, shown)
+    }
+    fn drive_spec(
+        &self,
+        fake: &Fake,
+        spec: &Spec,
+        answer: bool,
+        asked: &mut Vec<String>,
+        follow: bool,
+        shown: &mut Vec<String>,
+    ) -> Result<Value, Error> {
         submit::run(
             &fake.client(),
-            &self.spec(),
+            spec,
             &self.root.path().join("states"),
             Hooks {
                 confirm: &mut |summary| {
@@ -58,6 +79,83 @@ impl Files {
                 follow_poll: Duration::from_millis(1),
             },
         )
+    }
+}
+
+#[test]
+fn waiting_for_delivery_announces_only_verified_submissions_before_following() {
+    for (existing, status) in [
+        (false, "VERIFIED"),
+        (true, "VERIFIED"),
+        (false, "RECONCILE_REQUIRED"),
+    ] {
+        let files = Files::new();
+        let mut spec = files.spec();
+        spec.run_id = Some("train".into());
+        let mut world = World::new();
+        world.cloud = false;
+        world.delivers_first = true;
+        if existing {
+            world.prepared = true;
+            world.continues = 2;
+            world.next_action = "WAIT";
+        }
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let phase = "Checking or uploading source";
+        let result = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                follow: true,
+                progress: &mut |line| {
+                    shown.push(line.to_owned());
+                    // Advance on the delivery event so only a later GET sees the result.
+                    if line == phase {
+                        let mut world = fake.world.lock().unwrap();
+                        world.status = status;
+                        world.next_action = if status == "VERIFIED" {
+                            "NONE"
+                        } else {
+                            "RECONCILE"
+                        };
+                    }
+                },
+                ..quiet(&mut |_| Ok(true))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["status"], status);
+        assert_eq!(fake.count("POST", "/execute"), usize::from(!existing));
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+        let delivery = shown.iter().position(|line| line == phase).unwrap();
+        let follow = shown
+            .iter()
+            .position(|line| line.starts_with("Ctrl-C stops watching"));
+        let receipts: Vec<_> = shown
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(": VERIFIED"))
+            .collect();
+        if status == "VERIFIED" {
+            let label = if existing {
+                "Already submitted"
+            } else {
+                "Submitted"
+            };
+            assert_eq!(receipts.len(), 1, "{shown:?}");
+            let (index, receipt) = receipts[0];
+            assert_eq!(
+                receipt,
+                &format!("{label} train: VERIFIED (demo/train, attempt-001)")
+            );
+            assert!(delivery < index && index < follow.unwrap());
+            assert_eq!(result["job_state"], "SUCCEEDED");
+        } else {
+            assert!(receipts.is_empty());
+            assert!(follow.is_none());
+        }
     }
 }
 

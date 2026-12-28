@@ -1,6 +1,45 @@
 //! Submit with a packed source archive.
 use super::*;
 
+pub(super) fn submission_progress(project: &str, run: &str) -> [String; 2] {
+    let check =
+        format!("If interrupted, check `ml-exp status {project}/{run}` before resubmitting.");
+    [
+        format!("Preparing run. {check}"),
+        format!("Requesting submission. {check}"),
+    ]
+}
+
+// Progress can be captured separately from the final stdout report. Announce
+// the original preparation's verified submission before any optional job wait.
+pub(super) fn announce_submission(
+    project: &str,
+    run: &str,
+    id: &str,
+    current: &Value,
+    existing: bool,
+    progress: &mut dyn FnMut(&str),
+) {
+    if current["status"] != "VERIFIED"
+        || current["execution"]["status"] != "VERIFIED"
+        || current["submission_id"] != id
+        || current["project"] != project
+        || current["run_id"] != run
+        || current["attempt_id"] != "attempt-001"
+        || !current["delivery_failure"].is_null()
+    {
+        return;
+    }
+    let label = if existing {
+        "Already submitted"
+    } else {
+        "Submitted"
+    };
+    progress(&format!(
+        "{label} {run}: VERIFIED ({project}/{run}, attempt-001)"
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_archive(
     client: &Client,
@@ -159,6 +198,7 @@ pub(super) fn run_with_archive(
                     .as_ref()
                     .and_then(|view| view["frozen"]["allocation"].as_str()),
                 current,
+                sending::Receipt::Original { existing: true },
                 health,
                 &mut hooks,
             );
@@ -290,6 +330,8 @@ pub(super) fn run_with_archive(
         })?;
         crate::projects::execute(client, &create, health)?;
     }
+    let [preparing, requesting] = submission_progress(&spec.project, &plan.run_id);
+    (hooks.progress)(&preparing);
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
@@ -360,7 +402,7 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    (hooks.progress)(&requesting);
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
@@ -375,6 +417,9 @@ pub(super) fn run_with_archive(
         &id,
         plan.allocation.as_deref(),
         current,
+        sending::Receipt::Original {
+            existing: was_already_submitted,
+        },
         health,
         &mut hooks,
     );

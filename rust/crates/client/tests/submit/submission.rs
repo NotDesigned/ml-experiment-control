@@ -119,7 +119,20 @@ fn a_lost_execute_reply_is_observed_and_never_sent_again() {
     let mut world = World::new();
     world.lose_execute_reply = true;
     let fake = Fake::start(world);
-    let value = files.run(&fake, true, &mut Vec::new()).unwrap();
+    let mut shown = Vec::new();
+    let value = files
+        .capture_train(&fake, &mut Vec::new(), &mut shown)
+        .unwrap();
+    let run = value["run_id"].as_str().unwrap();
+    let check = format!("If interrupted, check `ml-exp status demo/{run}` before resubmitting.");
+    let mut progress = shown.iter();
+    assert!(progress.any(|line| line.starts_with("Preparing run.") && line.contains(&check)));
+    assert!(progress.any(|line| line.starts_with("Source:")));
+    assert!(
+        progress.any(|line| line.starts_with("Requesting submission.") && line.contains(&check))
+    );
+    let receipt = format!("Submitted {run}: VERIFIED (demo/{run}, attempt-001)");
+    assert_eq!(progress.filter(|line| *line == &receipt).count(), 1);
     assert_eq!(fake.count("POST", "/execute"), 1);
     assert_eq!(fake.count("POST", "/reconcile"), 1);
     assert_eq!(value["status"], "VERIFIED");
@@ -135,8 +148,13 @@ fn repeating_after_a_lost_reply_observes_the_original_job() {
     world.continues = 2;
     let fake = Fake::start(world);
     let mut asked = Vec::new();
-    let value = files.run(&fake, true, &mut asked).unwrap();
+    let mut shown = Vec::new();
+    let value = files.capture_train(&fake, &mut asked, &mut shown).unwrap();
     assert!(asked.is_empty());
+    let run = value["run_id"].as_str().unwrap();
+    assert!(shown.contains(&format!(
+        "Already submitted {run}: VERIFIED (demo/{run}, attempt-001)"
+    )));
     assert_eq!(fake.count("POST", "/execute"), 0);
     assert_eq!(fake.count("POST", "/reconcile"), 1);
     assert_eq!(value["already_submitted"], true);

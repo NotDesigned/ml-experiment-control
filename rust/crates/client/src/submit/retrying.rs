@@ -85,6 +85,7 @@ pub fn retry(
             &parent,
             None,
             current,
+            sending::Receipt::Silent,
             &health,
             &mut hooks,
         );
@@ -120,6 +121,7 @@ pub fn retry(
                 &parent,
                 None,
                 current,
+                sending::Receipt::Silent,
                 &health,
                 &mut hooks,
             );
@@ -197,6 +199,7 @@ pub fn retry(
         &id,
         None,
         current,
+        sending::Receipt::Silent,
         &health,
         &mut hooks,
     );

@@ -12,7 +12,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp tracking` | Inspect existing metrics and propose a project configuration |
 | `ml-exp workspace` | Queue W&B workspace creation or refresh from a Run group |
 | `ml-exp feedback` | Send sanitized feedback to the configured server or list grouped reports |
-| `ml-exp submit` | Submit an experiment asynchronously |
+| `ml-exp submit` | Submit an experiment asynchronously. If output stops during preparation or submission, check the printed `ml-exp status PROJECT/RUN` before resubmitting. For a single Run, stderr also shows a `Submitted` or `Already submitted` receipt marked `VERIFIED` once the server confirms the original submission. With `--wait`, confirmation can arrive after file delivery. The receipt appears once, before job tracking starts. This confirms submission only. Earlier progress or silence leaves the outcome unknown. The final report remains on stdout. |
 | `ml-exp ps` | Show active Runs of all Projects |
 | `ml-exp list` | List recent Runs of the Project |
 | `ml-exp status` | Show the status of one Run or a table of several |

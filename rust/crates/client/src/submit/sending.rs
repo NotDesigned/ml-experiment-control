@@ -318,6 +318,11 @@ pub(super) fn explain_failure(
     }
 }
 
+pub(super) enum Receipt {
+    Original { existing: bool },
+    Silent,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watch(
     client: &Client,
@@ -326,6 +331,7 @@ pub(super) fn watch(
     id: &str,
     allocation: Option<&str>,
     current: Value,
+    receipt: Receipt,
     health: &Value,
     hooks: &mut Hooks<'_>,
 ) -> Value {
@@ -357,6 +363,10 @@ pub(super) fn watch(
             }
             _ => failures += 1,
         }
+    }
+    // Immediate and deferred confirmations meet here, before job tracking.
+    if let Receipt::Original { existing } = receipt {
+        archived::announce_submission(project, run, id, &current, existing, hooks.progress);
     }
     if !hooks.follow || current["status"] != "VERIFIED" {
         return current;
