@@ -158,6 +158,89 @@ pub(super) fn delivering() -> Fake {
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
 #[test]
+fn reused_archives_and_a_lost_prepare_reply_still_confirm_one_submission() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.lose_prepare_reply = true;
+    let fake = Fake::start(world);
+    let mut asked = Vec::new();
+    let mut shown = Vec::new();
+    let result = files
+        .drive(&fake, true, &mut asked, false, &mut shown)
+        .unwrap();
+    let request = fake.prepared_request();
+    let run = request["run"]["run_id"].as_str().unwrap();
+    let id = ml_exp_core::preparation::id("demo", request["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(shown.windows(3).any(|lines| {
+        lines[0].starts_with("Code: reused existing source.")
+            && lines[1].starts_with("Dockerfile context: reused existing source.")
+            && lines[2].starts_with("Preparing run.")
+    }));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.starts_with("Requesting submission"))
+    );
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/experiment-preparations"), 1);
+    let path = format!("/api/projects/demo/experiment-preparations/{id}");
+    assert_eq!(fake.count("GET", &path), 2);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(result["preparation_id"], id);
+    assert_eq!(result["run_id"], run);
+    assert_eq!(result["submission_id"], ID);
+    assert_eq!(result["status"], "VERIFIED");
+    assert!(submit::report_any(&result).starts_with(&format!("Submitted {run}: ")));
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(result["state_file"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(saved["preparation"]["run_id"], run);
+    assert_eq!(saved["preparation"]["preparation_id"], id);
+    assert_eq!(saved["request"], request);
+}
+
+#[test]
+fn reused_archives_leave_a_run_lookup_even_if_preparation_never_arrives() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.prepare_never_arrives = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    assert!(
+        files
+            .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+            .is_err()
+    );
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
+    let request = fake.prepared_request();
+    let run = request["run"]["run_id"].as_str().unwrap();
+    let hint = format!(
+        "Preparing run. If interrupted, check `ml-exp status demo/{run}` before resubmitting."
+    );
+    assert!(
+        shown.windows(3).any(|lines| {
+            lines[0].starts_with("Code: reused existing source.")
+                && lines[1].starts_with("Dockerfile context: reused existing source.")
+                && lines[2] == hint
+        }),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Requesting submission"))
+    );
+}
+
+#[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();
     files.dependencies_only();
