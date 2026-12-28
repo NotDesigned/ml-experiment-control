@@ -4,6 +4,60 @@ use std::net::TcpListener;
 
 mod wire;
 
+#[test]
+fn compare_get_waits_for_each_read_busy_hint_before_recovering() {
+    let busy = |seconds| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ml-expd-error-code", "READ_BUSY".parse().unwrap());
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static(seconds),
+        );
+        http_error(429, &headers, b"{}", "", 0, None)
+    };
+    let metrics = serde_json::json!({"attempt_id":"attempt-001","points":[]});
+    let mut replies = [Err(busy("1")), Err(busy("2")), Ok(metrics.clone())].into_iter();
+    let mut waits = Vec::new();
+    let value =
+        retry_read_get(None, || replies.next().unwrap(), |delay| waits.push(delay)).unwrap();
+    assert_eq!(value, metrics);
+    assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
+}
+
+#[test]
+fn read_busy_get_preserves_last_failure_and_respects_limits() {
+    for (timeout, hint, expected_calls) in [
+        (None, "1", 3),
+        (Some(Duration::from_secs(5)), "1", 1),
+        (None, "86400", 1),
+    ] {
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result: Result<(), Error> = retry_read_get(
+            timeout,
+            || {
+                calls += 1;
+                let mut failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+                    429,
+                    Some("READ_BUSY"),
+                    Some(hint),
+                    b"{}",
+                    "",
+                    0,
+                );
+                failure.details = Some(serde_json::json!(calls));
+                Err(Error::Http(Box::new(failure)))
+            },
+            |delay| waits.push(delay),
+        );
+        assert_eq!(calls, expected_calls);
+        assert_eq!(waits, vec![Duration::from_secs(1); expected_calls - 1]);
+        assert!(matches!(result, Err(Error::Http(f))
+            if f.status == 429 && f.error_code == "READ_BUSY"
+                && f.details == Some(serde_json::json!(expected_calls))));
+    }
+}
+
 fn archive_error(status: u16, code: &str) -> Error {
     Error::Http(Box::new(
         ml_exp_core::diagnostic::HttpFailure::from_response(status, Some(code), None, b"{}", "", 0),

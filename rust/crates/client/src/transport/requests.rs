@@ -41,34 +41,19 @@ impl Client {
         endpoint: reqwest::Url,
         timeout: Option<Duration>,
     ) -> Result<serde_json::Value, Error> {
-        let max_retries = if timeout.is_some_and(|t| t <= Duration::from_secs(5)) {
-            0
-        } else {
-            READ_GET_RETRIES
-        };
-        let mut last_err = Error::Transport;
-        for attempt in 0..=max_retries {
-            let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
-            if let Some(t) = timeout {
-                req = req.timeout(t);
-            }
-            let outcome = req
-                .send()
-                .map_err(|_| Error::Transport)
-                .and_then(|response| self.decode(response));
-            match outcome {
-                Ok(val) => return Ok(val),
-                Err(err) => {
-                    if attempt < max_retries && is_retryable_read_error(&err) {
-                        last_err = err;
-                        std::thread::sleep(read_retry_backoff(attempt));
-                        continue;
-                    }
-                    return Err(err);
+        retry_read_get(
+            timeout,
+            || {
+                let mut req = self.http.get(endpoint.clone()).bearer_auth(&self.token);
+                if let Some(t) = timeout {
+                    req = req.timeout(t);
                 }
-            }
-        }
-        Err(last_err)
+                req.send()
+                    .map_err(|_| Error::Transport)
+                    .and_then(|response| self.decode(response))
+            },
+            std::thread::sleep,
+        )
     }
 
     pub fn get(&self, path: &str) -> Result<serde_json::Value, Error> {
