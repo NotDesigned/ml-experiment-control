@@ -35,7 +35,8 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CatArgs) -> CommandResult {
         }
         Some(rel_path) => {
             if let Some(dest) = output {
-                let val = artifacts::download_file(client, &submission, &rel_path, &dest, &health)?;
+                let val =
+                    artifacts::download_cat_file(client, &submission, &rel_path, &dest, &health)?;
                 ctx.show(val, |_| {
                     format!(
                         "Pulled {}/{} -> {}",

@@ -45,6 +45,20 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+Use `ml-exp results <RUN> --list` to check the verified file names. Both
+`results --cat <PATH>` and `cat <RUN> <PATH>` use the same lookup when printing
+or saving with `-o FILE`. A leading `./` is optional. An exact name wins.
+If it is absent, the client tries adding or removing one leading `outputs/`.
+Both checks preserve spaces in file names. Only if both fail does the client
+trim the original request before removing leading `./` and repeat the lookup.
+For example, `"./ score "` falls back to `" score"`, keeping the space after `./`.
+Each candidate must be a valid relative path of at most 4096 bytes.
+An overlong spelling does not prevent a shorter candidate from matching.
+A tar member named `outputs/score` appears as `score` in the verified
+inventory. If that is the only match, either spelling saves the same file.
+If no candidate is listed, the client leaves the destination unchanged
+and never searches other Attempts.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
