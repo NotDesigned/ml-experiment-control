@@ -205,6 +205,11 @@ fn preflight_capacity_warnings_checks_self_quota_and_slots_by_gpus() {
         "{w_pool:?}"
     );
     assert!(
+        w_pool
+            .iter()
+            .any(|w| w.contains("even with auto or allow_idle"))
+    );
+    assert!(
         !w_pool
             .iter()
             .any(|w| w.contains("personal guaranteed GPU(s) free")),

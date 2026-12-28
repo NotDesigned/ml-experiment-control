@@ -154,7 +154,8 @@ pub(super) fn self_quota_lines(sq: &serde_json::Map<String, Value>, lines: &mut 
         .get("personal_gpu_quota_blocked")
         .and_then(Value::as_bool);
     let subquota_blocked = sq
-        .get("subquota_guaranteed_blocked")
+        .get("shared_pool_shortfall")
+        .or_else(|| sq.get("subquota_guaranteed_blocked"))
         .and_then(Value::as_bool);
     let min_blocked_req = sq.get("min_blocked_request_gpus").and_then(Value::as_u64);
     let cap_opt = sq.get("guaranteed_cap_gpus").and_then(Value::as_u64);
@@ -195,6 +196,7 @@ pub(super) fn self_quota_lines(sq: &serde_json::Map<String, Value>, lines: &mut 
                     s.push_str(", self-quota blocked");
                 }
             }
+            _ if blocked => s.push_str(", guaranteed quota blocked"),
             _ => {}
         }
         s.push(')');
