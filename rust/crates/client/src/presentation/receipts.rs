@@ -382,6 +382,18 @@ pub fn wait_summary(value: &Value) -> String {
                 .map(|s| format!(" · step {s}"))
                 .unwrap_or_default();
             lines.push(format!("  {run_id}: {outcome} ({state}{step})"));
+            let refresh = &r["observation_refresh"];
+            if refresh["error_code"] == "WORKER_OBSERVATION_UNAVAILABLE" {
+                let recovery = if refresh["recovered"] == true {
+                    "a later refresh succeeded"
+                } else {
+                    "no later refresh confirmed, state may be stale"
+                };
+                lines.push(format!(
+                    "    HTTP 503 WORKER_OBSERVATION_UNAVAILABLE ({}): {recovery}",
+                    refresh["count"]
+                ));
+            }
         }
     }
     lines.join("\n")

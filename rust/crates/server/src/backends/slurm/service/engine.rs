@@ -36,6 +36,8 @@ pub enum Error {
     Missing,
     #[error("remote worker evidence is temporarily unavailable; retained evidence is unchanged")]
     ObservationUnavailable,
+    #[error("scheduler status is temporarily unavailable (worker refreshed: {worker_refreshed})")]
+    SchedulerUnavailable { worker_refreshed: bool },
     #[error(
         "remote worker history conflicts with its accepted sample; previous evidence is retained"
     )]

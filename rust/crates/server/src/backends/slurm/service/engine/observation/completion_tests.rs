@@ -1,8 +1,126 @@
 use super::*;
 
+fn clean_receipt() -> Receipt {
+    use ml_exp_core::managed::evidence::{self, ProcessEvidence};
+    Receipt {
+        contract: evidence::CONTRACT.into(),
+        identity: ml_exp_core::launch::Identity {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+        },
+        manifest_sha256: "a".repeat(64),
+        process: ProcessEvidence {
+            exit_code: Some(0),
+            termination_signal: None,
+            timed_out: false,
+            cancelled: false,
+            error: None,
+            stdout_sha256: Some("b".repeat(64)),
+            stderr_sha256: Some("c".repeat(64)),
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+        },
+        training: Training::Completed,
+        download_available: false,
+        runtime_environment_sha256: None,
+    }
+}
+
+#[test]
+fn scheduler_503_keeps_worker_progress_until_verified_completion() {
+    use ml_exp_core::polling::{JobProbe, refresh_slurm};
+    use ml_exp_core::state::RunState;
+    use std::cell::Cell;
+
+    let state = Cell::new(RunState::Running);
+    let step = Cell::new(1);
+    let mut receipt = None;
+    for available in [false, true] {
+        let result = refresh_slurm(
+            Some(state.get()),
+            true,
+            || {
+                if !available {
+                    return Ok(JobProbe::Unavailable(Error::ObservationUnavailable));
+                }
+                state.set(RunState::Succeeded);
+                Ok(JobProbe::ActiveOrFinished)
+            },
+            || panic!("running job"),
+            || {
+                step.set(step.get() + 1);
+                if available {
+                    receipt = Some(clean_receipt());
+                }
+                Ok(())
+            },
+        );
+        let scheduler_state = if state.get() == RunState::Succeeded {
+            "SUCCEEDED"
+        } else {
+            "RUNNING"
+        };
+        let displayed = listed_state(Some(scheduler_state), || {
+            Ok(receipt_completion(
+                receipt.is_some(),
+                receipt.as_ref(),
+                false,
+            ))
+        });
+        if available {
+            result.unwrap();
+            assert_eq!(step.get(), 3);
+            assert_eq!(displayed, Some("SUCCEEDED"));
+        } else {
+            let failure = crate::error::Error::from(result.unwrap_err());
+            assert_eq!(failure.status, 503);
+            assert_eq!(failure.code, "WORKER_OBSERVATION_UNAVAILABLE");
+            assert_eq!(step.get(), 2);
+            assert_eq!(displayed, Some("RUNNING"));
+        }
+    }
+}
+
+#[test]
+fn only_transient_scheduler_failures_with_worker_evidence_allow_sampling() {
+    use crate::backends::slurm::Uncertainty;
+    use ml_exp_core::polling::{JobProbe, refresh_slurm};
+
+    assert!(scheduler::temporarily_unavailable(Uncertainty::Remote {
+        reason: helper::UnknownReason::SchedulerUnavailable,
+    }));
+    for reason in [
+        Uncertainty::ForeignReply,
+        Uncertainty::Cancelled,
+        Uncertainty::Remote {
+            reason: helper::UnknownReason::SchedulerEvidenceInvalid,
+        },
+    ] {
+        assert!(!scheduler::temporarily_unavailable(reason));
+    }
+    for (cached, probe) in [
+        (
+            false,
+            Ok(JobProbe::Unavailable(Error::ObservationUnavailable)),
+        ),
+        (true, Err(Error::Authority)),
+        (true, Err(Error::ObservationConflict)),
+    ] {
+        let result: Result<()> = refresh_slurm(
+            None,
+            cached,
+            || probe,
+            || panic!("no confirmed pending job"),
+            || panic!("worker probe forbidden"),
+        );
+        assert!(result.is_err());
+    }
+}
+
 #[test]
 fn model_completion_decisions() {
-    use ml_exp_core::managed::evidence::{self, ProcessEvidence};
+    use ml_exp_core::managed::evidence;
     for case in crate::model::graph("Completion") {
         let succeeded = case.state["schedulerOK"].as_bool().unwrap();
         let scheduler = if succeeded { "SUCCEEDED" } else { "RUNNING" };
@@ -12,29 +130,7 @@ fn model_completion_decisions() {
         if worker == "Missing" {
             assert_eq!(case.allows("WorkerMiss"), !exhausted, "{case:?}");
         }
-        let mut receipt = Receipt {
-            contract: evidence::CONTRACT.into(),
-            identity: ml_exp_core::launch::Identity {
-                project: "demo".into(),
-                run_id: "train".into(),
-                attempt_id: "attempt-001".into(),
-            },
-            manifest_sha256: "a".repeat(64),
-            process: ProcessEvidence {
-                exit_code: Some(0),
-                termination_signal: None,
-                timed_out: false,
-                cancelled: false,
-                error: None,
-                stdout_sha256: Some("b".repeat(64)),
-                stderr_sha256: Some("c".repeat(64)),
-                stdout_dropped_bytes: 0,
-                stderr_dropped_bytes: 0,
-            },
-            training: Training::Completed,
-            download_available: false,
-            runtime_environment_sha256: None,
-        };
+        let mut receipt = clean_receipt();
         match worker {
             "Missing" | "Clean" => (),
             "Failed" => receipt.process.exit_code = Some(7),
