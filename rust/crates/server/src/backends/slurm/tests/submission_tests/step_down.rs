@@ -116,6 +116,47 @@ fn a_queued_job_steps_down_to_the_smallest_size_and_then_waits() {
 }
 
 #[test]
+fn a_verified_queued_job_can_be_cancelled_once_while_the_submission_lock_is_busy() {
+    let mut it = Elastic::new();
+    it.service = it.service.with_lock_wait(std::time::Duration::ZERO);
+    let id = &it.first;
+    let queued = it.service.get(id, LATER).unwrap();
+    assert_eq!(queued["status"], "VERIFIED");
+    let result = &queued["execution"]["result"];
+    assert_eq!(result["observation"]["status"]["state"], "QUEUED");
+    let job = result["submission"]["backend_job_id"].as_str().unwrap();
+
+    let directory = ml_exp_io::directory::Directory::open(
+        &it.d.f.settings.registry_root.join("submissions"),
+        false,
+    )
+    .unwrap();
+    let _held = directory
+        .lock(
+            std::ffi::OsStr::new(".submissions.lock"),
+            Default::default(),
+        )
+        .unwrap();
+    let cancel = || {
+        it.service
+            .cancel(id, &format!("CANCEL {id}"), LATER, &AtomicBool::new(false))
+            .unwrap()
+    };
+    let reply = cancel();
+    let record = &reply["cancellation"];
+    assert_eq!(record["job_id"], job);
+    assert_eq!(record["termination_verified"], true);
+    assert_eq!(record["observation"]["status"]["state"], "CANCELLED");
+    assert_eq!(it.cancels(), 1);
+
+    let saved = it.d.service().get(id, LATER).unwrap();
+    assert_eq!(&saved["cancellation"], record);
+    assert_eq!(&cancel()["cancellation"], record);
+    assert_eq!(it.cancels(), 1);
+    it.assert_final();
+}
+
+#[test]
 fn a_persons_cancellation_is_final_before_and_during_a_step_down() {
     let cancel = |it: &Elastic| {
         it.service
@@ -137,9 +178,49 @@ fn a_persons_cancellation_is_final_before_and_during_a_step_down() {
     during.assert_final();
 
     // The scheduler takes a while to stop the job.
-    let before = Elastic::new();
+    let mut before = Elastic::new();
     before.tool("scancel", "exit 0");
-    cancel(&before);
+    before.service = before.service.with_lock_wait(std::time::Duration::ZERO);
+    let directory = ml_exp_io::directory::Directory::open(
+        &before.d.f.settings.registry_root.join("submissions"),
+        false,
+    )
+    .unwrap();
+    // Contention on this exact Attempt still prevents a second cancellation.
+    let slot = before.d.slot("elastic");
+    let b = &slot.binding;
+    let key =
+        ml_exp_core::first_submission::native::attempt_slot(&b.project, &b.run_id, &b.attempt_id)
+            .unwrap();
+    let slots = directory
+        .child(std::ffi::OsStr::new("slots"), false)
+        .unwrap();
+    let own = slots
+        .lock(
+            std::ffi::OsStr::new(&format!("{key}.json")),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        before.service.cancel(
+            &before.first,
+            &format!("CANCEL {}", before.first),
+            LATER,
+            &AtomicBool::new(false),
+        ),
+        Err(ServiceError::Busy)
+    ));
+    drop(own);
+    // Another gateway holds the service lock while this verified job is QUEUED.
+    let held = directory
+        .lock(
+            std::ffi::OsStr::new(".submissions.lock"),
+            Default::default(),
+        )
+        .unwrap();
+    let pending = cancel(&before);
+    assert_eq!(pending["cancellation"]["termination_verified"], false);
+    drop(held);
     assert!(!before.poll(&before.first, LATER));
     before.job_becomes("|CANCELLED|0:00|");
     assert!(!before.poll(&before.first, LATER));

@@ -34,6 +34,8 @@ impl Service {
         request.validate_received(action)?;
         let _lock = self.lock()?;
         let parent = self.load(action)?;
+        // Serialize the parent's terminal check with cancellation of that exact job.
+        let _job = self.lock_job(&parent, cancelled)?;
         let project = &parent.binding.project;
         let run = &parent.binding.run_id;
         // A left-out Attempt is filled in first, so what is hashed and frozen is the
