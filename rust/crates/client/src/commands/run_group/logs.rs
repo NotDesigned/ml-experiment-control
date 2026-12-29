@@ -20,6 +20,9 @@ pub(super) fn handle(
         all,
         ..
     } = args;
+    if !summary && !all {
+        read::validate_log_lines(lines)?;
+    }
     let verified_submission = if let Some(plan) = submission_plan {
         let value = submissions::execute(client, plan, health)?;
         target.bind_log_submission(&value)?;
@@ -94,12 +97,6 @@ pub(super) fn handle(
                 .to_owned()
         })
     } else {
-        if !all && !(1..=10000).contains(&lines) {
-            return Err(ml_exp_client::Error::Submit(
-                "--lines and --head take 1 to 10000 lines; --all reads the whole log".into(),
-            )
-            .into());
-        }
         let fetch_lines = if all {
             10_000
         } else if grep.is_some() {
