@@ -17,7 +17,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp list` | List recent Runs of the Project |
 | `ml-exp status` | Show the status of one Run or a table of several |
 | `ml-exp show` | Show the frozen submission and a command that repeats it |
-| `ml-exp logs` | Stream logs of a Run |
+| `ml-exp logs` | Read the last 80 lines by default. `--lines N` (`-n`, `--tail`) and `--head N` accept 1 to 10000 lines in bounded reads. Bare `--head` reads the first 80 lines or the count given by `-n`. Explicit `--head 0` is invalid for bounded reads. Use `--all` to scan the whole log. |
 | `ml-exp compare` | Compare and align structured metric curves across one or more Runs by step |
 | `ml-exp results` | Verify and unpack results of Runs |
 | `ml-exp checkpoints` | List registered checkpoints of `<RUN>` |

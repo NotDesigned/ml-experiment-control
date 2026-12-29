@@ -23,11 +23,12 @@ pub(crate) struct LogsArgs {
     /// Omit stderr stream (shorthand for `--stream stdout`).
     #[arg(long)]
     pub(crate) no_stderr: bool,
+    /// Read 1 to 10000 lines from the end or, with --head, the start. Use --all for the whole log.
     #[arg(long, short = 'n', visible_alias = "tail", default_value_t = 80)]
     pub(crate) lines: i64,
     /// Return the first N lines of the log buffer instead of tailing (`--head 15`, `--head -n 15`, or `--head`).
-    #[arg(long, num_args = 0..=1, default_missing_value = "0")]
-    pub(crate) head: Option<i64>,
+    #[arg(long, num_args = 0..=1)]
+    pub(crate) head: Option<Option<i64>>,
     /// Emit a compact ~12-line digest (startup config + val milestones + recent perf + alerts).
     #[arg(long)]
     pub(crate) summary: bool,

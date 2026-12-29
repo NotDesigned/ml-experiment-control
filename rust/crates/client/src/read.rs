@@ -9,6 +9,19 @@ use ml_exp_core::identity::validate_attempt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+const LOG_LINE_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
+pub(crate) const LOG_LINE_RANGE_ERROR: &str =
+    "--lines and --head take 1 to 10000 lines; --all reads the whole log";
+
+/// Check the requested count before expanding a grep window or resolving a Submission.
+pub fn validate_log_lines(lines: i64) -> Result<(), Error> {
+    if LOG_LINE_RANGE.contains(&lines) {
+        Ok(())
+    } else {
+        Err(Error::Submit(LOG_LINE_RANGE_ERROR.into()))
+    }
+}
+
 /// Inputs to the pure read plan. Query values are encoded once, not interpreted
 /// as an API path or transformed into a different metric schema.
 #[derive(Clone, Deserialize)]
@@ -88,7 +101,7 @@ fn query(view: View) -> Result<Query, Error> {
             head,
         } => {
             if !matches!(stream.as_str(), "both" | "stdout" | "stderr")
-                || !(1..=10000).contains(&lines)
+                || !LOG_LINE_RANGE.contains(&lines)
             {
                 return Err(fail("logs require stdout/stderr/both and 1..10000 lines"));
             }

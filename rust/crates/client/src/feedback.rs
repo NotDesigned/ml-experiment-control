@@ -233,6 +233,11 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
+            Error::Submit(s)
+                if matches!(command, "logs" | "run") && s == crate::read::LOG_LINE_RANGE_ERROR =>
+            {
+                ("friction", "LOGS_LINE_COUNT_OUT_OF_RANGE".into())
+            }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
