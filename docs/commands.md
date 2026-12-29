@@ -52,6 +52,11 @@ nonzero status when the job failed, was not confirmed, or still runs when the co
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.
 
+If the first status is `UNKNOWN` and the scheduler refresh returns `503 SUBMISSION_BUSY`,
+`wait` reads the same Run's status again before checking the timeout. Another observer
+may have updated it while the refresh waited for the lock. This does not extend the
+timeout or resubmit the job.
+
 `--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
 job may wait for a machine for about as long, and is stopped when none came. A job that
 outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
