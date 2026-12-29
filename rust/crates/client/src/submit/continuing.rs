@@ -257,6 +257,7 @@ fn continue_as(
         &id,
         allocation,
         dispatched,
+        sending::Receipt::Silent,
         health,
         &mut hooks,
     );

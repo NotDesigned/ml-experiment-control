@@ -2,6 +2,56 @@
 use super::*;
 
 #[test]
+fn progress_only_capture_requires_verified_evidence_for_the_original_attempt() {
+    let verified = json!({
+        "project":"sample", "run_id":"trial", "submission_id":"action",
+        "attempt_id":"attempt-001", "status":"VERIFIED", "execution":{"status":"VERIFIED"}
+    });
+    let capture = |record: &Value| {
+        let mut lines = Vec::new();
+        archived::announce_submission("sample", "trial", "action", record, false, &mut |line| {
+            lines.push(line.to_owned());
+        });
+        lines
+    };
+    assert_eq!(
+        capture(&verified),
+        ["Submitted trial: VERIFIED (sample/trial, attempt-001)"]
+    );
+    for status in ["PREPARED", "EXECUTING", "RECONCILE_REQUIRED", "BLOCKED"] {
+        let mut pending = verified.clone();
+        pending["status"] = json!(status);
+        pending["execution"]["status"] = json!(status);
+        assert!(capture(&pending).is_empty());
+    }
+    for (key, other) in [
+        ("project", json!("other")),
+        ("run_id", json!("other")),
+        ("submission_id", json!("other")),
+        ("attempt_id", json!("attempt-002")),
+        ("execution", json!({"status":"EXECUTING"})),
+        ("delivery_failure", json!("failed")),
+    ] {
+        let mut mismatch = verified.clone();
+        mismatch[key] = other;
+        assert!(capture(&mismatch).is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn interrupted_submission_identifies_the_run_even_if_only_one_phase_is_visible() {
+    let [preparing, requesting] = archived::submission_progress("sample", "trial-07");
+    assert_eq!(
+        preparing,
+        "Preparing run. If interrupted, check `ml-exp status sample/trial-07` before resubmitting."
+    );
+    assert_eq!(
+        requesting,
+        "Requesting submission. If interrupted, check `ml-exp status sample/trial-07` before resubmitting."
+    );
+}
+
+#[test]
 fn upload_progress_separates_code_archive_from_dockerfile_context_and_agent_disk_threshold() {
     let code_msg = format_archive_publish_progress(
         "Code",
