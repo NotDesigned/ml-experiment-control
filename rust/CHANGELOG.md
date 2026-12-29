@@ -3,6 +3,11 @@
 All notable changes to `ml-exp` / `ml-expd` are documented in this file.
 Run `ml-exp update --changelog` (or `ml-exp changelog --since <VER>` / `ml-exp --json update --changelog`) to inspect release notes directly from the CLI.
 
+## 0.45.54 (2026-12-29)
+
+- **Changed:** the cache of Triton is always in a local directory of the Attempt, also if a Slurm Runtime sets `XDG_CACHE_HOME`. On one shared filesystem it had grown to about 560,000 small files. Each job compiles its kernels again. A `TRITON_CACHE_DIR` that a Runtime or a job sets still counts.
+- The worker removes the local compiler caches of an Attempt when the job ends. They used to stay in `/tmp` of the node.
+
 ## 0.45.53 (2026-12-27)
 
 - A Slurm gateway sends up to 8 parts of a checkpoint to the object store at once, as PAI jobs already do. From one cluster a test went from 5 to 25 MB/s. Older Runs use it too, so their last checkpoints no longer wait for hours and hold up the clean-up of `state/`.

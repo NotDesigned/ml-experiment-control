@@ -17,11 +17,13 @@ partition set `"launcher": "ht-run", "gpu_request": "gpus-per-node"` inside
 jump host in deployment configuration. Use a partition dedicated to that model
 when requesting GPUs by count.
 
-Some sites allow little data in the local `/tmp` of a node. If the `base_environment`
-of a Runtime's `worker` sets `XDG_CACHE_HOME`, its jobs share the caches of Triton and
-TorchInductor in `triton/` and `torchinductor/` there. Otherwise each Attempt keeps them
-in `/tmp`, so that a shared filesystem does not fill with small files. A job that sets
-`TRITON_CACHE_DIR` or `TORCHINDUCTOR_CACHE_DIR` itself keeps its own choice.
+Each Attempt keeps the cache of Triton in a directory of its own in the local `/tmp`, and
+the worker removes it when the job ends. Triton writes about nine small files for every
+kernel, and these would use up the inodes of a shared filesystem. If the
+`base_environment` of a Runtime's `worker` sets `XDG_CACHE_HOME`, its jobs share the cache
+of TorchInductor in `torchinductor/` there, otherwise that is in the local directory too.
+A Runtime or a job that sets `TRITON_CACHE_DIR` or `TORCHINDUCTOR_CACHE_DIR` itself keeps
+its own choice, and nothing is removed there.
 
 ## Submission and scheduling
 

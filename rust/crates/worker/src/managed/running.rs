@@ -65,9 +65,9 @@ pub fn run_supervised(
         return Err(Error::Configuration);
     }
     // Explicit user-supplied values always win.
-    let defaults = jit_cache::defaults(&config.base_environment, &target.identity);
+    let caches = jit_cache::prepare(&config.base_environment, &target.identity);
     for var in jit_cache::VARIABLES {
-        if let Some(directory) = defaults.get(var) {
+        if let Some(directory) = caches.directories.get(var) {
             environment
                 .entry(var.into())
                 .or_insert_with(|| directory.clone());
