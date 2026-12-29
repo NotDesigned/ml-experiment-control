@@ -206,6 +206,18 @@ impl ArchiveTransport for Stream {
         assert!(plan.path().ends_with(&self.state.bundle.archive.sha256));
         assert_eq!(plan.bytes(), self.bytes.len() as u64);
         self.downloads.set(self.downloads.get() + 1);
+        if self.fault == "control timeout" {
+            return Err(Error::Http(Box::new(
+                ml_exp_core::diagnostic::HttpFailure::from_response(
+                    503,
+                    Some("ARTIFACT_CONTROL_TIMEOUT"),
+                    None,
+                    b"{}",
+                    "",
+                    0,
+                ),
+            )));
+        }
         file.write_all(&self.bytes).unwrap();
         Ok(())
     }
@@ -213,6 +225,29 @@ impl ArchiveTransport for Stream {
     fn download_object(&self, _: &str, _: u64, _: &mut File) -> Result<u64, Error> {
         panic!("unexpected direct download")
     }
+}
+
+#[test]
+fn control_timeout_never_acknowledges_or_publishes_the_archive() {
+    let source = tempfile::tempdir().unwrap();
+    let root = Directory::open(source.path(), false).unwrap();
+    let (_file, receipt) = archive(&root, "result");
+    let stream = Stream {
+        state: published(receipt),
+        bytes: std::fs::read(source.path().join("saved.tar")).unwrap(),
+        downloads: Default::default(),
+        acknowledgements: Default::default(),
+        fault: "control timeout",
+    };
+    let output = tempfile::tempdir().unwrap();
+    let target = output.path().join("results.tar");
+    let health = json!({"capabilities":["native-artifacts.v1"]});
+    let error = download_verified(&stream, ACTION, &target, true, &health, None).unwrap_err();
+    assert!(matches!(error, Error::Http(failure)
+        if failure.status == 503 && failure.error_code == "ARTIFACT_CONTROL_TIMEOUT"));
+    assert_eq!(stream.downloads.get(), 1);
+    assert_eq!(stream.acknowledgements.get(), 0);
+    assert!(!target.exists());
 }
 
 #[test]

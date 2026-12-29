@@ -40,7 +40,7 @@ thread_local! {
         RefCell::new(PathBuf::from("/synthetic/shared-runs"));
 }
 
-fn request() -> Request {
+pub(super) fn request() -> Request {
     let token = "a".repeat(32);
     let runs_root = SHARED_RUNS.with(|path| path.borrow().clone());
     let root = runs_root.parent().unwrap().to_str().unwrap();
