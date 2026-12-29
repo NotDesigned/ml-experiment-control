@@ -166,7 +166,7 @@ that is NaN or infinite is named and left out.
 | `ml-exp run create` | Create immutable Run/Attempt metadata from one local JSON configuration |
 | `ml-exp run prepare` | Prepare the already-authored first Run/Attempt |
 | `ml-exp run preparation` | Recover the original preparation after a lost response, without creating one |
-| `ml-exp run submission` | Read the exact original Submission |
+| `ml-exp run submission` | Read the exact original Submission. After a lost execute or pending reconciliation reply, `ml-exp submit` reads the original Submission once without replaying the request. A matching `VERIFIED` record confirms submission. For `UNCONFIRMED`, check the reported `submission_id` before taking further action. |
 | `ml-exp run renew` | Replace an expired, never-started gate with a fresh one |
 | `ml-exp run execute` | Dispatch once using the exact confirmation shown by preparation |
 | `ml-exp run reconcile` | Inspect the original scheduler identity |

@@ -217,6 +217,9 @@ impl World {
             ("POST", r) if r.ends_with("/reconcile") => {
                 self.status = "VERIFIED";
                 self.next_action = "NONE";
+                if self.lose_reconcile_reply {
+                    return None;
+                }
                 (200, self.submission())
             }
             ("POST", r) if r.ends_with("/refresh") => {
