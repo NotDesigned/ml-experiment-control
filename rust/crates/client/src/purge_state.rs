@@ -162,8 +162,14 @@ fn format_bytes(bytes: u64) -> String {
 pub fn render_storage(doc: &Value, show_all: bool) -> String {
     let mut lines = Vec::new();
     let projects = doc["projects"].as_array().cloned().unwrap_or_default();
+    let incomplete = doc["incomplete"] == true;
+    if incomplete {
+        lines.push("Incomplete inventory: some Slurm records could not be read.".into());
+    }
     if projects.is_empty() {
-        lines.push("No cloud Attempts recorded.".into());
+        if !incomplete {
+            lines.push("No Attempts recorded.".into());
+        }
     } else {
         lines.push(format!(
             "{:<30} {:>6} {:>6} {:>8} {:>7} {:>6} {:>12}",
@@ -201,8 +207,16 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
             }
         ));
         lines.push(format!(
-            "{:<22} {:<38} {:<11} {:<14} {:>10} {:>14} {:<16} {}",
-            "PROJECT", "RUN", "ATTEMPT", "STORAGE", "SIZE", "VERIFIED_OSS", "PIN/DEP", "CKPT_GLOB"
+            "{:<22} {:<38} {:<11} {:<18} {:<14} {:>10} {:>14} {:<16} {}",
+            "PROJECT",
+            "RUN",
+            "ATTEMPT",
+            "EXECUTOR",
+            "STORAGE",
+            "SIZE",
+            "VERIFIED_OSS",
+            "PIN/DEP",
+            "CKPT_GLOB"
         ));
         for a in &attempts {
             let proj = a["project"].as_str().unwrap_or("-");
@@ -214,8 +228,10 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
                 .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
                 .unwrap_or_default();
             let st_label = if st == "PURGE_PENDING" {
-                let tries = a["purge_attempts"].as_u64().unwrap_or(0);
-                format!("PENDING(#{tries})")
+                a["purge_attempts"]
+                    .as_u64()
+                    .map(|tries| format!("PENDING(#{tries})"))
+                    .unwrap_or_else(|| "PENDING".into())
             } else if st == "LIVE"
                 && !a["purge_waiting_since"].is_null()
                 && a["keep_state"].as_bool() != Some(true)
@@ -242,8 +258,16 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
                 .map(format_bytes)
                 .unwrap_or_else(|| "unknown".into());
             lines.push(format!(
-                "{:<22} {:<38} {:<11} {:<14} {:>10} {:>14} {:<16} {}",
-                proj, run, att, st_label, size, archive, pin, glob
+                "{:<22} {:<38} {:<11} {:<18} {:<14} {:>10} {:>14} {:<16} {}",
+                proj,
+                run,
+                att,
+                a["executor"].as_str().unwrap_or("-"),
+                st_label,
+                size,
+                archive,
+                pin,
+                glob
             ));
         }
     }
@@ -254,7 +278,7 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
         let enforced = arch["policy"]["enforce"].as_bool().unwrap_or(false);
         lines.push(String::new());
         lines.push(format!(
-            "Policy: automatic_purge={auto} (delay={delay_h}h), enforce_checkpoint_management={enforced}"
+            "Cloud policy: automatic_purge={auto} (delay={delay_h}h), enforce_checkpoint_management={enforced}"
         ));
     }
     lines.join("\n")
@@ -263,6 +287,19 @@ pub fn render_storage(doc: &Value, show_all: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_shows_the_executor_and_does_not_invent_slurm_job_counts() {
+        let text = render_storage(
+            &json!({"incomplete":true,"attempts":[
+                {"executor":"slurm-test","state_storage":"PURGE_PENDING"}
+            ]}),
+            true,
+        );
+        assert!(text.contains("Incomplete inventory"));
+        assert!(text.contains("slurm-test"));
+        assert!(!text.contains("PENDING(#0)"));
+    }
 
     #[test]
     fn usage_distinguishes_verified_copies_from_workspace_and_missing_evidence() {

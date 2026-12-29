@@ -65,6 +65,10 @@ pub(crate) fn handle(ctx: &Context<'_>, command: PurgeArgs) -> CommandResult {
         let mut skipped_active_deps = 0usize;
         let mut skipped_recent = 0usize;
         for entry in inv["attempts"].as_array().into_iter().flatten() {
+            // Manual purge and unpin only address cloud Attempts.
+            if entry["backend_kind"] == "slurm" {
+                continue;
+            }
             let storage_st = entry["state_storage"].as_str().unwrap_or("");
             if !matches!(storage_st, "LIVE" | "PURGE_PENDING") {
                 continue;

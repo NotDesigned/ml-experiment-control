@@ -3,6 +3,48 @@ use crate::backends::slurm::tests::ModelAttempt;
 use ml_exp_core::checkpoints;
 
 #[test]
+fn mixed_inventory_keeps_slurm_retries_and_counts_hidden_purges() {
+    let ended = Some(RunState::Succeeded);
+    let mut state = State {
+        status: "RECLAIM_UNCONFIRMED".into(),
+        purging: true,
+        ..State::default()
+    };
+    assert_eq!(State::storage_label(Some(&state), ended), "PURGE_PENDING");
+    state.purging = false;
+    state.status = "PURGED".into();
+    for live_only in [false, true] {
+        let mut inventory = crate::storage_http::Inventory::default();
+        inventory.push(
+            json!({"project":"demo","run_id":"other","attempt_id":"attempt-001",
+            "executor":"cloud-test","state_storage":"ACTIVE","state_bytes":7}),
+            live_only,
+        );
+        for (id, retention) in [("attempt-001", Some(&state)), ("attempt-002", None)] {
+            inventory.push(
+                json!({"project":"demo","run_id":"train","attempt_id":id,
+                "executor":"slurm-test","state_storage":State::storage_label(retention, ended),
+                "state_bytes":13}),
+                live_only,
+            );
+        }
+        let doc = inventory.finish();
+        assert_eq!(
+            doc["projects"],
+            json!([{"project":"demo","total_attempts":3,
+            "active":1,"live":1,"purge_pending":0,"purged":1,"pinned":0,"known_state_bytes":20}])
+        );
+        let rows = doc["attempts"].as_array().unwrap();
+        assert_eq!(rows.len(), if live_only { 2 } else { 3 });
+        assert_eq!(rows[0]["attempt_id"], "attempt-002");
+        assert_eq!(rows[0]["executor"], "slurm-test");
+        if !live_only {
+            assert_eq!(rows[2]["state_storage"], "PURGED");
+        }
+    }
+}
+
+#[test]
 fn live_inventory_supersedes_stale_empty_scan_without_overriding_holds() {
     let mut state = State {
         status: "NO_CHECKPOINTS".into(),
