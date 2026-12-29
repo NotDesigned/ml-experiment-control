@@ -278,10 +278,12 @@ does not rerun training or require a replacement training Run. Missing backend
 files cannot be reconstructed by collecting, and original FAILED scheduler
 history stays FAILED. Delayed offline logs remain pending, not proof of success.
 
-`ml-exp results RUN --collect` stops waiting as soon as both the Run and that job have
-ended. If nothing was published, the command fails and names the directory that still holds
-the outputs. While the Run is active it keeps waiting, because the Run publishes its results
-itself when it finishes. A Run that was killed leaves no exit receipt. Its results can still
+On its own, `ml-exp results RUN --collect` requests collection and returns immediately
+after the server replies. With `--list`, `--cat`, `--glob` or `--output`, use `--timeout 0`
+or `--timeout 0s` to wait without a time limit. At a finite deadline the client checks for
+a verified archive even if the final status refresh failed. The Run can still publish
+when it finishes. If both jobs end without publishing, the wait ends with an error
+naming the output directory. A Run that was killed leaves no exit receipt. Its results can still
 be published once it has ended and every checkpoint has
 [a verified copy](#checkpoint-copies-and-the-state-purge); until then read the files with
 `ml-exp exec`. Every `--collect` of a submission reads the same job. After a FAILED one,
