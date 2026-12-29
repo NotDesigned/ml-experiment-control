@@ -3,27 +3,132 @@ use super::*;
 
 /// Stop the latest job, after saying which one.
 pub fn cancel(client: &Client, directory: &Path, hooks: Hooks<'_>) -> Result<Value, Error> {
+    cancel_record(client, &latest(directory)?, hooks)
+}
+
+pub(super) fn cancel_record(
+    client: &Client,
+    latest: &Latest,
+    hooks: Hooks<'_>,
+) -> Result<Value, Error> {
     let health = client.health()?;
-    let latest = latest(directory)?;
-    let id = sent(&latest)?;
+    let id = sent(latest)?;
     let current = show(client, id, &health)?;
+    cancel_checked(latest, &current, hooks.confirm, || {
+        submissions::execute(
+            client,
+            &submissions::plan(submissions::Command::Cancel {
+                submission: id,
+                confirmation: &format!("CANCEL {id}"),
+            })?,
+            &health,
+        )
+    })
+}
+
+fn cancel_checked(
+    latest: &Latest,
+    current: &Value,
+    confirm: &mut dyn FnMut(&str) -> Result<bool, Error>,
+    send: impl FnOnce() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let id = sent(latest)?;
+    if current["project"] != latest.project
+        || current["run_id"] != latest.run_id
+        || current["submission_id"] != id
+    {
+        return Err(Error::Response);
+    }
+    let attempt = current["attempt_id"].as_str().ok_or(Error::Response)?;
     let question = format!(
         "Cancel {} ({}), now {}",
         latest.run_id,
-        current["attempt_id"].as_str().unwrap_or("unknown attempt"),
-        describe(&current).unwrap_or_else(|| current["status"].to_string())
+        attempt,
+        describe(current).unwrap_or_else(|| current["status"].to_string())
     );
-    if !(hooks.confirm)(&question)? {
+    if !confirm(&question)? {
         return Err(Error::Observation("not cancelled; nothing was sent"));
     }
-    submissions::execute(
-        client,
-        &submissions::plan(submissions::Command::Cancel {
-            submission: id,
-            confirmation: &format!("CANCEL {id}"),
-        })?,
-        &health,
-    )
+    // Only the cancel POST confirms withdrawal. PREPARED alone can still be dispatched.
+    match send() {
+        Err(Error::Http(failure))
+            if failure.status == 409
+                && failure.error_code == "SUBMISSION_NOT_SENT"
+                && attempt == "attempt-001"
+                && current["status"] == "PREPARED"
+                && current["execution"]["status"] == "PREPARED" =>
+        {
+            Ok(json!({
+                "project": latest.project, "run_id": latest.run_id,
+                "submission_id": id, "attempt_id": attempt,
+                "status": "NOT_SENT", "scheduler_submitted": false,
+                "http_status": failure.status, "code": failure.error_code
+            }))
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn only_a_confirmed_unsent_first_attempt_completes_cancel() {
+    let id = format!("action-{}", "a".repeat(32));
+    let record = Latest {
+        project: "demo".into(),
+        run_id: "train".into(),
+        submission_id: Some(id.clone()),
+        unsettled: false,
+    };
+    let view = json!({
+        "project":"demo", "run_id":"train", "submission_id":id, "attempt_id":"attempt-001",
+        "status":"PREPARED", "execution":{"status":"PREPARED"}, "dispatch_phase":"DELIVERING_WORKER"
+    });
+    let cancel = |current: &Value, status, code: &str| {
+        cancel_checked(&record, current, &mut |_| Ok(true), || {
+            Err(Error::Http(Box::new(
+                ml_exp_core::diagnostic::HttpFailure::from_response(
+                    status,
+                    Some(code),
+                    None,
+                    b"{}",
+                    "",
+                    0,
+                ),
+            )))
+        })
+    };
+    let code = "SUBMISSION_NOT_SENT";
+    assert!(matches!(
+        cancel_checked(&record, &view, &mut |_| Ok(false), || panic!()),
+        Err(Error::Observation(_))
+    ));
+    let result = cancel(&view, 409, code).unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "project":"demo", "run_id":"train", "submission_id":id, "attempt_id":"attempt-001",
+            "status":"NOT_SENT", "scheduler_submitted":false, "http_status":409, "code":code
+        })
+    );
+    for (status, other) in [
+        (503, code),
+        (503, "SUBMISSION_BUSY"),
+        (409, "CLOUD_EVIDENCE_UNAVAILABLE"),
+    ] {
+        assert_eq!(cancel(&view, status, other).unwrap_err().code(), other);
+    }
+    for field in ["project", "run_id", "submission_id"] {
+        let mut changed = view.clone();
+        changed[field] = json!("other");
+        assert!(matches!(
+            cancel_checked(&record, &changed, &mut |_| panic!(), || panic!()),
+            Err(Error::Response)
+        ));
+    }
+    for (field, value) in [("attempt_id", "attempt-002"), ("status", "VERIFIED")] {
+        let mut changed = view.clone();
+        changed[field] = json!(value);
+        assert_eq!(cancel(&changed, 409, code).unwrap_err().code(), code);
+    }
 }
 
 /// Run the latest Run again as a new Attempt, from a checkpoint or the start.

@@ -148,7 +148,7 @@ pub fn sync_run_directory(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => Ok(dir),
+        NamedRun::Record(dir, _) => Ok(dir),
         NamedRun::Unsubmitted {
             project,
             run,
@@ -162,7 +162,7 @@ pub fn sync_run_directory(
 }
 
 pub(super) enum NamedRun {
-    Record(PathBuf),
+    Record(PathBuf, Latest),
     Unsubmitted {
         project: String,
         run: String,
@@ -208,11 +208,18 @@ pub(super) fn lookup_named(
         Err(err) => match local_dir {
             Some(dir) => {
                 eprintln!("warning: submission lookup failed ({err}), using cached record");
-                return Ok(NamedRun::Record(dir));
+                let record = latest(&dir)?;
+                if record.project != project || record.run_id != run {
+                    return Err(Error::Response);
+                }
+                return Ok(NamedRun::Record(dir, record));
             }
             None => return Err(err),
         },
     };
+    if resp["project"] != project || resp["run_id"] != run {
+        return Err(Error::Response);
+    }
     {
         if let Some(sub_id) = resp["submissions"]
             .as_array()
@@ -236,14 +243,11 @@ pub(super) fn lookup_named(
                     let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
                 }
             }
-            return Ok(NamedRun::Record(own));
+            return Ok(NamedRun::Record(own, rec));
         }
     }
 
-    if resp["project"] != project
-        || resp["run_id"] != run
-        || !resp["submissions"].as_array().is_some_and(Vec::is_empty)
-    {
+    if !resp["submissions"].as_array().is_some_and(Vec::is_empty) {
         return Err(Error::Response);
     }
     Ok(NamedRun::Unsubmitted {
@@ -268,9 +272,9 @@ pub fn cancel_named(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => {
-            let record = latest(&dir)?;
-            return Ok((record.run_id, cancel(client, &dir, hooks)?));
+        NamedRun::Record(_, record) => {
+            let value = retrying::cancel_record(client, &record, hooks)?;
+            return Ok((record.run_id, value));
         }
         NamedRun::Unsubmitted { project, run, .. } => (project, run),
     };
