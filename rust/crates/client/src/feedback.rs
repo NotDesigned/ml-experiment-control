@@ -201,11 +201,15 @@ fn classify(
     err: Option<&(dyn std::error::Error + 'static)>,
 ) -> Option<(&'static str, String)> {
     let Some(err) = err else {
-        return event.map(|s| {
-            if s.starts_with("HTTP ") {
-                ("friction", format!("recovered: {s}"))
+        return event.and_then(|s| {
+            // SUBMISSION_BUSY is an expected transient while the registry asks the
+            // caller to retry. A successful retry has no user-facing failure.
+            if s == "HTTP 503 SUBMISSION_BUSY" {
+                None
+            } else if s.starts_with("HTTP ") {
+                Some(("friction", format!("recovered: {s}")))
             } else {
-                ("friction", s)
+                Some(("friction", s))
             }
         });
     };
