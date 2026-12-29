@@ -141,8 +141,13 @@ pub fn collect_files(
         return Ok(Collection::Pending(summary));
     };
     if !quiet && summary["outcome"].is_null() {
+        let limit = if seconds == 0 {
+            "no timeout".to_owned()
+        } else {
+            format!("up to {seconds}s")
+        };
         eprintln!(
-            "waiting for 0-GPU result/state collector (up to {seconds}s, {})",
+            "waiting for 0-GPU result/state collector ({limit}, {})",
             collector_message(&summary)
         );
     }
@@ -159,16 +164,39 @@ pub fn collect_files(
 /// The job behind `reply` is asked again now and then. The server never starts a second one.
 fn wait_for_publication(
     action: &str,
-    mut reply: Value,
+    reply: Value,
     seconds: u64,
+    pause: Duration,
+    read_archive: impl FnMut() -> Result<Option<Value>, Error>,
+    ask: impl FnMut() -> Result<Value, Error>,
+) -> Result<Collection, Error> {
+    let start = Instant::now();
+    poll_publication(
+        action,
+        reply,
+        || match seconds {
+            // parse_timeout reserves zero for an unlimited wait.
+            0 => Duration::MAX,
+            _ => Duration::from_secs(seconds).saturating_sub(start.elapsed()),
+        },
+        pause,
+        read_archive,
+        ask,
+    )
+}
+
+fn poll_publication(
+    action: &str,
+    mut reply: Value,
+    remaining: impl Fn() -> Duration,
     pause: Duration,
     mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
     mut ask: impl FnMut() -> Result<Value, Error>,
 ) -> Result<Collection, Error> {
     const READS_PER_QUESTION: usize = 6;
-    let start = Instant::now();
     let request_id = reply["synchronization"]["request_id"].clone();
-    for read in 1.. {
+    let mut reads = 0;
+    let status = loop {
         // Each job publishes before it ends, so an archive missing after both ends stays so.
         let ended = both_ended(&reply);
         if let Some(list) = read_archive()? {
@@ -177,17 +205,23 @@ fn wait_for_publication(
         if ended {
             return Ok(Collection::Pending(collector(action, &reply)));
         }
-        let remaining = Duration::from_secs(seconds).saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            break;
+        let left = remaining();
+        if left.is_zero() {
+            break ask();
         }
-        std::thread::sleep(remaining.min(pause));
-        if read % READS_PER_QUESTION == 0 {
+        std::thread::sleep(left.min(pause));
+        reads += 1;
+        if reads == READS_PER_QUESTION {
+            reads = 0;
+            let status = ask();
+            // A refresh that reaches the deadline is already the final status check.
+            if remaining().is_zero() {
+                break status;
+            }
             // A question without an answer says nothing about the job.
-            reply = ask().unwrap_or(reply);
+            reply = status.unwrap_or(reply);
         }
-    }
-    let status = ask();
+    };
     // Publication can race the status read, even when that read fails.
     if let Some(list) = read_archive()? {
         return Ok(Collection::Published(list));
@@ -199,6 +233,64 @@ fn wait_for_publication(
 }
 
 #[test]
+fn periodic_refresh_at_timeout_is_the_final_status_check() {
+    for published in [false, true] {
+        let expired = std::cell::Cell::new(false);
+        let archive = json!({"source":"verified_result_archive","files":[]});
+        let mut final_reads = 0;
+        let result = poll_publication(
+            "action-0123456789abcdef",
+            collecting("QUEUED", json!(false)),
+            || Duration::from_secs(u64::from(!expired.get())),
+            Duration::ZERO,
+            || {
+                if !expired.get() {
+                    return Ok(None);
+                }
+                final_reads += 1;
+                Ok(published.then(|| archive.clone()))
+            },
+            || {
+                assert!(!expired.replace(true), "duplicate refresh at timeout");
+                Ok(collecting("RUNNING", json!(false)))
+            },
+        )
+        .unwrap();
+        assert_eq!(final_reads, 1);
+        if published {
+            assert_eq!(result.require_archive().unwrap(), archive);
+        } else {
+            let message = result.require_archive().unwrap_err().to_string();
+            assert!(message.starts_with("timed out waiting for verified result publication"));
+            assert!(message.contains("collector state=RUNNING"));
+        }
+    }
+}
+
+#[test]
+fn unlimited_collection_waits_for_the_published_archive() {
+    let action = "action-0123456789abcdef";
+    let archive = json!({
+        "submission_id": action, "source": "verified_result_archive",
+        "download_available": true, "files": [{"path": "outputs/summary.json"}]
+    });
+    for timeout in ["0", "0s"] {
+        let mut reads = [None, None, Some(archive.clone())].into_iter();
+        let result = wait_for_publication(
+            action,
+            collecting("RUNNING", json!(false)),
+            crate::submit::parse_timeout(timeout).unwrap(),
+            Duration::ZERO,
+            || Ok(reads.next().expect("read past publication")),
+            || Ok(collecting("RUNNING", json!(false))),
+        )
+        .unwrap();
+        assert_eq!(result.require_archive().unwrap(), archive);
+        assert_eq!(reads.len(), 0);
+    }
+}
+
+#[test]
 fn timeout_rechecks_publication_even_when_status_is_unreadable() {
     let sync = json!({"request_id":"b".repeat(32),"job":{
         "handle":{"job_id":"sample"},"observation":{"job_id":"sample","state":"RUNNING"}}});
@@ -206,10 +298,10 @@ fn timeout_rechecks_publication_even_when_status_is_unreadable() {
     let archive = json!({"source":"verified_result_archive","files":[{"path":"diagnostics.json"}]});
     for available in [false, true] {
         let reads = std::cell::Cell::new(0);
-        let result = wait_for_publication(
+        let result = poll_publication(
             "action-0123456789abcdef",
             json!({"synchronization":sync}),
-            0,
+            || Duration::ZERO,
             Duration::ZERO,
             || {
                 reads.set(reads.get() + 1);
