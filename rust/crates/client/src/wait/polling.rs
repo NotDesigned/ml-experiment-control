@@ -26,19 +26,13 @@ pub fn run(
     // Per Run, so a healthy sibling cannot hide one that never recovers.
     let mut transient_errors: Vec<u32> = vec![0; targets.len()];
 
-    let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
+    let mut refresh_target = |idx: usize, target: &WaitTarget| {
         if !can_refresh || (options.until == WaitUntil::ResultsReady && target.attempt.is_none()) {
-            return false;
+            return None;
         }
-        let Some(id) =
-            refresh_submission(&mut submission_ids[idx], target, |path| client.get(path))
-        else {
-            return false;
-        };
-        let Ok(plan) = submissions::plan(submissions::Command::Refresh { submission: &id }) else {
-            return false;
-        };
-        submissions::execute(client, &plan, health).is_ok()
+        let id = refresh_submission(&mut submission_ids[idx], target, |path| client.get(path))?;
+        let plan = submissions::plan(submissions::Command::Refresh { submission: &id }).ok()?;
+        Some(submissions::execute(client, &plan, health))
     };
 
     loop {
@@ -103,19 +97,13 @@ pub fn run(
             if options.until == WaitUntil::ResultsReady && target.attempt.is_none() {
                 target.attempt = val["attempt_id"].as_str().map(str::to_owned);
             }
-            // If cached status is UNKNOWN on the first poll (e.g. immediately
-            // after cancel while the backend was still Stopping), trigger one
-            // read-only scheduler refresh and re-read before printing/waiting.
-            if poll_round == 0 && scheduler_state(&val) == "UNKNOWN" && refresh_target(idx, target)
-            {
-                let sel_again = Selection {
-                    project: Some(target.project.as_str()),
-                    run: Some(target.run_id.as_str()),
-                    attempt: target.attempt.as_deref(),
-                };
-                if let Ok(refreshed) = status::observe(client, health, None, sel_again, false) {
-                    val = refreshed;
-                }
+            if poll_round == 0 {
+                val = initial_status(
+                    target,
+                    val,
+                    || refresh_target(idx, target),
+                    |selection| status::observe(client, health, None, selection, false),
+                );
             }
             let state = scheduler_state(&val);
             let step_str = current_step(&val)
