@@ -227,11 +227,19 @@ fn classify(
     } else if let Some(error) = err.downcast_ref::<Error>() {
         match error {
             Error::Http(f) => {
-                let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
-                (
-                    if expected { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
-                )
+                if f.status == 409 && f.error_code == "CLOUD_EVIDENCE_UNAVAILABLE" {
+                    (
+                        "friction",
+                        "HTTP 409 CLOUD_EVIDENCE_UNAVAILABLE: query backend status before retrying or degrading"
+                            .into(),
+                    )
+                } else {
+                    let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
+                    (
+                        if expected { "friction" } else { "bug" },
+                        format!("HTTP {} {}", f.status, code(&f.error_code)),
+                    )
+                }
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.

@@ -223,7 +223,6 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
         (409, "SHARED_DATASET_NOT_FOUND", "friction"),
         (404, "EXPERIMENT_NOT_FOUND", "friction"),
         (503, "EXPERIMENT_NOT_FOUND", "bug"),
-        (409, "CLOUD_EVIDENCE_UNAVAILABLE", "bug"),
         (409, "SUBMISSION_CONFLICT", "bug"),
     ] {
         let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
@@ -239,6 +238,61 @@ fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
             Some((kind, format!("HTTP {status} {code}")))
         );
     }
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        409,
+        Some("CLOUD_EVIDENCE_UNAVAILABLE"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("backend", None, Some(&Error::Http(Box::new(failure)))),
+        Some((
+            "friction",
+            "HTTP 409 CLOUD_EVIDENCE_UNAVAILABLE: query backend status before retrying or degrading".into()
+        ))
+    );
+}
+
+#[test]
+fn cloud_evidence_feedback_keeps_only_safe_fixed_text_and_prior_event() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        409,
+        Some("CLOUD_EVIDENCE_UNAVAILABLE"),
+        Some("provider detail contains user input"),
+        b"{\"detail\":\"sensitive body\"}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify(
+            "backend",
+            Some("HTTP 503 API_ERROR".into()),
+            Some(&Error::Http(Box::new(failure))),
+        ),
+        Some((
+            "friction",
+            "HTTP 409 CLOUD_EVIDENCE_UNAVAILABLE: query backend status before retrying or degrading after HTTP 503 API_ERROR".into(),
+        ))
+    );
+
+    let same_code_other_status = ml_exp_core::diagnostic::HttpFailure::from_response(
+        500,
+        Some("CLOUD_EVIDENCE_UNAVAILABLE"),
+        Some("provider detail contains user input"),
+        b"{}",
+        "",
+        0,
+    );
+    assert_eq!(
+        classify(
+            "backend",
+            None,
+            Some(&Error::Http(Box::new(same_code_other_status))),
+        ),
+        Some(("bug", "HTTP 500 CLOUD_EVIDENCE_UNAVAILABLE".into()))
+    );
 }
 
 #[test]
