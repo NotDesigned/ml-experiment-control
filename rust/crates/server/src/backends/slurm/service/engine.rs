@@ -132,6 +132,8 @@ pub struct Service {
     workspace: String,
     directory: Directory,
     lock_wait: std::time::Duration,
+    #[cfg(test)]
+    pub(in crate::backends::slurm) before_fallback_claim: Option<fn(&Self, &str)>,
     slots: Directory,
     evidence: experiments::Store,
     fence: RunFence,
