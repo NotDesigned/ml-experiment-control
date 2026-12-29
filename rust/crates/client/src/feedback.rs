@@ -228,10 +228,17 @@ fn classify(
         match error {
             Error::Http(f) => {
                 let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
-                (
-                    if expected { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
-                )
+                let message = if command == "results"
+                    && f.status == 409
+                    && matches!(
+                        f.error_code.as_str(),
+                        "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
+                    ) {
+                    format!("RESULTS_{}", f.error_code)
+                } else {
+                    format!("HTTP {} {}", f.status, code(&f.error_code))
+                };
+                (if expected { "friction" } else { "bug" }, message)
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
