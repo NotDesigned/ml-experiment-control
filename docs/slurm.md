@@ -25,6 +25,10 @@ of TorchInductor in `torchinductor/` there, otherwise that is in the local direc
 A Runtime or a job that sets `TRITON_CACHE_DIR` or `TORCHINDUCTOR_CACHE_DIR` itself keeps
 its own choice, and nothing is removed there.
 
+With a cache of its own, each job also compiles Triton's CUDA driver. The PyPI packages
+bring `cuda.h`. Triton from an NVIDIA image does not, so set `CPATH` in the
+`base_environment` to the directory that has it, for example `/usr/local/cuda/include`.
+
 ## Submission and scheduling
 
 On Slurm executors with code delivery, the daemon pre-stages the versioned
