@@ -73,14 +73,18 @@ pub fn collector_message(summary: &Value) -> String {
         return outcome.to_owned();
     }
     format!(
-        "{}collector state={} request={}",
+        "{}collector state={} request={}{}",
         if summary["status_read_failed"] == true {
             "status read failed, "
         } else {
             "last recorded "
         },
         summary["state"].as_str().unwrap_or("UNKNOWN"),
-        summary["request_id"].as_str().unwrap_or("unknown")
+        summary["request_id"].as_str().unwrap_or("unknown"),
+        summary["archive_error"]
+            .as_str()
+            .map(|code| format!(", HTTP 503 {code}"))
+            .unwrap_or_default()
     )
 }
 
@@ -159,43 +163,165 @@ pub fn collect_files(
 /// The job behind `reply` is asked again now and then. The server never starts a second one.
 fn wait_for_publication(
     action: &str,
-    mut reply: Value,
+    reply: Value,
     seconds: u64,
     pause: Duration,
+    read_archive: impl FnMut() -> Result<Option<Value>, Error>,
+    ask: impl FnMut() -> Result<Value, Error>,
+) -> Result<Collection, Error> {
+    let start = Instant::now();
+    poll_publication(
+        action,
+        reply,
+        (seconds, pause),
+        read_archive,
+        ask,
+        || start.elapsed(),
+        std::thread::sleep,
+    )
+}
+
+fn poll_publication(
+    action: &str,
+    mut reply: Value,
+    (seconds, pause): (u64, Duration),
     mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
     mut ask: impl FnMut() -> Result<Value, Error>,
+    elapsed: impl Fn() -> Duration,
+    sleep: impl Fn(Duration),
 ) -> Result<Collection, Error> {
     const READS_PER_QUESTION: usize = 6;
-    let start = Instant::now();
+    let left = || Duration::from_secs(seconds).saturating_sub(elapsed());
+    let mut check = |latest: &Value| {
+        match poll_read(&mut read_archive, left, &sleep, true) {
+            Ok(list) => Ok(list.map(Collection::Published)),
+            Err(e) if unavailable(&e) => {
+                // An unreadable archive is not proof that a terminal collector published nothing.
+                let mut summary = collector_summary(&latest["synchronization"]);
+                summary["archive_error"] = json!(e.code());
+                Ok(Some(Collection::Pending(summary)))
+            }
+            Err(e) => Err(e),
+        }
+    };
     let request_id = reply["synchronization"]["request_id"].clone();
     for read in 1.. {
+        // Zero selects the existing immediate status/publication race check.
+        if seconds != 0 && left().is_zero() {
+            return Ok(Collection::Pending(collector_summary(
+                &reply["synchronization"],
+            )));
+        }
         // Each job publishes before it ends, so an archive missing after both ends stays so.
         let ended = both_ended(&reply);
-        if let Some(list) = read_archive()? {
-            return Ok(Collection::Published(list));
+        if let Some(result) = check(&reply)? {
+            return Ok(result);
         }
         if ended {
             return Ok(Collection::Pending(collector(action, &reply)));
         }
-        let remaining = Duration::from_secs(seconds).saturating_sub(start.elapsed());
+        let remaining = left();
+        if seconds != 0 && remaining.is_zero() {
+            return Ok(Collection::Pending(collector_summary(
+                &reply["synchronization"],
+            )));
+        }
         if remaining.is_zero() {
             break;
         }
-        std::thread::sleep(remaining.min(pause));
+        sleep(remaining.min(pause));
+        if left().is_zero() {
+            return Ok(Collection::Pending(collector_summary(
+                &reply["synchronization"],
+            )));
+        }
         if read % READS_PER_QUESTION == 0 {
             // A question without an answer says nothing about the job.
-            reply = ask().unwrap_or(reply);
+            if let Ok(next) = ask() {
+                if next["synchronization"]["request_id"] == request_id {
+                    reply = next;
+                }
+            }
         }
     }
     let status = ask();
     // Publication can race the status read, even when that read fails.
-    if let Some(list) = read_archive()? {
-        return Ok(Collection::Published(list));
+    let latest = status
+        .as_ref()
+        .ok()
+        .filter(|next| next["synchronization"]["request_id"] == request_id)
+        .unwrap_or(&reply);
+    if let Some(result) = check(latest)? {
+        return Ok(result);
     }
     Ok(Collection::Pending(match status {
         Ok(reply) => collector(action, &reply),
         Err(_) => json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true}),
     }))
+}
+
+#[test]
+fn a_positive_deadline_stops_reads_and_status_questions() {
+    for expired in ["start", "read", "sleep", "status"] {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let deadline = Duration::from_secs(60);
+        let advance = |phase| {
+            assert!(elapsed.get() < deadline);
+            if phase == expired {
+                elapsed.set(deadline);
+            }
+        };
+        advance("start");
+        let result = poll_publication(
+            "action-0123456789abcdef",
+            collecting("RUNNING", json!(true)),
+            (60, Duration::from_secs(5)),
+            || {
+                advance("read");
+                Ok(None)
+            },
+            || {
+                advance("status");
+                Ok(collecting("SUCCEEDED", json!(true)))
+            },
+            || elapsed.get(),
+            |_| advance("sleep"),
+        )
+        .unwrap();
+        let message = result.require_archive().unwrap_err().to_string();
+        assert!(message.contains(if expired == "status" {
+            "SUCCEEDED"
+        } else {
+            "RUNNING"
+        }));
+        assert!(message.contains(&"c".repeat(32)));
+    }
+}
+
+#[test]
+fn persistent_archive_503_keeps_the_verified_collector_when_backoff_will_not_fit() {
+    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    let mut reads = 0;
+    let result = poll_publication(
+        "action-0123456789abcdef",
+        collecting("RUNNING", json!(true)),
+        (12, Duration::from_secs(5)),
+        || {
+            reads += 1;
+            Err(archive_failure(503, "ARTIFACTS_UNAVAILABLE"))
+        },
+        || panic!("archive failure must not issue another collection request"),
+        || elapsed.get(),
+        |delay| elapsed.set(elapsed.get() + delay),
+    )
+    .unwrap();
+    assert_eq!(reads, 2);
+    assert_eq!(elapsed.get(), Duration::from_secs(5));
+    let message = result.require_archive().unwrap_err().to_string();
+    assert!(message.starts_with("timed out waiting for verified result publication"));
+    assert!(message.contains("HTTP 503 ARTIFACTS_UNAVAILABLE"));
+    assert!(message.contains("RUNNING"));
+    assert!(message.contains(&"c".repeat(32)));
 }
 
 #[test]

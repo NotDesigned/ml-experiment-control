@@ -117,7 +117,10 @@ pub(super) fn handle(
                 head: head && !all,
             },
         )?;
-        if value["availability"] != "NO_ATTEMPT" && (all || (grep.is_some() && !head)) {
+        let bounded = !all && (grep.is_none() || head);
+        if value["availability"] != "NO_ATTEMPT"
+            && (!bounded || value["archive_ready"].is_boolean())
+        {
             enrich_full_logs(
                 client,
                 health,
@@ -127,9 +130,15 @@ pub(super) fn handle(
                 &stream,
                 LogScan {
                     full: all,
+                    window: bounded.then_some((fetch_lines as usize, head)),
                     verified_submission,
                 },
                 &mut value,
+            );
+        }
+        if !ctx.json && value["possibly_incomplete"] == true {
+            eprintln!(
+                "warning: logs may be incomplete because archive data is unavailable or redaction stopped early"
             );
         }
         if let Some(pat) = grep.as_deref() {

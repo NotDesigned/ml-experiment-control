@@ -304,12 +304,42 @@ pub fn logs(
     names: &[&str],
     health: &Value,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
+    read_logs(client, action, names, health, false)
+}
+
+pub fn bounded_logs(
+    client: &Client,
+    action: &str,
+    names: &[&str],
+    health: &Value,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
+    read_logs(client, action, names, health, true)
+}
+
+fn read_logs(
+    client: &Client,
+    action: &str,
+    names: &[&str],
+    health: &Value,
+    bounded: bool,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
     let value = observe(client, action, false, health)?;
     let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
     if !state.available().map_err(|_| invalid())? {
         return Err(invalid());
     }
     let receipt = &state.bundle.archive;
+    // A normal tail must not request multipart tickets or buffer a large archive.
+    if bounded
+        && (value["download"]["kind"] == "oss-parts"
+            || receipt.bytes > 16 * 1024 * 1024
+            || receipt.files.iter().any(|f| {
+                names.contains(&f.path.strip_prefix("outputs/").unwrap_or(&f.path))
+                    && f.bytes > super::BOUNDED_LOG_BYTES
+            }))
+    {
+        return Ok(Default::default());
+    }
     if !receipt
         .files
         .iter()

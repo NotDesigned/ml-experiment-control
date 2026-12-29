@@ -15,9 +15,116 @@ use std::{
 mod collecting;
 use collecting::collector;
 pub use collecting::{Collection, collect_files, collector_message};
+use std::time::{Duration, Instant};
+
+fn unavailable(error: &Error) -> bool {
+    matches!(error, Error::Http(f) if f.status == 503 && matches!(f.error_code.as_str(),
+        "ARTIFACTS_UNAVAILABLE" | "ARTIFACT_CONTROL_TIMEOUT" | "ARTIFACT_CONTROL_INCOMPLETE"))
+}
+
+// Only callers reading a pinned submission before delivering any bytes may poll.
+// Return the actual failure if another read cannot fit in the retry window.
+fn poll_read<T>(
+    mut read: impl FnMut() -> Result<T, Error>,
+    remaining: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    quiet: bool,
+) -> Result<T, Error> {
+    let mut delay = Duration::from_secs(5);
+    loop {
+        let error = match read() {
+            Err(e)
+                if unavailable(&e)
+                    || matches!(&e, Error::Http(f)
+                if f.status == 409 && f.error_code == "ARTIFACTS_NOT_READY") =>
+            {
+                e
+            }
+            other => return other,
+        };
+        let left = remaining();
+        if left <= delay {
+            return Err(error);
+        }
+        if !quiet {
+            eprintln!(
+                "archive not yet readable ({}), checking again in {}s ({}s retry budget left)",
+                error.code(),
+                delay.as_secs(),
+                left.as_secs()
+            );
+        }
+        sleep(delay);
+        if remaining().is_zero() {
+            return Err(error);
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+pub fn wait_for_result_read(
+    seconds: u64,
+    quiet: bool,
+    read: impl FnMut() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let start = Instant::now();
+    poll_read(
+        read,
+        || Duration::from_secs(seconds).saturating_sub(start.elapsed()),
+        std::thread::sleep,
+        quiet,
+    )
+}
+
+#[cfg(test)]
+fn archive_failure(status: u16, code: &str) -> Error {
+    Error::Http(Box::new(
+        ml_exp_core::diagnostic::HttpFailure::from_response(status, Some(code), None, b"{}", "", 0),
+    ))
+}
+
+#[test]
+fn archive_reads_survive_ten_minutes_without_retrying_other_errors() {
+    for (status, code) in [(503, "ARTIFACTS_UNAVAILABLE"), (409, "ARTIFACTS_NOT_READY")] {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let result = poll_read(
+            || {
+                if elapsed.get().as_secs() < 600 {
+                    Err(archive_failure(status, code))
+                } else {
+                    Ok(json!({"files":["sample.txt"]}))
+                }
+            },
+            || Duration::from_secs(720).saturating_sub(elapsed.get()),
+            |delay| elapsed.set(elapsed.get() + delay),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["files"][0], "sample.txt");
+        assert!((600..720).contains(&elapsed.get().as_secs()));
+    }
+    for (status, code) in [
+        (409, "ARTIFACTS_UNAVAILABLE"),
+        (503, "ARTIFACT_STREAM_UNAVAILABLE"),
+        (403, "DENIED"),
+    ] {
+        let err = poll_read(
+            || Err::<(), _>(archive_failure(status, code)),
+            || Duration::from_secs(720),
+            |_| panic!("unexpected retry"),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), code);
+    }
+}
 mod files;
 use files::download_replacing;
-pub use files::{cat as cat_file, download as download_file, list as files, logs as verified_logs};
+pub const BOUNDED_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+pub use files::{
+    bounded_logs, cat as cat_file, download as download_file, list as files, logs as verified_logs,
+};
 
 mod download;
 mod unpack;
