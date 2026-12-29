@@ -55,6 +55,8 @@ pub struct Definition {
     #[serde(default)]
     pub shared_datasets: Vec<ml_exp_core::datasets::SharedDataset>,
 }
+pub(in crate::backends::slurm) const MAX_SSH_TIMEOUT_SECONDS: u32 = 90;
+
 impl Settings {
     pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
         // The shared parser rejects duplicate keys before typed deserialization.
@@ -78,7 +80,7 @@ impl Settings {
             .into_iter()
             .map(|definition| {
                 let ssh = definition.ssh;
-                if !(1..=90).contains(&ssh.timeout_seconds)
+                if !(1..=MAX_SSH_TIMEOUT_SECONDS).contains(&ssh.timeout_seconds)
                     || ssh.connect_timeout_seconds > ssh.timeout_seconds
                 {
                     return Err(Error::Configuration);

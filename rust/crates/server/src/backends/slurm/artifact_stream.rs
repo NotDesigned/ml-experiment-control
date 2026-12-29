@@ -15,6 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+fn control_timeout(configured: Duration) -> Duration {
+    configured.min(Duration::from_secs(
+        super::service::config::MAX_SSH_TIMEOUT_SECONDS.into(),
+    ))
+}
+
+// Allow the full control exchange plus the existing metadata and setup margin.
+pub(super) fn open_timeout() -> Duration {
+    control_timeout(Duration::MAX) + Duration::from_secs(5)
+}
+
 fn invalid() -> io::Error {
     io::Error::other("backend artifact stream unavailable or changed")
 }
@@ -66,18 +77,37 @@ impl Download {
             expected: expected.clone(),
             deadline: Instant::now() + Duration::from_secs(3600),
         };
-        let deadline = Instant::now() + config.budget.timeout.min(Duration::from_secs(30));
-        let flag = AtomicBool::new(false);
-        let frame = helper::encode_request(request).map_err(why!(invalid()))?;
-        let stdin = download.child.stdin.take().ok_or_else(invalid)?;
-        framing::write_frame(&stdin, &frame, helper::MAX_METADATA_BYTES, deadline, &flag)?;
-        drop(stdin);
-        let frame = framing::read_prefix(
-            &download.stdout,
-            helper::MAX_METADATA_BYTES,
-            deadline,
-            &flag,
+        Self::handshake(
+            config.budget,
+            Instant::now(),
+            request,
+            expected,
+            |frame, deadline| {
+                let flag = AtomicBool::new(false);
+                let stdin = download.child.stdin.take().ok_or_else(invalid)?;
+                framing::write_frame(&stdin, frame, helper::MAX_METADATA_BYTES, deadline, &flag)?;
+                drop(stdin);
+                framing::read_prefix(
+                    &download.stdout,
+                    helper::MAX_METADATA_BYTES,
+                    deadline,
+                    &flag,
+                )
+            },
         )?;
+        Ok(download)
+    }
+
+    pub(super) fn handshake(
+        budget: super::Budget,
+        start: Instant,
+        request: &Request,
+        expected: &State,
+        exchange: impl FnOnce(&[u8], Instant) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        let deadline = start + control_timeout(budget.timeout);
+        let frame = helper::encode_request(request).map_err(why!(invalid()))?;
+        let frame = exchange(&frame, deadline)?;
         let reply = helper::decode_reply(&frame, request).map_err(why!(invalid()))?;
         let ReplyOutcome::Artifacts { publication: state } = reply.outcome else {
             return Err(invalid());
@@ -85,7 +115,7 @@ impl Download {
         if state.bundle != expected.bundle || !state.available().map_err(why!(invalid()))? {
             return Err(invalid());
         }
-        Ok(download)
+        Ok(())
     }
     fn send(
         &self,
@@ -163,4 +193,20 @@ impl Download {
         }
         result
     }
+}
+
+#[test]
+fn archive_handshake_honors_ssh_timeout_inside_http_deadline() {
+    let seconds = Duration::from_secs;
+    // A reply after both former cutoffs must still fit a 60-second backend.
+    let reply_after = seconds(40);
+    assert!(reply_after < control_timeout(seconds(60)));
+    assert!(reply_after < open_timeout());
+    for configured in [1, 30, 60, 90] {
+        let budget = control_timeout(seconds(configured));
+        assert_eq!(budget, seconds(configured));
+        assert!(budget < open_timeout());
+    }
+    assert_eq!(control_timeout(seconds(120)), seconds(90));
+    assert_eq!(open_timeout(), seconds(95));
 }
