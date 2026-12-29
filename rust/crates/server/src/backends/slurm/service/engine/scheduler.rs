@@ -1,8 +1,20 @@
 //! Exact scheduler reads have a cache separate from the immutable Action commit.
 use super::*;
-use crate::backends::slurm::call;
+use crate::backends::slurm::{CallOutcome, SshDiagnostic, Uncertainty, call};
 use ml_exp_core::slurm::{JobStatus, StatusObservation};
 use serde::{Deserialize, Serialize};
+
+pub(super) fn temporarily_unavailable(reason: Uncertainty) -> bool {
+    matches!(
+        reason,
+        Uncertainty::Remote {
+            reason: helper::UnknownReason::SchedulerUnavailable
+        } | Uncertainty::DeadlineExceeded
+            | Uncertainty::SshExit {
+                diagnostic: SshDiagnostic::ConnectionFailed
+            }
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +94,18 @@ impl Service {
         cancelled: &AtomicBool,
         limit: Option<std::time::Duration>,
     ) -> Result<Value> {
+        self.sample_scheduler(action, cancelled, limit)?
+            .ok_or(Error::ObservationUnavailable)
+    }
+
+    // Reserve None for transient failures. Invalid or foreign replies must not
+    // trigger another probe even when they share the same public HTTP status.
+    pub(super) fn sample_scheduler(
+        &self,
+        action: &str,
+        cancelled: &AtomicBool,
+        limit: Option<std::time::Duration>,
+    ) -> Result<Option<Value>> {
         let _lock = self.lock()?;
         let prepared = self.load(action)?;
         let guard = self
@@ -108,7 +132,17 @@ impl Service {
             .ok_or(Error::Authority)?;
         let outcome = call(&Self::observation_ssh(backend, limit), &request, cancelled)
             .map_err(why!(Error::ObservationUnavailable))?;
-        let reply = outcome.reply().ok_or(Error::ObservationUnavailable)?;
+        let transient = matches!(
+            &outcome,
+            CallOutcome::Uncertain { reason, .. } if temporarily_unavailable(*reason)
+        );
+        let Some(reply) = outcome.reply() else {
+            return if transient && !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                Ok(None)
+            } else {
+                Err(Error::ObservationUnavailable)
+            };
+        };
         if reply.identity != request.identity().map_err(why!(Error::Authority))? {
             return Err(Error::Authority);
         }
@@ -141,8 +175,8 @@ impl Service {
                 &serde_json::to_vec(&saved).map_err(why!(Error::Authority))?,
             )
             .map_err(why!(Error::Uncertain))?;
-        Ok(
+        Ok(Some(
             json!({"submission_id":action,"scheduler_observation":saved.observation,"scheduler_mutation_performed":false}),
-        )
+        ))
     }
 }

@@ -47,6 +47,49 @@ fn busy_lookup_allows_scheduler_refresh_on_next_poll() {
 }
 
 #[test]
+fn refresh_recovery_is_scoped_to_the_original_attempt() {
+    let target = WaitTarget {
+        project: "sample".into(),
+        run_id: "trial".into(),
+        attempt: None,
+    };
+    let reply = json!({
+        "project":"sample", "run_id":"trial", "attempt_id":"attempt-001",
+        "submission_id":"action-0123456789abcdef"
+    });
+    let mut cache = None;
+    refresh_submission(&mut cache, &target, |_| Ok(reply.clone())).unwrap();
+    let mut entry = cache.flatten().unwrap();
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("WORKER_OBSERVATION_UNAVAILABLE"),
+        None,
+        b"",
+        "",
+        0,
+    );
+    assert!(!entry.record(&target, Err(Error::Http(Box::new(failure)))));
+    let mut row = reply.clone();
+    row["run_state"] = json!("RUNNING");
+    entry.annotate(&mut row);
+    assert_eq!(row["observation_refresh"]["count"], 1);
+    assert_eq!(row["observation_refresh"]["recovered"], false);
+    let mut other = reply.clone();
+    other["attempt_id"] = json!("attempt-002");
+    assert!(!entry.record(&target, Ok(other.clone())));
+    entry.annotate(&mut other);
+    assert!(other.get("observation_refresh").is_none());
+    assert!(entry.record(&target, Ok(reply)));
+    entry.annotate(&mut row);
+    assert_eq!(row["observation_refresh"]["recovered"], true);
+    assert_eq!(scheduler_state(&row), "RUNNING");
+    assert_eq!(
+        evaluate_run(&row, WaitUntil::Succeeded),
+        RunOutcome::Pending
+    );
+}
+
+#[test]
 fn parses_until_conditions() {
     assert_eq!(WaitUntil::parse("running").unwrap(), WaitUntil::Running);
     assert_eq!(WaitUntil::parse("terminal").unwrap(), WaitUntil::Terminal);
