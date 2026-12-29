@@ -317,6 +317,35 @@ fn a_name_that_looks_like_an_option_never_reaches_a_category() {
 
 /// A failure that comes after a complete JSON document is the same failure as in text mode.
 #[test]
+fn admission_detail_uses_exact_stable_causes_and_unknown_falls_back() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        422,
+        Some("SUBMISSION_ADMISSION_REJECTED"),
+        None,
+        br#"{"detail":"dataset bindings"}"#,
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("retry", None, Some(&Error::Http(Box::new(failure)))),
+        Some(("bug", "SUBMISSION_DATASET_BINDINGS".into()))
+    );
+
+    let near_match = ml_exp_core::diagnostic::HttpFailure::from_response(
+        422,
+        Some("SUBMISSION_ADMISSION_REJECTED"),
+        None,
+        br#"{"detail":"dataset bindings with user text"}"#,
+        "",
+        0,
+    );
+    assert_eq!(
+        classify("retry", None, Some(&Error::Http(Box::new(near_match)))),
+        Some(("bug", "SUBMISSION_ADMISSION_REJECTED".into()))
+    );
+}
+
+#[test]
 fn a_failure_after_its_output_keeps_the_category_of_its_cause() {
     #[derive(Debug, thiserror::Error)]
     #[error("{0}")]

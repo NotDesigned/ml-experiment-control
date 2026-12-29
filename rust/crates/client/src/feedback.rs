@@ -228,10 +228,43 @@ fn classify(
         match error {
             Error::Http(f) => {
                 let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
-                (
-                    if expected { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
-                )
+                let message = if f.status == 422 && f.error_code == "SUBMISSION_ADMISSION_REJECTED"
+                {
+                    let cause = f.details.as_ref().and_then(Value::as_str);
+                    let label = match cause {
+                        Some("nonfinite cost metadata") => Some("SUBMISSION_COST_METADATA"),
+                        Some("project") => Some("SUBMISSION_PROJECT"),
+                        Some("observed hash") => Some("SUBMISSION_OBSERVED_HASH"),
+                        Some("manifest identity") => Some("SUBMISSION_MANIFEST_IDENTITY"),
+                        Some("retry backend") => Some("SUBMISSION_RETRY_BACKEND"),
+                        Some("unsupported first Attempt or unmaterialized input") => {
+                            Some("SUBMISSION_FIRST_ATTEMPT")
+                        }
+                        Some("source") => Some("SUBMISSION_SOURCE"),
+                        Some("checkpoint scope or identity") => Some("SUBMISSION_CHECKPOINT_SCOPE"),
+                        Some("checkpoint restore") => Some("SUBMISSION_CHECKPOINT_RESTORE"),
+                        Some("checkpoint evidence") => Some("SUBMISSION_CHECKPOINT_EVIDENCE"),
+                        Some("job") => Some("SUBMISSION_JOB"),
+                        Some("dataset bindings") => Some("SUBMISSION_DATASET_BINDINGS"),
+                        Some("frozen delivery") => Some("SUBMISSION_FROZEN_DELIVERY"),
+                        Some("GPU request") => Some("SUBMISSION_GPU_REQUEST"),
+                        Some("walltime") => Some("SUBMISSION_WALLTIME"),
+                        Some("backend policy or GPU budget") => Some("SUBMISSION_BACKEND_POLICY"),
+                        Some("backend kind") => Some("SUBMISSION_BACKEND_KIND"),
+                        Some("prebuilt runtime requires code_source_id") => {
+                            Some("SUBMISSION_CODE_SOURCE")
+                        }
+                        Some("published runtime") => Some("SUBMISSION_PUBLISHED_RUNTIME"),
+                        Some("time") => Some("SUBMISSION_TIME"),
+                        Some("gate window") => Some("SUBMISSION_GATE_WINDOW"),
+                        Some("encoding") => Some("SUBMISSION_ENCODING"),
+                        _ => None,
+                    };
+                    label.unwrap_or("SUBMISSION_ADMISSION_REJECTED").to_owned()
+                } else {
+                    format!("HTTP {} {}", f.status, code(&f.error_code))
+                };
+                (if expected { "friction" } else { "bug" }, message)
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
