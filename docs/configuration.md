@@ -108,6 +108,11 @@ an authenticated response and offline failures may go unreported. Set
 `ML_EXPD_FEEDBACK=0` to disable automatic reports. Manual feedback still works.
 Never include credentials or private data in free text.
 
+For `state pull` with an output file, automatic feedback reports two cases as
+`friction`. `RESULT_FILE_NOT_FOUND` means the verified archive inventory lacks
+the requested path. `RESULT_LOCAL_FILE_CONFLICT` means the local file differs
+from the archive entry and the CLI left it untouched.
+
 ## Repository configuration (`ml-exp.toml` / `pyproject.toml`)
 
 Place an `ml-exp.toml` file (or `[tool.ml-exp]` section in `pyproject.toml`) at the repository root to share project, executor, image, tracking, scheduling, and dataset defaults across all commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`, `data`, `env`, `backend`). `ml-exp` searches upward from the working directory (or `--dir` target) and resolves values in order: **CLI flags > `--file` > `ml-exp.toml` / `pyproject.toml` > `~/.config/ml-exp/client.json`**.

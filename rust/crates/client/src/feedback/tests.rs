@@ -207,6 +207,38 @@ fn classify_final_outcome_without_forwarding_details() {
 }
 
 #[test]
+fn state_pull_distinguishes_missing_archive_entries_from_local_conflicts() {
+    for (cause, label) in [
+        (
+            "requested file is absent from the verified archive inventory",
+            "RESULT_FILE_NOT_FOUND",
+        ),
+        (
+            "existing local file differs; it was not overwritten",
+            "RESULT_LOCAL_FILE_CONFLICT",
+        ),
+    ] {
+        let error = Error::Observation(cause);
+        assert_eq!(
+            classify("state", None, Some(&error)),
+            Some(("friction", label.into()))
+        );
+        assert_eq!(
+            classify("state", Some("HTTP 503 API_ERROR".into()), Some(&error)),
+            Some(("friction", format!("{label} after HTTP 503 API_ERROR")))
+        );
+    }
+    let other = Error::Observation("this Run has no submission yet");
+    assert_eq!(
+        classify("state", None, Some(&other)),
+        Some((
+            "bug",
+            "OBSERVATION_ERROR: this Run has no submission yet".into()
+        ))
+    );
+}
+
+#[test]
 fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
     let error = Error::Observation("this Run has no results yet");
     assert_eq!(

@@ -234,6 +234,16 @@ fn classify(
                 )
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Observation("requested file is absent from the verified archive inventory")
+                if command == "state" =>
+            {
+                ("friction", "RESULT_FILE_NOT_FOUND".into())
+            }
+            Error::Observation("existing local file differs; it was not overwritten")
+                if command == "state" =>
+            {
+                ("friction", "RESULT_LOCAL_FILE_CONFLICT".into())
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),
