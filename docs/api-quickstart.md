@@ -84,6 +84,8 @@ ml-exp submit exp-baseline --gpus 4 --time 4h --torchrun -- src/train.py --lr 3e
 
 - By default `submit` packages source, builds or reuses the Runtime image, dispatches the Run without interactive prompts, prints a concise submission line (`Submitted my-study/exp-baseline ...`), and returns immediately.
 - Add `-w` (`--wait`) to follow live progress until completion, or `--confirm` for an interactive spend/resource prompt before dispatch.
+- If the execute reply is lost, the client checks the original submission up to four times without repeating the execute request. It checks the project, Run, Attempt and ledger revision before accepting the result. If the record stays `PREPARED` without an accepted dispatch, the outcome remains unconfirmed and batch submission stops.
+- If output stops at `Requesting submission`, use the displayed `ml-exp status PROJECT/RUN` command before resubmitting. The server may still start the job after the client disconnects.
 - `--torchrun` automatically wraps your Python script in `python -u -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=$GPUS` (recomputing `$GPUS` dynamically if `--min-gpus` steps down on queue fragmentation or `retry --gpus` changes shape).
 - `--seeds 0,1,2` packages and uploads source **once** and spawns `exp-baseline-s0`, `exp-baseline-s1`, `exp-baseline-s2` (`SEED` env var injected into each Run).
 

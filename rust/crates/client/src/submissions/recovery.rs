@@ -20,6 +20,10 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // The execute may still be racing the first read of the prepared Action.
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => {
+            (None, Some(error), Recovery::Execution)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -76,14 +80,16 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
                 Err(error) => {
-                    return Err(failed(
-                        "ledger read failed",
-                        recovery_error.unwrap_or(error),
-                    ));
+                    return Err(match recovery_error {
+                        Some(original) if error.http().is_some() => {
+                            failed(&format!("{original}, ledger read failed"), error)
+                        }
+                        Some(original) => {
+                            failed(&format!("ledger read failed ({error})"), original)
+                        }
+                        None => failed("ledger read failed", error),
+                    });
                 }
             },
         };
@@ -91,7 +97,10 @@ pub(super) fn observe_ledger(
             .iter()
             .any(|key| snapshot[*key] != current[*key])
         {
-            return Err(unconfirmed("ledger identity mismatch".into()));
+            return Err(with_source(
+                "ledger identity mismatch".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
@@ -100,7 +109,10 @@ pub(super) fn observe_ledger(
             || (prior_status == "EXECUTING" && status == "PREPARED")
             || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
         {
-            return Err(unconfirmed("ledger revision conflict".into()));
+            return Err(with_source(
+                "ledger revision conflict".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         if executing && dispatch_phase(&snapshot).is_some() {
             return Ok(snapshot);
@@ -128,7 +140,11 @@ pub(super) fn observe_ledger(
             || (!executing && pending)
         {
             return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
+                if status == "PREPARED" {
+                    "The server record shows no job has been sent yet. Delivery may still be in progress (ledger status PREPARED)".into()
+                } else {
+                    format!("ledger status {status}, scheduler outcome unavailable")
+                },
                 recovery_error.map(Box::new),
             ));
         }

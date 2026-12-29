@@ -356,11 +356,9 @@ pub(super) fn run_with_archive(
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, Some(&id), true),
-    );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    let pending = latest_for(spec, &plan.run_id, Some(&id), true);
+    remember(state_directory, &pending);
+    (hooks.progress)(&submission_notice(&pending));
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
@@ -389,4 +387,30 @@ pub(super) fn run_with_archive(
         report["backfill_hint"] = json!(message);
     }
     Ok(report)
+}
+
+fn submission_notice(pending: &Latest) -> String {
+    format!(
+        "Requesting submission. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+        pending.project, pending.run_id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_submission_points_to_the_exact_run_without_claiming_success() {
+        let pending = Latest {
+            project: "demo".into(),
+            run_id: "trial-s2".into(),
+            submission_id: Some("submission.synthetic".into()),
+            unsettled: true,
+        };
+        assert_eq!(
+            submission_notice(&pending),
+            "Requesting submission. If interrupted, check `ml-exp status demo/trial-s2` before resubmitting."
+        );
+    }
 }
