@@ -3,6 +3,15 @@ use super::*;
 
 #[test]
 fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrains() {
+    check_worker_refresh(false);
+}
+
+#[test]
+fn scheduler_outage_caches_worker_progress_before_confirming_completion() {
+    check_worker_refresh(true);
+}
+
+fn check_worker_refresh(outage: bool) {
     let f = managed_fixture(
         "printf 'training started\\n'; printf '{\"step\":1,\"name\":\"custom/loss\",\"value\":2,\"unit\":\"nats/token\",\"variant_id\":\"a\"}\\n' > \"$OUTPUT_DIR/metrics.jsonl\"",
     );
@@ -36,12 +45,72 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
     .unwrap();
     let config = plan.managed.config;
     ml_exp_worker::managed::initialize(&config).unwrap();
-    ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
-    // The job has finished on the cluster. Only sacct has been sampled.
+    let (evidence, reference) = {
+        let evidence = crate::experiments::Store::open(
+            f.settings.bindings(),
+            crate::deletion::RunFence::new(&f.settings.registry_root),
+        )
+        .unwrap();
+        let reference = evidence
+            .discover("demo")
+            .unwrap()
+            .runs
+            .into_iter()
+            .find(|r| r.reference.run_id == "train")
+            .unwrap()
+            .reference;
+        (evidence, reference)
+    };
+    let flag = AtomicBool::new(false);
     let file = f.root.path().join("evidence");
-    let job = fs::read_to_string(&file)
-        .unwrap()
-        .replace("|RUNNING|0:01|", "|COMPLETED|00:00:54|");
+    let running = fs::read_to_string(&file).unwrap();
+    let job = running.replace("|RUNNING|0:01|", "|COMPLETED|00:00:54|");
+    if outage {
+        let initial = service.refresh(id, NOW, &flag).unwrap();
+        assert_eq!(initial["worker_observation"]["phase"], "PREPARED");
+        let mut before = evidence.snapshot(&reference).unwrap();
+        service.apply_observation(&mut before).unwrap();
+        assert!(before.attempts[0].metrics.records.is_empty());
+    }
+    ml_exp_worker::managed::run(&config, &AtomicBool::new(false)).unwrap();
+    if outage {
+        // The fixture's accounting query fails while the worker remains readable.
+        fs::remove_file(&file).unwrap();
+        let failure = crate::error::Error::from(service.refresh(id, NOW, &flag).unwrap_err());
+        assert_eq!(failure.status, 503);
+        assert_eq!(failure.code, "WORKER_OBSERVATION_UNAVAILABLE");
+        assert!(
+            failure
+                .detail
+                .contains("scheduler status is temporarily unavailable")
+        );
+        assert!(
+            failure
+                .detail
+                .contains("worker sample was refreshed and cached")
+        );
+        assert!(!failure.detail.contains("worker evidence is unavailable"));
+
+        let reader = f.service("ledger", false);
+        let mut cached = evidence.snapshot(&reference).unwrap();
+        reader.apply_observation(&mut cached).unwrap();
+        assert_eq!(cached.attempts[0].metrics.records[0]["step"], 1);
+        let meta = reader
+            .run_list_meta("demo", "train", Some("attempt-001"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta["run_state"], "RUNNING");
+        fs::write(file, job).unwrap();
+        let recovered = service.refresh(id, NOW, &flag).unwrap();
+        assert_eq!(recovered["worker_observation"]["phase"], "FINISHED");
+        assert_eq!(reader.get(id, NOW).unwrap()["run_state"], "SUCCEEDED");
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("sbatch-calls")).unwrap(),
+            "call\n"
+        );
+        return;
+    }
+    // The job has finished on the cluster. Only sacct has been sampled.
     fs::write(file, job).unwrap();
     service
         .refresh_scheduler(id, NOW, &AtomicBool::new(false))
@@ -78,19 +147,6 @@ fn exact_worker_refresh_survives_restart_and_never_changes_submission_or_retrain
         fs::read_to_string(f.root.path().join("sbatch-calls")).unwrap(),
         "call\n"
     );
-    let evidence = crate::experiments::Store::open(
-        f.settings.bindings(),
-        crate::deletion::RunFence::new(&f.settings.registry_root),
-    )
-    .unwrap();
-    let reference = evidence
-        .discover("demo")
-        .unwrap()
-        .runs
-        .into_iter()
-        .find(|r| r.reference.run_id == "train")
-        .unwrap()
-        .reference;
     let mut snapshot = evidence.snapshot(&reference).unwrap();
     service.apply_observation(&mut snapshot).unwrap();
     let collection =

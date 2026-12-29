@@ -265,13 +265,56 @@ fn transient_poll_backoff(consecutive_errors: u32) -> Duration {
     }
 }
 
+#[derive(Clone)]
+struct Refresh {
+    submission: String,
+    attempt: String,
+    unavailable: u64,
+    recovered: bool,
+}
+
+impl Refresh {
+    fn record(&mut self, target: &WaitTarget, result: Result<Value, Error>) -> bool {
+        match result {
+            Ok(value)
+                if value["project"] == target.project
+                    && value["run_id"] == target.run_id
+                    && value["attempt_id"] == self.attempt
+                    && value["submission_id"] == self.submission =>
+            {
+                self.recovered = self.unavailable > 0;
+                true
+            }
+            Err(Error::Http(error))
+                if error.status == 503 && error.error_code == "WORKER_OBSERVATION_UNAVAILABLE" =>
+            {
+                self.unavailable = self.unavailable.saturating_add(1);
+                self.recovered = false;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn annotate(&self, row: &mut Value) {
+        if self.unavailable > 0 && row["attempt_id"] == self.attempt {
+            row["observation_refresh"] = json!({
+                "status": 503,
+                "error_code": "WORKER_OBSERVATION_UNAVAILABLE",
+                "count": self.unavailable,
+                "recovered": self.recovered,
+            });
+        }
+    }
+}
+
 fn refresh_submission(
-    cache: &mut Option<Option<String>>,
+    cache: &mut Option<Option<Refresh>>,
     target: &WaitTarget,
     get: impl FnOnce(&str) -> Result<Value, Error>,
 ) -> Option<String> {
     if let Some(cached) = cache {
-        return cached.clone();
+        return cached.as_ref().map(|entry| entry.submission.clone());
     }
     let path = format!("/api/runs/{}/{}/submission", target.project, target.run_id);
     let found = match get(&path) {
@@ -285,15 +328,25 @@ fn refresh_submission(
                     .as_deref()
                     .is_none_or(|id| value["attempt_id"] == id) =>
         {
+            let attempt = value["attempt_id"].as_str()?;
+            ml_exp_core::identity::validate_attempt(attempt).ok()?;
             value["submission_id"]
                 .as_str()
                 .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
-                .map(str::to_owned)
+                .map(|id| Refresh {
+                    submission: id.to_owned(),
+                    attempt: attempt.to_owned(),
+                    unavailable: 0,
+                    recovered: false,
+                })
         }
         _ => None,
     };
-    *cache = Some(found.clone());
-    found
+    *cache = Some(found);
+    cache
+        .as_ref()?
+        .as_ref()
+        .map(|entry| entry.submission.clone())
 }
 
 #[cfg(test)]

@@ -189,6 +189,15 @@ impl From<crate::backends::slurm::service::Error> for Error {
                 "CHECKPOINT_EVIDENCE_UNAVAILABLE",
                 "checkpoint identity or immutable registry evidence cannot be validated",
             ),
+            E::SchedulerUnavailable { worker_refreshed } => (
+                503,
+                "WORKER_OBSERVATION_UNAVAILABLE",
+                if worker_refreshed {
+                    "scheduler status is temporarily unavailable; the worker sample was refreshed and cached, but the job state is unconfirmed; no provider mutation was issued"
+                } else {
+                    "scheduler status is temporarily unavailable; no worker sample was requested and no provider mutation was issued"
+                },
+            ),
             E::ObservationUnavailable => (
                 503,
                 "WORKER_OBSERVATION_UNAVAILABLE",

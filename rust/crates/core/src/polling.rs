@@ -3,6 +3,38 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub enum JobProbe<E> {
+    Pending,
+    ActiveOrFinished,
+    Unavailable(E),
+}
+
+/// An explicit Slurm refresh needs both sources until the scheduler is terminal.
+/// A cached worker sample says nothing about later job transitions. The scheduler
+/// can answer alone for a pending job that has no worker yet.
+pub fn refresh_slurm<T, E>(
+    scheduler: Option<crate::state::RunState>,
+    has_worker: bool,
+    sample_job: impl FnOnce() -> Result<JobProbe<E>, E>,
+    queued_view: impl FnOnce() -> Result<T, E>,
+    sample_worker: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if !scheduler.is_some_and(crate::state::RunState::is_terminal) {
+        match sample_job()? {
+            JobProbe::Pending if !has_worker => return queued_view(),
+            JobProbe::Unavailable(error) => {
+                // Keep progress and receipts fresh without claiming scheduler recovery.
+                if has_worker {
+                    sample_worker()?;
+                }
+                return Err(error);
+            }
+            JobProbe::Pending | JobProbe::ActiveOrFinished => {}
+        }
+    }
+    sample_worker()
+}
+
 /// A refresh cannot change job ownership or erase an accepted terminal result.
 pub fn scheduler_follows(
     previous: &crate::slurm::JobStatus,

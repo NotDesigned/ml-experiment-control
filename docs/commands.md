@@ -52,6 +52,20 @@ nonzero status when the job failed, was not confirmed, or still runs when the co
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.
 
+On Slurm, `wait` keeps checking the scheduler at the normal refresh interval
+until it observes a terminal job state, even when a worker sample is cached.
+If the scheduler is temporarily unavailable and a validated worker sample exists,
+the worker can still update progress and receipts. The refresh still reports
+the scheduler failure with HTTP 503 `WORKER_OBSERVATION_UNAVAILABLE`. When
+worker sampling succeeds, the detail says the worker sample was refreshed and
+cached. Scheduler completion alone cannot confirm training success.
+
+When a refresh returns HTTP 503 `WORKER_OBSERVATION_UNAVAILABLE`, `wait` shows
+whether a later refresh of the same Attempt succeeded. In JSON, the affected
+Run's `observation_refresh.count` counts those responses and `recovered` records
+a successful refresh after the last one. Reading cached status alone does not
+confirm recovery. A wait timeout says nothing about whether training succeeded.
+
 `--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
 job may wait for a machine for about as long, and is stopped when none came. A job that
 outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
