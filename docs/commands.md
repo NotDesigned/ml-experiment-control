@@ -22,7 +22,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp results` | Verify and unpack results of Runs |
 | `ml-exp checkpoints` | List registered checkpoints of `<RUN>` |
 | `ml-exp wait` | Wait until one or more Runs reach a condition |
-| `ml-exp cat` | Print a single file |
+| `ml-exp cat` | Omit the path to list files. To print one file, quote its exact relative path so the shell preserves leading and trailing spaces. |
 | `ml-exp cancel` | Cancel one or more explicitly named Runs |
 | `ml-exp purge` | Remove `state/` of ended Runs, or show usage |
 | `ml-exp exec` | Run a zero-GPU diagnostic command on an executor without creating a Run |
