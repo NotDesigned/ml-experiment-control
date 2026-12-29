@@ -234,6 +234,17 @@ fn classify(
                 )
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Observation(cause)
+                if command == "submit"
+                    && matches!(
+                        *cause,
+                        "not submitted; nothing was sent"
+                            | "nothing was done: pass --yes to go ahead without a terminal"
+                            | "nothing was done: no answer"
+                    ) =>
+            {
+                ("friction", "SUBMIT_CONFIRMATION_REQUIRED".into())
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),

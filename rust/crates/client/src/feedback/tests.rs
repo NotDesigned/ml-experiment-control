@@ -183,6 +183,34 @@ fn a_rejected_submit_without_an_option_still_has_a_cause() {
 }
 
 #[test]
+fn submit_confirmation_stops_are_friction_without_forwarding_fixed_details() {
+    for cause in [
+        "not submitted; nothing was sent",
+        "nothing was done: pass --yes to go ahead without a terminal",
+        "nothing was done: no answer",
+    ] {
+        assert_eq!(
+            classify("submit", None, Some(&Error::Observation(cause))),
+            Some(("friction", "SUBMIT_CONFIRMATION_REQUIRED".into()))
+        );
+    }
+    assert_eq!(
+        classify(
+            "submit",
+            None,
+            Some(&Error::Observation(
+                "the server does not allow submissions right now; nothing was sent"
+            ))
+        ),
+        Some((
+            "bug",
+            "OBSERVATION_ERROR: the server does not allow submissions right now; nothing was sent"
+                .into()
+        ))
+    );
+}
+
+#[test]
 fn classify_final_outcome_without_forwarding_details() {
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(
