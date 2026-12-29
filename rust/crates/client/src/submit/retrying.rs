@@ -3,18 +3,19 @@ use super::*;
 
 /// Stop the latest job, after saying which one.
 pub fn cancel(client: &Client, directory: &Path, hooks: Hooks<'_>) -> Result<Value, Error> {
-    cancel_record(client, &latest(directory)?, hooks)
+    cancel_record(client, &latest(directory)?, None, hooks)
 }
 
 pub(super) fn cancel_record(
     client: &Client,
     latest: &Latest,
+    expected_attempt: Option<&str>,
     hooks: Hooks<'_>,
 ) -> Result<Value, Error> {
     let health = client.health()?;
     let id = sent(latest)?;
     let current = show(client, id, &health)?;
-    cancel_checked(latest, &current, hooks.confirm, || {
+    cancel_checked(latest, &current, expected_attempt, hooks.confirm, || {
         submissions::execute(
             client,
             &submissions::plan(submissions::Command::Cancel {
@@ -29,6 +30,7 @@ pub(super) fn cancel_record(
 fn cancel_checked(
     latest: &Latest,
     current: &Value,
+    expected_attempt: Option<&str>,
     confirm: &mut dyn FnMut(&str) -> Result<bool, Error>,
     send: impl FnOnce() -> Result<Value, Error>,
 ) -> Result<Value, Error> {
@@ -40,6 +42,9 @@ fn cancel_checked(
         return Err(Error::Response);
     }
     let attempt = current["attempt_id"].as_str().ok_or(Error::Response)?;
+    if expected_attempt.is_some_and(|expected| expected != attempt) {
+        return Err(Error::Response);
+    }
     let question = format!(
         "Cancel {} ({}), now {}",
         latest.run_id,
@@ -71,7 +76,7 @@ fn cancel_checked(
 
 #[test]
 fn only_a_confirmed_unsent_first_attempt_completes_cancel() {
-    let id = format!("action-{}", "a".repeat(32));
+    let id = format!("action-{}", "a".repeat(16));
     let record = Latest {
         project: "demo".into(),
         run_id: "train".into(),
@@ -83,7 +88,7 @@ fn only_a_confirmed_unsent_first_attempt_completes_cancel() {
         "status":"PREPARED", "execution":{"status":"PREPARED"}, "dispatch_phase":"DELIVERING_WORKER"
     });
     let cancel = |current: &Value, status, code: &str| {
-        cancel_checked(&record, current, &mut |_| Ok(true), || {
+        cancel_checked(&record, current, None, &mut |_| Ok(true), || {
             Err(Error::Http(Box::new(
                 ml_exp_core::diagnostic::HttpFailure::from_response(
                     status,
@@ -98,7 +103,23 @@ fn only_a_confirmed_unsent_first_attempt_completes_cancel() {
     };
     let code = "SUBMISSION_NOT_SENT";
     assert!(matches!(
-        cancel_checked(&record, &view, &mut |_| Ok(false), || panic!()),
+        cancel_checked(
+            &record,
+            &view,
+            Some("attempt-002"),
+            &mut |_| panic!(),
+            || panic!()
+        ),
+        Err(Error::Response)
+    ));
+    assert!(matches!(
+        cancel_checked(
+            &record,
+            &view,
+            Some("attempt-001"),
+            &mut |_| Ok(false),
+            || panic!()
+        ),
         Err(Error::Observation(_))
     ));
     let result = cancel(&view, 409, code).unwrap();
@@ -120,7 +141,7 @@ fn only_a_confirmed_unsent_first_attempt_completes_cancel() {
         let mut changed = view.clone();
         changed[field] = json!("other");
         assert!(matches!(
-            cancel_checked(&record, &changed, &mut |_| panic!(), || panic!()),
+            cancel_checked(&record, &changed, None, &mut |_| panic!(), || panic!()),
             Err(Error::Response)
         ));
     }
