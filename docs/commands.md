@@ -27,7 +27,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp purge` | Remove `state/` of ended Runs, or show usage |
 | `ml-exp exec` | Run a zero-GPU diagnostic command on an executor without creating a Run |
 | `ml-exp attach-eval` | Evaluate an ended Run's latest checkpoint and write `eval/*` metrics back to it |
-| `ml-exp storage` | List retained `state/` across Projects and Attempts |
+| `ml-exp storage` | List cloud and Slurm `state/` from local records. `--all --all-projects --json` includes purged Attempts across visible Projects. Totals include purged Attempts even when hidden. `executor` identifies the backend. Unknown sizes are null. `backend_kind: "slurm"` identifies Slurm rows. Without a verified cancellation or scheduler cache, Slurm uses the observation from a verified submission. Unreadable records and saved Attempts whose manifest digest no longer matches are skipped and set `incomplete: true`. The top-level `archive` policy and manual purge apply to cloud only. Slurm uses its frozen per-Attempt retention policy. |
 | `ml-exp reconcile` | Check an uncertain Run against its scheduler |
 | `ml-exp retry` | Retry or continue `<RUN>` |
 | `ml-exp rescale` | Stop an active Run and continue it as a new Run with another shape |

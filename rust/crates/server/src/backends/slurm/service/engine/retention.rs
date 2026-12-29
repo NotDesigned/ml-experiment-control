@@ -75,6 +75,15 @@ enum ReclaimDecision {
 }
 
 impl State {
+    fn storage_label(state: Option<&Self>, run: Option<RunState>) -> &'static str {
+        match state {
+            Some(s) if s.status == "PURGED" && !s.purging => "PURGED",
+            Some(s) if s.purging => "PURGE_PENDING",
+            _ if run.is_some_and(RunState::is_terminal) => "LIVE",
+            _ => "ACTIVE",
+        }
+    }
+
     // Called under the reader lock, after success and archive receipts have
     // been checked. Keep the results lookup lazy for pruning and active readers.
     fn reclaim(
@@ -227,6 +236,26 @@ impl Drop for Held<'_> {
 }
 
 impl Service {
+    /// Read only the frozen policy and the matching local removal claim.
+    pub(super) fn storage_retention(&self, p: &Prepared, run: Option<RunState>) -> Result<Value> {
+        let manifest = document(p)?;
+        let native = &manifest["native_creation"];
+        let state = delay(&manifest)?
+            .map(|_| self.retention_state(p))
+            .transpose()?;
+        let mut row = json!({
+            "checkpoint_glob": native["checkpoint_glob"].as_str(),
+            "keep_state": native["keep_state"].as_bool(),
+            "retention_status": state.as_ref().map(|s| s.status.as_str()),
+            "state_storage": State::storage_label(state.as_ref(), run),
+            "run_state": run,
+        });
+        if let Some(state) = state {
+            row["local_readers"] = json!(state.readers.len());
+        }
+        Ok(row)
+    }
+
     fn retention_lock(&self, p: &Prepared) -> Result<FileLock> {
         self.slots
             .lock(

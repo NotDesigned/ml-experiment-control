@@ -14,7 +14,7 @@ use axum::{
         DefaultBodyLimit, Path, RawQuery, State,
         rejection::{BytesRejection, PathRejection},
     },
-    routing::{get, post},
+    routing::post,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -42,7 +42,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             post(keep_state),
         )
         .route("/api/runs/{project}/{run}/continue-run", post(continue_run))
-        .route("/api/storage", get(storage_inventory))
         .layer(DefaultBodyLimit::max(16384))
 }
 
@@ -180,53 +179,6 @@ async fn continue_run(
             )
         },
     )
-    .await
-}
-
-async fn storage_inventory(
-    State(state): State<Arc<AppState>>,
-    RawQuery(raw): RawQuery,
-) -> http_effect::Reply {
-    let params = api::parameters(raw.as_deref())?;
-    let mut project: Option<String> = None;
-    let mut live_only = false;
-    for (key, value) in params {
-        match key.as_str() {
-            "project" if !value.is_empty() => {
-                if ml_exp_core::identity::validate_id(&value).is_err() {
-                    return Err(Error {
-                        status: 422,
-                        code: "INVALID_QUERY",
-                        detail: "invalid project identifier",
-                    });
-                }
-                project = Some(value);
-            }
-            "live" => match value.as_str() {
-                "1" | "true" | "yes" => live_only = true,
-                "0" | "false" | "no" => live_only = false,
-                _ => {
-                    return Err(Error {
-                        status: 422,
-                        code: "INVALID_QUERY",
-                        detail: "`live` must be true or false",
-                    });
-                }
-            },
-            _ => {
-                return Err(Error {
-                    status: 422,
-                    code: "INVALID_QUERY",
-                    detail: "unknown query parameter for /api/storage (supported: project, live)",
-                });
-            }
-        }
-    }
-    http_effect::execute(state, OnTimeout::NoEffect, move |api, _| {
-        api.cloud_only()?
-            .storage_inventory(project.as_deref(), live_only)
-            .map_err(Into::into)
-    })
     .await
 }
 

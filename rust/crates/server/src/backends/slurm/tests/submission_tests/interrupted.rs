@@ -2,6 +2,131 @@
 use super::*;
 
 #[test]
+fn storage_lists_a_slurm_preparation_without_contacting_the_gateway() {
+    let f = Fixture::new();
+    let service = f.service("ledger", true);
+    service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let api = crate::api::Api::open(f.settings.clone())
+        .unwrap()
+        .with_sources(f.source.clone())
+        .unwrap()
+        .with_submissions(Arc::new(service))
+        .unwrap();
+
+    let all = crate::storage_http::inventory(&api, None, false).unwrap();
+    assert_eq!(all["projects"][0]["total_attempts"], 1);
+    assert_eq!(all["attempts"].as_array().unwrap().len(), 1);
+    let row = &all["attempts"][0];
+    assert_eq!(row["project"], "demo");
+    assert_eq!(row["run_id"], "train");
+    assert_eq!(row["attempt_id"], "attempt-001");
+    assert_eq!(row["executor"], f.profile.target.backend_id);
+    assert_eq!(row["state_storage"], "ACTIVE");
+    assert!(row["state_bytes"].is_null());
+    assert!(all.get("archive").is_none());
+    let other = crate::storage_http::inventory(&api, Some("other"), false).unwrap();
+    assert_eq!(other["attempts"], json!([]));
+
+    // Keep every ID and JSON field identical while changing the raw digest.
+    let path = f
+        .root
+        .path()
+        .join("project/runs/train/attempts/attempt-001/attempt.json");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, bytes).unwrap();
+    let stale = crate::storage_http::inventory(&api, None, false).unwrap();
+    assert_eq!(stale["incomplete"], true);
+    assert_eq!(stale["attempts"], json!([]));
+    assert_eq!(stale["projects"], json!([]));
+    assert!(!f.root.path().join("calls").exists());
+}
+
+#[test]
+fn storage_reads_terminal_submission_before_the_first_scheduler_poll() {
+    use ml_exp_core::slurm::{self, JobId, JobScope, StatusObservation, StatusSource, action};
+
+    let f = Fixture::new();
+    let service = f.service("ledger", true);
+    service
+        .prepare("demo", "train", approval(), context(1))
+        .unwrap();
+    let p = f.prepared();
+    let id = p.plan["action_id"].as_str().unwrap();
+    let actions =
+        crate::operations::Store::open_existing(f.settings.registry_root.join("actions")).unwrap();
+    let intent = p.request.intent();
+    actions
+        .claim(
+            id,
+            &format!("EXECUTE {id}"),
+            &FrozenFiles {
+                execution_campaign_sha256: Some(p.binding.run_sha256.clone()),
+                execution_manifest_sha256: Some(intent.manifest_sha256.clone()),
+            },
+            crate::operations::ClaimContext {
+                now: NOW,
+                transition_id: context(2).transition_id,
+                pid: 123,
+                reason: "",
+            },
+        )
+        .unwrap();
+    let scope = JobScope {
+        ssh_alias: intent.target.backend_id.clone(),
+        job_id: JobId::parse("42").unwrap(),
+        scheduler_name: intent.scheduler_name.clone(),
+        partition: f.profile.partition.clone(),
+    };
+    let status = slurm::parse_job_status(
+        &format!(
+            "42|{}|{}|FAILED|0:01|1:0",
+            scope.scheduler_name, scope.partition
+        ),
+        &scope,
+        StatusSource::Sacct,
+        Some(NOW),
+    )
+    .unwrap()
+    .unwrap();
+    let observation = Box::new(StatusObservation {
+        status,
+        checked_at: Some(NOW.into()),
+        diagnostic: None,
+        retained_previous: false,
+    });
+    let job_id = String::from("42");
+    let request = helper::Request::observe_job(intent.clone(), job_id.clone()).unwrap();
+    let reply =
+        helper::Reply::for_request(&request, helper::ReplyOutcome::JobObserved { observation })
+            .unwrap();
+    let transition = action::finish(
+        &actions.observe(id).unwrap(),
+        &p.request,
+        action::Outcome::Owned { job_id, reply },
+        NOW,
+    )
+    .unwrap();
+    actions
+        .commit(id, &transition, context(3).transition_id, NOW)
+        .unwrap();
+
+    let mut inventory = crate::storage_http::Inventory::default();
+    service
+        .collect_storage(None, false, &mut inventory)
+        .unwrap();
+    let doc = inventory.finish();
+    assert_eq!(doc["attempts"][0]["backend_kind"], "slurm");
+    assert_eq!(doc["attempts"][0]["run_state"], "FAILED");
+    assert_eq!(doc["attempts"][0]["state_storage"], "LIVE");
+    assert_eq!(doc["projects"][0]["live"], 1);
+    assert_eq!(doc["projects"][0]["active"], 0);
+    assert!(!f.root.path().join("calls").exists());
+}
+
+#[test]
 fn interrupted_claim_recovery_is_explicit_and_never_submits_before_reconcile() {
     let f = Fixture::new();
     let service = f.service("ledger", true);

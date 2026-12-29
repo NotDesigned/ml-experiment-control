@@ -11,22 +11,21 @@ impl Service {
         project_filter: Option<&str>,
         live_only: bool,
     ) -> cloud::Result<Value> {
+        let mut inventory = crate::storage_http::Inventory::default();
+        self.collect_storage(project_filter, live_only, &mut inventory)?;
+        Ok(inventory.finish())
+    }
+
+    pub(crate) fn collect_storage(
+        &self,
+        project_filter: Option<&str>,
+        live_only: bool,
+        inventory: &mut crate::storage_http::Inventory,
+    ) -> cloud::Result<()> {
         if let Some(p) = project_filter {
             ml_exp_core::identity::validate_id(p).map_err(why!(cloud::Error::configuration()))?;
         }
-        #[derive(Default)]
-        struct ProjStats {
-            total: u64,
-            active: u64,
-            live: u64,
-            purge_pending: u64,
-            purged: u64,
-            pinned: u64,
-            known_state_bytes: u64,
-        }
         let registry = crate::checkpoints::Store::open_existing(&self.settings.registry_root).ok();
-        let mut by_project: BTreeMap<String, ProjStats> = BTreeMap::new();
-        let mut attempts: Vec<Value> = Vec::new();
         for name in self.slots.entry_names().map_err(io)? {
             let Some(slot_name) = name.to_str() else {
                 continue;
@@ -140,25 +139,11 @@ impl Service {
                 self.keep_state_fast(slot_name, meta.manifest_keep_state)
             };
 
-            let stats = by_project.entry(meta.project.clone()).or_default();
-            stats.total += 1;
-            match state_storage {
-                "ACTIVE" => stats.active += 1,
-                "LIVE" => stats.live += 1,
-                "PURGE_PENDING" => stats.purge_pending += 1,
-                "PURGED" => stats.purged += 1,
-                _ => {}
-            }
-            if state_storage != "PURGED" {
-                if keep_state {
-                    stats.pinned += 1;
-                }
-                if let Some(bytes) = state_bytes {
-                    stats.known_state_bytes = stats.known_state_bytes.saturating_add(bytes);
-                }
-            }
-
             if live_only && state_storage == "PURGED" {
+                inventory.push(
+                    json!({"project":meta.project,"state_storage":state_storage}),
+                    live_only,
+                );
                 continue;
             }
             let prepared = self
@@ -180,79 +165,37 @@ impl Service {
                 }
                 store.verified_archive_bytes(&context).ok().flatten()
             });
-            attempts.push(json!({
-                "project": meta.project,
-                "verified_archive_bytes": verified_archive_bytes,
-                "run_id": meta.run_id,
-                "attempt_id": meta.attempt_id,
-                "executor": meta.executor,
-                "state_storage": state_storage,
-                "run_state": run_state,
-                "ended_at": ended_at,
-                "state_bytes": state_bytes,
-                "state_files": state_files,
-                "worker_phase": worker_phase,
-                "keep_state": keep_state,
-                "checkpoint_glob": meta.checkpoint_glob,
-                "active_dependents": active_dependents,
-                "purge_attempts": purge_attempts,
-                "purge_waiting_since": purge_waiting_since,
-                "purge_submitted_at": purge_submitted_at,
-                "purged_at": purged_at,
-            }));
-        }
-
-        // Order attempts: LIVE first, then PURGE_PENDING, ACTIVE, PURGED; largest known bytes first.
-        let rank = |s: &str| match s {
-            "LIVE" => 0u8,
-            "PURGE_PENDING" => 1,
-            "ACTIVE" => 2,
-            _ => 3,
-        };
-        attempts.sort_by(|a, b| {
-            let ra = rank(a["state_storage"].as_str().unwrap_or(""));
-            let rb = rank(b["state_storage"].as_str().unwrap_or(""));
-            let ba = a["state_bytes"].as_u64().unwrap_or(0);
-            let bb = b["state_bytes"].as_u64().unwrap_or(0);
-            ra.cmp(&rb)
-                .then_with(|| bb.cmp(&ba))
-                .then_with(|| a["project"].as_str().cmp(&b["project"].as_str()))
-                .then_with(|| a["run_id"].as_str().cmp(&b["run_id"].as_str()))
-                .then_with(|| a["attempt_id"].as_str().cmp(&b["attempt_id"].as_str()))
-        });
-
-        let mut projects: Vec<Value> = by_project
-            .into_iter()
-            .map(|(project, s)| {
+            inventory.push(
                 json!({
-                    "project": project,
-                    "total_attempts": s.total,
-                    "active": s.active,
-                    "live": s.live,
-                    "purge_pending": s.purge_pending,
-                    "purged": s.purged,
-                    "pinned": s.pinned,
-                    "known_state_bytes": s.known_state_bytes,
-                })
-            })
-            .collect();
-        projects.sort_by(|a, b| {
-            let ua = a["live"].as_u64().unwrap_or(0) + a["purge_pending"].as_u64().unwrap_or(0);
-            let ub = b["live"].as_u64().unwrap_or(0) + b["purge_pending"].as_u64().unwrap_or(0);
-            ub.cmp(&ua)
-                .then_with(|| a["project"].as_str().cmp(&b["project"].as_str()))
-        });
-
-        Ok(json!({
-            "projects": projects,
-            "attempts": attempts,
-            "archive": {
+                    "project": meta.project,
+                    "verified_archive_bytes": verified_archive_bytes,
+                    "run_id": meta.run_id,
+                    "attempt_id": meta.attempt_id,
+                    "executor": meta.executor,
+                    "state_storage": state_storage,
+                    "run_state": run_state,
+                    "ended_at": ended_at,
+                    "state_bytes": state_bytes,
+                    "state_files": state_files,
+                    "worker_phase": worker_phase,
+                    "keep_state": keep_state,
+                    "checkpoint_glob": meta.checkpoint_glob,
+                    "active_dependents": active_dependents,
+                    "purge_attempts": purge_attempts,
+                    "purge_waiting_since": purge_waiting_since,
+                    "purge_submitted_at": purge_submitted_at,
+                    "purged_at": purged_at,
+                }),
+                live_only,
+            );
+        }
+        inventory.archive = Some(json!({
                 "automatic_purge": self.archive.automatic_purge,
                 "purge_delay_seconds": self.archive.purge_delay_seconds,
                 "unfinished_purge_delay_seconds": self.archive.unfinished_purge_delay_seconds,
                 "policy": self.archive.policy,
-            }
-        }))
+        }));
+        Ok(())
     }
 
     /// One thread that looks for eligible Attempts, when the automatic purge is on. The

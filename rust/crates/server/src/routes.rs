@@ -27,6 +27,7 @@ pub fn app(auth: Auth, api: Option<Arc<api::Api>>) -> Router {
         .merge(preparation_http::routes())
         .merge(local_http::routes())
         .merge(capacity_http::routes())
+        .route("/api/storage", get(storage_http::storage_inventory))
         .merge(data_delivery_http::routes())
         .merge(data_sync_http::routes())
         .merge(exec_http::routes())
