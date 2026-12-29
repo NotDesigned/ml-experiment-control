@@ -76,7 +76,9 @@ pub(in super::super) fn text(v: &Value) -> Result<String> {
 
 pub fn normalize(value: &str) -> RunState {
     match value {
-        "Creating" | "Queuing" | "Bidding" | "Pending" => RunState::Queued,
+        "Creating" | "Enqueued" | "Enqueuing" | "Queuing" | "Bidding" | "Pending" => {
+            RunState::Queued
+        }
         "Dequeued" | "WaitingConfig" | "EnvPreparing" | "SanityChecking" => RunState::Starting,
         "Running" | "Restarting" | "Stopping" | "Terminating" | "Cancelling" => RunState::Running,
         "SucceededReserving" | "Succeeded" => RunState::Succeeded,
@@ -183,4 +185,16 @@ pub(super) fn log_tail(value: &Value, lines: usize, render: fn(&str) -> String) 
         .collect();
     kept.reverse();
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pai_enqueue_statuses_remain_queued() {
+        for status in ["Enqueued", "Enqueuing"] {
+            assert_eq!(normalize(status), RunState::Queued, "{status}");
+        }
+    }
 }
