@@ -53,7 +53,7 @@ pub(super) fn preflight_capacity_warnings(
         {
             if u64::from(gpus) > self_cap {
                 warnings.push(format!(
-                    "requested {gpus} GPUs with --allocation guaranteed exceeds your personal guaranteed cap ({self_cap} GPUs) — this Run cannot start in guaranteed mode; use --allocation auto, --allocation allow_idle, or --gpus <= {self_cap}"
+                    "requested {gpus} GPUs with --allocation guaranteed exceeds your personal guaranteed cap ({self_cap} GPUs) — this Run cannot start in guaranteed mode; reduce to --gpus <= {self_cap}. Auto and allow_idle can still queue"
                 ));
             } else {
                 let self_free = self_quota
@@ -67,7 +67,7 @@ pub(super) fn preflight_capacity_warnings(
                     });
                 if let Some(free) = self_free.filter(|&free| u64::from(gpus) > free) {
                     warnings.push(format!(
-                        "requested {gpus} guaranteed GPUs but only {free}/{self_cap} personal guaranteed GPU(s) free right now — will queue unless using --allocation auto or allow_idle"
+                        "requested {gpus} guaranteed GPUs but only {free}/{self_cap} personal guaranteed GPU(s) free right now — the job may queue even with auto or allow_idle"
                     ));
                 }
             }
@@ -82,7 +82,7 @@ pub(super) fn preflight_capacity_warnings(
                 .and_then(Value::as_u64),
         ) {
             warnings.push(format!(
-                "requested {gpus} guaranteed GPUs but shared sub-quota pool only has {pool_free}/{pool_total} guaranteed GPU(s) remaining ({pool_used}/{pool_total} in use across team) — will queue on GuaranteedCheckSelfFail unless using --allocation auto or allow_idle"
+                "requested {gpus} guaranteed GPUs but shared sub-quota pool only has {pool_free}/{pool_total} guaranteed GPU(s) remaining ({pool_used}/{pool_total} in use across team) — the job may queue on GuaranteedCheckSelfFail even with auto or allow_idle"
             ));
         }
     }

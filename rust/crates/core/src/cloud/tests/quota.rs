@@ -2,6 +2,54 @@
 use super::*;
 
 #[test]
+fn pai_node_shortage_does_not_identify_a_shared_quota_shortage() {
+    let running = json!({"Workloads": [
+        {"WorkloadId": "active", "Status": "Dequeued", "WorkloadStatus": "Running",
+         "UserId": "owner", "Resource": {"GPU": "7"}, "UseOversoldResource": false}
+    ]});
+    let waiting = json!({"Workloads": [
+        {"WorkloadId": "waiting", "Status": "Enqueued", "WorkloadStatus": "Queuing",
+         "UserId": "owner", "Resource": {"GPU": "2"}, "Code": "CheckSelfQuotaFailed",
+         "Reason": "GuaranteedCheckSelfFail"}
+    ]});
+    let nodes = json!({"Nodes": [
+        {"NodeStatus": "Ready", "IsBound": true, "AllocatableGPU": "8", "RequestGPU": "7"}
+    ]});
+    for (total, cap, short, reason) in [
+        (Some(12), 8, false, "personal guaranteed cap reached"),
+        (Some(9), 8, false, "personal guaranteed cap reached"),
+        (None, 8, false, "personal guaranteed cap reached"),
+        (
+            Some(8),
+            8,
+            true,
+            "personal guaranteed cap & shared sub-quota pool blocked",
+        ),
+        (Some(9), 10, false, "guaranteed quota blocked"),
+        (Some(8), 10, true, "shared sub-quota guaranteed pool full"),
+    ] {
+        let summary = pai::quota_capacity_summary_with_quota(
+            Some(&running),
+            Some(&waiting),
+            Some(&nodes),
+            1,
+            total,
+            Some("owner"),
+            Some(cap),
+            None,
+            &[],
+        );
+        assert_eq!(summary["usable_gpus_free"], 1);
+        assert_eq!(summary["self_quota"]["shared_pool_shortfall"], short);
+        assert_eq!(summary["self_quota"]["self_quota_blocked"], true);
+        let hint = summary["dispatch_hint"].as_str().unwrap();
+        assert!(hint.starts_with(reason), "{hint}");
+        assert!(hint.contains("can still queue"), "{hint}");
+        assert!(!hint.contains("use --allocation"), "{hint}");
+    }
+}
+
+#[test]
 fn pai_two_gate_quota_summary_separates_personal_cap_and_shared_subquota_pool() {
     let nodes = json!({
         "Nodes": [
