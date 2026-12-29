@@ -343,3 +343,27 @@ fn a_failure_after_its_output_keeps_the_category_of_its_cause() {
         "RESULTS_COLLECTOR_FAILED"
     );
 }
+
+#[test]
+fn cancel_submission_busy_keeps_cancellation_uncertain() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        503,
+        Some("SUBMISSION_BUSY"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    let error = Error::Http(Box::new(failure));
+    assert_eq!(
+        classify(
+            "cancel",
+            Some("HTTP 503 SUBMISSION_BUSY".into()),
+            Some(&error),
+        ),
+        Some((
+            "bug",
+            "CANCEL_DELIVERY_UNCERTAIN after HTTP 503 SUBMISSION_BUSY".into()
+        ))
+    );
+}
