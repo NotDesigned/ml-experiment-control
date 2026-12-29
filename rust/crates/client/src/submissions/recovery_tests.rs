@@ -51,6 +51,47 @@ fn uncertain() -> Error {
 }
 
 #[test]
+fn lost_execute_reply_checks_one_read_against_the_original_attempt() {
+    let recover = |read: Result<Value, Error>| {
+        let mut read = Some(read);
+        let mut calls = Vec::new();
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 2),
+            |request| {
+                calls.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                response(request, read.take().unwrap()?)
+            },
+            |_| panic!("unexpected polling"),
+        );
+        assert_eq!(calls, [true, false]);
+        result
+    };
+    let verified = snapshot("VERIFIED", 3);
+    assert_eq!(recover(Ok(verified.clone())).unwrap(), verified);
+    let mut other = verified;
+    other["attempt_id"] = json!("attempt-002");
+    for read in [Ok(other), Ok(snapshot("VERIFIED", 1)), Err(Error::Response)] {
+        let failed_read = read.is_err();
+        let error = recover(read).unwrap_err();
+        if failed_read {
+            assert!(error.to_string().contains(&Error::Response.to_string()));
+        }
+        let document = crate::error_document(&error);
+        assert_eq!(document["error"]["submission_id"], ID);
+        assert_eq!(document["error"]["status"], "UNCONFIRMED");
+        assert!(error.to_string().contains(&Error::Transport.to_string()));
+    }
+}
+
+#[test]
 fn uncertain_execute_accepts_only_the_original_verified_attempt() {
     let execute = |read: Result<Value, Error>| {
         let again = read.as_ref().ok().cloned();

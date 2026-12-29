@@ -14,12 +14,21 @@ pub(super) fn observe_ledger(
         detail,
         source,
     };
-    let unconfirmed = |detail| with_source(detail, None);
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // Either operation may have committed before its reply was lost.
+        Err(error @ Error::SubmissionOutcomeUnknown(_))
+            if executing
+                || matches!(
+                    current["status"].as_str(),
+                    Some("EXECUTING" | "RECONCILE_REQUIRED")
+                ) =>
+        {
+            (None, Some(error), Recovery::Once)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -54,6 +63,13 @@ pub(super) fn observe_ledger(
         }
         Err(error) => return Err(error),
     };
+    let unconfirmed = |detail: String| {
+        let detail = match &recovery_error {
+            Some(error) => format!("{detail} ({error})"),
+            None => detail,
+        };
+        with_source(detail, None)
+    };
     let revision = |value: &Value| {
         value["execution"]["revision"]
             .as_u64()
@@ -76,14 +92,17 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
                 Err(error) => {
-                    return Err(failed(
-                        "ledger read failed",
-                        recovery_error.unwrap_or(error),
-                    ));
+                    let Some(original) = recovery_error else {
+                        return Err(failed("ledger read failed", error));
+                    };
+                    let detail = format!("{original}. The ledger read failed ({error})");
+                    let source = if error.http().is_some() {
+                        error
+                    } else {
+                        original
+                    };
+                    return Err(with_source(detail, Some(Box::new(source))));
                 }
             },
         };
@@ -127,10 +146,15 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if executing && recovery == Recovery::Once && status == "PREPARED" {
+                "The server record shows no job has been sent yet. Delivery may still be in progress".into()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(match recovery_error {
+                Some(error) => failed(&detail, error),
+                None => unconfirmed(detail),
+            });
         }
         return Ok(snapshot);
     }

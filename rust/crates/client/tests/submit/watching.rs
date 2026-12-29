@@ -28,6 +28,40 @@ fn declining_a_retry_creates_nothing() {
 }
 
 #[test]
+fn a_lost_reconcile_reply_after_commit_still_prints_the_original_confirmation() {
+    let files = Files::new();
+    let mut world = World::new();
+    world.lose_execute_reply = true;
+    world.lose_reconcile_reply = true;
+    let fake = Fake::start(world);
+    let value = files.run(&fake, true, &mut Vec::new()).unwrap();
+    assert_eq!(value["submission_id"], ID);
+    assert_eq!(value["status"], "VERIFIED");
+    assert!(submit::failure(&value).is_none());
+    let confirmation = submit::report_any(&value);
+    assert!(confirmation.starts_with("Submitted "), "{confirmation}");
+    assert!(confirmation.contains(value["run_id"].as_str().unwrap()));
+    assert!(
+        !submit::latest(&files.root.path().join("states"))
+            .unwrap()
+            .unsettled
+    );
+
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 1);
+    let requests = fake.requests.lock().unwrap();
+    let index = requests
+        .iter()
+        .position(|(_, path, _)| path.ends_with("/reconcile"))
+        .unwrap();
+    let original = requests[index].1.strip_suffix("/reconcile").unwrap();
+    assert!(original.ends_with(ID));
+    assert_eq!(requests.len(), index + 2);
+    assert_eq!(requests[index + 1].0, "GET");
+    assert_eq!(requests[index + 1].1, original);
+}
+
+#[test]
 fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let files = Files::new();
     let mut world = World::new();
