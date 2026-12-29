@@ -233,7 +233,31 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
+            Error::Submit(s) if command == "results" => {
+                let label: String = if s.starts_with("invalid Run reference ") {
+                    "RESULTS_RUN_REFERENCE_INVALID".into()
+                } else if s.starts_with("use --attempt attempt-") {
+                    "RESULTS_ATTEMPT_INVALID".into()
+                } else if s.starts_with("specify PROJECT/RUN with --attempt") {
+                    "RESULTS_ATTEMPT_PROJECT_REQUIRED".into()
+                } else if s.starts_with("no submission for ") {
+                    "RESULTS_ATTEMPT_NOT_FOUND".into()
+                } else if s.starts_with("specify which Run") {
+                    "RESULTS_RUN_REQUIRED".into()
+                } else if s.starts_with("this Run is still being prepared") {
+                    "RESULTS_NOT_READY".into()
+                } else {
+                    validation_label(command, s)
+                };
+                ("friction", label)
+            }
             Error::Submit(s) => ("friction", validation_label(command, s)),
+            Error::Observation(cause)
+                if command == "results"
+                    && *cause == "this Run is still being prepared, so it has no results yet" =>
+            {
+                ("friction", "RESULTS_NOT_READY".into())
+            }
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
             _ => ("bug", code(&error.code()).to_owned()),

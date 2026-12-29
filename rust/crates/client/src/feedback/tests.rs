@@ -94,6 +94,50 @@ fn classify_results_errors_by_command() {
 }
 
 #[test]
+fn classify_results_lookup_errors_without_exposing_run_identity() {
+    for (detail, label) in [
+        (
+            "invalid Run reference `fixture/project/run`; use RUN or PROJECT/RUN",
+            "RESULTS_RUN_REFERENCE_INVALID",
+        ),
+        (
+            "use --attempt attempt-001 (or another exact Attempt ID)",
+            "RESULTS_ATTEMPT_INVALID",
+        ),
+        (
+            "specify PROJECT/RUN with --attempt",
+            "RESULTS_ATTEMPT_PROJECT_REQUIRED",
+        ),
+        (
+            "no submission for fixture/project/attempt-001",
+            "RESULTS_ATTEMPT_NOT_FOUND",
+        ),
+        (
+            "specify which Run's results to fetch",
+            "RESULTS_RUN_REQUIRED",
+        ),
+        (
+            "this Run is still being prepared, so it has no results yet",
+            "RESULTS_NOT_READY",
+        ),
+    ] {
+        let (_, message) = classify("results", None, Some(&Error::Submit(detail.into()))).unwrap();
+        assert_eq!(message, label);
+        assert!(!message.contains("fixture"));
+    }
+
+    let (_, message) = classify(
+        "results",
+        None,
+        Some(&Error::Observation(
+            "this Run is still being prepared, so it has no results yet",
+        )),
+    )
+    .unwrap();
+    assert_eq!(message, "RESULTS_NOT_READY");
+}
+
+#[test]
 fn submit_validation_names_the_option_and_hides_its_value() {
     for (detail, label) in [
         (
