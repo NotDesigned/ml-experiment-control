@@ -1,5 +1,98 @@
 //! Publication state and metric history.
+use super::super::metric_gap::Filled;
 use super::*;
+
+/// Read-only totals. Keep the live importer and its cursor unchanged.
+pub(in super::super) struct MetricHistory {
+    pub complete: bool,
+    pub counts: ImportCounts,
+    received_bytes: u64,
+    gap: Option<Filled>,
+}
+
+impl MetricHistory {
+    fn merge(
+        mut complete: bool,
+        mut counts: ImportCounts,
+        mut received_bytes: u64,
+        gap: Option<Filled>,
+    ) -> cloud::Result<Self> {
+        // A later live page must never be counted again as archived output.
+        if let Some(fill) = gap.as_ref().filter(|fill| {
+            !complete
+                && fill.status == "FILLED"
+                && fill.from_bytes == received_bytes
+                && fill.to_bytes > received_bytes
+        }) {
+            counts.records = counts
+                .records
+                .checked_add(fill.records)
+                .ok_or_else(cloud::Error::evidence)?;
+            counts.invalid_lines = counts
+                .invalid_lines
+                .checked_add(fill.invalid_lines)
+                .ok_or_else(cloud::Error::evidence)?;
+            complete = true;
+            received_bytes = fill.to_bytes;
+        }
+        Ok(Self {
+            complete,
+            counts,
+            received_bytes,
+            gap,
+        })
+    }
+}
+
+#[test]
+fn archive_suffix_counts_include_bad_lines_and_only_extend_the_matching_prefix() {
+    let prefix = ImportCounts {
+        records: 2,
+        invalid_lines: 1,
+    };
+    let before = MetricHistory::merge(false, prefix.clone(), 80, None).unwrap();
+    assert!(!before.complete);
+    let fill = |status: &str, invalid: u64| -> Filled {
+        serde_json::from_value(json!({
+            "contract":"native-metric-gap-fill.v1","status":status,
+            "archive_sha256":"a".repeat(64),"from_bytes":80,"to_bytes":200,
+            "records":3,"invalid_lines":invalid,"at":"2025-01-01T00:00:00Z",
+            "diagnostic":(status == "REFUSED").then_some("METRICS_PREFIX_MISMATCH")
+        }))
+        .unwrap()
+    };
+    let merged = MetricHistory::merge(false, prefix.clone(), 80, Some(fill("FILLED", 2))).unwrap();
+    assert!(merged.complete);
+    assert_eq!(merged.received_bytes, 200);
+    assert_eq!(merged.counts.records, 5);
+    assert_eq!(merged.counts.invalid_lines, 3);
+    // A silent live stream may have no records at all before the archive.
+    for corrupt in [false, true] {
+        let importer = JsonlImporter::new("metrics.jsonl", json!({})).unwrap();
+        let mut suffix = br#"{"name":"loss","unit":"u","step":1,"value":1}
+"#
+        .to_vec();
+        if corrupt {
+            suffix.extend_from_slice(b"{\n");
+        }
+        let (importer, _) = importer.feed(&suffix).unwrap();
+        let counts = importer.finish().unwrap().counts;
+        let mut archive = fill("FILLED", counts.invalid_lines);
+        archive.records = counts.records;
+        archive.to_bytes = 80 + suffix.len() as u64;
+        let history =
+            MetricHistory::merge(false, ImportCounts::default(), 80, Some(archive)).unwrap();
+        assert!(history.complete);
+        assert_eq!(history.counts.records, 1);
+        assert_eq!(history.counts.invalid_lines, u64::from(corrupt));
+    }
+    for (status, offset) in [("REFUSED", 80), ("FILLED", 120)] {
+        let partial =
+            MetricHistory::merge(false, prefix.clone(), offset, Some(fill(status, 0))).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.counts, prefix);
+    }
+}
 
 impl Service {
     pub fn tracking_status(&self, project: &str, run: &str) -> cloud::Result<Value> {
@@ -97,23 +190,35 @@ impl Service {
         )
     }
 
+    pub(in super::super) fn observed_history(
+        &self,
+        prepared: &Prepared,
+    ) -> cloud::Result<(Option<Saved>, MetricHistory)> {
+        let saved = self.exchange_saved(prepared)?;
+        let stream = saved.as_ref();
+        let history = MetricHistory::merge(
+            stream.is_some_and(|s| s.complete),
+            stream.map(|s| s.counts.clone()).unwrap_or_default(),
+            stream
+                .and_then(|s| s.cursor.as_ref())
+                .map_or(0, |c| c.offset_bytes),
+            if stream.is_some() {
+                self.gap_saved(prepared)?
+            } else {
+                None
+            },
+        )?;
+        Ok((saved, history))
+    }
+
     pub fn history(&self, action: &str) -> cloud::Result<Value> {
         let prepared = self.load(action)?;
-        let saved = self.exchange_saved(&prepared)?;
-        let gap = self.gap_saved(&prepared)?;
-        let mut view = json!({"submission_id":action,"status":if saved.as_ref().is_some_and(|s|s.complete){"COMPLETE"}else{"PARTIAL"},
-            "received_bytes":saved.as_ref().and_then(|s|s.cursor.as_ref()).map_or(0,|c|c.offset_bytes),"records":saved.as_ref().map_or(0,|s|s.counts.records),
-            "invalid_lines":saved.as_ref().map_or(0,|s|s.counts.invalid_lines),"scheduler_mutation_performed":false,"source":"native-shared-metric-history",
+        let (saved, history) = self.observed_history(&prepared)?;
+        let mut view = json!({"submission_id":action,"status":if history.complete {"COMPLETE"}else{"PARTIAL"},
+            "received_bytes":history.received_bytes,"records":history.counts.records,
+            "invalid_lines":history.counts.invalid_lines,"scheduler_mutation_performed":false,"source":"native-shared-metric-history",
             "transport":"native-cloud-exchange","received_at":saved.as_ref().map(|s|&s.observed_at),"diagnostic":if saved.is_none(){json!("AWAITING_WORKER_EXCHANGE")}else{Value::Null}});
-        // The rest of the file came from the result archive: the history is whole.
-        if let Some(gap) = &gap {
-            if gap.status == "FILLED" {
-                let (records, invalid) = (view["records"].as_u64(), view["invalid_lines"].as_u64());
-                view["status"] = json!("COMPLETE");
-                view["received_bytes"] = json!(gap.to_bytes);
-                view["records"] = json!(records.unwrap_or(0) + gap.records);
-                view["invalid_lines"] = json!(invalid.unwrap_or(0) + gap.invalid_lines);
-            }
+        if let Some(gap) = history.gap {
             view["metric_gap_fill"] = json!(gap);
         }
         Ok(view)

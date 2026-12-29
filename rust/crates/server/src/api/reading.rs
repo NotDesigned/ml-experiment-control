@@ -41,6 +41,11 @@ impl Api {
             cloud.apply_observation(&mut snapshot)?;
         }
         let kind = RunKind::of(&snapshot.run.metadata);
+        let status_attempt = match &query.view {
+            View::Run => snapshot.current_attempt_id.clone(),
+            View::Show { attempt } | View::Collection { attempt } => Some(attempt.clone()),
+            _ => None,
+        };
         let mut value = match query.view {
             View::Run => {
                 let attempt = snapshot.current_attempt_id.as_deref();
@@ -180,6 +185,17 @@ impl Api {
                 now_unix,
             )?,
         };
+        if let (RunKind::Cloud, Some(id), Some(contract)) = (
+            kind,
+            status_attempt.as_deref(),
+            snapshot.run.metadata.get("evaluation"),
+        ) {
+            // The final exchange can arrive after the initial Run history read.
+            // Read the bound journal after observing the terminal receipt.
+            verify_cloud_outputs(&mut value, id, contract, || {
+                self.training_metrics(&snapshot, id)
+            })?;
+        }
         if let Some(id) = value["current_attempt_id"]
             .as_str()
             .or_else(|| value["attempt_id"].as_str())
@@ -306,6 +322,77 @@ impl Api {
             "aliases": aliases,
         }))
     }
+}
+
+pub(super) fn cloud_outputs_confirmed(
+    contract: &Value,
+    observation: &Value,
+    history: impl FnOnce() -> Result<Vec<Value>, Error>,
+) -> Result<bool, Error> {
+    let schema = &contract["metrics_schema"];
+    let mut required = schema["definitions"]
+        .as_object()
+        .into_iter()
+        .flat_map(|defs| defs.values())
+        .filter(|d| d["required"] == true)
+        .peekable();
+    if required.peek().is_none() {
+        return Ok(true);
+    }
+    // Invalid lines produce diagnostics only, so the journal can look complete.
+    if observation["metrics_complete"] != true || observation["metrics_invalid_lines"] != 0 {
+        return Ok(false);
+    }
+    let mut rows = match history() {
+        Ok(rows) => rows,
+        Err(error) if error.code == "METRIC_HISTORY_LIMIT" => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // Keep failed training contexts, including protocol mismatches.
+    rows.retain(|row| !ml_exp_core::metric_view::assessed(row));
+    read_model::validate_journal_observations(&rows, contract)?;
+    if rows.is_empty() {
+        return Ok(required.all(|d| !d["required_when"].is_null()));
+    }
+    Ok(ml_exp_core::metrics::metric_result(
+        &rows,
+        Some(schema),
+        contract["protocol_id"].as_str(),
+        None,
+        true,
+    )
+    .is_ok_and(|result| {
+        result["contexts"].as_array().is_some_and(|contexts| {
+            contexts.iter().all(|context| {
+                context["missing_metrics"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            })
+        })
+    }))
+}
+
+pub(super) fn verify_cloud_outputs(
+    view: &mut Value,
+    attempt: &str,
+    contract: &Value,
+    history: impl FnOnce() -> Result<Vec<Value>, Error>,
+) -> Result<(), Error> {
+    let scheduler = &view["evidence"]["scheduler"];
+    if view["run_state"] != "SUCCEEDED"
+        || scheduler["attempt_id"] != attempt
+        || scheduler["source"] != "native-cloud-outbox"
+        || scheduler["detail"]["run_state"] != "SUCCEEDED"
+    {
+        return Ok(());
+    }
+    if !cloud_outputs_confirmed(contract, &view["worker_observation"], history)? {
+        view["run_state"] = Value::from("UNVERIFIED");
+        let detail = &mut view["evidence"]["scheduler"]["detail"];
+        detail["run_state"] = Value::from("UNVERIFIED");
+        detail["training_diagnostic"] = Value::from("REQUIRED_METRICS_UNVERIFIED");
+    }
+    Ok(())
 }
 
 /// Refuse a known authentication-secret echo instead of changing scientific

@@ -326,6 +326,9 @@ impl Flow {
         let training = &self.collection["training"];
         let confirmed = match (detail["run_state"].as_str(), training["status"].as_str()) {
             (Some("SUCCEEDED"), Some("COMPLETED")) => training["exit_code"] == 0,
+            (Some("UNVERIFIED"), Some("COMPLETED")) => {
+                training["exit_code"] == 0 && super::summary::training_diagnostic(detail).is_some()
+            }
             (Some("FAILED"), Some("FAILED"))
             | (Some("TIMEOUT"), Some("TIMED_OUT"))
             | (Some("CANCELLED"), Some("CANCELLED")) => true,
@@ -333,7 +336,8 @@ impl Flow {
         };
         if confirmed
             && scheduler["state"] == "SUCCEEDED"
-            && old["run_state"] == "UNVERIFIED"
+            && (old["run_state"] == "UNVERIFIED"
+                || (old["run_state"] == "SUCCEEDED" && detail["run_state"] == "UNVERIFIED"))
             && current["state"] == "SUCCEEDED"
             && self.collection["run_state"] == detail["run_state"]
             && [old, detail].iter().all(|d| {
