@@ -3,6 +3,31 @@
 Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust test,
 `every_command_is_listed`, fails when a visible command is missing here.
 
+## Archive availability
+
+A successful Run can finish before its archive is readable. Without `--collect`,
+`ml-exp results --list` and `--cat` retry the same submission on
+`409 ARTIFACTS_NOT_READY` and temporary archive availability or control 503s.
+The default retry window is 12 minutes per Run. Progress on stderr shows the
+next check and remaining budget, not a predicted completion time. Use
+`--timeout 0` to skip the extended wait. In-flight requests keep their own
+timeouts. An explicit `--collect` keeps its separate 3-minute default and
+does not start a second wait.
+
+For Slurm, ordinary head and tail reads can use a verified archive up to
+16 MiB with requested logs up to 4 MiB each. Larger archives require
+`ml-exp logs --all` for a full scan. When a stream cannot be confirmed,
+a warning or JSON `possibly_incomplete` flag identifies an incomplete read.
+Archive log lines are selected after redacting the complete stream.
+Malformed or oversized structured evidence stops redaction. The rest of
+that stream stays hidden, even with `--all`. The CLI warns on stderr or
+sets JSON `possibly_incomplete` and the affected stream's `truncated` flag.
+`available_lines` counts safe lines before applying the requested window.
+In JSON, a replaced stream has source and mode `verified_result_archive`.
+`archive_bytes` counts the original log bytes. Snapshot offsets, sample sizes
+and modification times are omitted. If the archive is missing or too large,
+ordinary head and tail reads keep the snapshot without refreshing provider diagnostics.
+
 ## Everyday commands
 
 | Command | Purpose |

@@ -69,6 +69,7 @@ fn consolidated_and_legacy_commands_parse_cleanly() {
                 Command::Results(ResultsArgs {
                     list: true,
                     collect: true,
+                    timeout: 180,
                     ..
                 })
             ));

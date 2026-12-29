@@ -64,6 +64,8 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
         )?
         .require_archive()
     };
+    // Keep collection, state pins and any acknowledgement outside the retry loop.
+    let read_window = if collect { 0 } else { timeout };
     Ok(if let Some(rel_path) = cat_file {
         let latest = ml_exp_client::submit::result_submission(
             client,
@@ -85,7 +87,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             ml_exp_client::purge_state::set_keep_state_for_submission(client, &submission, true)?;
         }
         if let Some(dest) = output {
-            let val = artifacts::download_file(client, &submission, &rel_path, &dest, &health)?;
+            let val = artifacts::wait_for_result_read(read_window, quiet || ctx.json, || {
+                artifacts::download_file(client, &submission, &rel_path, &dest, &health)
+            })?;
             ctx.show(val, |_| {
                 format!(
                     "Pulled {}/{} -> {}",
@@ -96,8 +100,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
             })
         } else {
             let effective_limit = if no_limit { 0 } else { max_bytes };
-            let val =
-                artifacts::cat_file(client, &submission, &rel_path, effective_limit, &health)?;
+            let val = artifacts::wait_for_result_read(read_window, quiet || ctx.json, || {
+                artifacts::cat_file(client, &submission, &rel_path, effective_limit, &health)
+            })?;
             if ctx.json {
                 Output::Json(val)
             } else {
@@ -133,7 +138,9 @@ pub(crate) fn handle(ctx: &Context<'_>, command: ResultsArgs) -> CommandResult {
                 let mut listed = if collect {
                     wait_for_collection(&submission, timeout)?
                 } else {
-                    artifacts::files(client, &submission, &health)?
+                    artifacts::wait_for_result_read(read_window, quiet || ctx.json, || {
+                        artifacts::files(client, &submission, &health)
+                    })?
                 };
                 if !globs.is_empty() {
                     if let Some(arr) = listed.get_mut("files").and_then(|v| v.as_array_mut()) {

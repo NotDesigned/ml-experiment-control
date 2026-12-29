@@ -1,5 +1,30 @@
 //! Bounded HTTP diagnostics. Clock, headers, body and credential are explicit
 //! inputs; this module never sends a request, sleeps or chooses to retry it.
+/// The shared redactor stops at malformed or oversized evidence. Its terminal
+/// record includes the evidence prefix and placeholder. A valid JSON object
+/// ends in '}', even when a string inside it contains the same placeholder.
+pub fn redact_archive_lines(input: &str) -> (String, bool) {
+    let clean = experiment_redact::redact_lines(input);
+    let stopped = clean
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.ends_with("EXPERIMENT_EVIDENCE_JSON=<redacted-malformed>"));
+    (clean, stopped)
+}
+#[test]
+fn archive_redaction_distinguishes_a_stopped_scan_from_literal_text() {
+    let marker = "EXPERIMENT_EVIDENCE_JSON=<redacted-malformed>";
+    let valid = format!("EXPERIMENT_EVIDENCE_JSON={{\"note\":\"{marker}\"}}\n");
+    assert!(!redact_archive_lines(&valid).1);
+    let large = "a".repeat(1_048_577);
+    for payload in ["[]", "{bad", large.as_str()] {
+        let input = format!("prefix EXPERIMENT_EVIDENCE_JSON={payload}\r\nnormal tail\n");
+        let (clean, stopped) = redact_archive_lines(&input);
+        assert!(stopped);
+        assert_eq!(clean, format!("prefix {marker}\n"));
+    }
+}
+
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};

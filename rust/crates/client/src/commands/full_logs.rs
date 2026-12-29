@@ -28,7 +28,27 @@ pub(crate) fn stitch_log_segments(acc: &mut Vec<String>, next: Vec<String>) {
     acc.extend_from_slice(&next[overlap..]);
 }
 
+fn archived_window(
+    bytes: &[u8],
+    window: Option<(usize, bool)>,
+) -> (Vec<serde_json::Value>, usize, bool) {
+    // Structured evidence may span physical lines across either window boundary.
+    let (clean, stopped) =
+        ml_exp_core::diagnostic::redact_archive_lines(&String::from_utf8_lossy(bytes));
+    let count = clean.lines().count();
+    let (limit, head) = window.unwrap_or((count, true));
+    let skip = if head { 0 } else { count.saturating_sub(limit) };
+    let lines = clean
+        .lines()
+        .skip(skip)
+        .take(limit)
+        .map(|line| serde_json::Value::String(line.to_owned()))
+        .collect();
+    (lines, count, stopped)
+}
+
 pub(crate) struct LogScan {
+    pub(crate) window: Option<(usize, bool)>,
     pub(crate) full: bool,
     pub(crate) verified_submission: Option<String>,
 }
@@ -57,6 +77,66 @@ pub(crate) fn enrich_full_logs(
     scan: LogScan,
     value: &mut serde_json::Value,
 ) {
+    merge_logs(
+        target,
+        stream,
+        &scan,
+        value,
+        |p, r, attempt, names| {
+            if saved.is_some() {
+                return None;
+            }
+            let sub_id = scan.archive_submission(|| {
+                let state_dir = submissions_directory(config);
+                ml_exp_client::submit::result_submission(
+                    client,
+                    &state_dir,
+                    Some(p),
+                    None,
+                    r,
+                    Some(attempt),
+                )
+                .ok()?
+                .submission_id
+            })?;
+            let read_logs = if scan.window.is_some() {
+                artifacts::bounded_logs
+            } else {
+                artifacts::verified_logs
+            };
+            read_logs(client, &sub_id, names, health).ok()
+        },
+        || {
+            read::observe(
+                client,
+                saved,
+                target.selection(),
+                read::View::Logs {
+                    stream: stream.to_owned(),
+                    lines: 500,
+                    head: true,
+                },
+            )
+            .ok()
+        },
+        || read::provider_diagnostics(client, saved, target.selection(), 10_000).ok(),
+    );
+}
+
+fn merge_logs(
+    target: &Target,
+    stream: &str,
+    scan: &LogScan,
+    value: &mut serde_json::Value,
+    read_archive: impl FnOnce(
+        &str,
+        &str,
+        &str,
+        &[&str],
+    ) -> Option<std::collections::BTreeMap<String, Vec<u8>>>,
+    read_head: impl FnOnce() -> Option<serde_json::Value>,
+    refresh_provider: impl FnOnce() -> Option<serde_json::Value>,
+) {
     let want_streams: &[(&str, &str)] = match stream {
         "stdout" => &[("stdout", "stdout.log")],
         "stderr" => &[("stderr", "stderr.log")],
@@ -77,59 +157,56 @@ pub(crate) fn enrich_full_logs(
                 .as_u64()
                 .is_some_and(|bytes| st["archive_bytes"] == bytes);
     }
-    if scan.full
-        && saved.is_none()
+    let bounded = scan.window.is_some();
+    if (scan.full || (bounded && value["archive_ready"] == true))
         && value["archive_ready"] != false
         && !archived_done.iter().take(want_streams.len()).all(|v| *v)
+        && !(bounded
+            && want_streams.iter().enumerate().any(|(idx, (name, _))| {
+                !archived_done[idx]
+                    && value["streams"][*name]["archive_bytes"]
+                        .as_u64()
+                        .is_some_and(|size| size > artifacts::BOUNDED_LOG_BYTES)
+            }))
     {
-        let proj = value["project"].as_str().or(target.project.as_deref());
-        let run_id = value["run_id"].as_str().or(target.run.as_deref());
-        if let (Some(p), Some(r)) = (proj, run_id) {
-            let archive = scan.archive_submission(|| {
-                let state_dir = submissions_directory(config);
-                let attempt = value["attempt_id"].as_str().or(target.attempt.as_deref());
-                ml_exp_client::submit::result_submission(
-                    client,
-                    &state_dir,
-                    Some(p),
-                    None,
-                    r,
-                    attempt,
-                )
-                .ok()?
-                .submission_id
-            });
-            if let Some(sub_id) = archive {
-                let names: Vec<_> = want_streams
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !archived_done[*i])
-                    .map(|(_, (_, file))| *file)
-                    .collect();
-                if let Ok(logs) = artifacts::verified_logs(client, &sub_id, &names, health) {
-                    for (idx, (sname, fname)) in want_streams.iter().enumerate() {
-                        if let Some(bytes) = logs.get(*fname) {
-                            let text = String::from_utf8_lossy(bytes);
-                            let all_lines: Vec<serde_json::Value> = text
-                                .lines()
-                                .map(|l| {
-                                    serde_json::Value::String(l.trim_end_matches('\r').to_owned())
-                                })
-                                .collect();
-                            let count = all_lines.len();
-                            if let Some(st_obj) = value
-                                .get_mut("streams")
-                                .and_then(|s| s.get_mut(*sname))
-                                .and_then(|s| s.as_object_mut())
-                            {
-                                st_obj.insert("lines".into(), serde_json::Value::Array(all_lines));
-                                st_obj.insert("available_lines".into(), serde_json::json!(count));
-                                st_obj.insert("truncated".into(), serde_json::json!(false));
-                                st_obj.insert(
-                                    "mode".into(),
-                                    serde_json::json!("verified_result_archive"),
-                                );
-                                archived_done[idx] = true;
+        let exact = |key: &str, requested: Option<&str>| {
+            value[key]
+                .as_str()
+                .filter(|id| requested.is_none_or(|r| r == *id))
+        };
+        if let (Some(p), Some(r), Some(attempt)) = (
+            exact("project", target.project.as_deref()),
+            exact("run_id", target.run.as_deref()),
+            exact("attempt_id", target.attempt.as_deref()),
+        ) {
+            let names: Vec<_> = want_streams
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !archived_done[*i])
+                .map(|(_, (_, file))| *file)
+                .collect();
+            if let Some(logs) = read_archive(p, r, attempt, &names) {
+                for (idx, (sname, fname)) in want_streams.iter().enumerate() {
+                    if let Some(bytes) = logs.get(*fname) {
+                        let (all_lines, count, stopped) = archived_window(bytes, scan.window);
+                        let truncated = stopped || all_lines.len() < count;
+                        if let Some(stream_value) = value
+                            .get_mut("streams")
+                            .and_then(|s| s.get_mut(*sname))
+                            .filter(|s| s.is_object())
+                        {
+                            *stream_value = serde_json::json!({
+                                "source": "verified_result_archive",
+                                "mode": "verified_result_archive",
+                                "archive_bytes": bytes.len(),
+                                "available_lines": count,
+                                "truncated": truncated,
+                            });
+                            stream_value["lines"] = serde_json::Value::Array(all_lines);
+                            // Never stitch an unredacted continuation onto a suppressed suffix.
+                            archived_done[idx] = true;
+                            if stopped {
+                                value["possibly_incomplete"] = serde_json::json!(true);
                             }
                         }
                     }
@@ -141,19 +218,16 @@ pub(crate) fn enrich_full_logs(
     if archived_done.iter().take(want_streams.len()).all(|&d| d) {
         return;
     }
+    if value["archive_ready"].is_boolean() {
+        value["possibly_incomplete"] = serde_json::json!(true);
+    }
+    // A bounded read must not refresh provider diagnostics or prepend a startup head.
+    if bounded {
+        return;
+    }
 
     // 2. For active or unarchived Runs, stitch byte-0 startup head + optional provider pod logs + live tail.
-    let head_doc = read::observe(
-        client,
-        saved,
-        target.selection(),
-        read::View::Logs {
-            stream: stream.to_owned(),
-            lines: 500,
-            head: true,
-        },
-    )
-    .ok();
+    let head_doc = read_head();
 
     let need_provider = scan.allows_provider_refresh()
         && want_streams.iter().enumerate().any(|(idx, (sname, _))| {
@@ -164,8 +238,7 @@ pub(crate) fn enrich_full_logs(
                         .is_none_or(Vec::is_empty))
         });
     let pod_lines: Vec<String> = if need_provider {
-        read::provider_diagnostics(client, saved, target.selection(), 10_000)
-            .ok()
+        refresh_provider()
             .and_then(|diag| {
                 diag["provider"]["pods"]
                     .as_array()
@@ -186,23 +259,16 @@ pub(crate) fn enrich_full_logs(
         if archived_done[idx] {
             continue;
         }
-        let tail_vec: Vec<String> = value["streams"][*sname]["lines"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let head_vec: Vec<String> = head_doc
-            .as_ref()
-            .and_then(|h| h["streams"][*sname]["lines"].as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows = |doc: &serde_json::Value| {
+            doc["streams"][*sname]["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let tail_vec = rows(value);
+        let head_vec = head_doc.as_ref().map(rows).unwrap_or_default();
 
         let mut merged = Vec::new();
         stitch_log_segments(&mut merged, head_vec);
@@ -217,18 +283,13 @@ pub(crate) fn enrich_full_logs(
                 .and_then(|s| s.get_mut(*sname))
                 .and_then(|s| s.as_object_mut())
             {
-                let count = merged.len();
-                let json_lines: Vec<serde_json::Value> =
-                    merged.into_iter().map(serde_json::Value::String).collect();
-                st_obj.insert("lines".into(), serde_json::Value::Array(json_lines));
-                let prev_avail = st_obj
+                let count = merged.len() as u64;
+                let previous = st_obj
                     .get("available_lines")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                st_obj.insert(
-                    "available_lines".into(),
-                    serde_json::json!(prev_avail.max(count)),
-                );
+                    .unwrap_or(0);
+                st_obj.insert("lines".into(), merged.into());
+                st_obj.insert("available_lines".into(), previous.max(count).into());
             }
         }
     }
@@ -236,7 +297,156 @@ pub(crate) fn enrich_full_logs(
 
 #[cfg(test)]
 mod submission_log_tests {
-    use super::LogScan;
+    use super::{LogScan, Target, archived_window, merge_logs};
+    use serde_json::{Value, json};
+
+    fn snapshot() -> (Target, Value) {
+        let target = Target {
+            project: Some("demo".into()),
+            run: Some("sample".into()),
+            attempt: Some("attempt-001".into()),
+            state: None,
+        };
+        let value = json!({
+            "project":"demo", "run_id":"sample", "attempt_id":"attempt-001",
+            "archive_ready":true, "streams":{"stdout":{
+                "mode":"local_file", "source":"old-snapshot",
+                "offset_bytes":17, "sampled_bytes":4, "file_modified_at_unix":123,
+                "lines":["old"], "available_lines":1, "truncated":true,
+                "archive_bytes":12, "diagnostics":["snapshot only"]
+            }}
+        });
+        (target, value)
+    }
+
+    fn archived_stdout(window: Option<(usize, bool)>, bytes: &[u8]) -> Value {
+        let (target, mut value) = snapshot();
+        let scan = LogScan {
+            window,
+            full: window.is_none(),
+            verified_submission: None,
+        };
+        merge_logs(
+            &target,
+            "stdout",
+            &scan,
+            &mut value,
+            |project, run, attempt, names| {
+                assert_eq!((project, run, attempt), ("demo", "sample", "attempt-001"));
+                assert_eq!(names, &["stdout.log"]);
+                Some([("stdout.log".to_owned(), bytes.to_vec())].into())
+            },
+            || panic!("unexpected head"),
+            || panic!("unexpected provider refresh"),
+        );
+        value
+    }
+
+    #[test]
+    fn stopped_redaction_marks_even_a_short_archive_incomplete() {
+        let log = b"first\nEXPERIMENT_EVIDENCE_JSON={bad\nsynthetic-hidden\nnormal tail\n";
+        for window in [None, Some((80, false)), Some((1, true))] {
+            let value = archived_stdout(window, log);
+            let stream = &value["streams"]["stdout"];
+            assert_eq!(value["possibly_incomplete"], true);
+            assert_eq!(stream["truncated"], true);
+            assert_eq!(stream["available_lines"], 2);
+            assert_eq!(stream["lines"][0], "first");
+            assert!(!value.to_string().contains("synthetic-hidden"));
+            assert!(!value.to_string().contains("normal tail"));
+        }
+    }
+
+    #[test]
+    fn verified_archive_replaces_the_entire_snapshot_stream() {
+        for window in [None, Some((1, false))] {
+            let value = archived_stdout(window, b"first\nfinal\n");
+            let lines = if window.is_some() {
+                vec!["final"]
+            } else {
+                vec!["first", "final"]
+            };
+            assert_eq!(
+                value,
+                json!({
+                    "project":"demo", "run_id":"sample", "attempt_id":"attempt-001",
+                    "archive_ready":true, "streams":{"stdout":{
+                        "mode":"verified_result_archive", "source":"verified_result_archive",
+                        "archive_bytes":12, "lines":lines, "available_lines":2,
+                        "truncated":window.is_some()
+                    }}
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_reads_keep_incomplete_snapshots_without_provider_posts() {
+        for (ready, size, reads) in [
+            (false, 12, 0),
+            (true, super::artifacts::BOUNDED_LOG_BYTES + 1, 0),
+            (true, 12, 1),
+        ] {
+            let (target, mut value) = snapshot();
+            value["archive_ready"] = json!(ready);
+            value["streams"]["stdout"]["archive_bytes"] = json!(size);
+            let mut expected = value.clone();
+            expected["possibly_incomplete"] = json!(true);
+            let mut archive_reads = 0;
+            let mut refresh_posts = 0;
+            let scan = LogScan {
+                window: Some((80, false)),
+                full: false,
+                verified_submission: None,
+            };
+            merge_logs(
+                &target,
+                "stdout",
+                &scan,
+                &mut value,
+                |_, _, _, _| {
+                    archive_reads += 1;
+                    // The receipt may exceed the archive limit even for a small stream.
+                    Some(Default::default())
+                },
+                || panic!("ordinary reads must not stitch a head"),
+                || {
+                    refresh_posts += 1;
+                    None
+                },
+            );
+            assert_eq!((archive_reads, refresh_posts), (reads, 0));
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn redact_complete_evidence_before_selecting_archive_lines() {
+        let log = b"first\nEXPERIMENT_EVIDENCE_JSON={\"submission_token\":\n\"synthetic-hidden\",\"loss\":3}\nlast\n";
+        for window in [None, Some((2, true)), Some((2, false))] {
+            let (lines, count, stopped) = archived_window(log, window);
+            assert!(!stopped);
+            assert_eq!(count, 3);
+            let output = serde_json::Value::Array(lines).to_string();
+            assert!(!output.contains("synthetic-hidden"));
+            assert!(output.contains("<redacted>") && output.contains("loss"));
+            assert_eq!(output.contains("first"), window != Some((2, false)));
+            assert_eq!(output.contains("last"), window != Some((2, true)));
+        }
+    }
+
+    #[test]
+    fn bounded_archive_tail_includes_the_final_lines() {
+        let log = (1..=570)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (lines, count, stopped) = archived_window(log.as_bytes(), Some((80, false)));
+        assert!(!stopped);
+        assert_eq!((count, lines.len()), (570, 80));
+        assert_eq!(lines[0], "491");
+        assert_eq!(lines[79], "570");
+    }
 
     #[test]
     fn full_logs_skip_attempt_lookup_for_a_verified_submission() {
@@ -248,6 +458,7 @@ mod submission_log_tests {
         });
         let selected = &rows[1];
         let scan = LogScan {
+            window: None,
             full: true,
             verified_submission: selected["submission_id"].as_str().map(str::to_owned),
         };
@@ -269,6 +480,7 @@ mod submission_log_tests {
     #[test]
     fn missing_submission_logs_never_authorize_provider_refresh() {
         let mut scan = LogScan {
+            window: None,
             full: true,
             verified_submission: Some("action-bbbbbbbbbbbbbbbb".into()),
         };
