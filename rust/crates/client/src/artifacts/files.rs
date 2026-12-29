@@ -151,6 +151,35 @@ fn save(
     )
 }
 
+fn cat_path(requested_path: &str) -> Result<&str, Error> {
+    // Whitespace is part of the file name in the verified inventory.
+    let path = requested_path.trim_start_matches("./");
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(Error::Submit(format!(
+            "invalid relative path for cat: {requested_path}"
+        )));
+    }
+    Ok(path)
+}
+
+fn cat_record<'a>(
+    files: &'a [artifacts::FileReceipt],
+    path: &str,
+) -> Option<&'a artifacts::FileReceipt> {
+    files.iter().find(|f| f.path == path).or_else(|| {
+        if let Some(relative) = path.strip_prefix("outputs/") {
+            files.iter().find(|f| f.path == relative)
+        } else {
+            let prefixed = format!("outputs/{path}");
+            files.iter().find(|f| f.path == prefixed)
+        }
+    })
+}
+
 /// Read a single file from a verified result archive into memory (bounded by `max_bytes`).
 /// Never writes local files and never sends a release/delete acknowledgement.
 pub fn cat(
@@ -162,16 +191,7 @@ pub fn cat(
 ) -> Result<Value, Error> {
     use std::io::{Seek, SeekFrom};
     validate_action_id(action).map_err(|_| invalid())?;
-    let trimmed = requested_path.trim().trim_start_matches("./");
-    if trimmed.is_empty()
-        || trimmed.starts_with('/')
-        || trimmed.contains('\0')
-        || trimmed.split('/').any(|seg| seg == "..")
-    {
-        return Err(Error::Submit(format!(
-            "invalid relative path for cat: {requested_path}"
-        )));
-    }
+    let path = cat_path(requested_path)?;
     let value = observe(client, action, false, health)?;
     let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
     if !state.available().map_err(|_| invalid())? {
@@ -182,60 +202,48 @@ pub fn cat(
         ));
     }
     let receipt = &state.bundle.archive;
-    let candidate_without_outputs = trimmed.strip_prefix("outputs/").unwrap_or(trimmed);
-    let candidate_with_outputs = format!("outputs/{candidate_without_outputs}");
-    let record = receipt
-        .files
-        .iter()
-        .find(|f| f.path == trimmed)
-        .or_else(|| {
-            receipt
-                .files
+    let record = cat_record(&receipt.files, path).ok_or_else(|| {
+        let is_cache = |p: &str| {
+            let t = p.trim_start_matches("./").trim_start_matches('/');
+            t.starts_with("cache/")
+                || t.starts_with(".cache/")
+                || t.starts_with("triton/")
+                || t.starts_with(".triton/")
+                || t.starts_with("__pycache__/")
+                || t.starts_with("wandb/")
+                || t.contains("/triton/")
+                || t.contains("/__pycache__/")
+        };
+        let mut candidates: Vec<&str> = receipt.files.iter().map(|f| f.path.as_str()).collect();
+        candidates.sort_by_key(|p| {
+            let depth = p.bytes().filter(|&b| b == b'/').count();
+            (is_cache(p), depth, *p)
+        });
+        let non_cache_count = candidates.iter().filter(|p| !is_cache(p)).count();
+        let sample: Vec<&str> = if non_cache_count > 0 {
+            candidates
                 .iter()
-                .find(|f| f.path == candidate_without_outputs || f.path == candidate_with_outputs)
-        })
-        .ok_or_else(|| {
-            let is_cache = |p: &str| {
-                let t = p.trim_start_matches("./").trim_start_matches('/');
-                t.starts_with("cache/")
-                    || t.starts_with(".cache/")
-                    || t.starts_with("triton/")
-                    || t.starts_with(".triton/")
-                    || t.starts_with("__pycache__/")
-                    || t.starts_with("wandb/")
-                    || t.contains("/triton/")
-                    || t.contains("/__pycache__/")
-            };
-            let mut candidates: Vec<&str> = receipt.files.iter().map(|f| f.path.as_str()).collect();
-            candidates.sort_by_key(|p| {
-                let depth = p.bytes().filter(|&b| b == b'/').count();
-                (is_cache(p), depth, *p)
-            });
-            let non_cache_count = candidates.iter().filter(|p| !is_cache(p)).count();
-            let sample: Vec<&str> = if non_cache_count > 0 {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|p| !is_cache(p))
-                    .take(12)
-                    .collect()
+                .copied()
+                .filter(|p| !is_cache(p))
+                .take(12)
+                .collect()
+        } else {
+            candidates.iter().copied().take(12).collect()
+        };
+        let suffix = if receipt.files.len() > sample.len() {
+            format!(" (+{} more)", receipt.files.len() - sample.len())
+        } else {
+            String::new()
+        };
+        Error::Submit(format!(
+            "file '{requested_path}' not found in verified archive. Available: {}{suffix}",
+            if sample.is_empty() {
+                "(empty archive)".into()
             } else {
-                candidates.iter().copied().take(12).collect()
-            };
-            let suffix = if receipt.files.len() > sample.len() {
-                format!(" (+{} more)", receipt.files.len() - sample.len())
-            } else {
-                String::new()
-            };
-            Error::Submit(format!(
-                "file '{requested_path}' not found in verified archive. Available: {}{suffix}",
-                if sample.is_empty() {
-                    "(empty archive)".into()
-                } else {
-                    sample.join(", ")
-                }
-            ))
-        })?;
+                sample.join(", ")
+            }
+        ))
+    })?;
     let mut temp = tempfile::tempfile().map_err(|_| invalid())?;
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::copy_result_file(&mut reader, receipt, &record.path, &mut temp)
@@ -319,4 +327,37 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cat_matches_spaces_in_verified_names_literally() {
+        let files = ["score", " score", "score ", "outputs/score "].map(|path| {
+            assert!(artifacts::publication::export_path(path));
+            artifacts::FileReceipt {
+                path: path.into(),
+                bytes: 1,
+                sha256: "a".repeat(64),
+            }
+        });
+        let lookup = |request: &str| {
+            cat_record(&files, cat_path(request).unwrap()).map(|file| file.path.as_str())
+        };
+        // With only the spaced name present, trimming used to report a missing file.
+        assert_eq!(
+            cat_record(&files[1..2], cat_path(" score").unwrap()),
+            Some(&files[1])
+        );
+        assert_eq!(lookup(" score"), Some(" score"));
+        assert_eq!(lookup("./score "), Some("score "));
+        assert_eq!(lookup("outputs/score "), Some("outputs/score "));
+        assert_eq!(lookup("outputs/ score"), Some(" score"));
+        assert_eq!(lookup(" score "), None);
+        assert_eq!(lookup("score"), Some("score"));
+        assert!(cat_path("./../score").is_err());
+        assert!(cat_path("/score").is_err());
+    }
 }
