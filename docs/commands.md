@@ -45,9 +45,26 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+### Reading results before publication
+
+`ml-exp cat RUN` lists the verified archive and `ml-exp cat RUN PATH` reads one file.
+Neither requests collection. HTTP 409 with `ARTIFACTS_NOT_READY` or `ARTIFACT_NOT_PUBLISHED`
+means the archive is not published yet. For these two responses, `cat` (including
+`-o`) and read-only `results --list` and `results --cat` retry the metadata GET
+twice at most, after one second and then two seconds. Each request uses the
+same resolved submission. If publication is still pending, the command returns
+the server error. Use `ml-exp logs RUN` while the job runs.
+
+After the job ends, `ml-exp results RUN --collect` can return while collection is still
+in progress. To wait for publication and read a file, use
+`ml-exp results RUN --collect --cat PATH`. Use `--list` in place of `--cat PATH` to
+list files. Keep the same `PROJECT/RUN` and include `--attempt ID` for a historical
+attempt. The `--timeout` option limits the wait.
+
 ### Jobs that a command waits for
 
-`exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
+`exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` with `--cat`
+or `--list` exit with a
 nonzero status when the job failed, was not confirmed, or still runs when the command
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.

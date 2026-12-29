@@ -176,15 +176,19 @@ impl std::fmt::Display for HttpFailure {
             write!(f, "{warning} ")?;
         }
         // PAI and agents answer with the first code, Slurm with the second.
-        if matches!(
-            self.error_code.as_str(),
-            "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
-        ) {
+        if self.status == 409
+            && matches!(
+                self.error_code.as_str(),
+                "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
+            )
+        {
             return write!(
                 f,
-                "HTTP {} {}: the results have not been published. Once the job has ended, \
-                 `ml-exp results RUN --collect` publishes them without a GPU and does not \
-                 run training again. `ml-exp logs RUN` shows a job that still runs",
+                "HTTP {} {}: the results have not been published. If the job is running, \
+                 use `ml-exp logs RUN`. After it ends, `ml-exp results RUN --collect` requests \
+                 publication without a GPU or rerunning training and may return while collecting. \
+                 To wait for publication and read one file, use `ml-exp results RUN --collect --cat PATH`. \
+                 Keep the same project and --attempt if specified.",
                 self.status, self.error_code
             );
         }

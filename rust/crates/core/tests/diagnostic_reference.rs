@@ -196,6 +196,17 @@ fn unpublished_results_name_the_command_that_publishes_them() {
         assert!(text.contains(code), "{text}");
         assert!(text.contains("`ml-exp results RUN --collect`"), "{text}");
         assert!(text.contains("`ml-exp logs RUN`"), "{text}");
+        assert!(text.contains("may return while collecting"), "{text}");
+        assert!(
+            text.contains("`ml-exp results RUN --collect --cat PATH`"),
+            "{text}"
+        );
+        assert!(text.contains("--attempt"), "{text}");
         assert!(!text.contains("saved identities"), "{text}");
+
+        let other = HttpFailure::from_response(503, Some(code), None, body, "", 0).to_string();
+        assert!(other.contains(&format!("HTTP 503 {code}")), "{other}");
+        assert!(other.contains("inspect saved identities"), "{other}");
+        assert!(!other.contains("--collect"), "{other}");
     }
 }
