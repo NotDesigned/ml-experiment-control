@@ -69,6 +69,84 @@ pub fn prepare(
     state: &Path,
     health: &Value,
 ) -> Result<Value, Error> {
+    prepare_inner(client, project, request, state, health, Recovery::Disabled)
+}
+
+pub(crate) enum Recovery<'a> {
+    Disabled,
+    Submit { allocation: Option<&'a str> },
+}
+
+fn uncertain(error: &Error) -> bool {
+    match error {
+        Error::Transport | Error::Response => true,
+        Error::Http(failure) => {
+            matches!(failure.status, 408 | 502 | 504)
+                || (failure.status == 500 && failure.error_code == "OPERATION_UNCERTAIN")
+        }
+        _ => false,
+    }
+}
+
+// Only resume a pending preparation with the exact resources the user approved.
+// A concurrent submitter may already own a later stage.
+fn matches_pending(view: &Value, seed: &Value, allocation: Option<&str>) -> bool {
+    let id = &seed["preparation"]["preparation_id"];
+    let run = &seed["request"]["run"];
+    let frozen = &view["frozen"];
+    view["project"] == seed["project"]
+        && view["preparation_id"] == *id
+        && view["run_id"] == run["run_id"]
+        && view["confirmation"] == format!("PREPARE {}", id.as_str().unwrap_or_default())
+        && matches!(view["status"].as_str(), Some("PREPARED" | "PREPARING"))
+        && view["phase"] == "ENVIRONMENT_PREPARATION"
+        && view.get("submission") == Some(&Value::Null)
+        && view["attempt_id"].is_null()
+        && view["scheduler_submitted"] == false
+        && view["training_authorized"] == false
+        && ["abandoned", "cancelled", "auto_submit", "auto_submitted"]
+            .iter()
+            .all(|key| view[*key].is_null() || view[*key] == false)
+        && frozen["executor"] == run["executor"]
+        && frozen["code_source_id"] == run["code_source_id"]
+        && frozen["allocation"] == json!(allocation)
+        && frozen["max_gpu_hours"] == seed["request"]["approval"]["max_gpu_hours"]
+        && ["gpus", "cpus", "memory_gb"]
+            .iter()
+            .all(|key| frozen[*key] == run["resources"][*key])
+        && (run["runtime_id"].is_null() || view["runtime"]["runtime_id"] == run["runtime_id"])
+}
+
+fn recover_pending(
+    seed: &Value,
+    allocation: Option<&str>,
+    cause: Error,
+    mut read: impl FnMut() -> Result<Value, Error>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<Value, Error> {
+    for delay in [0, 1, 2, 4] {
+        if delay > 0 {
+            wait(std::time::Duration::from_secs(delay));
+        }
+        match read() {
+            Ok(view) if matches_pending(&view, seed, allocation) => return Ok(view),
+            Err(error)
+                if crate::transport::is_transient_poll_error(&error)
+                    || matches!(error, Error::Http(ref failure) if failure.status == 404) => {}
+            _ => break,
+        }
+    }
+    Err(Error::SubmissionOutcomeUnknown(Box::new(cause)))
+}
+
+pub(crate) fn prepare_inner(
+    client: &Client,
+    project: &str,
+    request: &Request,
+    state: &Path,
+    health: &Value,
+    recovery_policy: Recovery<'_>,
+) -> Result<Value, Error> {
     crate::session::require(
         health,
         "native-experiment-preparations.v1",
@@ -96,11 +174,21 @@ pub fn prepare(
         )
         .map_err(|_| invalid())?;
     }
-    let value = post_with_busy_retry(
+    let response = post_with_busy_retry(
         client,
         &format!("/api/projects/{project}/experiment-preparations"),
         &json!(request),
-    )?;
+    );
+    let value = match (response, recovery_policy) {
+        (Err(cause), Recovery::Submit { allocation }) if uncertain(&cause) => recover_pending(
+            &seed,
+            allocation,
+            cause,
+            || client.get_timeout(&recovery, std::time::Duration::from_secs(5)),
+            std::thread::sleep,
+        )?,
+        (result, _) => result?,
+    };
     if value["project"] != project || value["preparation_id"] != id {
         return Err(Error::Response);
     }
@@ -192,6 +280,93 @@ mod tests {
         let result =
             post_with_busy_retry(&client, "/api/cancel", &json!({"confirmation":"CANCEL x"}));
         (result, server.join().unwrap())
+    }
+
+    #[test]
+    fn recovery_waits_only_for_the_original_pending_preparation() {
+        let id = format!("preparation-{}", "a".repeat(32));
+        let seed = json!({
+            "project":"demo", "preparation":{"preparation_id":id},
+            "request":{
+                "run":{"run_id":"train","executor":"compute",
+                    "resources":{"gpus":2,"cpus":8,"memory_gb":32}},
+                "approval":{"max_gpu_hours":8.0}
+            }
+        });
+        let view = json!({
+            "project":"demo","run_id":"train","preparation_id":id,
+            "status":"PREPARED","phase":"ENVIRONMENT_PREPARATION",
+            "confirmation":format!("PREPARE {id}"),"submission":null,
+            "scheduler_submitted":false,"training_authorized":false,
+            "frozen":{"executor":"compute","gpus":2,"cpus":8,"memory_gb":32,
+                "allocation":"guaranteed","max_gpu_hours":8.0}
+        });
+        let poll = |mut replies: Vec<Result<Value, Error>>, expected: &[u64]| {
+            let mut waits = Vec::new();
+            let outcome = recover_pending(
+                &seed,
+                Some("guaranteed"),
+                Error::Transport,
+                || replies.remove(0),
+                |delay| waits.push(delay.as_secs()),
+            );
+            assert!(replies.is_empty());
+            assert_eq!(waits, expected);
+            outcome
+        };
+        let http = |status, code| {
+            Error::Http(Box::new(
+                ml_exp_core::diagnostic::HttpFailure::from_response(
+                    status,
+                    Some(code),
+                    None,
+                    b"{}",
+                    "",
+                    0,
+                ),
+            ))
+        };
+        assert!(uncertain(&http(500, "OPERATION_UNCERTAIN")));
+        assert!(!uncertain(&http(409, "CLOUD_EVIDENCE_INVALID")));
+        let missing = http(404, "CLOUD_SUBMISSION_NOT_FOUND");
+        assert_eq!(
+            poll(
+                vec![Err(missing), Err(Error::Transport), Ok(view.clone())],
+                &[1, 2]
+            )
+            .unwrap(),
+            view
+        );
+        assert!(poll(vec![Err(http(403, "FORBIDDEN"))], &[]).is_err());
+        let exhausted = poll((0..4).map(|_| Err(Error::Transport)).collect(), &[1, 2, 4]);
+        assert!(
+            matches!(exhausted, Err(Error::SubmissionOutcomeUnknown(cause))
+            if matches!(*cause, Error::Transport))
+        );
+        for (field, other) in [
+            ("/project", json!("other")),
+            ("/run_id", json!("other")),
+            ("/preparation_id", json!("other")),
+            ("/confirmation", json!("other")),
+            ("/status", json!("ABANDONED")),
+            ("/submission", json!({})),
+            ("/frozen/gpus", json!(3)),
+            ("/frozen/max_gpu_hours", json!(9.0)),
+            ("/frozen/allocation", json!("other")),
+        ] {
+            let mut wrong = view.clone();
+            *wrong.pointer_mut(field).unwrap() = other;
+            assert!(poll(vec![Ok(wrong)], &[]).is_err(), "{field}");
+        }
+        for key in ["attempt_id", "auto_submit", "cancelled", "abandoned"] {
+            let mut wrong = view.clone();
+            wrong[key] = if key == "attempt_id" {
+                json!("attempt-002")
+            } else {
+                json!(true)
+            };
+            assert!(poll(vec![Ok(wrong)], &[]).is_err(), "{key}");
+        }
     }
 
     #[test]

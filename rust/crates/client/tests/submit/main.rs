@@ -64,11 +64,13 @@ struct World {
     prepared_request: Option<Value>,
     /// A server and executor that can deliver code to a job.
     code_delivery: bool,
+    reuse_archives: bool,
     /// The Runtime the client asks about has been built already.
     runtime_ready: bool,
     /// A failed provider read keeps the old state beside this.
     provider_read_failing: bool,
     prepare_never_arrives: bool,
+    lose_prepare_reply: bool,
     /// The backend's states, oldest first; the last one stays.
     job_states: Vec<(&'static str, &'static str)>,
     reads_down: bool,
@@ -111,9 +113,11 @@ impl World {
             cpu_limit: 8,
             prepared_request: None,
             code_delivery: false,
+            reuse_archives: false,
             runtime_ready: false,
             provider_read_failing: false,
             prepare_never_arrives: false,
+            lose_prepare_reply: false,
             job_states: vec![("RUNNING", "Running"), ("SUCCEEDED", "Succeeded")],
             reads_down: false,
             progress_reads: 0,
@@ -197,6 +201,7 @@ impl World {
             "frozen":self.prepared_request.as_ref().map(|request| {
                 let resources = &request["run"]["resources"];
                 json!({"executor":request["run"]["executor"],"gpus":resources["gpus"],
+                    "code_source_id":request["run"]["code_source_id"],
                     "cpus":resources["cpus"],"memory_gb":resources["memory_gb"],
                     "max_gpu_hours":request["approval"]["max_gpu_hours"]})
             }),

@@ -85,6 +85,19 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
+            ("GET", r) if self.reuse_archives && r.contains("/source-imports/") => {
+                let digest = r.rsplit('/').next()?;
+                let project = r.split('/').nth(3)?;
+                (
+                    200,
+                    json!({
+                        "source_id":format!("source.{digest}"), "project":project,
+                        "tree_digest":format!("sha256:{digest}"),
+                        "observation":{"kind":"archive","sha256":digest},
+                        "registration":{"existing":true}
+                    }),
+                )
+            }
             ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
@@ -137,6 +150,10 @@ impl World {
                         return Some((409, json!({"code":"CLOUD_EVIDENCE_INVALID"})));
                     }
                     _ => self.prepared_request = Some(request.clone()),
+                }
+                if self.lose_prepare_reply {
+                    self.run_id = request["run"]["run_id"].as_str()?.to_owned();
+                    return None;
                 }
                 let id = ml_exp_core::preparation::id(&project, request["request_id"].as_str()?);
                 (200, json!({"project":project,"preparation_id":id.unwrap()}))

@@ -41,6 +41,23 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+After publishing or reusing archives, `ml-exp submit` prints a
+`ml-exp status PROJECT/RUN` lookup before requesting preparation. Archive reuse
+alone does not confirm submission. If output stops, check that Run before
+resubmitting. The server may still be preparing or submitting it.
+
+If the preparation reply is lost, the client looks up the original preparation
+immediately and can check again after waits of 1, 2 and 4 seconds. It continues
+only for a matching pending preparation with the approved resources. These
+checks never repeat the preparation request. If the record cannot be confirmed,
+check the original Run before resubmitting.
+
+If the execute reply is lost, the client checks the same Submission immediately
+and can check again after waits of 3, 6 and 9 seconds. These reads never repeat
+the execute request. The client checks the project, Run, Attempt and record
+revision before reporting success. If the outcome remains unconfirmed, check
+the original Run before taking any further action.
+
 `ml-exp ps` and `ml-exp list -A` give the total of all matching Runs, not only of the rows
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.

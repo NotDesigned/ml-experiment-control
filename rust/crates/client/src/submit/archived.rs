@@ -347,7 +347,20 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
-        preparations::prepare(client, &spec.project, &request, &state, health)?;
+        (hooks.progress)(&format!(
+            "Preparing run. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+            spec.project, plan.run_id
+        ));
+        preparations::prepare_inner(
+            client,
+            &spec.project,
+            &request,
+            &state,
+            health,
+            preparations::Recovery::Submit {
+                allocation: plan.allocation.as_deref(),
+            },
+        )?;
     } else {
         remember(
             state_directory,
