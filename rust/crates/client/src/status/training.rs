@@ -135,7 +135,14 @@ fn cloud_collection_reconciles_a_late_receipt_before_wait_decides() {
     let scheduler = json!({"attempt_id":"attempt-002","state":"SUCCEEDED",
         "detail":{"backend":"pai-test","backend_job_id":"job-2",
             "raw_state":"Succeeded","run_state":"UNVERIFIED"}});
-    let observe = |collection: Value| {
+    let observe_from = |collection: Value, initial: &str| {
+        let mut scheduler = scheduler.clone();
+        scheduler["detail"]["run_state"] = json!(initial);
+        let worker = if initial == "SUCCEEDED" {
+            "FINISHED"
+        } else {
+            "STARTED"
+        };
         let flow = Flow {
             reference: Reference {
                 server: String::new(),
@@ -149,8 +156,8 @@ fn cloud_collection_reconciles_a_late_receipt_before_wait_decides() {
             attempt: Some("attempt-002".into()),
             evidence: Map::new(),
             preparation: json!({}),
-            run: json!({"evidence":{"scheduler":scheduler,
-                "worker":{"attempt_id":"attempt-002","state":"STARTED"},
+            run: json!({"run_state":initial,"evidence":{"scheduler":scheduler,
+                "worker":{"attempt_id":"attempt-002","state":worker},
                 "model":{"attempt_id":"attempt-002","detail":{"step":256}}}}),
             listing: json!({}),
             materialized: true,
@@ -170,6 +177,7 @@ fn cloud_collection_reconciles_a_late_receipt_before_wait_decides() {
         };
         value
     };
+    let observe = |collection| observe_from(collection, "UNVERIFIED");
     let mut collection = json!({"project":"demo","run_id":"trial","attempt_id":"attempt-002",
         "status":"NOT_OBSERVED","verification":"PENDING","download_available":false,
         "run_state":"SUCCEEDED","training":{"status":"COMPLETED","exit_code":0},
@@ -187,6 +195,56 @@ fn cloud_collection_reconciles_a_late_receipt_before_wait_decides() {
     );
     assert_eq!(status["publication"]["download_available"], false);
     assert!(status["training"]["diagnostic"].is_null());
+    let mut silent = collection.clone();
+    silent["evidence"]["scheduler"]["detail"]["training_diagnostic"] = json!("EMPTY_TRAINING_LOGS");
+    let compact = crate::presentation::compact_status_json(&observe(silent.clone()));
+    assert_eq!(compact["scheduler"]["state"], "SUCCEEDED");
+    assert_eq!(compact["run_state"], "SUCCEEDED");
+    assert_eq!(compact["training"]["diagnostic"], "EMPTY_TRAINING_LOGS");
+    for diagnostic in [
+        "REQUIRED_METRICS_UNVERIFIED",
+        "TRAINING_LOG_HASH_MISMATCH",
+        "EMPTY_TRAINING_LOGS",
+        "CONFLICTING_PROCESS_EXIT",
+    ] {
+        let mut late = silent.clone();
+        late["run_state"] = json!("UNVERIFIED");
+        let detail = &mut late["evidence"]["scheduler"]["detail"];
+        detail["run_state"] = json!("UNVERIFIED");
+        detail["training_diagnostic"] = json!(diagnostic);
+        for initial in ["SUCCEEDED", "UNVERIFIED"] {
+            let updated = observe_from(late.clone(), initial);
+            let compact = crate::presentation::compact_status_json(&updated);
+            assert_eq!(compact["scheduler"]["state"], "SUCCEEDED");
+            assert_eq!(compact["run_state"], "UNVERIFIED");
+            assert_eq!(compact["training"]["diagnostic"], diagnostic);
+            assert_eq!(updated["training"]["exit_code"], 0);
+            assert_eq!(
+                crate::wait::evaluate_run(&updated, crate::wait::WaitUntil::Succeeded),
+                crate::wait::RunOutcome::FailedEarly
+            );
+        }
+        for (path, replacement) in [
+            ("/evidence/scheduler/detail/backend_job_id", json!("job-1")),
+            ("/evidence/process/attempt_id", json!("attempt-001")),
+            ("/evidence/worker/attempt_id", json!("attempt-001")),
+        ] {
+            let mut unrelated = late.clone();
+            *unrelated.pointer_mut(path).unwrap() = replacement;
+            let unchanged = observe_from(unrelated, "SUCCEEDED");
+            assert_eq!(unchanged["run_state"], "SUCCEEDED");
+            assert!(unchanged["training"]["diagnostic"].is_null());
+        }
+        late["training"]["exit_code"] = json!(1);
+        let inconsistent = observe_from(late, "SUCCEEDED");
+        assert_ne!(inconsistent["training"]["diagnostic"], diagnostic);
+        assert_ne!(inconsistent["run_state"], "SUCCEEDED");
+    }
+    silent["evidence"]["scheduler"]["attempt_id"] = json!("attempt-001");
+    assert_eq!(
+        observe(silent)["training"]["diagnostic"],
+        "SCHEDULER_SUCCESS_WITHOUT_TRAINING_RECEIPT"
+    );
     for (path, replacement) in [
         ("/evidence/worker/attempt_id", json!("attempt-001")),
         ("/evidence/scheduler/detail/backend_job_id", json!("job-1")),

@@ -1,5 +1,163 @@
 //! Read one Run or preparation into a list row.
 use super::*;
+use crate::api::reading::cloud_outputs_confirmed;
+
+// The manifest fingerprint covers neither log window updates nor journal appends.
+fn cache_terminal_row(kind: RunKind, state: &str) -> bool {
+    kind != RunKind::Cloud || state != "SUCCEEDED"
+}
+
+#[test]
+fn cloud_success_without_required_metrics_must_recheck_the_exchange() {
+    let mut meta = serde_json::json!({"attempt_id":"attempt-001","state":"SUCCEEDED",
+        "run_state":"SUCCEEDED"});
+    let read = |meta: &Value| {
+        cloud_list_state(meta, "UNKNOWN", Some("attempt-001"), None, |_| {
+            panic!("no metric history required")
+        })
+    };
+    let first = read(&meta);
+    assert_eq!(first, "SUCCEEDED");
+    assert!(!cache_terminal_row(RunKind::Cloud, &first));
+    assert!(cache_terminal_row(RunKind::Slurm, &first));
+    assert!(cache_terminal_row(RunKind::Cloud, "FAILED"));
+    let mut stale = meta.clone();
+    stale["attempt_id"] = Value::from("attempt-002");
+    assert_eq!(read(&stale), "UNVERIFIED");
+    meta["run_state"] = Value::from("UNVERIFIED");
+    assert_eq!(read(&meta), "UNVERIFIED");
+}
+
+fn cloud_list_state(
+    meta: &Value,
+    fallback: &str,
+    attempt: Option<&str>,
+    contract: Option<&Value>,
+    history: impl FnOnce(&str) -> Result<Vec<Value>, Error>,
+) -> String {
+    let state = meta["run_state"]
+        .as_str()
+        .or_else(|| meta["state"].as_str())
+        .unwrap_or(fallback)
+        .to_uppercase();
+    if state != "SUCCEEDED" {
+        return state;
+    }
+    let Some(id) = attempt else {
+        return "UNVERIFIED".into();
+    };
+    if meta["run_state"] == "SUCCEEDED"
+        && meta["attempt_id"] == id
+        && contract
+            .is_none_or(|c| cloud_outputs_confirmed(c, meta, || history(id)).unwrap_or(false))
+    {
+        state
+    } else {
+        "UNVERIFIED".into()
+    }
+}
+
+#[test]
+fn cloud_list_and_detail_check_the_same_required_training_history() {
+    use serde_json::json;
+    let contract = json!({"protocol_id":"fixture","metrics_schema":{
+        "definitions":{"loss":{"unit":"u","required":true},"rate":{"unit":"u"}}
+    }});
+    let point = |name: &str, step: u64, protocol: &str| {
+        ml_exp_core::metrics::observations(
+            &json!({"name":name,"unit":"u","step":step,"value":1,"protocol_id":protocol}),
+            &contract["metrics_schema"],
+            Some("fixture"),
+            Some("training"),
+        )
+        .unwrap()
+        .remove(0)
+    };
+    let first = point("loss", 1, "fixture");
+    let wrong = point("loss", 2, "other");
+    assert_eq!(first["status"], "VALID");
+    assert_eq!(wrong["status"], "FAILED");
+    assert_eq!(wrong["error"], "PROTOCOL_MISMATCH");
+    let id = "attempt-001";
+    let importer = ml_exp_core::records::JsonlImporter::new("metrics.jsonl", json!({})).unwrap();
+    let (importer, _) = importer
+        .feed(
+            br#"{"name":"loss","unit":"u","step":1,"value":1}
+{"step":2,"value":
+"#,
+        )
+        .unwrap();
+    let counts = importer.finish().unwrap().counts;
+    assert_eq!(counts.records, 1);
+    assert_eq!(counts.invalid_lines, 1);
+    let mut derived = first.clone();
+    derived["source"] = json!("derived-post-hoc");
+    let mut assessed_failure = wrong.clone();
+    assessed_failure["source"] = json!("derived-post-hoc");
+    let mut periodic = first.clone();
+    periodic["source"] = json!("periodic-evaluation");
+    let check =
+        |contract: &Value, rows: Vec<Value>, complete: bool, invalid: u64, expected: &str| {
+            let meta = json!({"attempt_id":id,"state":"SUCCEEDED","run_state":"SUCCEEDED",
+            "metrics_complete":complete,"metrics_invalid_lines":invalid});
+            let mut view = json!({"run_state":"SUCCEEDED",
+            "worker_observation":{"metrics_complete":complete,"metrics_invalid_lines":invalid},
+            "evidence":{"scheduler":{"source":"native-cloud-outbox","attempt_id":id,
+                "state":"SUCCEEDED","detail":{"run_state":"SUCCEEDED",
+                    "training_diagnostic":"EMPTY_TRAINING_LOGS"}}}});
+            let listed = cloud_list_state(&meta, "UNKNOWN", Some(id), Some(contract), |attempt| {
+                assert_eq!(attempt, id);
+                Ok(rows.clone())
+            });
+            assert!(
+                crate::api::reading::verify_cloud_outputs(&mut view, id, contract, || Ok(rows))
+                    .is_ok()
+            );
+            assert_eq!(view["run_state"], expected);
+            assert_eq!(listed, expected);
+            let scheduler = &view["evidence"]["scheduler"];
+            assert_eq!(scheduler["state"], "SUCCEEDED");
+            assert_eq!(scheduler["detail"]["run_state"], expected);
+            if expected == "UNVERIFIED" {
+                assert_eq!(
+                    scheduler["detail"]["training_diagnostic"],
+                    "REQUIRED_METRICS_UNVERIFIED"
+                );
+            }
+        };
+    let invalid = counts.invalid_lines;
+    let early = vec![first.clone(), point("rate", 2, "fixture")];
+    for (rows, complete, invalid, expected) in [
+        (early, true, 0, "UNVERIFIED"),
+        (vec![], true, 0, "UNVERIFIED"),
+        (vec![derived], true, 0, "UNVERIFIED"),
+        (vec![periodic], true, 0, "UNVERIFIED"),
+        (vec![first.clone(), assessed_failure], true, 0, "SUCCEEDED"),
+        (vec![first.clone(), wrong], true, 0, "UNVERIFIED"),
+        (vec![first.clone()], false, 0, "UNVERIFIED"),
+        (vec![first.clone()], true, invalid, "UNVERIFIED"),
+        (vec![first.clone()], true, 0, "SUCCEEDED"),
+        (
+            vec![first, point("loss", 2, "fixture")],
+            true,
+            0,
+            "SUCCEEDED",
+        ),
+    ] {
+        check(&contract, rows, complete, invalid, expected);
+    }
+    check(
+        &json!({"metrics_schema":{"definitions":{}}}),
+        vec![],
+        true,
+        0,
+        "SUCCEEDED",
+    );
+    let mut conditional = contract;
+    conditional["metrics_schema"]["definitions"]["loss"]["required_when"] =
+        json!({"dataset_id":"validation"});
+    check(&conditional, vec![], true, 0, "SUCCEEDED");
+}
 
 impl Api {
     /// Read one Run and its scheduler evidence into a list row. `None` when it is
@@ -87,8 +245,8 @@ impl Api {
             let local = self.local_status(project, &reference.run_id).ok()?;
             state = local["state"].as_str()?.to_uppercase();
         } else if kind == RunKind::Cloud {
-            if let Some(cloud) = &self.cloud {
-                let meta_res = if include_cloud_action {
+            let meta = self.cloud.as_ref().and_then(|cloud| {
+                let result = if include_cloud_action {
                     cloud.run_list_meta(project, &reference.run_id, attempt_id.as_deref())
                 } else {
                     cloud.run_list_meta_filtered(
@@ -98,16 +256,20 @@ impl Api {
                         slot_filter,
                     )
                 };
-                if let Ok(Some(meta)) = meta_res {
-                    if let Some(a) = meta["attempt_id"].as_str() {
-                        attempt_id = Some(a.to_owned());
+                result.ok().flatten()
+            });
+            match meta {
+                Some(meta) => {
+                    if attempt_id.is_none() {
+                        attempt_id = meta["attempt_id"].as_str().map(str::to_owned);
                     }
-                    if let Some(st) = meta["run_state"]
-                        .as_str()
-                        .or_else(|| meta["state"].as_str())
-                    {
-                        state = st.to_uppercase();
-                    }
+                    state = cloud_list_state(
+                        &meta,
+                        &state,
+                        attempt_id.as_deref(),
+                        snapshot.run.metadata.get("evaluation"),
+                        |id| self.training_metrics(&snapshot, id),
+                    );
                     if let Some(alloc) = meta["allocation"].as_str() {
                         allocation = Some(alloc.to_owned());
                     }
@@ -153,6 +315,8 @@ impl Api {
                         }
                     }
                 }
+                None if state.eq_ignore_ascii_case("SUCCEEDED") => state = "UNVERIFIED".into(),
+                None => {}
             }
         } else if let Some(slurm) = &self.submissions {
             if let Ok(Some(meta)) = slurm.run_list_meta_filtered(
@@ -231,7 +395,7 @@ impl Api {
             note,
             is_terminal,
         };
-        if is_terminal {
+        if is_terminal && cache_terminal_row(kind, &entry.state) {
             if let Ok(mut guard) = self.run_list_cache.write() {
                 if guard.len() >= 20_000 {
                     guard.clear();

@@ -2,6 +2,28 @@
 use super::*;
 
 impl MetricGap {
+    fn status_views(&self) -> (Value, Value) {
+        let attempt = Some("attempt-001");
+        let meta = self
+            .service
+            .run_list_meta("demo", "train", attempt)
+            .unwrap()
+            .unwrap();
+        let detail = self
+            .service
+            .project_view(json!({}), "demo", "train", attempt, T_RECONCILE)
+            .unwrap();
+        (meta, detail)
+    }
+
+    fn assert_metric_views(&self, complete: bool, invalid: u64) {
+        let (meta, detail) = self.status_views();
+        for observation in [&meta, &detail["worker_observation"]] {
+            assert_eq!(observation["metrics_complete"], complete);
+            assert_eq!(observation["metrics_invalid_lines"], invalid);
+        }
+    }
+
     pub(super) fn journal(&self) -> Vec<Value> {
         let registry = &self.f.settings.registry_root;
         let (_, workspace) = read_config::workspace(registry).unwrap();
@@ -70,6 +92,66 @@ impl MetricGap {
 }
 
 #[test]
+fn terminal_log_conflicts_survive_incomplete_exchanges_until_each_stream_matches() {
+    use ml_exp_core::managed::remote::{Problem, Window};
+
+    let mut g = MetricGap::new();
+    g.f.provider.world().status_override = Some("Succeeded".into());
+    g.service
+        .refresh(&g.action, T_RECONCILE, &AtomicBool::new(false))
+        .unwrap();
+    let mut packet = g.packet(1, None, (0, 0, 0), true);
+    packet.history = None;
+    let stdout = packet.evidence.stdout.clone();
+    let stderr = packet.evidence.stderr.clone();
+    let mut wrong = stdout.clone();
+    wrong.text.replace_range(5..6, "9");
+    let mut flagged = wrong.clone();
+    flagged.problem = Some(Problem::HashMismatch);
+    let missing = Window::unavailable(Problem::Missing);
+    let mut send = |g: &MetricGap, out: Window, err: Window, expected: &str| {
+        packet.evidence.stdout = out;
+        packet.evidence.stderr = err;
+        g.receive(&packet);
+        g.receive(&packet);
+        let (meta, view) = g.status_views();
+        let scheduler = &view["evidence"]["scheduler"];
+        assert_eq!(view["worker_observation"]["sequence"], packet.sequence);
+        assert_eq!(scheduler["state"], "SUCCEEDED");
+        assert_eq!(meta["run_state"], expected);
+        assert_eq!(view["run_state"], expected);
+        assert_eq!(scheduler["detail"]["run_state"], expected);
+        let code = &scheduler["detail"]["training_diagnostic"];
+        if expected == "UNVERIFIED" {
+            assert_eq!(code, "TRAINING_LOG_HASH_MISMATCH");
+        } else {
+            assert!(code.is_null());
+        }
+        packet.previous_sha256 = Some(packet.sha256().unwrap());
+        packet.sequence += 1;
+    };
+    send(&g, flagged, stderr.clone(), "UNVERIFIED");
+    g.restart();
+    for problem in [
+        Problem::Missing,
+        Problem::Unavailable,
+        Problem::Changed,
+        Problem::Truncated,
+        Problem::InvalidUtf8,
+    ] {
+        let unavailable = Window::unavailable(problem);
+        send(&g, unavailable, stderr.clone(), "UNVERIFIED");
+    }
+    // The server also detects a complete but incorrect sample without a worker flag.
+    send(&g, wrong.clone(), wrong, "UNVERIFIED");
+    send(&g, stdout.clone(), missing.clone(), "UNVERIFIED");
+    let changed = Window::unavailable(Problem::Changed);
+    send(&g, missing, changed, "UNVERIFIED");
+    send(&g, stdout, stderr, "SUCCEEDED");
+    assert_eq!(g.f.provider.creates(), 1);
+}
+
+#[test]
 fn unfinished_publication_rechecks_registered_copies_after_sync() {
     use ml_exp_core::checkpoints::archive;
     let g = MetricGap::with_archive(true);
@@ -131,6 +213,7 @@ fn unfinished_publication_rechecks_registered_copies_after_sync() {
 fn a_published_archive_fills_the_metric_history_the_stream_left_short() {
     let mut g = MetricGap::new();
     g.stream();
+    g.assert_metric_views(false, 0);
     let written = g.written();
     let streamed = g.metric_counts();
     assert!(streamed.len() < written.len() / 2, "{}", streamed.len());
@@ -157,6 +240,7 @@ fn a_published_archive_fills_the_metric_history_the_stream_left_short() {
     assert_eq!(history["received_bytes"], g.metrics.len() as u64);
     assert_eq!(history["records"], written.len() as u64);
     assert_eq!(history["invalid_lines"], 0);
+    g.assert_metric_views(true, 0);
     let fill = &history["metric_gap_fill"];
     assert_eq!(fill["status"], "FILLED");
     assert_eq!(fill["from_bytes"], 3 * PAGE as u64);
@@ -276,6 +360,7 @@ fn an_archived_metrics_file_with_another_prefix_is_refused_and_imports_nothing()
     assert_eq!(done.len(), 1, "a refusal is an answer");
     let fill = g.fill(T_RECONCILE);
     assert_eq!(fill["status"], "REFUSED");
+    g.assert_metric_views(false, 0);
     assert_eq!(fill["diagnostic"], "METRICS_PREFIX_MISMATCH");
     assert_eq!(g.journal(), journal);
     assert!(g.drained().is_empty());

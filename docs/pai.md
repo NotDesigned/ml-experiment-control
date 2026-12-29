@@ -131,6 +131,23 @@ run. It does not set the default for new Runs.
 Idle permission does not bypass role limits, increase the per-job GPU ceiling,
 guarantee admission, or enable Spot.
 
+### Interpreting successful jobs
+
+In status JSON, `scheduler.state` is the provider outcome. Check `run_state`
+and `training.diagnostic` for the selected attempt. Lists and details recheck
+saved evidence. A later collection read can revise the same job's verdict.
+
+- `CONFLICTING_PROCESS_EXIT` and `TRAINING_LOG_HASH_MISMATCH` mean `UNVERIFIED`.
+  Only a complete matching log clears a known conflict for that stream.
+- `EMPTY_TRAINING_LOGS` means both receipt hashes identify empty logs with no
+  dropped bytes. Even intentional silence needs imported records for success.
+- `REQUIRED_METRICS_UNVERIFIED` means history is partial, over budget, malformed
+  or missing required metrics in an applicable context. Periodic and post-hoc
+  evaluations cannot satisfy training requirements. A matching `FILLED` archive
+  suffix counts records and invalid lines. A refused fill leaves history partial.
+
+Status never starts a fill and cannot infer the intended last training step.
+
 ### Resource and queue evidence
 
 `GET /api/backends/{executor}/capacity` returns the bound quota's `ActualMinQuota` and

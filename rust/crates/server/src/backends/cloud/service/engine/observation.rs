@@ -13,29 +13,69 @@ fn scheduler_evidence(observation: &Value, backend: &str, attempt: &str) -> Valu
         "source":"native-cloud-outbox","as_of":null,"stale":null,"freshness":"UNKNOWN"})
 }
 
+use ml_exp_core::managed::remote::{Evidence, Problem, Window};
+
+pub(super) fn log_mismatch(window: &Window, hash: &str) -> bool {
+    let hex = hash.strip_prefix("sha256:").unwrap_or(hash);
+    window.problem == Some(Problem::HashMismatch)
+        || !canonical::valid_hex_sha256(hex)
+        || (window.problem.is_none() && helper::sha256_bytes(window.text.as_bytes())[7..] != *hex)
+}
+
+fn receipt_diagnostic(e: &Evidence) -> Option<&'static str> {
+    let receipt = e.worker.receipt.as_ref()?;
+    let p = &receipt.process;
+    if !receipt.succeeded() || p.exit_code != Some(0) {
+        return None;
+    }
+    if p.termination_signal.is_some() {
+        return Some("CONFLICTING_PROCESS_EXIT");
+    }
+    let empty_hash = helper::sha256_bytes(b"");
+    let mut empty = p.stdout_dropped_bytes == 0 && p.stderr_dropped_bytes == 0;
+    for (window, hash) in [
+        (&e.stdout, p.stdout_sha256.as_deref()?),
+        (&e.stderr, p.stderr_sha256.as_deref()?),
+    ] {
+        if log_mismatch(window, hash) {
+            return Some("TRAINING_LOG_HASH_MISMATCH");
+        }
+        empty &= empty_hash[7..] == *hash.strip_prefix("sha256:").unwrap_or(hash);
+    }
+    empty.then_some("EMPTY_TRAINING_LOGS")
+}
+
 // Cloud observations are retired at provider termination. A missing receipt
 // cannot promise another poll. A later exchange may still provide evidence.
 fn cloud_verdict(
     state: &str,
     provider: &str,
-    worker: Option<&ml_exp_core::managed::evidence::Observation>,
+    exchange: Option<(&Evidence, u64)>,
 ) -> Option<&'static str> {
     use ml_exp_core::managed::evidence::{Phase, Training};
     if state != "SUCCEEDED" || !matches!(provider, "Succeeded" | "SucceededReserving") {
         return None;
     }
-    let receipt = worker
-        .filter(|w| w.phase == Phase::Finished)
-        .and_then(|w| w.receipt.as_ref());
-    Some(match receipt.map(|r| r.training) {
-        Some(Training::Completed)
-            if receipt.is_some_and(|r| r.succeeded() && r.process.exit_code == Some(0)) =>
-        {
-            "SUCCEEDED"
+    let Some((evidence, metric_records)) = exchange else {
+        return Some("UNVERIFIED");
+    };
+    if evidence.worker.phase != Phase::Finished {
+        return Some("UNVERIFIED");
+    }
+    let Some(receipt) = &evidence.worker.receipt else {
+        return Some("UNVERIFIED");
+    };
+    Some(match receipt.training {
+        Training::Completed if receipt.succeeded() && receipt.process.exit_code == Some(0) => {
+            match receipt_diagnostic(evidence) {
+                None => "SUCCEEDED",
+                Some("EMPTY_TRAINING_LOGS") if metric_records > 0 => "SUCCEEDED",
+                _ => "UNVERIFIED",
+            }
         }
-        Some(Training::Cancelled) => "CANCELLED",
-        Some(Training::TimedOut) => "TIMEOUT",
-        Some(Training::Failed) => "FAILED",
+        Training::Cancelled => "CANCELLED",
+        Training::TimedOut => "TIMEOUT",
+        Training::Failed => "FAILED",
         _ => "UNVERIFIED",
     })
 }
@@ -184,9 +224,9 @@ impl Service {
             now,
         )?;
         value["native_submission"] = json!({"submission_id":submission["submission_id"],"status":submission["status"],"source":"native-cloud-action","next_action":submission["next_action"]});
-        let exchange = self.exchange_saved(&prepared)?;
+        let (exchange, history) = self.observed_history(&prepared)?;
         if let Some(saved) = &exchange {
-            value["worker_observation"] = json!({"status":"OBSERVED","phase":saved.evidence.worker.phase,"received_at":saved.observed_at,"source":"native-cloud-exchange","sequence":saved.sequence,"metrics_complete":saved.complete,"checkpoint_diagnostic":saved.checkpoint_error});
+            value["worker_observation"] = json!({"status":"OBSERVED","phase":saved.evidence.worker.phase,"received_at":saved.observed_at,"source":"native-cloud-exchange","sequence":saved.sequence,"metrics_complete":history.complete,"metrics_invalid_lines":history.counts.invalid_lines,"checkpoint_diagnostic":saved.checkpoint_error});
             value["input_delivery"] = json!(saved.inputs);
         }
         let observation = &submission["cloud_observation"]["observation"];
@@ -196,8 +236,16 @@ impl Service {
             if let Some(verdict) = cloud_verdict(
                 observation["state"].as_str().unwrap_or_default(),
                 observation["provider_state"].as_str().unwrap_or_default(),
-                exchange.as_ref().map(|s| &s.evidence.worker),
+                exchange
+                    .as_ref()
+                    .map(|s| (&s.evidence, history.counts.records)),
             ) {
+                if let Some(code) = exchange
+                    .as_ref()
+                    .and_then(|s| receipt_diagnostic(&s.evidence))
+                {
+                    value["evidence"]["scheduler"]["detail"]["training_diagnostic"] = json!(code);
+                }
                 value["run_state"] = json!(verdict);
                 value["evidence"]["scheduler"]["detail"]["run_state"] = json!(verdict);
             }
@@ -280,12 +328,9 @@ impl Service {
                 Err(_) => return Ok(None),
             },
         };
-        let slot = Self::attempt_slot(project, run, &selected)?;
-        if !self.slots.entry_exists(OsStr::new(&slot)).map_err(io)? {
+        let Some(prepared) = self.saved_attempt(project, run, &selected)? else {
             return Ok(None);
-        }
-        let prepared: Prepared = serde_json::from_value(read(&self.slots, &slot)?)
-            .map_err(why!(cloud::Error::evidence()))?;
+        };
         if executor.is_some_and(|wanted| wanted != prepared.execution.backend_id.as_str()) {
             return Ok(None);
         }
@@ -327,11 +372,13 @@ impl Service {
                     .or_else(|| q["status"].as_str())
             })
             .map(str::to_owned);
-        let exchange = self.exchange_saved(&prepared)?;
+        let (exchange, history) = self.observed_history(&prepared)?;
         let run_state = cloud_verdict(
             state.as_deref().unwrap_or_default(),
             provider_state.as_deref().unwrap_or_default(),
-            exchange.as_ref().map(|s| &s.evidence.worker),
+            exchange
+                .as_ref()
+                .map(|s| (&s.evidence, history.counts.records)),
         );
         let worker_observed_at = exchange.as_ref().map(|s| s.observed_at.clone());
         let worker_phase = exchange
@@ -356,6 +403,8 @@ impl Service {
             "state": state,
             "provider_state": provider_state,
             "run_state":run_state,
+            "metrics_complete":history.complete,
+            "metrics_invalid_lines":exchange.as_ref().map(|_| history.counts.invalid_lines),
             "queue_reason": queue_reason,
             "startup_failure": startup_failure,
             "created_at": created_at,
@@ -379,6 +428,53 @@ mod tests {
         }
         assert_eq!(cloud_verdict("SUCCEEDED", "", None), None);
         assert_eq!(cloud_verdict("RUNNING", "Running", None), None);
+    }
+
+    #[test]
+    fn silent_cloud_success_distinguishes_empty_missing_and_conflicting_logs() {
+        let empty = json!({"text":"","offset_bytes":0,"total_bytes":0,"problem":null});
+        let digest = helper::sha256_bytes(b"")[7..].to_owned();
+        let identity = json!({"project":"demo","run_id":"trial","attempt_id":"attempt-001"});
+        let contract = ml_exp_core::managed::evidence::CONTRACT;
+        let mut e: Evidence = serde_json::from_value(json!({
+            "contract":ml_exp_core::managed::remote::OBSERVATION_CONTRACT,
+            "config_sha256":digest,"job_id":"job-1","stdout":empty,"stderr":empty,"metrics":empty,
+            "worker":{"contract":contract,"identity":identity,"manifest_sha256":digest,
+                "phase":"FINISHED","safe_to_retry":false,
+                "receipt":{"contract":contract,"identity":identity,"manifest_sha256":digest,
+                    "training":"COMPLETED","download_available":false,
+                    "process":{"exit_code":0,"termination_signal":null,"timed_out":false,
+                        "cancelled":false,"error":null,"stdout_sha256":digest,"stderr_sha256":digest,
+                        "stdout_dropped_bytes":0,"stderr_dropped_bytes":0}}}
+        })).unwrap();
+        let verdict = |e: &Evidence| cloud_verdict("SUCCEEDED", "Succeeded", Some((e, 1)));
+        let silent = cloud_verdict("SUCCEEDED", "Succeeded", Some((&e, 0)));
+        assert_eq!(silent, Some("UNVERIFIED"));
+        assert_eq!(verdict(&e), Some("SUCCEEDED"));
+        assert_eq!(receipt_diagnostic(&e), Some("EMPTY_TRAINING_LOGS"));
+        for problem in [Problem::Missing, Problem::Unavailable, Problem::Changed] {
+            let mut next = e.clone();
+            next.stderr.problem = Some(problem);
+            next.follows(&e).unwrap();
+            let state = cloud_verdict("SUCCEEDED", "Succeeded", Some((&next, 0)));
+            assert_eq!(state, Some("UNVERIFIED"));
+            assert_eq!(receipt_diagnostic(&next), Some("EMPTY_TRAINING_LOGS"));
+            assert_eq!(verdict(&next), Some("SUCCEEDED"));
+        }
+        e.stderr.problem = Some(Problem::HashMismatch);
+        assert_eq!(verdict(&e), Some("UNVERIFIED"));
+        assert_eq!(receipt_diagnostic(&e), Some("TRAINING_LOG_HASH_MISMATCH"));
+        e.stderr.problem = None;
+        e.stdout.text = "x".into();
+        e.stdout.total_bytes = 1;
+        assert_eq!(verdict(&e), Some("UNVERIFIED"));
+        let p = &mut e.worker.receipt.as_mut().unwrap().process;
+        p.stdout_sha256 = Some(helper::sha256_bytes(b"x")[7..].to_owned());
+        assert_eq!(verdict(&e), Some("SUCCEEDED"));
+        assert_eq!(receipt_diagnostic(&e), None);
+        let p = &mut e.worker.receipt.as_mut().unwrap().process;
+        p.termination_signal = Some(15);
+        assert_eq!(verdict(&e), Some("UNVERIFIED"));
     }
 
     #[test]

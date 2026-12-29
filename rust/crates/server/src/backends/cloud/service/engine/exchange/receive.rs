@@ -64,6 +64,28 @@ impl Service {
                 previous.as_ref().is_some_and(|s| s.complete),
             )
             .map_err(why!(cloud::Error::evidence()))?;
+        // follows checked the immutable terminal receipt. A failed or partial
+        // sample cannot clear a conflict for that stream. Complete samples
+        // are checked against the receipt again on read. Keep the wire ACK.
+        let mut evidence = packet.evidence.clone();
+        if let Some(old) = previous.as_ref().map(|saved| &saved.evidence) {
+            if let Some(receipt) = &old.worker.receipt {
+                use ml_exp_core::managed::remote::Problem;
+                let process = &receipt.process;
+                for (next, prior, hash) in [
+                    (&mut evidence.stdout, &old.stdout, &process.stdout_sha256),
+                    (&mut evidence.stderr, &old.stderr, &process.stderr_sha256),
+                ] {
+                    if next.problem.is_some()
+                        && hash.as_deref().is_some_and(|expected| {
+                            super::super::observation::log_mismatch(prior, expected)
+                        })
+                    {
+                        next.problem = Some(Problem::HashMismatch);
+                    }
+                }
+            }
+        }
         // Kept once set: a later packet without a problem of its own must not let the purge
         // delete weights that nobody registered.
         let mut checkpoint_error = previous
@@ -200,7 +222,7 @@ impl Service {
             packet_sha256: ack.packet_sha256.clone(),
             package_sha256,
             observed_at: now.into(),
-            evidence: packet.evidence.clone(),
+            evidence,
             cursor,
             importer,
             counts,

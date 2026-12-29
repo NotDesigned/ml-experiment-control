@@ -1,6 +1,22 @@
 //! Build the status document and apply late delivery evidence.
 use super::*;
 
+pub(super) fn training_diagnostic(detail: &Value) -> Option<&str> {
+    let code = detail["training_diagnostic"].as_str()?;
+    match code {
+        "EMPTY_TRAINING_LOGS" if detail["run_state"] == "SUCCEEDED" => Some(code),
+        "EMPTY_TRAINING_LOGS"
+        | "TRAINING_LOG_HASH_MISMATCH"
+        | "CONFLICTING_PROCESS_EXIT"
+        | "REQUIRED_METRICS_UNVERIFIED"
+            if detail["run_state"] == "UNVERIFIED" =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
 impl Flow {
     pub(super) fn finish(self) -> Value {
         let (scheduler, process, worker) = self.receipt_layers();
@@ -148,6 +164,11 @@ impl Flow {
         apply_delivery_failure(&self.run, &mut value);
         annotate_training(&mut value);
         apply_run_state(&mut value, &scheduler_detail["run_state"]);
+        if value["run_state"] == scheduler_detail["run_state"] {
+            if let Some(code) = training_diagnostic(&scheduler_detail) {
+                value["training"]["diagnostic"] = json!(code);
+            }
+        }
         if let Some(prep) = self.evidence.get("preparation") {
             let pending = observation::pending_preparation(&self.reference, prep)
                 .filter(|_| !self.materialized && self.attempt.is_none() && !truth(&self.run));

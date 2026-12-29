@@ -8,6 +8,24 @@ impl Api {
         attempt: Option<&str>,
         mode: MetricRead,
     ) -> Result<Vec<Value>, Error> {
+        self.read_journal(snapshot, attempt, mode, true)
+    }
+
+    pub(super) fn training_metrics(
+        &self,
+        snapshot: &Snapshot,
+        attempt: &str,
+    ) -> Result<Vec<Value>, Error> {
+        self.read_journal(snapshot, Some(attempt), MetricRead::History, false)
+    }
+
+    fn read_journal(
+        &self,
+        snapshot: &Snapshot,
+        attempt: Option<&str>,
+        mode: MetricRead,
+        include_derived: bool,
+    ) -> Result<Vec<Value>, Error> {
         let project = &snapshot.project;
         let run = &snapshot.run_id;
         let Some(attempt) = attempt else {
@@ -148,6 +166,9 @@ impl Api {
                     "canonical experiment journal is unavailable",
                 ),
             })?;
+        if !include_derived {
+            return Ok(combined);
+        }
         let remaining_records = 100_000usize.saturating_sub(combined.len());
         let derived = records
             .derived_metric_records_bounded(

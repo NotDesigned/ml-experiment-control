@@ -42,7 +42,7 @@ pub(super) struct Filled {
     diagnostic: Option<String>,
     archive_sha256: String,
     /// Where the live stream stopped.
-    from_bytes: u64,
+    pub(super) from_bytes: u64,
     /// The end of the archived file, once it was imported.
     pub(super) to_bytes: u64,
     /// Lines read from the archive after the stream's cursor.
