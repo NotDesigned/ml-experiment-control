@@ -33,6 +33,7 @@ impl Client {
             token,
             http,
             object_http,
+            result_wait: Duration::ZERO,
         })
     }
 
@@ -301,7 +302,11 @@ impl Client {
         plan: &crate::artifacts::DownloadPlan,
     ) -> Result<reqwest::blocking::Response, Error> {
         let endpoint = api_url(&self.base, plan.path())?;
-        let response = open_archive_with_retry(
+        let start = std::time::Instant::now();
+        let response = open_result_archive(
+            self.result_wait,
+            || start.elapsed(),
+            std::thread::sleep,
             || {
                 let response = self
                     .http
@@ -316,7 +321,6 @@ impl Client {
                 }
                 Ok(response)
             },
-            std::thread::sleep,
         )?;
         if response.content_length() != Some(plan.bytes())
             || response

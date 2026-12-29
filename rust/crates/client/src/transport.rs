@@ -253,6 +253,7 @@ pub struct Client {
     pub(crate) token: String,
     http: reqwest::blocking::Client,
     object_http: reqwest::blocking::Client,
+    pub(crate) result_wait: Duration,
 }
 
 /// Whether a downloaded part has the CRC-64 its ticket names. A ticket from an older
@@ -263,7 +264,60 @@ pub(crate) fn crc64_matches(ticket: &serde_json::Value, crc64: u64) -> bool {
         .is_none_or(|expected| expected.as_u64() == Some(crc64))
 }
 
+fn archive_unavailable(error: &Error) -> bool {
+    matches!(error, Error::Http(failure)
+        if failure.status == 503 && failure.error_code == "ARTIFACTS_UNAVAILABLE")
+}
+
+// Only results opts into longer waits. Probe with GET only, before streaming.
+fn open_result_archive<T>(
+    budget: Duration,
+    elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut open: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let initial = open_archive_with_retry(&mut open, &mut sleep);
+    poll_archive(initial, budget, elapsed, sleep, || open().map(Some))
+}
+
+pub(crate) fn poll_archive<T>(
+    initial: Result<T, Error>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut read: impl FnMut() -> Result<Option<T>, Error>,
+) -> Result<T, Error> {
+    let Err(ref error) = initial else {
+        return initial;
+    };
+    if !archive_unavailable(error) {
+        return initial;
+    }
+    let mut delay = Duration::from_secs(5);
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return initial;
+        }
+        sleep(delay.min(remaining));
+        match read() {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {}
+            Err(e) if archive_unavailable(&e) => {}
+            Err(e) => return Err(e),
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
 impl Client {
+    pub fn with_result_wait(&self, seconds: u64) -> Self {
+        Self {
+            result_wait: Duration::from_secs(seconds),
+            ..self.clone()
+        }
+    }
+
     /// A signed object URL gets no API bearer, cookies, proxy credentials or
     /// redirect following. Returns the CRC-64/XZ of the bytes written, for the
     /// caller to compare with the ticket's; it still verifies the archive SHA.

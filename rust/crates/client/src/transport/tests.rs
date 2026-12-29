@@ -309,6 +309,79 @@ fn archive_open_retries_unavailable_only_for_503_and_stops_at_the_limit() {
 }
 
 #[test]
+fn results_can_open_a_digest_after_ten_minutes_without_restarting_the_stream() {
+    use std::cell::Cell;
+
+    for (budget, succeeds) in [(0, false), (180, false), (720, true)] {
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut opens = 0;
+        let result = open_result_archive(
+            Duration::from_secs(budget),
+            || elapsed.get(),
+            |delay| {
+                assert!(delay <= Duration::from_secs(30));
+                elapsed.set(elapsed.get() + delay);
+            },
+            || {
+                opens += 1;
+                assert!(opens < 30);
+                if elapsed.get() < Duration::from_secs(600) {
+                    Err(archive_error(503, "ARTIFACTS_UNAVAILABLE"))
+                } else {
+                    Ok(b"archive")
+                }
+            },
+        );
+        if succeeds {
+            assert_eq!(result.unwrap(), b"archive");
+            assert!(elapsed.get() <= Duration::from_secs(budget));
+        } else {
+            assert_eq!(elapsed.get(), Duration::from_secs(budget.max(1)));
+            assert!(matches!(result, Err(Error::Http(f))
+                if f.status == 503 && f.error_code == "ARTIFACTS_UNAVAILABLE"));
+        }
+    }
+}
+
+#[test]
+fn publication_probe_only_follows_the_exact_unavailable_error() {
+    let budget = Duration::from_secs(720);
+    for error in [
+        archive_error(409, "ARTIFACTS_UNAVAILABLE"),
+        archive_error(503, "ARTIFACT_CONTROL_TIMEOUT"),
+        Error::Transport,
+    ] {
+        let result = poll_archive::<()>(
+            Err(error),
+            budget,
+            || Duration::ZERO,
+            |_| panic!("unexpected wait"),
+            || panic!("unexpected read"),
+        );
+        assert!(result.is_err());
+    }
+    let mut reads = [Ok(None), Ok(Some("published"))].into_iter();
+    let result = poll_archive(
+        Err(archive_error(503, "ARTIFACTS_UNAVAILABLE")),
+        budget,
+        || Duration::ZERO,
+        |_| {},
+        || reads.next().unwrap(),
+    );
+    assert_eq!(result.unwrap(), "published");
+    assert_eq!(reads.len(), 0);
+
+    let result = poll_archive::<()>(
+        Err(archive_error(503, "ARTIFACTS_UNAVAILABLE")),
+        budget,
+        || Duration::ZERO,
+        |_| {},
+        || Err(archive_error(410, "ARTIFACTS_RELEASED")),
+    );
+    assert!(matches!(result, Err(Error::Http(f)) if f.status == 410));
+}
+
+#[test]
 fn archive_open_limits_retries_and_preserves_the_failure() {
     let mut attempts = 0;
     let mut delays = Vec::new();

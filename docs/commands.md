@@ -52,6 +52,21 @@ nonzero status when the job failed, was not confirmed, or still runs when the co
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.
 
+`results --timeout` defaults to 12 minutes per collection wait or archive opening.
+After the short download retries, HTTP 503 `ARTIFACTS_UNAVAILABLE` triggers spaced
+GETs for the same archive digest before streaming. If collection returns that error
+before a requested list or download, the client checks for publication on the same
+submission using GET only. While the collector reports `COLLECTING`, the client
+can refresh its status with a collect POST only during the first three minutes
+of the wait. After any failed refresh or beyond that window, it uses only GET
+to check publication. It never repeats a failed collection or acknowledgement.
+Use `--timeout 0` to skip extended polling. A bare `results RUN --collect` still
+returns the initial response. Transfer time is separate from the polling budget.
+
+While waiting for publication, `state ls` and `state pull --collect` continue
+checking the same collector after a failed status refresh. They also check at
+timeout so they can report when the collector ended without publishing.
+
 `--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
 job may wait for a machine for about as long, and is stopped when none came. A job that
 outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
