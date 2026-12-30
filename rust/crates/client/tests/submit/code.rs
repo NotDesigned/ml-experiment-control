@@ -157,6 +157,98 @@ pub(super) fn delivering() -> Fake {
 
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
+fn named_submission(fake: &Fake, follow: bool, shown: &mut Vec<String>) -> Result<Value, Error> {
+    let files = Files::new();
+    if fake.world.lock().unwrap().code_delivery {
+        files.dependencies_only();
+    }
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    submit::run(
+        &fake.client(),
+        &spec,
+        &files.root.path().join("states"),
+        Hooks {
+            progress: &mut |line| shown.push(line.to_owned()),
+            follow,
+            ..quiet(&mut |_| Ok(true))
+        },
+    )
+}
+
+#[test]
+fn progress_confirms_only_verified_submissions_before_watching() {
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.archives_available = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let result = named_submission(&fake, true, &mut shown).unwrap();
+    assert_eq!(result["job_state"], "SUCCEEDED");
+    let receipt =
+        format!("Submission confirmed: demo/train attempt-001 (submission {ID}, VERIFIED)");
+    let mut lines = shown.iter();
+    assert!(lines.any(|line| line == &receipt), "{shown:?}");
+    assert!(
+        lines.any(|line| line.starts_with("Ctrl-C stops watching")),
+        "{shown:?}"
+    );
+
+    let mut world = World::new();
+    world.cloud = false;
+    world.delivers_first = true;
+    let pending = Fake::start(world);
+    shown.clear();
+    let result = named_submission(&pending, false, &mut shown).unwrap();
+    assert_eq!(result["status"], "SUBMITTING");
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submission confirmed")),
+        "{shown:?}"
+    );
+    assert!(submit::report_any(&result).starts_with("Accepted "));
+}
+
+#[test]
+fn reused_archives_identify_both_stages_when_the_execute_reply_is_lost() {
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.archives_available = true;
+    world.lose_execute_reply = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let result = named_submission(&fake, false, &mut shown).unwrap();
+
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 1);
+    assert_eq!(result["status"], "VERIFIED");
+    let run = result["run_id"].as_str().unwrap();
+    let request = fake.prepared_request();
+    let preparation =
+        ml_exp_core::preparation::id("demo", request["request_id"].as_str().unwrap()).unwrap();
+    let advice = "If interrupted, check this run before resubmitting.";
+    let mut lines = shown.iter();
+    assert!(
+        lines.any(|line| line.starts_with("Code: reused existing ")),
+        "{shown:?}"
+    );
+    assert!(
+        lines.any(|line| line.starts_with("Dockerfile context: reused existing ")),
+        "{shown:?}"
+    );
+    let preparing = format!("Preparing demo/{run} (preparation {preparation}). {advice}");
+    let submitting = format!("Requesting submission for demo/{run} (submission {ID}). {advice}");
+    assert!(lines.any(|line| line == &preparing), "{shown:?}");
+    assert!(lines.any(|line| line == &submitting), "{shown:?}");
+    let receipt =
+        format!("Submission confirmed: demo/{run} attempt-001 (submission {ID}, VERIFIED)");
+    assert!(lines.any(|line| line == &receipt), "{shown:?}");
+    assert_eq!(shown.iter().filter(|line| *line == &receipt).count(), 1);
+    assert!(submit::report_any(&result).starts_with("Submitted train: RUNNING"));
+}
+
 #[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();

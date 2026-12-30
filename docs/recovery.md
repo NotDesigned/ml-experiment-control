@@ -4,6 +4,9 @@ Preserve project, Run, Attempt and any preparation, Runtime, Submission, upload
 or delivery ID. Keep timestamps/timezones and sanitized HTTP error bodies.
 Recovery observes original identities before making another request with effects.
 Never infer permission to resubmit from a timeout or an empty log.
+If output stops at `Preparing` or `Requesting submission`, check the named Run before resubmitting.
+For a verified initial submission, stderr shows `Submission confirmed` with the Run, Attempt and Submission ID before monitoring.
+This confirms submission only. The final result stays on stdout.
 
 ## Identify the failed stage
 
