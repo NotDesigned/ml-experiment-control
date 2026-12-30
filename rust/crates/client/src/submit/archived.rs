@@ -96,6 +96,26 @@ pub(super) fn run_with_archive(
     // The identity leaves the server out, and this state file belongs to one server.
     let server = canonical::digest(&json!(client.base_url())).map_err(|_| Error::Response)?;
     let state = state_directory.join(format!("{}-{}.json", identity.preparation_id, &server[..8]));
+    // Progress can be captured independently of the final stdout document.
+    let finish = |run: &str,
+                  preparation: &str,
+                  id: &str,
+                  current: &Value,
+                  existing: bool,
+                  progress: &mut dyn FnMut(&str)| {
+        let result = outcome(spec, (run, preparation), &state, current, existing);
+        if current["status"] != "VERIFIED"
+            || current["submission_id"] != id
+            || current["project"] != spec.project
+            || current["run_id"] != run
+        {
+            return result;
+        }
+        if let Some(headline) = report(&result).lines().next() {
+            progress(&format!("{headline} (VERIFIED, {id})"));
+        }
+        result
+    };
     let can_create_project = crate::session::offers(health, "project-creation.v1");
     let new_project = if can_create_project {
         let listed = client.get("/api/projects")?;
@@ -162,12 +182,13 @@ pub(super) fn run_with_archive(
                 health,
                 &mut hooks,
             );
-            return Ok(outcome(
-                spec,
-                (&identity.run_id, &identity.preparation_id),
-                &state,
+            return Ok(finish(
+                &identity.run_id,
+                &identity.preparation_id,
+                id,
                 &current,
                 true,
+                hooks.progress,
             ));
         }
     }
@@ -378,12 +399,13 @@ pub(super) fn run_with_archive(
         health,
         &mut hooks,
     );
-    let mut report = outcome(
-        spec,
-        (&plan.run_id, &plan.preparation_id),
-        &state,
+    let mut report = finish(
+        &plan.run_id,
+        &plan.preparation_id,
+        &id,
         &current,
         was_already_submitted,
+        hooks.progress,
     );
     if let Some(message) = hint {
         report["backfill_hint"] = json!(message);

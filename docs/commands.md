@@ -45,6 +45,14 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+### Capturing submission confirmation
+
+For a verified Run, `ml-exp submit` also prints the result headline with
+`VERIFIED` and the Submission ID on stderr, including when it finds an existing
+submission. The full text or JSON report stays on stdout. Capture both streams
+separately. A request message alone or empty output leaves the outcome unknown.
+Check the same Run with `ml-exp status` before resubmitting.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
