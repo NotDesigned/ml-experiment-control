@@ -85,7 +85,7 @@ pub fn collector_message(summary: &Value) -> String {
 }
 
 fn published_files(client: &Client, action: &str, health: &Value) -> Result<Option<Value>, Error> {
-    match files(client, action, health) {
+    match files::list_once(client, action, health) {
         Ok(list) => Ok(Some(list)),
         Err(e)
             if matches!(
@@ -134,7 +134,7 @@ pub fn collect_files(
     }
     let response = observe(client, action, true, health)?;
     if response["status"] != "COLLECTING" {
-        return files(client, action, health).map(Collection::Published);
+        return files::list_once(client, action, health).map(Collection::Published);
     }
     let summary = collector(action, &response);
     let Some(seconds) = wait else {

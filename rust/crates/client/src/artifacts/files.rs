@@ -3,9 +3,61 @@
 use super::*;
 use std::io::{self, Read};
 
+const PUBLICATION_RETRIES: u32 = 2;
+
+fn read_metadata(
+    action: &str,
+    retries: u32,
+    mut send: impl FnMut(&Plan) -> Result<Value, Error>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(Value, State), Error> {
+    let request = plan(action, "artifacts", None)?;
+    let mut attempt = 0;
+    loop {
+        match send(&request) {
+            Err(Error::Http(failure))
+                if attempt < retries
+                    && failure.status == 409
+                    && matches!(
+                        failure.error_code.as_str(),
+                        "ARTIFACTS_NOT_READY" | "ARTIFACT_NOT_PUBLISHED"
+                    ) =>
+            {
+                wait(ml_exp_core::retry::delay(attempt));
+                attempt += 1;
+            }
+            result => return validate(&request, result?),
+        }
+    }
+}
+
+fn metadata(
+    client: &Client,
+    action: &str,
+    health: &Value,
+    retries: u32,
+) -> Result<(Value, State), Error> {
+    enabled(health)?;
+    read_metadata(
+        action,
+        retries,
+        |request| client.send_artifact(request),
+        std::thread::sleep,
+    )
+}
+
 pub fn list(client: &Client, action: &str, health: &Value) -> Result<Value, Error> {
-    let value = observe(client, action, false, health)?;
-    let (_, state) = validate(&plan(action, "artifacts", None)?, value)?;
+    let (_, state) = metadata(client, action, health, PUBLICATION_RETRIES)?;
+    inventory(action, state)
+}
+
+// The collector already controls its polling interval and deadline.
+pub(super) fn list_once(client: &Client, action: &str, health: &Value) -> Result<Value, Error> {
+    let (_, state) = metadata(client, action, health, 0)?;
+    inventory(action, state)
+}
+
+fn inventory(action: &str, state: State) -> Result<Value, Error> {
     Ok(
         json!({"submission_id":action,"source":"verified_result_archive", "files":state.bundle.archive.files,"skipped":state.bundle.skipped,
         "archive_sha256":state.bundle.archive.sha256,"download_available":state.available().map_err(|_| invalid())?,
@@ -94,8 +146,7 @@ fn save(
         return Err(invalid());
     }
     let output = destination(output)?;
-    let value = observe(client, action, false, health)?;
-    let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
+    let (value, state) = metadata(client, action, health, PUBLICATION_RETRIES)?;
     let receipt = &state.bundle.archive;
     let record = receipt
         .files
@@ -172,8 +223,7 @@ pub fn cat(
             "invalid relative path for cat: {requested_path}"
         )));
     }
-    let value = observe(client, action, false, health)?;
-    let (_, state) = validate(&plan(action, "artifacts", None)?, value.clone())?;
+    let (value, state) = metadata(client, action, health, PUBLICATION_RETRIES)?;
     if !state.available().map_err(|_| invalid())? {
         return Err(Error::Submit(
             "results are not archived on the server yet; wait for completion or run \
@@ -319,4 +369,121 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_exp_core::diagnostic::HttpFailure;
+
+    const ACTION: &str = "action-0123456789abcdef";
+
+    fn failure(status: u16, code: &str) -> Error {
+        Error::Http(Box::new(HttpFailure::from_response(
+            status,
+            Some(code),
+            None,
+            br#"{"detail":"pending"}"#,
+            "",
+            0,
+        )))
+    }
+
+    #[test]
+    fn cat_reads_the_same_submission_after_publication() {
+        use artifacts::publication::{Bundle, CONTRACT};
+        let state = State::new(Bundle {
+            contract: CONTRACT.into(),
+            intent_sha256: format!("sha256:{}", "1".repeat(64)),
+            config_sha256: format!("sha256:{}", "2".repeat(64)),
+            skipped: Default::default(),
+            archive: artifacts::ArchiveReceipt {
+                project: "demo".into(),
+                run_id: "trial".into(),
+                attempt_id: "attempt-002".into(),
+                object_key: format!("demo/trial/attempt-002/{}.tar", "a".repeat(64)),
+                sha256: "a".repeat(64),
+                bytes: 2048,
+                files: vec![artifacts::FileReceipt {
+                    path: "score.txt".into(),
+                    sha256: "b".repeat(64),
+                    bytes: 3,
+                }],
+            },
+        })
+        .unwrap();
+        for code in ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"] {
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let (_, published) = read_metadata(
+                ACTION,
+                PUBLICATION_RETRIES,
+                |request| {
+                    assert_eq!(
+                        request.path(),
+                        format!("/api/submissions/{ACTION}/artifacts")
+                    );
+                    assert!(request.body().is_none());
+                    calls += 1;
+                    if calls == 1 {
+                        return Err(failure(409, code));
+                    }
+                    Ok(json!({"submission_id": ACTION, "state": state,
+                        "download_available": true, "scheduler_mutation_performed": false}))
+                },
+                |delay| waits.push(delay.as_secs()),
+            )
+            .unwrap();
+            assert_eq!(calls, 2);
+            assert_eq!(waits, [1]);
+            assert_eq!(published.bundle.archive, state.bundle.archive);
+            assert_eq!(
+                inventory(ACTION, published).unwrap()["files"][0]["path"],
+                "score.txt"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_pending_preserves_the_http_failure() {
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result = read_metadata(
+            ACTION,
+            PUBLICATION_RETRIES,
+            |_| {
+                calls += 1;
+                Err(failure(409, "ARTIFACTS_NOT_READY"))
+            },
+            |delay| waits.push(delay.as_secs()),
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(waits, [1, 2]);
+        let Err(Error::Http(error)) = result else {
+            panic!("expected the server failure");
+        };
+        assert_eq!(error.status, 409);
+        assert_eq!(error.error_code, "ARTIFACTS_NOT_READY");
+        assert_eq!(error.details, Some(json!("pending")));
+    }
+
+    #[test]
+    fn other_failures_and_collector_probes_do_not_wait() {
+        for (status, code, retries) in [
+            (409, "RECONCILE_REQUIRED", PUBLICATION_RETRIES),
+            (403, "ARTIFACTS_NOT_READY", PUBLICATION_RETRIES),
+            (404, "SUBMISSION_NOT_FOUND", PUBLICATION_RETRIES),
+            (409, "ARTIFACT_NOT_PUBLISHED", 0),
+        ] {
+            let result = read_metadata(
+                ACTION,
+                retries,
+                |_| Err(failure(status, code)),
+                |_| panic!("unexpected retry"),
+            );
+            assert!(
+                matches!(result, Err(Error::Http(e)) if e.status == status && e.error_code == code)
+            );
+        }
+    }
 }
