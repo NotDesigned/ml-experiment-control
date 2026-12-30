@@ -103,6 +103,9 @@ A `429` with `READ_BUSY` or `LOCAL_OPERATION_BUSY` means that this request did n
 It does not settle an earlier uncertain request. Keep the state and
 original ID. [Client errors](http_contract.md#structured-errors-and-execution-capacity)
 preserve bounded status/code/body/retry hints without credentials.
+For ordinary GETs such as `compare`, the CLI retries at most twice. HTTP 429 `READ_BUSY`
+extends each backoff to at least `Retry-After`. Hints over five seconds return the error
+immediately. GETs with timeouts of five seconds or less still run once.
 
 Multipart transport is separately idempotent: GET the same session, resend missing
 identical parts and complete the same archive identity. Never discard a complete
