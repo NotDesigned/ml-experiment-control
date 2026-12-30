@@ -19,6 +19,25 @@ mod transfer;
 pub use browse::list_oss;
 pub use transfer::{download, list, upload, upload_with};
 
+/// Keep the terminal phase separate from the local diagnostic and sync ID.
+#[derive(Debug, thiserror::Error)]
+#[error("data sync {sync_id} failed ({detail})")]
+pub struct SyncFailure {
+    sync_id: String,
+    pub(crate) phase: String,
+    pub(crate) detail: String,
+}
+
+impl SyncFailure {
+    pub fn from_status(doc: &Value) -> Option<Self> {
+        (doc["state"] == "FAILED").then(|| Self {
+            sync_id: doc["sync_id"].as_str().unwrap_or_default().to_owned(),
+            phase: doc["phase"].as_str().unwrap_or_default().to_owned(),
+            detail: doc["detail"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+}
+
 /// v2: each part is sent with its CRC-64/XZ, which the server compares with the object
 /// store's own, so `complete` reads no byte. A server that offers only v1 would read
 /// the archive back, and this client sends through it instead.

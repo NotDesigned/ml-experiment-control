@@ -202,12 +202,7 @@ pub(crate) fn handle(ctx: &Context<'_>, command: Data) -> CommandResult {
                                     }
                                 }
                             }
-                            let failed = (doc["state"] == "FAILED").then(|| {
-                                let detail = doc["detail"].as_str().unwrap_or("");
-                                ml_exp_client::Error::Submit(format!(
-                                    "data sync {sync_id} failed ({detail})"
-                                ))
-                            });
+                            let failed = datasets::SyncFailure::from_status(&doc);
                             if ctx.json {
                                 finish(Output::Json(doc), failed.map(Into::into))?
                             } else if let Some(error) = failed {

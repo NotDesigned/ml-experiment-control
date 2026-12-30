@@ -215,6 +215,51 @@ fn classify(
         ("bug", "CANCEL_DELIVERY_UNCERTAIN".into())
     } else if command == "submit" && err.to_string() == "one or more batch Runs failed to submit" {
         ("bug", "SUBMIT_BATCH_FAILED".into())
+    } else if let Some(sync) = err.downcast_ref::<crate::datasets::SyncFailure>() {
+        // Both fields come from the server. Only fixed labels may enter a report.
+        let phase = match sync.phase.as_str() {
+            "DESTINATION_REFUSED" => "DATA_SYNC_FAILED DESTINATION_REFUSED",
+            "STAGING_FAILED" => "DATA_SYNC_FAILED STAGING_FAILED",
+            "DOWNLOAD_FAILED" => "DATA_SYNC_FAILED DOWNLOAD_FAILED",
+            "INTERRUPTED" => "DATA_SYNC_FAILED INTERRUPTED",
+            _ => "DATA_SYNC_FAILED",
+        };
+        let detail = sync.detail.as_str();
+        let cause = if sync.phase == "INTERRUPTED" {
+            "SERVER_RESTART"
+        } else if detail.starts_with("ssh execute error: ") {
+            "SSH_ERROR"
+        } else if detail.ends_with("already holds files, and data sync replaces only its own copy of this dataset; choose an empty or new path") {
+            "DESTINATION_OCCUPIED"
+        } else if detail.contains("AssertionError: source path does not exist: ") {
+            "SOURCE_MISSING"
+        } else if detail.contains("dataset exceeds max supported chunks") {
+            "CHUNK_LIMIT"
+        } else if detail.ends_with("the bytes do not match their SHA-256") {
+            "CHECKSUM_MISMATCH"
+        } else if detail.contains("No space left on device") || detail == "no space" {
+            "NO_SPACE"
+        } else if detail.contains("Permission denied") {
+            "PERMISSION_DENIED"
+        } else if matches!(detail, "source executor unavailable" | "destination executor unavailable") {
+            "EXECUTOR_UNAVAILABLE"
+        } else if detail.starts_with("PAI upload job ") || detail.starts_with("PAI download job ") {
+            if detail.contains(" minutes after it was submitted") {
+                "PAI_WAIT_TIMEOUT"
+            } else {
+                "PAI_JOB_FAILED"
+            }
+        } else if detail.starts_with("Slurm upload exited ") || detail.starts_with("Slurm download exited ") {
+            "SLURM_EXIT"
+        } else {
+            ""
+        };
+        let label = if cause.is_empty() {
+            phase.to_owned()
+        } else {
+            format!("{phase} {cause}")
+        };
+        ("friction", label)
     } else if let Some(exit) = err.downcast_ref::<WaitExit>() {
         (
             "friction",

@@ -367,6 +367,21 @@ mounts the same directory and asks nobody.
 | A registered shared dataset of the same name wins | Give the directory another name |
 | `ml-exp data sync` does not copy it, and gives no other dataset its name on that executor | Use `--src-path` with a directory on CPFS and another name |
 
+## Cross-cluster data sync
+
+If the OSS transfer cuts off the JSON manifest mid-record, the destination
+fetches the manifest again from the beginning, with up to six attempts in
+total. A partial data chunk resumes from its saved offset and must pass
+SHA-256 verification. These reads do not repeat the upload or submit another job.
+
+## Diagnosing a failed data sync
+
+The JSON status includes the server's `phase` and `detail` when available.
+Automatic feedback groups `DATA_SYNC_FAILED` by known phases and causes.
+For example, a download that fails SHA-256 verification reports
+`DATA_SYNC_FAILED DOWNLOAD_FAILED CHECKSUM_MISMATCH`. Unknown fields add
+no label. The sync ID and raw diagnostic stay out of the feedback message.
+
 ## Native HTTP endpoints
 
 - `GET /api/oss-datasets`: one level of a bucket directory; optional `prefix` and `page`,
