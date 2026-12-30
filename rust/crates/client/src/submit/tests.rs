@@ -287,6 +287,115 @@ fn backfill_guidance_requires_a_positive_scheduler_probe() {
 }
 
 #[test]
+fn interrupted_submission_progress_identifies_the_pending_run() {
+    let mut spec = spec();
+    spec.project = "sample-project".into();
+    let pending = latest_for(&spec, "trial-07", Some("synthetic-submission"), true);
+    let line = archived::submission_progress(&pending);
+    assert!(line.starts_with("Requesting submission. Awaiting confirmation."));
+    assert!(line.contains("check `ml-exp status sample-project/trial-07` before resubmitting"));
+    assert!(!line.contains("synthetic-submission"));
+}
+
+#[test]
+fn pai_progress_records_confirmation_even_without_the_stdout_report() {
+    for allocation in ["guaranteed", "allow_idle"] {
+        let mut spec = choosing(allocation);
+        spec.project = "sample-project".into();
+        spec.gpus = 2;
+        let pending = latest_for(&spec, "trial-07", Some("synthetic-submission"), true);
+        let mut lines = Vec::new();
+        let reply = json!({
+            "project": "sample-project", "run_id": "trial-07",
+            "submission_id": "synthetic-submission", "attempt_id": "attempt-002",
+            "status": "VERIFIED", "execution": {"status": "VERIFIED", "revision": 4}
+        });
+        let result = archived::send_with_progress(
+            &pending,
+            Duration::from_secs(60),
+            &mut |line| lines.push(line.to_owned()),
+            || Ok(reply.clone()),
+        )
+        .unwrap();
+        assert_eq!(result, reply);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("Requesting submission."));
+        assert_eq!(
+            lines[1],
+            "Submission confirmed for sample-project/trial-07 (attempt-002)."
+        );
+
+        for key in ["project", "run_id", "submission_id", "attempt_id", "status"] {
+            let mut other = reply.clone();
+            other[key] = Value::Null;
+            lines.clear();
+            archived::send_with_progress(
+                &pending,
+                Duration::from_secs(60),
+                &mut |line| lines.push(line.to_owned()),
+                || Ok(other),
+            )
+            .unwrap();
+            assert!(lines[1].starts_with("Submission not confirmed."));
+        }
+        lines.clear();
+        let result = archived::send_with_progress(
+            &pending,
+            Duration::from_secs(60),
+            &mut |line| lines.push(line.to_owned()),
+            || Err(Error::Transport),
+        );
+        assert!(matches!(result, Err(Error::Transport)));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("ml-exp status sample-project/trial-07"));
+        assert!(lines[1].starts_with("Submission not confirmed."));
+        assert!(lines[1].contains("ml-exp status sample-project/trial-07"));
+    }
+}
+
+#[test]
+fn waiting_for_a_reply_preserves_the_transport_error() {
+    let mut spec = spec();
+    spec.project = "sample-project".into();
+    let pending = latest_for(&spec, "trial-07", Some("synthetic-submission"), true);
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut lines = Vec::new();
+    let result = archived::send_with_progress(
+        &pending,
+        Duration::from_millis(100),
+        &mut |line| {
+            lines.push(line.to_owned());
+            if line.starts_with("Still waiting for submission confirmation") {
+                let _ = release.send(());
+            }
+        },
+        move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(Error::Transport)
+        },
+    );
+    assert!(matches!(result, Err(Error::Transport)));
+    assert!(lines[0].starts_with("Requesting submission."));
+    assert!(lines[1].starts_with("Still waiting for submission confirmation"));
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("Submission not confirmed.")
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("ml-exp status sample-project/trial-07"))
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("Submission confirmed"))
+    );
+}
+
+#[test]
 fn accepted_delivery_is_not_a_scheduler_confirmation() {
     let current = json!({"status":"PREPARED","execution":{"status":"PREPARED"},"ready":false,"next_action":"WAIT","dispatch_phase":"DELIVERING_CODE"});
     let mut result = json!({"status":"PREPARED","project":"demo","run_id":"first"});

@@ -356,12 +356,11 @@ pub(super) fn run_with_archive(
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, Some(&id), true),
-    );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
+    let pending = latest_for(spec, &plan.run_id, Some(&id), true);
+    remember(state_directory, &pending);
+    let current = send_with_progress(&pending, hooks.poll, hooks.progress, || {
+        send(client, &id, health)
+    })?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
     remember(
@@ -389,4 +388,59 @@ pub(super) fn run_with_archive(
         report["backfill_hint"] = json!(message);
     }
     Ok(report)
+}
+
+// Progress can be captured separately from the final stdout report.
+pub(super) fn send_with_progress(
+    pending: &Latest,
+    interval: Duration,
+    progress: &mut dyn FnMut(&str),
+    request: impl FnOnce() -> Result<Value, Error> + Send,
+) -> Result<Value, Error> {
+    progress(&submission_progress(pending));
+    let unconfirmed = || {
+        format!(
+            "Submission not confirmed. Check `ml-exp status {}/{}` before resubmitting.",
+            pending.project, pending.run_id
+        )
+    };
+    // Keep the callback on the caller's thread. A tick never polls the server
+    // or restarts the request, even during lost-reply recovery.
+    let current = std::thread::scope(|scope| {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let (done, waiting) = channel::<()>();
+        let start = Instant::now();
+        let worker = scope.spawn(move || {
+            let result = request();
+            drop(done);
+            result
+        });
+        let interval = interval.max(Duration::from_millis(100));
+        while let Err(RecvTimeoutError::Timeout) = waiting.recv_timeout(interval) {
+            progress(&format!(
+                "Still waiting for submission confirmation ({}s). If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+                start.elapsed().as_secs(), pending.project, pending.run_id
+            ));
+        }
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+    .inspect_err(|_| progress(&unconfirmed()))?;
+    if let Some(line) = pending
+        .submission_id
+        .as_deref()
+        .and_then(|id| sending::confirmation(&current, &pending.project, &pending.run_id, id))
+    {
+        progress(&line);
+    } else if submissions::dispatch_phase(&current).is_none() {
+        progress(&unconfirmed());
+    }
+    Ok(current)
+}
+
+pub(super) fn submission_progress(pending: &Latest) -> String {
+    format!(
+        "Requesting submission. Awaiting confirmation. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+        pending.project, pending.run_id
+    )
 }

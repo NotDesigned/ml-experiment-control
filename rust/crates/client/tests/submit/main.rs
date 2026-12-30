@@ -47,6 +47,7 @@ struct World {
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
     execute_refused: bool,
+    release_execute: Option<std::sync::mpsc::Receiver<()>>,
     /// The server accepts a dispatch and delivers files before it submits the job.
     delivers_first: bool,
     /// The answer to a request to continue the Run.
@@ -101,6 +102,7 @@ impl World {
             lose_execute_reply: false,
             execute_never_arrives: false,
             execute_refused: false,
+            release_execute: None,
             delivers_first: false,
             continuation: None,
             cloud: true,

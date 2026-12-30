@@ -62,6 +62,122 @@ impl Files {
 }
 
 #[test]
+fn submission_progress_and_final_report_agree_across_delivery() {
+    let delivery = ml_exp_core::slurm::delivery::DispatchPhase::DeliveringCode.label();
+    for (allocation, follow, other_attempt) in [
+        (Some("guaranteed"), false, false),
+        (Some("allow_idle"), true, false),
+        (None, false, false),
+        (None, true, true),
+        (None, true, false),
+    ] {
+        let files = Files::new();
+        let mut spec = files.spec();
+        let mut world = World::new();
+        spec.run_id = Some(world.run_id.clone());
+        let (release, gate) = std::sync::mpsc::sync_channel(0);
+        let mut waiting = None;
+        if let Some(name) = allocation {
+            world.release_execute = Some(gate);
+            spec.gpus = 2;
+            spec.extra
+                .insert("scheduling".into(), json!({"allocation": name}));
+            world.pages.insert(
+                "/api/executors".into(),
+                (
+                    200,
+                    json!({"executors":[{
+                        "executor_id":"pai", "kind":"pai-dlc", "enabled":true, "run_creation":true,
+                        "limits":{"gpus":2,"cpus":32,"memory_gb":128,"walltime_seconds":3600}
+                    }]}),
+                ),
+            );
+        } else {
+            world.cloud = false;
+            world.delivers_first = true;
+        }
+        let fake = Fake::start(world);
+        let mut progress = Vec::new();
+        let report = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                confirm: &mut |_| Ok(true),
+                progress: &mut |line| {
+                    progress.push(line.to_owned());
+                    // A rendezvous succeeds only while the POST is held open.
+                    if line.starts_with("Still waiting for submission confirmation")
+                        && release.try_send(()).is_ok()
+                    {
+                        assert!(line.contains("ml-exp status demo/train"));
+                        assert!(
+                            !progress
+                                .iter()
+                                .any(|s| s.starts_with("Submission confirmed"))
+                        );
+                        waiting = Some(progress.len() - 1);
+                    }
+                    // Advance only after the client saw the pending reply.
+                    if line == delivery && follow {
+                        let mut world = fake.world.lock().unwrap();
+                        world.next_action = "NONE";
+                        world.status = "VERIFIED";
+                        if other_attempt {
+                            world.attempt = "attempt-002";
+                        }
+                    }
+                },
+                follow,
+                poll: Duration::from_millis(1),
+                deadline: Duration::from_secs(5),
+                silence: Duration::from_secs(1),
+                follow_poll: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        assert_eq!(report["submission_id"], ID);
+        assert!(!submit::report_any(&report).contains("Submission confirmed for"));
+        assert!(!report.to_string().contains("Submission confirmed for"));
+        let request = progress
+            .iter()
+            .position(|s| s.starts_with("Requesting submission."))
+            .unwrap();
+        assert!(progress[request].contains("ml-exp status demo/train"));
+        let pending = progress.iter().position(|s| s == delivery);
+        assert_eq!(pending.is_some(), allocation.is_none());
+        let confirmations: Vec<_> = progress
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.starts_with("Submission confirmed"))
+            .collect();
+        if allocation.is_none() && (!follow || other_attempt) {
+            assert_eq!(report["status"], "SUBMITTING");
+            assert_eq!(report["watching_stopped"], other_attempt);
+            assert!(confirmations.is_empty());
+            continue;
+        }
+        assert_eq!(report["status"], "VERIFIED");
+        assert_eq!(confirmations.len(), 1);
+        let (index, line) = confirmations[0];
+        assert_eq!(line, "Submission confirmed for demo/train (attempt-001).");
+        assert!(index > pending.unwrap_or(request));
+        if allocation.is_some() {
+            let tick = waiting.unwrap();
+            assert!(request < tick && tick < index);
+        }
+        if follow {
+            assert!(
+                progress[index + 1..]
+                    .iter()
+                    .any(|s| s.starts_with("Ctrl-C"))
+            );
+        }
+    }
+}
+
+#[test]
 fn submit_rejects_an_older_client_before_any_write() {
     let files = Files::new();
     let mut world = World::new();

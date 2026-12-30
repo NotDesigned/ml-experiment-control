@@ -2,6 +2,61 @@
 use super::*;
 
 #[test]
+fn delivery_rejects_stale_and_conflicting_verification_until_the_read_limit() {
+    let delivery = ml_exp_core::slurm::delivery::DispatchPhase::DeliveringCode.label();
+    // The pending PREPARED response has revision 1.
+    for revision in [0, 1] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.cloud = false;
+        world.delivers_first = true;
+        let mut spec = files.spec();
+        spec.run_id = Some(world.run_id.clone());
+        let fake = Fake::start(world);
+        let route = format!("/api/submissions/{ID}");
+        let mut before = None;
+        let mut progress = Vec::new();
+        let report = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                confirm: &mut |_| Ok(true),
+                progress: &mut |line| {
+                    progress.push(line.to_owned());
+                    if line == delivery {
+                        before = Some(fake.count("GET", &route));
+                        let mut world = fake.world.lock().unwrap();
+                        world.status = "VERIFIED";
+                        world.next_action = "NONE";
+                        world.job_states = vec![("SUCCEEDED", "Succeeded")];
+                        let mut reply = world.submission();
+                        reply["execution"]["revision"] = json!(revision);
+                        world.pages.insert(route.clone(), (200, reply));
+                    }
+                },
+                follow: true,
+                poll: Duration::from_millis(1),
+                deadline: Duration::from_secs(5),
+                silence: Duration::from_secs(1),
+                follow_poll: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(report["status"], "SUBMITTING");
+        assert_eq!(report["watching_stopped"], true);
+        assert_eq!(fake.count("GET", &route) - before.unwrap(), 10);
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        assert!(
+            !progress
+                .iter()
+                .any(|s| s.starts_with("Submission confirmed"))
+        );
+        assert!(!progress.iter().any(|s| s.starts_with("Ctrl-C")));
+    }
+}
+
+#[test]
 fn declining_a_retry_creates_nothing() {
     let files = Files::new();
     let fake = Fake::start(ended());

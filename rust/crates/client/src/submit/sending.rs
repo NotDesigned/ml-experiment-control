@@ -318,6 +318,16 @@ pub(super) fn explain_failure(
     }
 }
 
+// The response parser validates the Attempt syntax and execution status.
+pub(super) fn confirmation(current: &Value, project: &str, run: &str, id: &str) -> Option<String> {
+    let attempt = current["attempt_id"].as_str()?;
+    (current["status"] == "VERIFIED"
+        && current["project"] == project
+        && current["run_id"] == run
+        && current["submission_id"] == id)
+        .then(|| format!("Submission confirmed for {project}/{run} ({attempt})."))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watch(
     client: &Client,
@@ -350,12 +360,21 @@ pub(super) fn watch(
             Ok(next)
                 if next["project"] == project
                     && next["run_id"] == run
-                    && next["attempt_id"] == current["attempt_id"] =>
+                    && next["submission_id"] == id
+                    && next["attempt_id"] == current["attempt_id"]
+                    && submissions::consistent_revision(&current, &next) =>
             {
                 current = next;
                 failures = 0;
             }
             _ => failures += 1,
+        }
+    }
+    // Immediate replies were reported at send time. Only a transition out of
+    // delivery can add a confirmation here, before following a long-running job.
+    if previous.is_some() {
+        if let Some(line) = confirmation(&current, project, run, id) {
+            (hooks.progress)(&line);
         }
     }
     if !hooks.follow || current["status"] != "VERIFIED" {

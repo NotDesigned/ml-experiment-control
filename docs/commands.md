@@ -45,6 +45,22 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+While `ml-exp submit` waits for a submission response, it prints elapsed time
+on standard error every five seconds, even without `--wait`. These messages
+make no additional requests. If output stops at “Requesting submission” or
+“Still waiting for submission confirmation”, the job may already exist.
+Check the printed `ml-exp status PROJECT/RUN` command before resubmitting,
+even if another Run has since become the latest one.
+
+When the server returns `VERIFIED` for the requested submission, the CLI also
+prints “Submission confirmed” with the Run and Attempt on standard error.
+With `--wait`, a pending delivery gets this confirmation once polling verifies
+the same Attempt, before job tracking starts. The CLI ignores older execution
+revisions and conflicting statuses at the same revision. Delivery alone is
+not confirmation.
+The job may still be queued or may have ended.
+The final text or JSON report remains on standard output.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a

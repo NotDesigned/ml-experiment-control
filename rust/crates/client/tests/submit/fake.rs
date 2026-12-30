@@ -206,6 +206,9 @@ impl World {
                     return Some((200, self.submission()));
                 }
                 self.status = "EXECUTING";
+                if let Some(release) = self.release_execute.take() {
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 self.next_action = "RECONCILE";
                 if self.lose_execute_reply {
                     return None;
