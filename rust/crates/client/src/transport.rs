@@ -17,8 +17,38 @@ pub(crate) use parts::{fetch_part, rewind_to};
 
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 /// Maximum automatic retries for idempotent read-only GET requests on transient
-/// transport failures or 502/503/504 responses (total attempts = 1 + READ_GET_RETRIES).
+/// transport failures or selected HTTP errors (total attempts = 1 + READ_GET_RETRIES).
 const READ_GET_RETRIES: usize = 2;
+
+fn retry_read_get<T>(
+    timeout: Option<Duration>,
+    mut get: impl FnMut() -> Result<T, Error>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, Error> {
+    if timeout.is_some_and(|t| t <= Duration::from_secs(5)) {
+        return get();
+    }
+    for attempt in 0..READ_GET_RETRIES {
+        match get() {
+            Err(err) if is_retryable_read_error(&err) => {
+                let mut delay = read_retry_backoff(attempt);
+                if let Error::Http(failure) = &err {
+                    if failure.status == 429 && failure.error_code == "READ_BUSY" {
+                        // Keep the GET bounded without retrying earlier than requested.
+                        let seconds = failure.retry_after.unwrap_or_default();
+                        if seconds > 5 {
+                            return Err(err);
+                        }
+                        delay = delay.max(Duration::from_secs(u64::from(seconds)));
+                    }
+                }
+                sleep(delay);
+            }
+            outcome => return outcome,
+        }
+    }
+    get()
+}
 
 fn valid_exec_response(body: &serde_json::Value, result: &serde_json::Value) -> bool {
     let (Some(executor), Some(id), Some(logs), Some(state), Some(exit)) = (
