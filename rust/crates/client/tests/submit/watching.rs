@@ -28,12 +28,53 @@ fn declining_a_retry_creates_nothing() {
 }
 
 #[test]
+fn pai_progress_confirms_only_the_verified_submission_for_this_run() {
+    let files = Files::new();
+    let fake = Fake::start(World::new());
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let submit_once = || {
+        let mut shown = Vec::new();
+        let result = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                confirm: &mut |_| Ok(true),
+                progress: &mut |line| shown.push(line.to_owned()),
+                poll: Duration::from_millis(1),
+                deadline: Duration::from_secs(5),
+                follow: false,
+                silence: Duration::from_millis(30),
+                follow_poll: Duration::from_millis(1),
+            },
+        );
+        (result, shown)
+    };
+    for label in ["Submitted", "Already submitted"] {
+        let (result, shown) = submit_once();
+        assert_eq!(result.unwrap()["status"], "VERIFIED");
+        let receipt = format!("{label} demo/train (attempt-001, {ID}): VERIFIED");
+        assert_eq!(shown.last(), Some(&receipt));
+    }
+    fake.world.lock().unwrap().attempt = "attempt-002";
+    let (_, shown) = submit_once();
+    assert!(!shown.iter().any(|line| line.contains("VERIFIED")));
+    assert_eq!(fake.count("POST", "/execute"), 1);
+}
+
+#[test]
 fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let files = Files::new();
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut shown = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap_err();
+    assert!(shown.last().unwrap().contains("ml-exp status demo/"));
+    assert!(!shown.iter().any(|line| line.contains("VERIFIED")));
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"
