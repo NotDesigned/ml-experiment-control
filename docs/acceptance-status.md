@@ -12,6 +12,9 @@ Run status and Submission GETs read retained evidence; they do not contact the
 provider. The optional background observer and explicit `run reconcile` refresh
 the original cloud job. A concurrent cloud observation may temporarily return
 HTTP 503 `CLOUD_RUN_BUSY`: repeat the same query, without submitting another job.
+When a Submission GET during `submit` returns this error, the CLI can repeat
+the same read up to twice, after 250 ms and 750 ms. Reads with a timeout of
+five seconds or less skip retries. These retries never resend a submission.
 Lock contention is not a frozen-identity failure. Scheduler observation times
 remain unknown where the retained record has no timestamp; PAI image-pull events
 are not yet included in the cached Run summary.

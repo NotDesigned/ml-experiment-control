@@ -4,6 +4,59 @@ use std::net::TcpListener;
 
 mod wire;
 
+#[test]
+fn submit_rechecks_the_same_busy_cloud_submission_within_the_get_budget() {
+    use crate::submissions::{Command, plan};
+
+    let submission = "action-0123456789abcdef";
+    let show = plan(Command::Show { submission }).unwrap();
+    assert!(!show.is_mutation());
+    let busy = || archive_error(503, "CLOUD_RUN_BUSY");
+    let mut replies = [Err(busy()), Ok(submission)].into_iter();
+    let mut delays = Vec::new();
+    let result = retry_get(
+        show.path(),
+        Some(Duration::from_secs(150)),
+        || replies.next().unwrap(),
+        |delay| delays.push(delay),
+    );
+    assert_eq!(result.unwrap(), submission);
+    assert_eq!(delays, [Duration::from_millis(250)]);
+
+    let mut calls = 0;
+    let result = retry_get(
+        show.path(),
+        None,
+        || {
+            calls += 1;
+            Err::<(), _>(busy())
+        },
+        |_| {},
+    );
+    assert_eq!(calls, 3);
+    assert!(matches!(result, Err(Error::Http(f))
+        if f.status == 503 && f.error_code == "CLOUD_RUN_BUSY"));
+
+    let refresh = plan(Command::Refresh { submission }).unwrap();
+    for (path, timeout, error) in [
+        (show.path(), Some(Duration::from_secs(5)), busy()),
+        (refresh.path(), None, busy()),
+        (show.path(), None, archive_error(409, "CLOUD_RUN_BUSY")),
+        (show.path(), None, archive_error(503, "AGENT_OFFLINE")),
+    ] {
+        let mut once = Some(error);
+        assert!(
+            retry_get(
+                path,
+                timeout,
+                || Err::<(), _>(once.take().unwrap()),
+                |_| panic!("unexpected retry"),
+            )
+            .is_err()
+        );
+    }
+}
+
 fn archive_error(status: u16, code: &str) -> Error {
     Error::Http(Box::new(
         ml_exp_core::diagnostic::HttpFailure::from_response(status, Some(code), None, b"{}", "", 0),
