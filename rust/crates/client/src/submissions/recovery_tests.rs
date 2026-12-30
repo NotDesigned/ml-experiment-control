@@ -115,6 +115,16 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
 
 #[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
+    check_execution_recovery(uncertain);
+}
+
+#[test]
+fn lost_execution_recovery_uses_only_the_original_ledger() {
+    check_execution_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+    check_execution_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Response)));
+}
+
+fn check_execution_recovery(failure: fn() -> Error) {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -129,7 +139,7 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
             |request| {
                 if request.is_mutation() {
                     writes += 1;
-                    return Err(uncertain());
+                    return Err(failure());
                 }
                 assert!(request.path().ends_with(ID));
                 response(request, reads.next().unwrap())
@@ -241,6 +251,16 @@ fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
 
 #[test]
 fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
+    check_reconciliation_recovery(uncertain);
+}
+
+#[test]
+fn lost_reconciliation_recovery_uses_only_the_original_ledger() {
+    check_reconciliation_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+    check_reconciliation_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Response)));
+}
+
+fn check_reconciliation_recovery(failure: fn() -> Error) {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -252,7 +272,7 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
                 if request.is_mutation() {
                     assert!(request.path().ends_with("/reconcile"));
                     writes += 1;
-                    return Err(uncertain());
+                    return Err(failure());
                 }
                 assert!(request.path().ends_with(ID));
                 response(request, reads.next().unwrap())

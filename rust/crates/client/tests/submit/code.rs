@@ -184,6 +184,36 @@ fn code_travels_apart_from_what_the_dockerfile_uses() {
 }
 
 #[test]
+fn interrupted_output_identifies_the_run_before_archive_reuse_and_at_dispatch() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let result = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap();
+    let run = result["run_id"].as_str().unwrap();
+    let check = format!("If interrupted, check `ml-exp status demo/{run}` before resubmitting.");
+    let position = |prefix: &str| {
+        shown
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {shown:?}"))
+    };
+    let code = position("Code: reused existing");
+    let context = position("Dockerfile context: reused existing");
+    let request = position("Requesting submission.");
+    assert!(code < context && context < request);
+    assert!(shown[..code].iter().any(|line| line.contains(&check)));
+    assert!(shown[request].contains(&check));
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+}
+
+#[test]
 fn changing_only_code_is_a_new_run_of_the_same_environment() {
     let files = Files::new();
     files.dependencies_only();
