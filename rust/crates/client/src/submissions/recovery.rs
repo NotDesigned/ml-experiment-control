@@ -20,6 +20,10 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // The first GET may race the original request's claim.
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => {
+            (None, Some(error), Recovery::LostReply)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -63,6 +67,7 @@ pub(super) fn observe_ledger(
         // Allow four ten-second auto-submit cycles for overlapping Slurm file delivery.
         Recovery::Delivery => &[3, 7, 10, 10, 10],
         Recovery::Execution | Recovery::Claim => &[3, 6, 9],
+        Recovery::LostReply => &[1, 2],
         Recovery::Once => &[],
     };
     let mut delays = schedule.iter().copied();
@@ -107,7 +112,7 @@ pub(super) fn observe_ledger(
         }
         let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
         let awaiting_commit = match recovery {
-            Recovery::Delivery => {
+            Recovery::Delivery | Recovery::LostReply => {
                 matches!(status, "PREPARED" | "EXECUTING") && snapshot["next_action"] != "REPREPARE"
             }
             Recovery::Execution => matches!(status, "PREPARED" | "EXECUTING"),
@@ -121,6 +126,21 @@ pub(super) fn observe_ledger(
                 wait(std::time::Duration::from_secs(seconds));
                 continue;
             }
+        }
+        // Gate expiry can change next_action without changing the revision.
+        let unsent =
+            status == "BLOCKED" || (status == "PREPARED" && snapshot["next_action"] == "REPREPARE");
+        if let (true, Some(Error::SubmissionOutcomeUnknown(cause))) = (unsent, &recovery_error) {
+            return Err(Error::Submit(format!(
+                "Execute reply unavailable ({cause}). The prepared Submission {submission} \
+                 expired or was blocked, and nothing was submitted. See `ml-exp run renew --help`"
+            )));
+        }
+        if recovery == Recovery::LostReply && status == "PREPARED" {
+            return Err(with_source(
+                "The server record shows no job has been sent yet. Delivery may still be in progress".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         if (recovery_error.is_some()
             && status != "VERIFIED"

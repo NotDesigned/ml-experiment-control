@@ -41,6 +41,19 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+During preparation and submission, `ml-exp submit` prints a scoped
+`ml-exp status PROJECT/RUN` lookup. Progress alone does not confirm acceptance.
+Once the server verifies the submission, stderr shows `Submitted RUN: VERIFIED`
+with the Submission ID before job watching begins. This confirms submission,
+not job success. `Accepted RUN for background submission` means the server owns
+delivery and the scheduler may not have a job yet. The final report stays on stdout.
+If the execute reply is lost, the client reads the same Submission immediately
+and up to twice more while pending, without replaying execute. An unconfirmed
+outcome stops the remaining batch entries. A checked record showing BLOCKED
+or PREPARED with REPREPARE confirms that nothing was submitted, so the batch
+continues. If interrupted or still unconfirmed, check the original Run before
+any new submission.
+
 `ml-exp ps` and `ml-exp list -A` give the total of all matching Runs, not only of the rows
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.

@@ -43,6 +43,8 @@ struct World {
     next_action: &'static str,
     build_failed: bool,
     lose_execute_reply: bool,
+    unsent_after_execute: Option<&'static str>,
+    reuse_archives: bool,
     /// The request is lost on the way, so the server never acts on it.
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
@@ -99,6 +101,8 @@ impl World {
             next_action: "EXECUTE",
             build_failed: false,
             lose_execute_reply: false,
+            unsent_after_execute: None,
+            reuse_archives: false,
             execute_never_arrives: false,
             execute_refused: false,
             delivers_first: false,
@@ -132,7 +136,7 @@ impl World {
     fn submission(&self) -> Value {
         let (state, own) = self.job_states[0];
         let revision = match self.status {
-            "EXECUTING" => 2,
+            "EXECUTING" | "BLOCKED" => 2,
             "RECONCILE_REQUIRED" => 3,
             "VERIFIED" => 4,
             _ => 1,
@@ -201,5 +205,88 @@ impl World {
                     "max_gpu_hours":request["approval"]["max_gpu_hours"]})
             }),
             "training_authorized":false,"scheduler_submitted":false})
+    }
+}
+
+#[test]
+fn default_submit_confirms_reused_archives_on_progress_alone() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.continues_until_ready = 0;
+    let fake = Fake::start(world);
+    let states = files.root.path().join("states");
+    // Capture only the CLI's stderr stream, without rendering the stdout report.
+    let mut lines = Vec::new();
+    let result = submit::run(
+        &fake.client(),
+        &files.spec(),
+        &states,
+        Hooks {
+            confirm: &mut |_| Ok(true),
+            progress: &mut |line| {
+                if line.starts_with("Submitted ") {
+                    let record = submit::latest(&states).unwrap();
+                    assert!(record.unsettled);
+                    assert_eq!(record.submission_id.as_deref(), Some(ID));
+                    assert_eq!(fake.world.lock().unwrap().status, "VERIFIED");
+                    assert_eq!(
+                        line,
+                        format!("Submitted {}: VERIFIED ({ID})", record.run_id)
+                    );
+                }
+                lines.push(line.to_owned());
+            },
+            follow: false,
+            poll: Duration::ZERO,
+            deadline: Duration::from_secs(5),
+            silence: Duration::ZERO,
+            follow_poll: Duration::ZERO,
+        },
+    )
+    .unwrap();
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/refresh"), 0);
+    assert_eq!(result["job_state"], "RUNNING");
+    let mut progress = lines.iter();
+    for prefix in [
+        "Code: reused existing source.",
+        "Dockerfile context: reused existing source.",
+        "Requesting submission.",
+        "Submitted ",
+    ] {
+        assert!(progress.any(|line| line.starts_with(prefix)), "{lines:?}");
+    }
+    assert!(!submit::latest(&states).unwrap().unsettled);
+}
+
+#[test]
+fn lost_reply_with_definitive_non_submission_allows_the_next_run() {
+    for status in ["BLOCKED", "PREPARED"] {
+        let mut first = World::new();
+        first.unsent_after_execute = Some(status);
+        let mut second = World::new();
+        second.action = SECOND;
+        let servers = [Fake::start(first), Fake::start(second)];
+        let mut shown = Vec::new();
+        let results: Vec<_> = submit::batch_outcomes(&servers, |server| {
+            Files::new().drive(server, true, &mut Vec::new(), false, &mut shown)
+        })
+        .collect();
+        assert_eq!(results.len(), 2);
+        assert!(matches!(&results[0].1, Err(Error::Submit(detail))
+            if detail.contains(ID) && detail.contains("nothing was submitted")));
+        let accepted = results[1].1.as_ref().unwrap();
+        assert_eq!(accepted["submission_id"], SECOND);
+        assert_eq!(accepted["status"], "VERIFIED");
+        for server in &servers {
+            assert_eq!(server.count("POST", "/execute"), 1);
+            assert_eq!(server.count("POST", "/reconcile"), 0);
+        }
+        assert!(!shown.iter().any(|line| line.contains(ID)));
+        assert!(shown.iter().any(|line| line.contains(SECOND)));
     }
 }

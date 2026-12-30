@@ -51,6 +51,46 @@ fn uncertain() -> Error {
 }
 
 #[test]
+fn lost_execute_reply_reads_only_the_original_attempt_until_commit() {
+    let mut other = snapshot("VERIFIED", 4);
+    other["attempt_id"] = json!("attempt-002");
+    for last in [snapshot("VERIFIED", 4), other, snapshot("PREPARED", 1)] {
+        let mut reads = [
+            snapshot("PREPARED", 1),
+            snapshot("PREPARED", 1),
+            last.clone(),
+        ]
+        .into_iter();
+        let mut writes = 0;
+        let mut delays = Vec::new();
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                if request.is_mutation() {
+                    writes += 1;
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert!(request.path().ends_with(ID));
+                response(request, reads.next().unwrap())
+            },
+            |delay| delays.push(delay.as_secs()),
+        );
+        assert_eq!(writes, 1);
+        assert_eq!(delays, [1, 2]);
+        if last == snapshot("VERIFIED", 4) {
+            assert_eq!(result.unwrap(), last);
+        } else {
+            assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+        }
+    }
+}
+
+#[test]
 fn uncertain_execute_accepts_only_the_original_verified_attempt() {
     let execute = |read: Result<Value, Error>| {
         let again = read.as_ref().ok().cloned();

@@ -315,14 +315,24 @@ pub(super) fn observe_with(
     current: &Value,
     send: impl FnMut(&Plan) -> Result<Value, Error>,
 ) -> Result<Value, Error> {
-    observe_polling(command, current, send, std::thread::sleep)
+    observe_inner(command, current, send, std::thread::sleep, false)
 }
 
-pub(super) fn observe_polling(
+pub(crate) fn observe_polling(
+    command: Command<'_>,
+    current: &Value,
+    send: impl FnMut(&Plan) -> Result<Value, Error>,
+    wait: impl FnMut(std::time::Duration),
+) -> Result<Value, Error> {
+    observe_inner(command, current, send, wait, true)
+}
+
+fn observe_inner(
     command: Command<'_>,
     current: &Value,
     mut send: impl FnMut(&Plan) -> Result<Value, Error>,
     wait: impl FnMut(std::time::Duration),
+    recover_lost_reply: bool,
 ) -> Result<Value, Error> {
     let (submission, executing) = match &command {
         Command::Execute { submission, .. } => (*submission, true),
@@ -334,6 +344,12 @@ pub(super) fn observe_polling(
     }
     let lookup = plan(Command::Show { submission })?;
     let response = send(&plan(command)?);
+    if executing
+        && !recover_lost_reply
+        && matches!(response, Err(Error::SubmissionOutcomeUnknown(_)))
+    {
+        return response;
+    }
     // Recovery owns only the exact read. It cannot choose another command or replay the write.
     observe_ledger(
         submission,
@@ -349,6 +365,7 @@ pub(super) fn observe_polling(
 pub(super) enum Recovery {
     Once,
     Execution,
+    LostReply,
     Delivery,
     Claim,
 }

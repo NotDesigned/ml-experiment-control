@@ -85,6 +85,18 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
+            ("GET", r) if r.contains("/source-imports/") && self.reuse_archives => {
+                let digest = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({
+                        "source_id":format!("source.{digest}"), "project":self.project,
+                        "tree_digest":format!("sha256:{digest}"),
+                        "observation":{"kind":"archive","sha256":digest},
+                        "registration":{"existing":true}
+                    }),
+                )
+            }
             ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
@@ -138,6 +150,7 @@ impl World {
                     }
                     _ => self.prepared_request = Some(request.clone()),
                 }
+                self.run_id = request["run"]["run_id"].as_str()?.to_owned();
                 let id = ml_exp_core::preparation::id(&project, request["request_id"].as_str()?);
                 (200, json!({"project":project,"preparation_id":id.unwrap()}))
             }
@@ -149,6 +162,9 @@ impl World {
                 let mut value = self.submission();
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);
+                if self.preparation_submission == Some(id) {
+                    value["attempt_id"] = json!("attempt-001");
+                }
                 value["confirmation"] = json!(format!("EXECUTE {id}"));
                 // Slurm's view has the latest state; a cloud view waits for a refresh.
                 if !self.cloud && self.polling && self.status == "VERIFIED" {
@@ -195,6 +211,11 @@ impl World {
                 (200, self.submission())
             }
             ("POST", r) if r.ends_with("/execute") => {
+                if let Some(status) = self.unsent_after_execute {
+                    self.status = status;
+                    self.next_action = "REPREPARE";
+                    return None;
+                }
                 if self.execute_never_arrives {
                     return None;
                 }
