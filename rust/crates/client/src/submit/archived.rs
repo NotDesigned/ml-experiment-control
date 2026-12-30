@@ -360,8 +360,9 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
+    let current = request_submission(&spec.project, &plan.run_id, &id, hooks.progress, || {
+        send(client, &id, health)
+    })?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
     remember(
@@ -389,4 +390,80 @@ pub(super) fn run_with_archive(
         report["backfill_hint"] = json!(message);
     }
     Ok(report)
+}
+
+fn request_submission(
+    project: &str,
+    run: &str,
+    id: &str,
+    progress: &mut dyn FnMut(&str),
+    send_once: impl FnOnce() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    progress(&format!(
+        "Requesting submission. If interrupted, check `ml-exp status {project}/{run}` before resubmitting."
+    ));
+    let current = send_once()?;
+    // The submission reply validator binds the attempt to this action.
+    if let Some(attempt) = current["attempt_id"].as_str().filter(|_| {
+        current["status"] == "VERIFIED"
+            && current["submission_id"] == id
+            && current["project"] == project
+            && current["run_id"] == run
+    }) {
+        progress(&format!(
+            "Submission confirmed for {project}/{run} ({attempt})."
+        ));
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_confirms_only_the_verified_submission_without_waiting_for_job_output() {
+        let verified = json!({
+            "project": "demo", "run_id": "sample", "submission_id": "action-a",
+            "attempt_id": "attempt-002", "status": "VERIFIED",
+            "cloud_observation": {"observation": {"state": "QUEUED"}}
+        });
+        let capture = |reply: Result<Value, Error>| {
+            let mut lines = Vec::new();
+            let result = request_submission(
+                "demo",
+                "sample",
+                "action-a",
+                &mut |line| lines.push(line.to_owned()),
+                || reply,
+            );
+            assert!(lines[0].contains("ml-exp status demo/sample"));
+            assert!(lines[0].contains("before resubmitting"));
+            (result, lines)
+        };
+        let (result, lines) = capture(Ok(verified.clone()));
+        assert_eq!(result.unwrap(), verified);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[1],
+            "Submission confirmed for demo/sample (attempt-002)."
+        );
+
+        for (field, other) in [
+            ("status", "EXECUTING"),
+            ("status", "RECONCILE_REQUIRED"),
+            ("project", "other"),
+            ("run_id", "other"),
+            ("submission_id", "action-b"),
+        ] {
+            let mut snapshot = verified.clone();
+            snapshot[field] = json!(other);
+            let (result, lines) = capture(Ok(snapshot.clone()));
+            assert_eq!(result.unwrap(), snapshot);
+            assert_eq!(lines.len(), 1);
+        }
+        let (result, lines) = capture(Err(Error::Response));
+        assert!(matches!(result, Err(Error::Response)));
+        assert_eq!(lines.len(), 1);
+    }
 }
