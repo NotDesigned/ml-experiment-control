@@ -2,6 +2,52 @@
 use super::*;
 
 #[test]
+fn pai_ready_slots_do_not_prove_quota_eligibility() {
+    let running = json!({"Workloads": [
+        {"WorkloadId": "mine", "Status": "Dequeued", "WorkloadStatus": "Running",
+         "UserId": "owner", "Resource": {"GPU": "7"}, "UseOversoldResource": false},
+        {"WorkloadId": "other", "Status": "Dequeued", "WorkloadStatus": "Running",
+         "UserId": "peer", "Resource": {"GPU": "52"}, "UseOversoldResource": false}
+    ]});
+    let waiting = json!({"Workloads": [
+        {"WorkloadId": "waiting", "Status": "Enqueued", "WorkloadStatus": "Queuing",
+         "UserId": "owner", "Resource": {"GPU": "2"}, "Code": "CheckSelfQuotaFailed",
+         "Reason": "GuaranteedCheckSelfFail"}
+    ]});
+    let nodes = json!({"Nodes": [
+        {"NodeName": "rg-sample", "NodeStatus": "Ready", "IsBound": true,
+         "AllocatableGPU": "8", "RequestGPU": "4"}
+    ]});
+    let summary = ml_exp_core::cloud::pai::quota_capacity_summary_with_quota(
+        Some(&running),
+        Some(&waiting),
+        Some(&nodes),
+        5,
+        Some(64),
+        Some("owner"),
+        Some(8),
+        None,
+        &[],
+    );
+    let rendered = backend_summary(&json!({
+        "executor_id": "pai-sample", "status": "OBSERVED",
+        "data": {
+            "source": "pai-quota",
+            "resources": {"gpus": {"total": 64, "allocated": 59, "unallocated": 5}},
+            "queue_summary": summary
+        }
+    }));
+    assert!(
+        rendered.contains("Workspace Pool: 5 free / 64 total"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("sample(Ready 4/8g)"), "{rendered}");
+    assert!(rendered.contains("personal guaranteed cap reached for queued 2g job"));
+    assert!(rendered.contains("allow_idle permits preemptible use but can still queue"));
+    assert!(!rendered.contains("use --allocation allow_idle"));
+}
+
+#[test]
 fn concise_status_guides_unconfirmed_submission_only() {
     let mut value = json!({
         "project": "sample",

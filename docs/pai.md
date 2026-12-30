@@ -73,6 +73,13 @@ ml-exp submit . --gpus 8 --time 8h --allocation guaranteed -- python train.py
 
 Both job-level permission and policy are set. A node policy alone does not enable
 idle resources. `UseOversoldResource` reports actual allocation, not permission.
+
+The backend view shows a snapshot. Free GPUs on a Ready node indicate space,
+but PAI still checks quota and placement eligibility. `allow_idle` permits
+preemptible placement and can still queue with `GuaranteedCheckSelfFail`.
+Check the personal cap and shared guaranteed balance separately. A shortage
+of free GPUs on a node alone does not establish a shared quota shortage.
+
 Priority is an integer from 1 to 9, with larger values scheduled at higher
 priority. The catalogue advertises these options. Slurm refuses `scheduling` altogether.
 
