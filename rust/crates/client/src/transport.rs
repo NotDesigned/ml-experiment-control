@@ -197,6 +197,36 @@ fn open_archive_with_retry<T>(
     open()
 }
 
+// Reading a committed Submission can contend with a provider call holding
+// the effects journal lock. Only repeat the same GET, never the operation.
+fn retry_get<T>(
+    path: &str,
+    timeout: Option<Duration>,
+    mut read: impl FnMut() -> Result<T, Error>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, Error> {
+    if timeout.is_some_and(|t| t <= Duration::from_secs(5)) {
+        return read();
+    }
+    let submission = path
+        .rsplit_once("/api/submissions/")
+        .is_some_and(|(_, id)| ml_exp_core::operations::validate_action_id(id).is_ok());
+    for attempt in 0..READ_GET_RETRIES {
+        match read() {
+            Err(err)
+                if is_retryable_read_error(&err)
+                    || (submission
+                        && matches!(&err, Error::Http(f)
+                    if f.status == 503 && f.error_code == "CLOUD_RUN_BUSY")) =>
+            {
+                sleep(read_retry_backoff(attempt));
+            }
+            outcome => return outcome,
+        }
+    }
+    read()
+}
+
 fn is_retryable_read_error(err: &Error) -> bool {
     match err {
         Error::Transport => true,
