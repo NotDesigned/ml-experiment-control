@@ -101,7 +101,7 @@ ml-exp results exp-baseline                      # verify & unpack files to ./re
 To stop, retry or remove an Attempt's state, follow the
 [recovery guide](recovery.md#cancel-or-retry-an-exact-attempt).
 
-If a job ended before its result archive was published, `ml-exp results exp-baseline --collect` publishes it via a zero-GPU collector job without rerunning training.
+If a cloud job ended before its result archive was published, `ml-exp results exp-baseline --collect --list` requests zero-GPU collection without rerunning training and waits for the verified file list. With `--collect` alone, `COLLECTING` means publication is still pending.
 
 **Idempotency & sweeps.** Repeating the exact same `submit` command reconciles the existing Run without duplicating jobs. Change the `<RUN>` name, parameters, `--seed`, or `--seeds 0,1,2` for new experiments.
 

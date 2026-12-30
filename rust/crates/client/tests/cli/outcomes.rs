@@ -232,6 +232,157 @@ fn a_run_that_cannot_be_cancelled_does_not_keep_the_others_running() {
     assert!(stdout.contains("Failed for p/b:"), "{stdout}");
 }
 
+const OLD: &str = "action-0000000000000001";
+const CURRENT: &str = "action-0000000000000002";
+const LOOKUP: &str = "GET /api/experiments/sample/trial/submissions";
+
+fn stale_results_cache(root: &Path) -> std::path::PathBuf {
+    let dir = root.join("runs/sample/trial");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cached = json!({"project":"sample","run_id":"trial","submission_id":OLD});
+    write_atomic(
+        &dir.join("latest.json"),
+        &serde_json::to_vec(&cached).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        ml_exp_client::submit::latest(&dir)
+            .unwrap()
+            .submission_id
+            .as_deref(),
+        Some(OLD)
+    );
+    dir
+}
+
+fn published_results(action: &str, attempt: &str) -> Value {
+    use ml_exp_core::artifacts::{
+        ArchiveReceipt,
+        publication::{Bundle, CONTRACT, State},
+    };
+    let sha = "a".repeat(64);
+    let state = State::new(Bundle {
+        contract: CONTRACT.into(),
+        intent_sha256: format!("sha256:{}", "b".repeat(64)),
+        config_sha256: format!("sha256:{}", "c".repeat(64)),
+        archive: ArchiveReceipt {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt_id: attempt.into(),
+            object_key: format!("sample/trial/{attempt}/{sha}.tar"),
+            sha256: sha,
+            bytes: 1024,
+            files: vec![],
+        },
+        skipped: Default::default(),
+    })
+    .unwrap();
+    json!({"submission_id":action,"state":state,
+        "download_available":true,"scheduler_mutation_performed":false})
+}
+
+#[test]
+fn current_results_follow_discovery_even_when_cache_replacement_fails() {
+    use ml_exp_client::{Client, Error, artifacts, submit};
+    for current_published in [true, false] {
+        for block_write in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = stale_results_cache(temp.path());
+            let pointer = dir.join("latest.json");
+            let base = serve(move |request| {
+                if request == LOOKUP {
+                    if block_write {
+                        // The stale record was readable at lookup. A directory now
+                        // prevents atomic replacement even for a privileged test user.
+                        std::fs::rename(&pointer, dir.join("previous.json")).unwrap();
+                        std::fs::create_dir(&pointer).unwrap();
+                    }
+                    return (
+                        200,
+                        json!({"project":"sample","run_id":"trial","submissions":[{
+                        "project":"sample","run_id":"trial","attempt_id":"attempt-002",
+                        "submission_id":CURRENT}]}),
+                    );
+                }
+                let (id, attempt) =
+                    if request == format!("GET /api/submissions/{CURRENT}/artifacts") {
+                        (CURRENT, "attempt-002")
+                    } else if request == format!("GET /api/submissions/{OLD}/artifacts") {
+                        (OLD, "attempt-001")
+                    } else {
+                        return (400, json!({"code":"UNEXPECTED_REQUEST"}));
+                    };
+                if (id == CURRENT) == current_published {
+                    (200, published_results(id, attempt))
+                } else {
+                    (409, json!({"code":"ARTIFACT_NOT_PUBLISHED"}))
+                }
+            });
+            let client = Client::new(&base, "synthetic-token".into()).unwrap();
+            let selected =
+                submit::result_submission(&client, temp.path(), None, None, "sample/trial", None)
+                    .unwrap();
+            let id = selected.submission_id.unwrap();
+            assert_eq!(id, CURRENT);
+            let cache = temp.path().join("runs/sample/trial");
+            if block_write {
+                assert!(cache.join("latest.json").is_dir());
+            } else {
+                assert_eq!(
+                    submit::latest(&cache).unwrap().submission_id.as_deref(),
+                    Some(CURRENT)
+                );
+            }
+            let result =
+                artifacts::observe(&client, &id, false, &health(&["native-artifacts.v1"]).1);
+            if current_published {
+                assert_eq!(
+                    result.unwrap()["state"]["bundle"]["archive"]["attempt_id"],
+                    "attempt-002"
+                );
+            } else {
+                assert!(matches!(result, Err(Error::Http(failure))
+                    if failure.status == 409 && failure.error_code == "ARTIFACT_NOT_PUBLISHED"));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_failed_discovery_can_use_cached_results() {
+    use ml_exp_client::{Client, Error, submit};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = stale_results_cache(temp.path());
+    for failed in [false, true] {
+        let base = serve(move |request| {
+            assert_eq!(request, LOOKUP);
+            if failed {
+                (404, json!({"code":"NOT_FOUND"}))
+            } else {
+                (
+                    200,
+                    json!({"project":"sample","run_id":"trial","submissions":[]}),
+                )
+            }
+        });
+        let client = Client::new(&base, "synthetic-token".into()).unwrap();
+        let selected =
+            submit::result_submission(&client, temp.path(), Some("sample"), None, "trial", None);
+        if failed {
+            assert_eq!(selected.unwrap().submission_id.as_deref(), Some(OLD));
+        } else {
+            assert!(
+                matches!(selected, Err(Error::Submit(message)) if message.contains("no submission"))
+            );
+        }
+        assert_eq!(
+            submit::latest(&dir).unwrap().submission_id.as_deref(),
+            Some(OLD)
+        );
+    }
+}
+
 #[test]
 fn a_collector_that_failed_ends_the_command_at_once() {
     let action = "action-dddddddddddddddd";

@@ -187,6 +187,24 @@ fn shared_sensitive_keys_quoted_credentials_and_numeric_token_echo_never_enter_d
     }
 }
 
+#[test]
+fn unpublished_cloud_results_distinguish_a_request_from_verified_publication() {
+    let code = "ARTIFACT_NOT_PUBLISHED";
+    let body = br#"{"detail":"archive pending, query status before retrying (sample-marker)"}"#;
+    let message =
+        HttpFailure::from_response(409, Some(code), None, body, "sample-marker", 0).to_string();
+    assert!(message.contains("HTTP 409 ARTIFACT_NOT_PUBLISHED"));
+    assert!(message.contains("query status before retrying"));
+    assert!(!message.contains("sample-marker"));
+    assert!(message.contains("COLLECTING"));
+    assert!(message.contains("`ml-exp results RUN --collect --list`"));
+    assert!(message.contains("--attempt"));
+
+    let fallback = HttpFailure::from_response(409, Some(code), None, b"{}", "", 0).to_string();
+    assert!(fallback.contains("the results have not been published"));
+    assert!(fallback.contains("--collect --list"));
+}
+
 /// PAI and Slurm have different codes for this, and the user has the same thing to do.
 #[test]
 fn unpublished_results_name_the_command_that_publishes_them() {

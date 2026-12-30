@@ -47,7 +47,18 @@ in `--json`, covers only the active ones and does not add up to `summary.total_r
 
 ### Jobs that a command waits for
 
-`exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
+Without `--attempt`, `results RUN` uses the current Submission returned by a successful
+lookup even if the local cache still points to an older Attempt. It never searches
+older Attempts for a published archive when the current one is pending.
+If the server returns no Submission, the command stops before reading an archive,
+collecting results or setting `--keep-state`. Only a failed lookup can fall back
+to a cached Submission for the same project and Run.
+
+`results RUN --collect` can return `COLLECTING` on cloud. `results RUN --collect --list`
+waits for the verified archive and exits nonzero if publication times out or both jobs
+end without publishing. Use the same project and `--attempt` throughout.
+
+`exec`, `attach-eval`, `data sync`, `wait` and `cancel` exit with a
 nonzero status when the job failed, was not confirmed, or still runs when the command
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.

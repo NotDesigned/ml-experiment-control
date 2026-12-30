@@ -88,13 +88,24 @@ pub fn result_submission(
     attempt: Option<&str>,
 ) -> Result<Latest, Error> {
     let Some(id) = attempt else {
-        return latest(&sync_run_directory(
-            client,
-            directory,
-            project,
-            default_project,
-            raw,
-        )?);
+        // Cache refresh is best effort. Only a failed lookup may use a cached
+        // submission, never a successful lookup with an empty list.
+        return match lookup_named(client, directory, project, default_project, raw)? {
+            NamedRun::Record(_, Some(current)) => Ok(current),
+            NamedRun::Record(dir, None) => {
+                let cached = latest(&dir)?;
+                if run_records(directory, &cached.project, &cached.run_id) != dir
+                    || identity::validate_id(&cached.project).is_err()
+                    || identity::validate_id(&cached.run_id).is_err()
+                {
+                    return Err(Error::Response);
+                }
+                Ok(cached)
+            }
+            NamedRun::Unsubmitted { project, run, .. } => Err(Error::Submit(format!(
+                "Run `{project}/{run}` has no submission yet"
+            ))),
+        };
     };
     identity::validate_attempt(id).map_err(|_| {
         Error::Submit("use --attempt attempt-001 (or another exact Attempt ID)".into())
@@ -148,7 +159,7 @@ pub fn sync_run_directory(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => Ok(dir),
+        NamedRun::Record(dir, _) => Ok(dir),
         NamedRun::Unsubmitted {
             project,
             run,
@@ -162,7 +173,7 @@ pub fn sync_run_directory(
 }
 
 pub(super) enum NamedRun {
-    Record(PathBuf),
+    Record(PathBuf, Option<Latest>),
     Unsubmitted {
         project: String,
         run: String,
@@ -182,13 +193,13 @@ pub(super) fn lookup_named(
         .map_err(|_| Error::Submit(format!("{run} is not a valid Run name")))?;
     let local_dir = run_directory(directory, inline_proj.or(default_project), run).ok();
     let project = inline_proj
+        .or(default_project)
         .map(str::to_owned)
         .or_else(|| {
             local_dir
                 .as_deref()
                 .and_then(|d| latest(d).ok().map(|l| l.project))
         })
-        .or_else(|| default_project.map(str::to_owned))
         .or_else(|| latest(directory).ok().map(|l| l.project))
         .ok_or_else(|| {
             Error::Submit(format!(
@@ -208,17 +219,21 @@ pub(super) fn lookup_named(
         Err(err) => match local_dir {
             Some(dir) => {
                 eprintln!("warning: submission lookup failed ({err}), using cached record");
-                return Ok(NamedRun::Record(dir));
+                return Ok(NamedRun::Record(dir, None));
             }
             None => return Err(err),
         },
     };
     {
-        if let Some(sub_id) = resp["submissions"]
-            .as_array()
-            .and_then(|arr| arr.last())
-            .and_then(|row| row["submission_id"].as_str())
-        {
+        if let Some(row) = resp["submissions"].as_array().and_then(|rows| rows.last()) {
+            let sub_id = row["submission_id"].as_str().ok_or(Error::Response)?;
+            for scope in [&resp, row] {
+                if scope.get("project").is_some_and(|v| v != project.as_str())
+                    || scope.get("run_id").is_some_and(|v| v != run)
+                {
+                    return Err(Error::Response);
+                }
+            }
             let own = run_records(records_root(directory), &project, run);
             // Finding a Submission does not tell this machine what became of its own send.
             let unsettled = latest(&own).is_ok_and(|known| {
@@ -236,7 +251,7 @@ pub(super) fn lookup_named(
                     let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
                 }
             }
-            return Ok(NamedRun::Record(own));
+            return Ok(NamedRun::Record(own, Some(rec)));
         }
     }
 
@@ -268,7 +283,7 @@ pub fn cancel_named(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => {
+        NamedRun::Record(dir, _) => {
             let record = latest(&dir)?;
             return Ok((record.run_id, cancel(client, &dir, hooks)?));
         }
