@@ -36,26 +36,29 @@ pub fn metrics_compare_at_steps(
         return format!("No matching metric points for keys: {}", keys.join(", "));
     }
 
-    // Strip shared run prefix (at `-`/`_` boundary) when comparing >= 2 long Run names
-    // so headers stay compact and never collide after truncation.
-    let shared_prefix = if runs.len() >= 2 {
-        let first = runs[0].0.as_bytes();
+    // Qualified labels must keep their Project even if it starts with the same prefix.
+    let bare: Vec<_> = runs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !name.contains('/'))
+        .collect();
+    let shared_prefix = if bare.len() >= 2 {
+        let first = bare[0];
         let mut common_len = first.len();
-        for (name, _) in &runs[1..] {
-            let bytes = name.as_bytes();
-            common_len = common_len.min(bytes.len());
-            for i in 0..common_len {
-                if first[i] != bytes[i] {
-                    common_len = i;
-                    break;
-                }
-            }
+        for name in &bare[1..] {
+            common_len = first.as_bytes()[..common_len]
+                .iter()
+                .zip(name.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
         }
-        let raw_prefix = &runs[0].0[..common_len];
-        // Cut back to a `-` or `_` separator so suffixes remain readable words.
-        let cut = raw_prefix.rfind(['-', '_']).map(|i| i + 1).unwrap_or(0);
-        if cut >= 8 && runs.iter().all(|(n, _)| n.len() > cut) {
-            &runs[0].0[..cut]
+        // Only cut at an ASCII separator, even if the matching bytes end mid-character.
+        let cut = first.as_bytes()[..common_len]
+            .iter()
+            .rposition(|&b| matches!(b, b'-' | b'_'))
+            .map_or(0, |i| i + 1);
+        if cut >= 8 && bare.iter().all(|name| name.len() > cut) {
+            &first[..cut]
         } else {
             ""
         }
@@ -63,7 +66,11 @@ pub fn metrics_compare_at_steps(
         ""
     };
     fn short_run<'a>(name: &'a str, shared_prefix: &str) -> &'a str {
-        name.strip_prefix(shared_prefix).unwrap_or(name)
+        if name.contains('/') {
+            name
+        } else {
+            name.strip_prefix(shared_prefix).unwrap_or(name)
+        }
     }
 
     let is_markdown = !exact_steps.is_empty();
@@ -85,7 +92,7 @@ pub fn metrics_compare_at_steps(
         header_notes.push(format!("Metric: {}", keys[0]));
         for (run_name, _) in runs {
             let label = short_run(run_name, shared_prefix);
-            headers.push(if is_markdown {
+            headers.push(if is_markdown || label.contains('/') {
                 label.to_owned()
             } else {
                 truncate_cell(label, 36)
@@ -95,7 +102,7 @@ pub fn metrics_compare_at_steps(
         for (run_name, _) in runs {
             let label = short_run(run_name, shared_prefix);
             for k in &keys {
-                if is_markdown {
+                if is_markdown || label.contains('/') {
                     headers.push(format!("{label}:{k}"));
                 } else {
                     // Never truncate the metric name; only shorten the run part if needed.
