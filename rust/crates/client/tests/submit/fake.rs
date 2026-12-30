@@ -85,6 +85,17 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
+            ("GET", r) if self.archives_ready && r.contains("/source-imports/") => {
+                let digest = r.rsplit('/').next()?;
+                let project = r.split('/').nth(3)?;
+                (
+                    200,
+                    json!({"source_id":format!("source.{digest}"),"project":project,
+                        "tree_digest":format!("sha256:{digest}"),
+                        "observation":{"kind":"archive","sha256":digest},
+                        "registration":{"existing":true}}),
+                )
+            }
             ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
@@ -150,6 +161,11 @@ impl World {
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);
                 value["confirmation"] = json!(format!("EXECUTE {id}"));
+                // Return the claim once before the original request commits.
+                if self.verify_after_claim_read && self.status == "EXECUTING" {
+                    self.status = "VERIFIED";
+                    self.next_action = "NONE";
+                }
                 // Slurm's view has the latest state; a cloud view waits for a refresh.
                 if !self.cloud && self.polling && self.status == "VERIFIED" {
                     self.advance_job();

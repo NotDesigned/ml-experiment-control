@@ -43,6 +43,7 @@ struct World {
     next_action: &'static str,
     build_failed: bool,
     lose_execute_reply: bool,
+    verify_after_claim_read: bool,
     /// The request is lost on the way, so the server never acts on it.
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
@@ -66,6 +67,7 @@ struct World {
     code_delivery: bool,
     /// The Runtime the client asks about has been built already.
     runtime_ready: bool,
+    archives_ready: bool,
     /// A failed provider read keeps the old state beside this.
     provider_read_failing: bool,
     prepare_never_arrives: bool,
@@ -99,6 +101,7 @@ impl World {
             next_action: "EXECUTE",
             build_failed: false,
             lose_execute_reply: false,
+            verify_after_claim_read: false,
             execute_never_arrives: false,
             execute_refused: false,
             delivers_first: false,
@@ -112,6 +115,7 @@ impl World {
             prepared_request: None,
             code_delivery: false,
             runtime_ready: false,
+            archives_ready: false,
             provider_read_failing: false,
             prepare_never_arrives: false,
             job_states: vec![("RUNNING", "Running"), ("SUCCEEDED", "Succeeded")],

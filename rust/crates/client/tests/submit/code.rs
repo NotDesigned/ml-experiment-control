@@ -222,6 +222,41 @@ fn changing_only_code_is_a_new_run_of_the_same_environment() {
 }
 
 #[test]
+fn interrupted_submit_identifies_the_run_before_archive_reuse_and_at_dispatch() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.archives_ready = true;
+    world.lose_execute_reply = true;
+    world.verify_after_claim_read = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let result = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap();
+    let run = result["run_id"].as_str().unwrap();
+    let check = format!("If interrupted, check `ml-exp status demo/{run}` before resubmitting.");
+    let position = |prefix: &str| {
+        shown
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap()
+    };
+    let code = position("Code: reused existing");
+    let context = position("Dockerfile context: reused existing");
+    let request = position("Requesting submission.");
+    assert!(code < context && context < request);
+    assert!(shown[..code].iter().any(|line| line.contains(&check)));
+    assert!(shown[request].contains(&check));
+    assert_eq!(result["status"], "VERIFIED");
+    assert!(submit::report(&result).starts_with(&format!("Submitted {run}:")));
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+}
+
+#[test]
 fn a_built_environment_is_reported_as_reused_with_nothing_new_to_ask_for() {
     let files = Files::new();
     files.dependencies_only();
