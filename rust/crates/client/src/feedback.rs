@@ -233,6 +233,42 @@ fn classify(
                     format!("HTTP {} {}", f.status, code(&f.error_code)),
                 )
             }
+            Error::Submit(s) if command == "submit" => {
+                // File diagnostics may quote arbitrary input, including option names.
+                let mut label = match s.as_str() {
+                    "the experiment file is not a JSON object" => {
+                        "SUBMIT_FILE_INVALID_JSON_OBJECT".into()
+                    }
+                    detail if detail.starts_with("the experiment file is not usable: ") => {
+                        "SUBMIT_FILE_INVALID_SCHEMA".into()
+                    }
+                    "run.scheduling in the file is not an object" => {
+                        "SUBMIT_SCHEDULING_INVALID".into()
+                    }
+                    "run.mlflow in the file is not an object" => "SUBMIT_MLFLOW_INVALID".into(),
+                    "run.wandb in the file is not an object" => "SUBMIT_WANDB_INVALID".into(),
+                    "--keep-state cannot be combined with --auto-purge-state" => {
+                        "SUBMIT_OPTION_CONFLICT".into()
+                    }
+                    _ => validation_label(command, s),
+                };
+                if label == "SUBMIT_VALIDATION" {
+                    if let Some((executor, reason)) = s.split_once(' ') {
+                        match reason {
+                            "cannot enforce --shared-data read-only mounts"
+                            | "Slurm launcher cannot enforce --shared-data read-only mounts; use an Apptainer executor"
+                            | "(Slurm) does not support --checkpoint-glob with the requested archive policy. Check executor capabilities or choose a scanning executor." => {
+                                label = "SUBMIT_CAPABILITY_UNSUPPORTED".into();
+                            }
+                            _ if ["slurm", "baremetal", "agent"].iter().any(|kind| {
+                                reason == format!("is a {kind} executor, which has no priority choice (hint: remove run.scheduling.priority when targeting {executor})")
+                            }) => label = "SUBMIT_SCHEDULING_UNSUPPORTED".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                ("friction", label)
+            }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
             Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
