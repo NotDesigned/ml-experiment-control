@@ -1,6 +1,27 @@
 //! Recover an uncertain result with exact reads only.
 use super::*;
 
+fn revision_conflict(previous: u64, prior_status: &str, observed: u64, status: &str) -> bool {
+    observed < previous
+        || (observed == previous && status != prior_status)
+        || (prior_status == "EXECUTING" && status == "PREPARED")
+        || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
+}
+
+pub(crate) fn consistent_revision(current: &Value, next: &Value) -> bool {
+    match (
+        current["execution"]["revision"].as_u64(),
+        current["status"].as_str(),
+        next["execution"]["revision"].as_u64(),
+        next["status"].as_str(),
+    ) {
+        (Some(previous), Some(prior), Some(observed), Some(status)) => {
+            !revision_conflict(previous, prior, observed, status)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn observe_ledger(
     submission: &str,
     executing: bool,
@@ -95,11 +116,7 @@ pub(super) fn observe_ledger(
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
-        if observed < previous
-            || (observed == previous && status != prior_status)
-            || (prior_status == "EXECUTING" && status == "PREPARED")
-            || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
-        {
+        if revision_conflict(previous, &prior_status, observed, status) {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
         if executing && dispatch_phase(&snapshot).is_some() {

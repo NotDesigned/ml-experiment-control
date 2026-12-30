@@ -32,6 +32,112 @@ const SECOND: &str = "action-fedcba9876543210";
 const RUNTIME: &str = "runtime.3333333333333333333333333333333333333333333333333333333333333333";
 const IMAGE: &str = "docker.io/library/python@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
+#[test]
+fn resuming_confirms_once_after_a_verified_read_or_reconciliation() {
+    for (status, action, reconciles) in [
+        ("VERIFIED", "NONE", 0),
+        ("RECONCILE_REQUIRED", "RECONCILE", 1),
+    ] {
+        for follow in [false, true] {
+            let files = Files::new();
+            let mut world = World::new();
+            world.prepared = true;
+            world.continues = 2;
+            world.status = status;
+            world.next_action = action;
+            let mut spec = files.spec();
+            spec.run_id = Some(world.run_id.clone());
+            let fake = Fake::start(world);
+            let mut lines = Vec::new();
+            let report = submit::run(
+                &fake.client(),
+                &spec,
+                &files.root.path().join("states"),
+                Hooks {
+                    follow,
+                    progress: &mut |line| lines.push(line.to_owned()),
+                    ..quiet(&mut |_| panic!("unexpected submission prompt"))
+                },
+            )
+            .unwrap();
+            assert_eq!(report["already_submitted"], true);
+            assert_eq!(report["status"], "VERIFIED");
+            assert_eq!(report["submission_id"], ID);
+            assert_eq!(fake.count("POST", "/execute"), 0);
+            assert_eq!(fake.count("POST", "/reconcile"), reconciles);
+            let mut confirmations = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.starts_with("Submission confirmed"));
+            let (index, line) = confirmations.next().unwrap();
+            assert_eq!(line, "Submission confirmed for demo/train (attempt-001).");
+            assert!(confirmations.next().is_none());
+            if follow {
+                assert!(lines[index + 1..].iter().any(|s| s.starts_with("Ctrl-C")));
+            }
+        }
+    }
+}
+
+#[test]
+fn submit_without_wait_rejects_a_foreign_first_read_even_when_resuming() {
+    for saved in [false, true] {
+        for (field, other) in [
+            ("project", "other-project"),
+            ("run_id", "other-run"),
+            ("attempt_id", "attempt-002"),
+        ] {
+            let files = Files::new();
+            let states = files.root.path().join("states");
+            let mut world = World::new();
+            let mut spec = files.spec();
+            spec.run_id = Some(world.run_id.clone());
+            world.prepared = saved;
+            world.continues = 2;
+            world.status = "VERIFIED";
+            world.next_action = "NONE";
+            let mut reply = world.submission();
+            reply[field] = json!(other);
+            world
+                .pages
+                .insert(format!("/api/submissions/{ID}"), (200, reply));
+            let fake = Fake::start(world);
+            let mut lines = Vec::new();
+            let result = submit::run(
+                &fake.client(),
+                &spec,
+                &states,
+                Hooks {
+                    progress: &mut |line| lines.push(line.to_owned()),
+                    ..quiet(&mut |_| Ok(true))
+                },
+            );
+            assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("Submission not confirmed.")
+                        && line.contains("ml-exp status demo/train"))
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("Submission confirmed"))
+            );
+            assert_eq!(fake.count("POST", "/execute"), 0);
+            assert_eq!(fake.count("POST", "/reconcile"), 0);
+            if saved {
+                assert_eq!(fake.mutations(), 0);
+                assert!(submit::latest(&states).is_err());
+            } else {
+                let pending = submit::latest(&states).unwrap();
+                assert!(pending.unsettled);
+                assert_eq!(pending.submission_id.as_deref(), Some(ID));
+            }
+        }
+    }
+}
+
 /// What the fake server knows. `None` as a reply closes the socket without answering.
 struct World {
     client_versions: Option<Value>,
@@ -47,6 +153,7 @@ struct World {
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
     execute_refused: bool,
+    release_execute: Option<std::sync::mpsc::Receiver<()>>,
     /// The server accepts a dispatch and delivers files before it submits the job.
     delivers_first: bool,
     /// The answer to a request to continue the Run.
@@ -101,6 +208,7 @@ impl World {
             lose_execute_reply: false,
             execute_never_arrives: false,
             execute_refused: false,
+            release_execute: None,
             delivers_first: false,
             continuation: None,
             cloud: true,

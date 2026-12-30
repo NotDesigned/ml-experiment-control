@@ -2,6 +2,57 @@
 use super::*;
 
 #[test]
+fn delivery_rejects_stale_and_conflicting_verification_until_the_read_limit() {
+    let delivery = ml_exp_core::slurm::delivery::DispatchPhase::DeliveringCode.label();
+    // The pending PREPARED response has revision 1.
+    for revision in [0, 1] {
+        let mut world = World::new();
+        world.cloud = false;
+        world.delivers_first = true;
+        let (report, progress) = Fake::watch_conflict(world, delivery, |reply| {
+            reply["execution"]["revision"] = json!(revision);
+        });
+        assert_eq!(report["status"], "SUBMITTING");
+        assert_eq!(report["watching_stopped"], true);
+        assert!(
+            !progress
+                .iter()
+                .any(|s| s.starts_with("Submission confirmed"))
+        );
+        assert!(!progress.iter().any(|s| s.starts_with("Ctrl-C")));
+    }
+}
+
+#[test]
+fn confirmed_submission_keeps_its_last_trusted_state_when_follow_reads_conflict() {
+    for cloud in [true, false] {
+        for (field, value) in [
+            ("/execution/revision", json!(3)),
+            ("/attempt_id", json!("attempt-002")),
+            ("/project", json!("other-project")),
+            ("/run_id", json!("other-run")),
+        ] {
+            let mut world = World::new();
+            world.cloud = cloud;
+            let (report, progress) = Fake::watch_conflict(world, "Ctrl-C", |reply| {
+                *reply.pointer_mut(field).unwrap() = value.clone();
+            });
+            assert_eq!(report["status"], "VERIFIED");
+            assert_eq!(report["job_state"], "RUNNING");
+            assert_eq!(report["job_over"], false);
+            assert_eq!(report["watching_stopped"], true);
+            assert!(submit::failure(&report).is_some());
+            assert!(
+                progress
+                    .iter()
+                    .any(|s| s.starts_with("Submission confirmed"))
+            );
+            assert!(!progress.iter().any(|s| s.contains("SUCCEEDED")));
+        }
+    }
+}
+
+#[test]
 fn declining_a_retry_creates_nothing() {
     let files = Files::new();
     let fake = Fake::start(ended());

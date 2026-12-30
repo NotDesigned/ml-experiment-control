@@ -9,6 +9,7 @@ mod recovery;
 mod replies;
 use planning::{cpu_only_job, resolved_creation, resolved_retry};
 pub use planning::{diagnostic_response, plan};
+pub(crate) use recovery::consistent_revision;
 use recovery::observe_ledger;
 pub use recovery::{execute, reconcile_run};
 pub use replies::response;
