@@ -156,6 +156,20 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
     );
     let pending = snapshot("EXECUTING", 3);
     assert_eq!(poll(vec![pending.clone(); 4], &[3, 6, 9]).unwrap(), pending);
+    let mut expired = snapshot("PREPARED", 1);
+    expired["next_action"] = json!("REPREPARE");
+    let error = poll(vec![snapshot("PREPARED", 1), expired.clone()], &[3]).unwrap_err();
+    assert!(matches!(error, Error::SubmissionReprepare { .. }));
+    assert_eq!(error.http().unwrap().status, 500);
+    let mut other_attempt = expired.clone();
+    other_attempt["attempt_id"] = json!("attempt-002");
+    expired["execution"]["revision"] = json!(0);
+    for invalid in [other_attempt, expired] {
+        assert!(matches!(
+            poll(vec![invalid], &[]),
+            Err(Error::SubmissionUnconfirmed { .. })
+        ));
+    }
     let error = poll(vec![snapshot("PREPARED", 1); 4], &[3, 6, 9]).unwrap_err();
     assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
     let mut other = verified;
@@ -275,6 +289,12 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
         .unwrap(),
         verified
     );
+    for mut conflict in [executing.clone(), pending.clone(), verified.clone()] {
+        conflict["next_action"] = json!("REPREPARE");
+        let error = poll(vec![conflict], &[]).unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        assert_eq!(error.http().unwrap().status, 500);
+    }
     let error = poll(vec![executing; 4], &[3, 6, 9]).unwrap_err();
     assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
     assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");

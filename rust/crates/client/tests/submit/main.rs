@@ -43,6 +43,10 @@ struct World {
     next_action: &'static str,
     build_failed: bool,
     lose_execute_reply: bool,
+    expire_on_execute: bool,
+    reprepare_on_reconcile: bool,
+    expiry_snapshot: Option<Value>,
+    expiry_error: Option<(u16, &'static str)>,
     /// The request is lost on the way, so the server never acts on it.
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
@@ -99,6 +103,10 @@ impl World {
             next_action: "EXECUTE",
             build_failed: false,
             lose_execute_reply: false,
+            expire_on_execute: false,
+            reprepare_on_reconcile: false,
+            expiry_snapshot: None,
+            expiry_error: None,
             execute_never_arrives: false,
             execute_refused: false,
             delivers_first: false,
@@ -201,5 +209,75 @@ impl World {
                     "max_gpu_hours":request["approval"]["max_gpu_hours"]})
             }),
             "training_authorized":false,"scheduler_submitted":false})
+    }
+}
+
+#[test]
+fn contradictory_reprepare_on_reconcile_or_recovery_never_confirms_the_batch() {
+    for failure in [None, Some((500, "SUBMISSION_OPERATION_UNCERTAIN"))] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.cloud = true;
+        world.lose_execute_reply = true;
+        world.reprepare_on_reconcile = true;
+        world.expiry_error = failure;
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(&[1, 2], |_| {
+            files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        })
+        .collect();
+        assert_eq!(outcomes.len(), 1, "{failure:?}");
+        let error = outcomes[0].1.as_ref().unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        let report = &ml_exp_client::error_document(error)["error"];
+        assert_eq!(report["status"], "UNCONFIRMED");
+        assert_eq!(report["submission_id"], ID);
+        assert!(report.get("next_action").is_none());
+        if let Some((status, code)) = failure {
+            assert_eq!(report["http_status"], status);
+            assert_eq!(report["http_code"], code);
+        }
+        let outcome = shown.last().unwrap();
+        assert!(outcome.contains("outcome unknown"));
+        assert!(outcome.contains(&format!("ml-exp run submission {ID}")));
+        assert!(
+            !shown
+                .iter()
+                .any(|line| line.contains("confirmed (VERIFIED)")
+                    || line.contains("Nothing was submitted"))
+        );
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        assert_eq!(fake.count("POST", "/reconcile"), 1);
+    }
+}
+
+#[test]
+fn contradictory_reprepare_before_execute_stops_the_batch() {
+    for status in ["EXECUTING", "RECONCILE_REQUIRED", "VERIFIED"] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.cloud = true;
+        world.status = status;
+        world.next_action = "REPREPARE";
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(&[1, 2], |_| {
+            files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        })
+        .collect();
+        assert_eq!(outcomes.len(), 1, "{status}");
+        let error = outcomes[0].1.as_ref().unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        let report = &ml_exp_client::error_document(error)["error"];
+        assert_eq!(report["status"], "UNCONFIRMED");
+        assert_eq!(report["submission_id"], ID);
+        assert!(report.get("next_action").is_none());
+        let outcome = shown.last().unwrap();
+        assert!(outcome.contains("outcome unknown"));
+        assert!(outcome.contains(&format!("ml-exp run submission {ID}")));
+        assert!(!shown.iter().any(|s| s.contains("Nothing was submitted")));
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
     }
 }
