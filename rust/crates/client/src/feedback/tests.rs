@@ -22,6 +22,27 @@ fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
 }
 
 #[test]
+fn invalid_cat_request_is_classified_before_archive_access() {
+    let (_, plan) = crate::config::synthetic_connection();
+    let client = Client::new(&plan.base_url, "synthetic".into()).unwrap();
+    let error = crate::artifacts::cat_file(
+        &client,
+        "action-0123456789abcdef",
+        "../sample",
+        64,
+        &Value::Null,
+    )
+    .unwrap_err();
+    assert!(matches!(&error, Error::Submit(_)));
+    for command in ["results", "cat", "state"] {
+        assert_eq!(
+            classify(command, None, Some(&error)),
+            Some(("friction", "RESULT_PATH_INVALID".into()))
+        );
+    }
+}
+
+#[test]
 fn cat_errors_hide_paths_and_preserve_prior_events() {
     let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
     assert_eq!(
