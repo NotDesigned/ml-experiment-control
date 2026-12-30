@@ -57,7 +57,12 @@ pub fn spec(
     }
     // Into the Run fields the identity already covers, the same as the file's spelling.
     // Left out, the identity is what it always was, so a repeat still finds its old job.
-    let file_has_scheduling = file.run.extra.contains_key("scheduling");
+    let file_has_allocation = file
+        .run
+        .extra
+        .get("scheduling")
+        .and_then(|scheduling| scheduling.get("allocation"))
+        .is_some();
     let mut extra = file.run.extra;
     if let Some(allocation) = options.allocation {
         extra
@@ -395,7 +400,7 @@ pub fn spec(
         extra,
         max_gpu_hours: file.approval.max_gpu_hours,
         reason: file.approval.reason,
-        allocation_from_config: options.allocation_from_config && !file_has_scheduling,
+        allocation_from_config: options.allocation_from_config && !file_has_allocation,
         from_config: options.from_config,
     })
 }
