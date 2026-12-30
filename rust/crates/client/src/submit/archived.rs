@@ -1,6 +1,32 @@
 //! Submit with a packed source archive.
 use super::*;
 
+// A preparation names the first attempt. A later retry has its own submission.
+fn announce_verified(
+    hooks: &mut Hooks<'_>,
+    project: &str,
+    run: &str,
+    id: &str,
+    current: &Value,
+    existing: bool,
+) {
+    if current["status"] == "VERIFIED"
+        && current["project"] == project
+        && current["run_id"] == run
+        && current["attempt_id"] == "attempt-001"
+        && current["submission_id"] == id
+    {
+        let label = if existing {
+            "Already submitted"
+        } else {
+            "Submitted"
+        };
+        (hooks.progress)(&format!(
+            "{label} {project}/{run} (attempt-001, {id}): VERIFIED"
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_archive(
     client: &Client,
@@ -150,6 +176,14 @@ pub(super) fn run_with_archive(
                 &known.unwrap_or_else(|| latest_for(spec, &identity.run_id, Some(id), false)),
             );
             let current = observe(client, id, current, health)?;
+            announce_verified(
+                &mut hooks,
+                &spec.project,
+                &identity.run_id,
+                id,
+                &current,
+                true,
+            );
             let current = watch(
                 client,
                 &spec.project,
@@ -360,13 +394,24 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    (hooks.progress)(&format!(
+        "Requesting submission. If interrupted, check this run before resubmitting. See ml-exp status {}/{}",
+        spec.project, plan.run_id
+    ));
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), unlearned(&current)),
+    );
+    announce_verified(
+        &mut hooks,
+        &spec.project,
+        &plan.run_id,
+        &id,
+        &current,
+        was_already_submitted,
     );
     let current = watch(
         client,
