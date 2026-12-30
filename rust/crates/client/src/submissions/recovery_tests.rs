@@ -169,6 +169,39 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
 }
 
 #[test]
+fn lost_reply_cannot_confirm_a_different_attempt_or_stale_commit() {
+    let mut other = snapshot("VERIFIED", 4);
+    other["attempt_id"] = json!("attempt-002");
+    for last in [other, snapshot("VERIFIED", 2), snapshot("VERIFIED", 4)] {
+        let mut reads = [snapshot("EXECUTING", 2), last.clone()].into_iter();
+        let mut calls = Vec::new();
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert!(request.path().ends_with(ID));
+                response(request, reads.next().unwrap())
+            },
+            |_| {},
+        );
+        assert_eq!(calls, [true, false, false]);
+        if last == snapshot("VERIFIED", 4) {
+            assert_eq!(result.unwrap(), last);
+        } else {
+            assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+        }
+    }
+}
+
+#[test]
 fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
     let poll = |reads: Vec<Value>, seconds: u64| {
         let mut reads = reads.into_iter();

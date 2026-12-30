@@ -43,6 +43,8 @@ struct World {
     next_action: &'static str,
     build_failed: bool,
     lose_execute_reply: bool,
+    /// A lost reply with one stale read before the completed claim is visible.
+    delayed_commit: bool,
     /// The request is lost on the way, so the server never acts on it.
     execute_never_arrives: bool,
     /// The server answers and refuses, as it does after a project edit.
@@ -99,6 +101,7 @@ impl World {
             next_action: "EXECUTE",
             build_failed: false,
             lose_execute_reply: false,
+            delayed_commit: false,
             execute_never_arrives: false,
             execute_refused: false,
             delivers_first: false,

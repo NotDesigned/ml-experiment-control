@@ -28,8 +28,12 @@ pub(super) fn observe_ledger(
         {
             (None, Some(Error::Http(failure)), Recovery::Delivery)
         }
-        Err(Error::Http(failure))
-            if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN" =>
+        // A dropped reply can precede the claim or its commit. Keep the original
+        // identity and revision checks even when the server sent no diagnostic.
+        Err(error)
+            if matches!(error, Error::SubmissionOutcomeUnknown(_))
+                || matches!(&error, Error::Http(failure)
+                    if failure.status == 500 && failure.error_code == "SUBMISSION_OPERATION_UNCERTAIN") =>
         {
             let recovery = if executing {
                 Recovery::Execution
@@ -38,7 +42,7 @@ pub(super) fn observe_ledger(
             } else {
                 Recovery::Once
             };
-            (None, Some(Error::Http(failure)), recovery)
+            (None, Some(error), recovery)
         }
         Err(error)
             if !executing
@@ -127,10 +131,14 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if status == "PREPARED"
+                && matches!(recovery_error, Some(Error::SubmissionOutcomeUnknown(_)))
+            {
+                "The server record shows no job has been sent yet (PREPARED). Delivery may still be in progress".to_owned()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }
