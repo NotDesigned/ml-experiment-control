@@ -148,7 +148,7 @@ pub fn sync_run_directory(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => Ok(dir),
+        NamedRun::Record(dir, _, _) => Ok(dir),
         NamedRun::Unsubmitted {
             project,
             run,
@@ -162,12 +162,72 @@ pub fn sync_run_directory(
 }
 
 pub(super) enum NamedRun {
-    Record(PathBuf),
+    Record(PathBuf, Latest, Option<String>),
     Unsubmitted {
         project: String,
         run: String,
         local_dir: Option<PathBuf>,
     },
+}
+
+struct ListedSubmission<'a> {
+    id: &'a str,
+    attempt: Option<&'a str>,
+}
+
+fn listed_submission<'a>(
+    response: &'a Value,
+    project: &str,
+    run: &str,
+) -> Result<Option<ListedSubmission<'a>>, Error> {
+    let rows = response["submissions"].as_array().ok_or(Error::Response)?;
+    let Some(row) = rows.last() else {
+        // Only an explicitly identified empty list can lead to preparation cancellation.
+        if response["project"] != project || response["run_id"] != run {
+            return Err(Error::Response);
+        }
+        return Ok(None);
+    };
+    // A compact list can carry just the action ID. Reject conflicting identities.
+    for source in [response, row] {
+        match (source.get("project"), source.get("run_id")) {
+            (None, None) => {}
+            (Some(p), Some(r)) if p == project && r == run => {}
+            _ => return Err(Error::Response),
+        }
+    }
+    let id = row["submission_id"].as_str().ok_or(Error::Response)?;
+    ml_exp_core::operations::validate_action_id(id).map_err(|_| Error::Response)?;
+    let attempt = match row.get("attempt_id") {
+        Some(value) => {
+            let name = value.as_str().ok_or(Error::Response)?;
+            identity::validate_attempt(name).map_err(|_| Error::Response)?;
+            Some(name)
+        }
+        None => None,
+    };
+    Ok(Some(ListedSubmission { id, attempt }))
+}
+
+#[test]
+fn compact_submission_lists_resolve_actions_but_cannot_authorize_empty_runs() {
+    let id = "action-aaaaaaaaaaaaaaaa";
+    let mut list = json!({"submissions":[{"submission_id":id}]});
+    let found = listed_submission(&list, "demo", "train").unwrap().unwrap();
+    assert_eq!(found.id, id);
+    assert_eq!(found.attempt, None);
+    list["project"] = json!("demo");
+    list["run_id"] = json!("train");
+    list["submissions"][0]["attempt_id"] = json!("attempt-002");
+    let found = listed_submission(&list, "demo", "train").unwrap().unwrap();
+    assert_eq!(found.attempt, Some("attempt-002"));
+    assert!(listed_submission(&list, "other", "train").is_err());
+    list["submissions"][0]["project"] = json!("demo");
+    list["submissions"][0]["run_id"] = json!("other");
+    assert!(listed_submission(&list, "demo", "train").is_err());
+    list["submissions"] = json!([]);
+    assert!(listed_submission(&list, "demo", "train").unwrap().is_none());
+    assert!(listed_submission(&json!({"submissions":[]}), "demo", "train").is_err());
 }
 
 pub(super) fn lookup_named(
@@ -208,43 +268,38 @@ pub(super) fn lookup_named(
         Err(err) => match local_dir {
             Some(dir) => {
                 eprintln!("warning: submission lookup failed ({err}), using cached record");
-                return Ok(NamedRun::Record(dir));
+                let record = latest(&dir)?;
+                if record.project != project || record.run_id != run {
+                    return Err(Error::Response);
+                }
+                return Ok(NamedRun::Record(dir, record, None));
             }
             None => return Err(err),
         },
     };
-    {
-        if let Some(sub_id) = resp["submissions"]
-            .as_array()
-            .and_then(|arr| arr.last())
-            .and_then(|row| row["submission_id"].as_str())
-        {
-            let own = run_records(records_root(directory), &project, run);
-            // Finding a Submission does not tell this machine what became of its own send.
-            let unsettled = latest(&own).is_ok_and(|known| {
-                known.unsettled && known.submission_id.as_deref() == Some(sub_id)
-            });
-            let rec = Latest {
-                project: project.clone(),
-                run_id: run.to_owned(),
-                submission_id: Some(sub_id.to_owned()),
-                unsettled,
-            };
-            let _ = ml_exp_io::create_private_dir(directory);
-            if let Ok(bytes) = serde_json::to_vec(&rec) {
-                if std::fs::create_dir_all(&own).is_ok() {
-                    let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
-                }
+    if let Some(listed) = listed_submission(&resp, &project, run)? {
+        let sub_id = listed.id;
+        let own = run_records(records_root(directory), &project, run);
+        // Finding a Submission does not tell this machine what became of its own send.
+        let unsettled = latest(&own)
+            .is_ok_and(|known| known.unsettled && known.submission_id.as_deref() == Some(sub_id));
+        let rec = Latest {
+            project: project.clone(),
+            run_id: run.to_owned(),
+            submission_id: Some(sub_id.to_owned()),
+            unsettled,
+        };
+        let _ = ml_exp_io::create_private_dir(directory);
+        if let Ok(bytes) = serde_json::to_vec(&rec) {
+            if std::fs::create_dir_all(&own).is_ok() {
+                let _ = ml_exp_io::write_atomic(&own.join(LATEST), &bytes, false);
             }
-            return Ok(NamedRun::Record(own));
         }
-    }
-
-    if resp["project"] != project
-        || resp["run_id"] != run
-        || !resp["submissions"].as_array().is_some_and(Vec::is_empty)
-    {
-        return Err(Error::Response);
+        return Ok(NamedRun::Record(
+            own,
+            rec,
+            listed.attempt.map(str::to_owned),
+        ));
     }
     Ok(NamedRun::Unsubmitted {
         project,
@@ -268,9 +323,9 @@ pub fn cancel_named(
         default_project,
         raw_run,
     )? {
-        NamedRun::Record(dir) => {
-            let record = latest(&dir)?;
-            return Ok((record.run_id, cancel(client, &dir, hooks)?));
+        NamedRun::Record(_, record, attempt) => {
+            let value = retrying::cancel_record(client, &record, attempt.as_deref(), hooks)?;
+            return Ok((record.run_id, value));
         }
         NamedRun::Unsubmitted { project, run, .. } => (project, run),
     };

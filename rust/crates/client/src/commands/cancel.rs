@@ -91,12 +91,17 @@ pub(crate) fn handle(ctx: &Context<'_>, command: CancelArgs) -> CommandResult {
 
 /// One line for each way in which these Runs were cancelled.
 fn cancelled(done: &[(String, serde_json::Value)]) -> Vec<String> {
+    let mut not_sent = Vec::new();
     let mut before_submission = Vec::new();
     let mut already_finished: Vec<String> = Vec::new();
     let mut verified: Vec<String> = Vec::new();
     let mut pending: Vec<String> = Vec::new();
     let mut uncertain: Vec<String> = Vec::new();
     for (name, val) in done {
+        if val["status"] == "NOT_SENT" && val["scheduler_submitted"] == false {
+            not_sent.push(name.clone());
+            continue;
+        }
         if val["status"] == "CANCELLED"
             && val["preparation_id"].is_string()
             && val["scheduler_submitted"] == false
@@ -126,6 +131,12 @@ fn cancelled(done: &[(String, serde_json::Value)]) -> Vec<String> {
         }
     }
     let mut lines = Vec::new();
+    if !not_sent.is_empty() {
+        lines.push(format!(
+            "Never sent to the scheduler, automatic submission stopped: {}.",
+            not_sent.join(", ")
+        ));
+    }
     if !before_submission.is_empty() {
         lines.push(format!(
             "Cancelled before submission: {}.",
