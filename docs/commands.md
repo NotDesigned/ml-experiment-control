@@ -70,6 +70,10 @@ that is NaN or infinite is named and left out.
 | `ml-exp state ls` | List small collected files of a Run |
 | `ml-exp state pull` | Print or save one collected file |
 
+Use the exact path shown by `ml-exp state ls`. With or without `--collect`, if a direct archive response breaks or ends early, the client discards the partial output and requests the same archive once more. This repeats only the download, never collection. A second body failure is reported as a transport error. A complete archive with a bad checksum fails verification without a retry.
+
+For multipart downloads, the client checks each worker checksum when supplied and preserves ticket and part download errors even when reading the first or a subsequent tar header. With `-o FILE`, the client creates missing parent directories for a downloadable file. Local write failures, including insufficient disk space, are reported separately from invalid archive proofs. The client verifies the entire archive before publishing a new file, leaves a different existing file untouched, and sends no acknowledgement.
+
 ## Agents
 
 | Command | Purpose |
