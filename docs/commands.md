@@ -70,6 +70,13 @@ that is NaN or infinite is named and left out.
 | `ml-exp state ls` | List small collected files of a Run |
 | `ml-exp state pull` | Print or save one collected file |
 
+If a collection request returns `503 SUBMISSION_BUSY`, `state ls` and
+`state pull --collect` check whether another collector published the same
+Submission's verified archive. They check immediately and up to twice more
+at five-second intervals within the wait budget. They never repeat the busy
+request. With `--no-wait` or if publication cannot be verified, the original
+error is returned. Query the same Run before retrying.
+
 ## Agents
 
 | Command | Purpose |
