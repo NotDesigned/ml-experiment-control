@@ -131,6 +131,7 @@ pub(super) fn run_with_archive(
         .and_then(|view| view["submission"]["submission_id"].as_str())
     {
         let current = show(client, id, health)?;
+        sending::check_prepared_run(&current, &spec.project, &identity.run_id)?;
         if may_exist(&current["status"]) || submissions::dispatch_phase(&current).is_some() {
             // A later `retry` of this Run stays its record; this must not move it back.
             let known = latest(&run_records(
@@ -150,6 +151,7 @@ pub(super) fn run_with_archive(
                 &known.unwrap_or_else(|| latest_for(spec, &identity.run_id, Some(id), false)),
             );
             let current = observe(client, id, current, health)?;
+            announce(&current, &identity.run_id, id, true, &mut hooks);
             let current = watch(
                 client,
                 &spec.project,
@@ -290,6 +292,10 @@ pub(super) fn run_with_archive(
         })?;
         crate::projects::execute(client, &create, health)?;
     }
+    let check = format!("ml-exp status {}/{}", spec.project, plan.run_id);
+    (hooks.progress)(&format!(
+        "Preparing run. If interrupted, check `{check}` before resubmitting."
+    ));
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
@@ -360,10 +366,19 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
+    (hooks.progress)(&format!(
+        "Requesting submission. If interrupted, check this run before resubmitting. Use `{check}`."
+    ));
+    let current = sending::send_prepared(client, &id, health, &spec.project, &plan.run_id)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
+    announce(
+        &current,
+        &plan.run_id,
+        &id,
+        was_already_submitted,
+        &mut hooks,
+    );
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), unlearned(&current)),
@@ -389,4 +404,19 @@ pub(super) fn run_with_archive(
         report["backfill_hint"] = json!(message);
     }
     Ok(report)
+}
+
+// Emit the receipt before local bookkeeping or a potentially long watch.
+// The final report still goes to stdout, including in JSON mode.
+fn announce(current: &Value, run: &str, id: &str, existing: bool, hooks: &mut Hooks<'_>) {
+    if current["status"] == "VERIFIED" {
+        let verb = if existing {
+            "Already submitted"
+        } else {
+            "Submitted"
+        };
+        (hooks.progress)(&format!("{verb} {run}: VERIFIED ({id})"));
+    } else if submissions::dispatch_phase(current).is_some() {
+        (hooks.progress)(&format!("Accepted {run} for background submission ({id})"));
+    }
 }

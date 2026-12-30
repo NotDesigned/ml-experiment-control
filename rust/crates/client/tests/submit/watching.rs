@@ -33,7 +33,26 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut shown = Vec::new();
+    let mut calls = 0;
+    let outcomes: Vec<_> = submit::batch_outcomes(&[1, 2], |_| {
+        calls += 1;
+        files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+    })
+    .collect();
+    assert_eq!(calls, 1);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submitted ") || line.starts_with("Accepted "))
+    );
+    let error = outcomes[0].1.as_ref().unwrap_err();
+    assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+    let diagnostic = ml_exp_client::error_document(error);
+    assert_eq!(diagnostic["error"]["status"], "UNCONFIRMED");
+    assert_eq!(diagnostic["error"]["submission_id"], ID);
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"
@@ -41,6 +60,18 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     // Repeating after the network recovers finishes it, with one job.
     fake.world.lock().unwrap().execute_never_arrives = false;
     let value = files.run(&fake, true, &mut Vec::new()).unwrap();
+    let lookup = format!(
+        "ml-exp status {}/{}",
+        value["project"].as_str().unwrap(),
+        value["run_id"].as_str().unwrap()
+    );
+    for stage in ["Preparing run.", "Requesting submission."] {
+        assert!(
+            shown
+                .iter()
+                .any(|line| line.starts_with(stage) && line.contains(&lookup))
+        );
+    }
     assert_eq!(value["status"], "VERIFIED");
     assert_eq!(
         fake.count("POST", "/execute"),

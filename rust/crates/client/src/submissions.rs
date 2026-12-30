@@ -11,11 +11,11 @@ use planning::{cpu_only_job, resolved_creation, resolved_retry};
 pub use planning::{diagnostic_response, plan};
 use recovery::observe_ledger;
 pub use recovery::{execute, reconcile_run};
+#[cfg(test)]
+use replies::observe_with;
 pub use replies::response;
 use replies::{Recovery, leaves_attempt};
-pub(crate) use replies::{dispatch_phase, observe_operation};
-#[cfg(test)]
-use replies::{observe_polling, observe_with};
+pub(crate) use replies::{dispatch_phase, observe_operation, observe_polling};
 
 /// The server fills in an Attempt a request leaves out; the same name as the server's.
 pub const RUN_CENTRIC: &str = "run-centric-attempts.v1";

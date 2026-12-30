@@ -135,7 +135,18 @@ fn repeating_after_a_lost_reply_observes_the_original_job() {
     world.continues = 2;
     let fake = Fake::start(world);
     let mut asked = Vec::new();
-    let value = files.run(&fake, true, &mut asked).unwrap();
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let value = submit::run(
+        &fake.client(),
+        &spec,
+        &files.root.path().join("states"),
+        quiet(&mut |summary| {
+            asked.push(summary.to_owned());
+            Ok(true)
+        }),
+    )
+    .unwrap();
     assert!(asked.is_empty());
     assert_eq!(fake.count("POST", "/execute"), 0);
     assert_eq!(fake.count("POST", "/reconcile"), 1);

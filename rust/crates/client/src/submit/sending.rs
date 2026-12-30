@@ -4,8 +4,20 @@ use super::*;
 /// The one request that can start a job. Repeating it is safe: the server claims an
 /// Action once, and refuses or answers from the record after that.
 pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
+    dispatch_for(client, id, health, None)
+}
+
+fn dispatch_for(
+    client: &Client,
+    id: &str,
+    health: &Value,
+    target: Option<(&str, &str)>,
+) -> Result<Value, Error> {
     for attempt in 0..4u64 {
         let current = show(client, id, health)?;
+        if let Some((project, run)) = target {
+            check_prepared_run(&current, project, run)?;
+        }
         if current["next_action"] == "REPREPARE" {
             return Err(Error::Submit(format!(
                 "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
@@ -19,16 +31,22 @@ pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Valu
             .as_str()
             .ok_or(Error::Response)?
             .to_owned();
-        match submissions::observe_operation(
-            client,
-            submissions::Command::Execute {
-                submission: id,
-                confirmation: &confirmation,
-                reason: REASON,
-            },
-            &current,
-            health,
-        ) {
+        let command = submissions::Command::Execute {
+            submission: id,
+            confirmation: &confirmation,
+            reason: REASON,
+        };
+        let response = if target.is_some() {
+            submissions::observe_polling(
+                command,
+                &current,
+                |plan| submissions::execute(client, plan, health),
+                std::thread::sleep,
+            )
+        } else {
+            submissions::observe_operation(client, command, &current, health)
+        };
+        match response {
             Ok(done) => return Ok(done),
             Err(Error::Http(ref failure))
                 if failure.status == 503
@@ -93,6 +111,31 @@ pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, E
         Err(Error::SubmissionOutcomeUnknown(_)) => show(client, id, health)?,
         Err(error) => return Err(error),
     };
+    finish_send(client, id, current, health)
+}
+
+pub(super) fn check_prepared_run(current: &Value, project: &str, run: &str) -> Result<(), Error> {
+    if current["project"] != project
+        || current["run_id"] != run
+        || current["attempt_id"] != "attempt-001"
+    {
+        return Err(Error::Response);
+    }
+    Ok(())
+}
+
+pub(super) fn send_prepared(
+    client: &Client,
+    id: &str,
+    health: &Value,
+    project: &str,
+    run: &str,
+) -> Result<Value, Error> {
+    let current = dispatch_for(client, id, health, Some((project, run)))?;
+    finish_send(client, id, current, health)
+}
+
+fn finish_send(client: &Client, id: &str, current: Value, health: &Value) -> Result<Value, Error> {
     if unsent(&current["status"]) && submissions::dispatch_phase(&current).is_none() {
         return Err(Error::Submit(format!(
             "The server record shows no job has been sent yet. {id} is still {}. \

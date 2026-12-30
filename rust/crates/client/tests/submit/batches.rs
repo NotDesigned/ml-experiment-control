@@ -16,6 +16,101 @@ fn repeating_submit_after_a_retry_keeps_the_newer_attempt_as_the_latest() {
     );
 }
 
+#[test]
+fn submission_receipt_precedes_watching_and_matches_the_final_report() {
+    for (follow, background) in [(false, false), (true, false), (false, true)] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.cloud = !background;
+        world.delivers_first = background;
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let result = files
+            .drive(&fake, true, &mut Vec::new(), follow, &mut shown)
+            .unwrap();
+        let run = result["run_id"].as_str().unwrap();
+        let report = submit::report_any(&result);
+        assert_eq!(result["submission_id"], ID);
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        let receipt = if background {
+            assert_eq!(result["status"], "SUBMITTING");
+            assert!(report.starts_with(&format!("Accepted {run} for background submission.")));
+            assert!(!shown.iter().any(|line| line.starts_with("Submitted ")));
+            format!("Accepted {run} for background submission ({ID})")
+        } else {
+            assert_eq!(result["status"], "VERIFIED");
+            let state = if follow { "SUCCEEDED" } else { "RUNNING" };
+            assert_eq!(
+                report.lines().next(),
+                Some(format!("Submitted {run}: {state}").as_str())
+            );
+            format!("Submitted {run}: VERIFIED ({ID})")
+        };
+        let index = shown.iter().position(|line| line == &receipt).unwrap();
+        assert!(
+            shown[..index]
+                .iter()
+                .any(|line| line.starts_with("Requesting submission."))
+        );
+        if follow {
+            let watching = shown
+                .iter()
+                .position(|line| line.starts_with("Ctrl-C"))
+                .unwrap();
+            assert!(index < watching);
+        }
+    }
+}
+
+#[test]
+fn preparation_can_finish_with_a_verified_submission_without_client_execute() {
+    for attempt in ["attempt-001", "attempt-002"] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.status = "VERIFIED";
+        world.next_action = "NONE";
+        world.attempt = attempt;
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let result = files.drive(&fake, true, &mut Vec::new(), false, &mut shown);
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        if attempt == "attempt-001" {
+            let value = result.unwrap();
+            let run = value["run_id"].as_str().unwrap();
+            assert!(shown.contains(&format!("Submitted {run}: VERIFIED ({ID})")));
+            assert!(submit::report_any(&value).starts_with(&format!("Submitted {run}: RUNNING")));
+        } else {
+            assert!(matches!(result, Err(Error::Response)));
+            assert!(!shown.iter().any(|line| line.starts_with("Submitted ")));
+        }
+    }
+}
+
+#[test]
+fn explicit_refusal_does_not_print_a_receipt_or_stop_the_next_batch_item() {
+    let files = Files::new();
+    let mut world = World::new();
+    world.execute_refused = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let results: Vec<_> = submit::batch_outcomes(&[1, 2], |item| {
+        if *item == 1 {
+            files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        } else {
+            Err(Error::Submit("synthetic validation failure".into()))
+        }
+    })
+    .collect();
+    assert_eq!(results.len(), 2);
+    assert!(matches!(&results[0].1, Err(Error::Http(failure)) if failure.status == 409));
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submitted ") || line.starts_with("Accepted "))
+    );
+}
+
 /// One saved batch with one child, and the fake answering for that child.
 pub(super) struct SavedBatch {
     pub(super) root: tempfile::TempDir,
