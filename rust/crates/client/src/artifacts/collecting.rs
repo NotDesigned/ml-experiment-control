@@ -84,14 +84,15 @@ pub fn collector_message(summary: &Value) -> String {
     )
 }
 
-fn published_files(client: &Client, action: &str, health: &Value) -> Result<Option<Value>, Error> {
-    match files(client, action, health) {
+fn published_files(result: Result<Value, Error>) -> Result<Option<Value>, Error> {
+    match result {
         Ok(list) => Ok(Some(list)),
-        Err(e)
-            if matches!(
-                e.code().as_str(),
-                "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
-            ) =>
+        Err(Error::Http(failure))
+            if failure.status == 409
+                && matches!(
+                    failure.error_code.as_str(),
+                    "ARTIFACT_NOT_PUBLISHED" | "ARTIFACTS_NOT_READY"
+                ) =>
         {
             Ok(None)
         }
@@ -127,14 +128,52 @@ pub fn collect_files(
     wait: Option<u64>,
     quiet: bool,
 ) -> Result<Collection, Error> {
+    enabled(health)?;
+    collect_with(action, force, wait, quiet, |request| {
+        client.send_artifact(request)
+    })
+}
+
+fn collect_with(
+    action: &str,
+    force: bool,
+    wait: Option<u64>,
+    quiet: bool,
+    send: impl Fn(&Plan) -> Result<Value, Error>,
+) -> Result<Collection, Error> {
+    let list = || files::list_with(action, &send);
+    let collect = || observe_with(action, true, &send);
     if !force {
-        if let Some(list) = published_files(client, action, health)? {
+        if let Some(list) = published_files(list())? {
             return Ok(Collection::Published(list));
         }
     }
-    let response = observe(client, action, true, health)?;
+    let response = match collect() {
+        Err(Error::Http(failure))
+            if !force
+                && failure.status == 503
+                && matches!(
+                    failure.error_code.as_str(),
+                    "ARTIFACTS_UNAVAILABLE"
+                        | "ARTIFACT_COLLECTION_TIMEOUT"
+                        | "ARTIFACT_COLLECTION_SSH_FAILED"
+                        | "ARTIFACT_COLLECTION_INCOMPLETE"
+                        | "ARTIFACT_COLLECTION_UNAVAILABLE"
+                ) =>
+        {
+            // Only the initial unpublished response rules out an old inventory.
+            // Forced collection skips that read and must preserve the failure.
+            if let Ok(inventory) = list() {
+                if inventory["download_available"] == true {
+                    return Ok(Collection::Published(inventory));
+                }
+            }
+            return Err(Error::Http(failure));
+        }
+        outcome => outcome?,
+    };
     if response["status"] != "COLLECTING" {
-        return files(client, action, health).map(Collection::Published);
+        return list().map(Collection::Published);
     }
     let summary = collector(action, &response);
     let Some(seconds) = wait else {
@@ -151,8 +190,8 @@ pub fn collect_files(
         response,
         seconds,
         Duration::from_secs(5),
-        || published_files(client, action, health),
-        || observe(client, action, true, health),
+        || published_files(list()),
+        collect,
     )
 }
 
@@ -196,6 +235,121 @@ fn wait_for_publication(
         Ok(reply) => collector(action, &reply),
         Err(_) => json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true}),
     }))
+}
+
+#[test]
+fn failed_collection_checks_the_same_submission_once_without_replaying() {
+    use ml_exp_core::diagnostic::HttpFailure;
+    let failure = |status, code: &str| {
+        Error::Http(Box::new(HttpFailure::from_response(
+            status,
+            Some(code),
+            None,
+            b"{}",
+            "",
+            0,
+        )))
+    };
+    let action = "action-0123456789abcdef";
+    let sha = "a".repeat(64);
+    let state = State::new(artifacts::publication::Bundle {
+        contract: artifacts::publication::CONTRACT.into(),
+        intent_sha256: format!("sha256:{}", "b".repeat(64)),
+        config_sha256: format!("sha256:{}", "c".repeat(64)),
+        archive: artifacts::ArchiveReceipt {
+            project: "demo".into(),
+            run_id: "train".into(),
+            attempt_id: "attempt-001".into(),
+            object_key: format!("demo/train/attempt-001/{sha}.tar"),
+            sha256: sha.clone(),
+            bytes: 2048,
+            files: vec![artifacts::FileReceipt {
+                path: "state/score.json".into(),
+                bytes: 2,
+                sha256: "d".repeat(64),
+            }],
+        },
+        skipped: Default::default(),
+    })
+    .unwrap();
+    let published = json!({"submission_id":action,"state":state,
+        "download_available":true,"scheduler_mutation_performed":false});
+    // An earlier publication is still readable even if remote verification fails.
+    for code in ["ARTIFACTS_UNAVAILABLE", "ARTIFACT_COLLECTION_UNAVAILABLE"] {
+        let requests = std::cell::Cell::new(0);
+        let result = collect_with(action, true, Some(0), true, |request| {
+            requests.set(requests.get() + 1);
+            if request.body().is_none() {
+                return Ok(published.clone());
+            }
+            assert_eq!(
+                request.path(),
+                plan(action, "collect", Some(json!({}))).unwrap().path()
+            );
+            Err(failure(503, code))
+        });
+        assert!(matches!(result, Err(Error::Http(error))
+            if error.status == 503 && error.error_code == code));
+        assert_eq!(requests.get(), 1);
+    }
+    for code in ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"] {
+        assert!(published_files(Err(failure(409, code))).unwrap().is_none());
+        assert!(matches!(published_files(Err(failure(503, code))),
+            Err(Error::Http(error)) if error.status == 503 && error.error_code == code));
+    }
+
+    let mut foreign = published.clone();
+    foreign["submission_id"] = json!("action-fedcba9876543210");
+    let mut invalid = published.clone();
+    invalid["state"]["bundle"]["archive"]["sha256"] = json!("invalid");
+
+    for (code, check, recovered) in [
+        ("ARTIFACTS_UNAVAILABLE", Ok(published.clone()), true),
+        ("ARTIFACT_COLLECTION_INCOMPLETE", Ok(published), true),
+        (
+            "ARTIFACTS_UNAVAILABLE",
+            Err(failure(503, "ARTIFACTS_UNAVAILABLE")),
+            false,
+        ),
+        (
+            "ARTIFACTS_UNAVAILABLE",
+            Err(failure(409, "ARTIFACTS_NOT_READY")),
+            false,
+        ),
+        ("ARTIFACTS_UNAVAILABLE", Ok(foreign), false),
+        ("ARTIFACTS_UNAVAILABLE", Ok(invalid), false),
+    ] {
+        let replies = std::cell::RefCell::new(
+            [
+                (false, Err(failure(409, "ARTIFACTS_NOT_READY"))),
+                (true, Err(failure(503, code))),
+                (false, check),
+            ]
+            .into_iter(),
+        );
+        let result = collect_with(action, false, Some(0), true, |request| {
+            let (post, reply) = replies.borrow_mut().next().unwrap();
+            let operation = if post { "collect" } else { "artifacts" };
+            assert_eq!(
+                request.path(),
+                plan(action, operation, post.then(|| json!({})))
+                    .unwrap()
+                    .path()
+            );
+            assert_eq!(request.body().is_some(), post);
+            reply
+        });
+        assert_eq!(replies.into_inner().len(), 0);
+        if recovered {
+            let list = result.unwrap().require_archive().unwrap();
+            assert_eq!(list["submission_id"], action);
+            assert_eq!(list["archive_sha256"], sha);
+            assert_eq!(list["files"][0]["path"], "state/score.json");
+        } else {
+            assert!(matches!(result, Err(Error::Http(error))
+                if error.status == 503 && error.error_code == code));
+        }
+    }
 }
 
 #[test]
