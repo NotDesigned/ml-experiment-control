@@ -228,10 +228,24 @@ fn classify(
         match error {
             Error::Http(f) => {
                 let expected = EXPECTED.contains(&(f.status, f.error_code.as_str()));
-                (
-                    if expected { "friction" } else { "bug" },
-                    format!("HTTP {} {}", f.status, code(&f.error_code)),
-                )
+                let message = match (
+                    f.status,
+                    f.error_code.as_str(),
+                    f.details.as_ref().and_then(Value::as_str),
+                ) {
+                    (404, "EXPERIMENT_NOT_FOUND", Some(detail))
+                        if detail.starts_with("this Project has no Run with that exact name;") =>
+                    {
+                        "EXPERIMENT_RUN_NOT_FOUND".to_owned()
+                    }
+                    (404, "EXPERIMENT_NOT_FOUND", Some(detail))
+                        if detail.starts_with("no Project with that name is registered here;") =>
+                    {
+                        "EXPERIMENT_PROJECT_NOT_REGISTERED".to_owned()
+                    }
+                    _ => format!("HTTP {} {}", f.status, code(&f.error_code)),
+                };
+                (if expected { "friction" } else { "bug" }, message)
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
