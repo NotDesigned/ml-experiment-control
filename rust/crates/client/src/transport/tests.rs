@@ -345,6 +345,42 @@ fn archive_open_limits_retries_and_preserves_the_failure() {
 }
 
 #[test]
+fn cat_pending_archive_explains_how_to_wait_in_text_and_json() {
+    for code in ["ARTIFACTS_NOT_READY", "ARTIFACT_NOT_PUBLISHED"] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ml-expd-error-code", code.parse().unwrap());
+        let body = serde_json::json!({"code": code, "detail": "not published"}).to_string();
+        let error = http_error(409, &headers, body.as_bytes(), "", 0, None);
+        let message = error.to_string();
+        assert!(message.contains(&format!("HTTP 409 {code}")), "{message}");
+        assert!(message.contains("ml-exp logs RUN"), "{message}");
+        assert!(message.contains("may return while collecting"), "{message}");
+        assert!(
+            message.contains("ml-exp results RUN --collect --cat PATH"),
+            "{message}"
+        );
+        let doc = crate::error_document(&error);
+        assert_eq!(doc["error"]["http_status"], 409);
+        assert_eq!(doc["error"]["code"], code);
+        assert_eq!(doc["error"]["message"], message);
+    }
+}
+
+#[test]
+fn cat_unconfirmed_submission_keeps_reconciliation_advice() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-ml-expd-error-code",
+        "RECONCILE_REQUIRED".parse().unwrap(),
+    );
+    let body = br#"{"code":"RECONCILE_REQUIRED","detail":"Inspect the original request. Do not resubmit."}"#;
+    let message = http_error(409, &headers, body, "", 0, None).to_string();
+    assert!(message.contains("HTTP 409 RECONCILE_REQUIRED"), "{message}");
+    assert!(message.contains("Do not resubmit."), "{message}");
+    assert!(!message.contains("--collect"), "{message}");
+}
+
+#[test]
 fn submit_failure_keeps_compatibility_advice_on_each_response() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-ml-exp-client-min", "0.39.0".parse().unwrap());
