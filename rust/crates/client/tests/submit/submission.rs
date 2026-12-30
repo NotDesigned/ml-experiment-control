@@ -123,6 +123,12 @@ fn a_lost_execute_reply_is_observed_and_never_sent_again() {
     assert_eq!(fake.count("POST", "/execute"), 1);
     assert_eq!(fake.count("POST", "/reconcile"), 1);
     assert_eq!(value["status"], "VERIFIED");
+    let run = value["run_id"].as_str().unwrap();
+    assert_eq!(value["job_state"], "RUNNING");
+    assert_eq!(
+        ml_exp_client::submit::report_any(&value).lines().next(),
+        Some(format!("Submitted {run}: RUNNING").as_str())
+    );
 }
 
 #[test]

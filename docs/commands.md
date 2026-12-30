@@ -12,7 +12,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp tracking` | Inspect existing metrics and propose a project configuration |
 | `ml-exp workspace` | Queue W&B workspace creation or refresh from a Run group |
 | `ml-exp feedback` | Send sanitized feedback to the configured server or list grouped reports |
-| `ml-exp submit` | Submit an experiment asynchronously |
+| `ml-exp submit` | Submit an experiment asynchronously. If output stops during source preparation or submission, use the printed `ml-exp status PROJECT/RUN` before resubmitting. The Run may not be visible yet during source preparation. If the execute reply is lost, the client checks the original submission record without replaying execute. A verified result shows the recorded state. An unresolved PREPARED record returns UNCONFIRMED and stops batch dispatch. Check the same submission before taking further action. |
 | `ml-exp ps` | Show active Runs of all Projects |
 | `ml-exp list` | List recent Runs of the Project |
 | `ml-exp status` | Show the status of one Run or a table of several |

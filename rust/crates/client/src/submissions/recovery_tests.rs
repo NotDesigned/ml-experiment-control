@@ -51,6 +51,44 @@ fn uncertain() -> Error {
 }
 
 #[test]
+fn lost_execute_reply_waits_for_the_original_attempt_without_replay() {
+    for confirmed in [true, false] {
+        let mut calls = Vec::new();
+        let mut verified = snapshot("VERIFIED", 4);
+        verified["cloud_observation"] = json!({"observation":{"state":"RUNNING"}});
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert!(request.path().ends_with(ID));
+                if confirmed && calls.len() == 3 {
+                    return response(request, verified.clone());
+                }
+                response(request, snapshot("PREPARED", 1))
+            },
+            |_| {},
+        );
+        if confirmed {
+            assert_eq!(calls, [true, false, false]);
+            assert_eq!(result.unwrap(), verified);
+        } else {
+            assert_eq!(calls, [true, false, false, false, false]);
+            let document = crate::error_document(&result.unwrap_err());
+            assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            assert_eq!(document["error"]["submission_id"], ID);
+        }
+    }
+}
+
+#[test]
 fn uncertain_execute_accepts_only_the_original_verified_attempt() {
     let execute = |read: Result<Value, Error>| {
         let again = read.as_ref().ok().cloned();
