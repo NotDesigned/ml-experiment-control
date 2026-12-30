@@ -28,12 +28,50 @@ fn declining_a_retry_creates_nothing() {
 }
 
 #[test]
+fn cloud_progress_alone_captures_new_and_existing_submission_receipts() {
+    let files = Files::new();
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let fake = Fake::start(World::new());
+    for existing in [false, true] {
+        let mut captured = Vec::new();
+        let result = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                progress: &mut |line| captured.push(line.to_owned()),
+                ..quiet(&mut |_| Ok(true))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["status"], "VERIFIED");
+        assert_eq!(result["already_submitted"], existing);
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        let headline = submit::report_any(&result);
+        let receipt = format!("{} (VERIFIED, {ID})", headline.lines().next().unwrap());
+        assert_eq!(captured.last(), Some(&receipt), "{captured:?}");
+        assert_eq!(captured.iter().filter(|line| **line == receipt).count(), 1);
+        assert_eq!(
+            captured
+                .iter()
+                .any(|line| line.starts_with("Requesting submission.")),
+            !existing
+        );
+    }
+}
+
+#[test]
 fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let files = Files::new();
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut captured = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut captured)
+        .unwrap_err();
+    assert!(!captured.iter().any(|line| line.contains("VERIFIED")));
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"
