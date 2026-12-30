@@ -85,7 +85,22 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
-            ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
+            ("GET", r) if r.contains("/source-imports/") => {
+                if !self.archives_cached {
+                    return Some((404, json!({"code":"NOT_FOUND"})));
+                }
+                let digest = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({
+                        "source_id": format!("source.{digest}"),
+                        "project": self.project,
+                        "tree_digest": format!("sha256:{digest}"),
+                        "observation": {"kind":"archive","sha256":digest},
+                        "registration": {"existing":true}
+                    }),
+                )
+            }
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
                 let project = path

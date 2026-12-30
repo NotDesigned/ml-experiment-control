@@ -1,6 +1,12 @@
 //! Submit with a packed source archive.
 use super::*;
 
+fn interruption_hint(project: &str, run_id: &str) -> String {
+    format!(
+        "If interrupted, check this run before resubmitting. Use `ml-exp status {project}/{run_id}`."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_archive(
     client: &Client,
@@ -292,7 +298,9 @@ pub(super) fn run_with_archive(
     }
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
+    let hint_if_interrupted = interruption_hint(&spec.project, &plan.run_id);
     if saved.is_none() {
+        (hooks.progress)(&format!("Preparing sources. {hint_if_interrupted}"));
         let _ = std::fs::remove_file(&state);
         let (source_id, code_source_id) = if plan.prebuilt_runtime_id.is_some() {
             let code = publish(
@@ -360,7 +368,7 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    (hooks.progress)(&format!("Requesting submission. {hint_if_interrupted}"));
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
@@ -389,4 +397,18 @@ pub(super) fn run_with_archive(
         report["backfill_hint"] = json!(message);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interruption_hint;
+
+    #[test]
+    fn interrupted_submit_distinguishes_same_named_runs_in_different_projects() {
+        let first = interruption_hint("sample-a", "trial-07");
+        let second = interruption_hint("sample-b", "trial-07");
+        assert!(first.contains("`ml-exp status sample-a/trial-07`"));
+        assert!(second.contains("`ml-exp status sample-b/trial-07`"));
+        assert!(second.contains("check this run before resubmitting"));
+    }
 }

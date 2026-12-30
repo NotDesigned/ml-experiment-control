@@ -228,9 +228,32 @@ fn a_built_environment_is_reported_as_reused_with_nothing_new_to_ask_for() {
     let mut world = World::new();
     world.code_delivery = true;
     world.runtime_ready = true;
+    world.archives_cached = true;
     let fake = Fake::start(world);
     let mut asked = Vec::new();
-    files.run(&fake, true, &mut asked).unwrap();
+    let mut shown = Vec::new();
+    let value = files
+        .drive(&fake, true, &mut asked, false, &mut shown)
+        .unwrap();
+    let run = value["run_id"].as_str().unwrap();
+    let lookup = format!("`ml-exp status demo/{run}`");
+    let position = |prefix: &str| {
+        shown
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {shown:?}"))
+    };
+    let preparing = position("Preparing sources.");
+    let code = position("Code: reused existing");
+    let context = position("Dockerfile context: reused existing");
+    let requesting = position("Requesting submission.");
+    assert!(preparing < code && code < context && context < requesting);
+    for index in [preparing, requesting] {
+        assert!(shown[index].contains(&lookup), "{shown:?}");
+        assert!(shown[index].contains("before resubmitting"), "{shown:?}");
+    }
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
     assert!(
         asked[0].contains("environment reused; 3 code files go with the job"),
         "{}",

@@ -38,6 +38,12 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
         error.to_string().contains("no job has been sent"),
         "{error}"
     );
+    assert!(matches!(
+        error,
+        ml_exp_client::Error::SubmissionUnconfirmed { .. }
+    ));
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
     // Repeating after the network recovers finishes it, with one job.
     fake.world.lock().unwrap().execute_never_arrives = false;
     let value = files.run(&fake, true, &mut Vec::new()).unwrap();
