@@ -50,6 +50,40 @@ fn uncertain() -> Error {
     ))
 }
 
+fn lost_reply() -> Error {
+    Error::SubmissionOutcomeUnknown(Box::new(Error::Transport))
+}
+
+#[test]
+fn lost_execute_reply_stops_the_batch_if_the_action_stays_prepared() {
+    let mut calls = Vec::new();
+    let results: Vec<_> = crate::submit::batch_outcomes(&[1, 2], |_| {
+        observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.path().rsplit('/').next().unwrap().to_owned());
+                if request.is_mutation() {
+                    return Err(lost_reply());
+                }
+                response(request, snapshot("PREPARED", 1))
+            },
+            |_| {},
+        )
+    })
+    .collect();
+    assert_eq!(calls, ["execute", ID, ID, ID, ID]);
+    assert_eq!(results.len(), 1);
+    assert!(matches!(
+        results[0].1,
+        Err(Error::SubmissionUnconfirmed { .. })
+    ));
+}
+
 #[test]
 fn uncertain_execute_accepts_only_the_original_verified_attempt() {
     let execute = |read: Result<Value, Error>| {
@@ -115,6 +149,12 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
 
 #[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
+    check_execution_recovery(uncertain);
+    check_execution_recovery(lost_reply);
+    check_execution_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Response)));
+}
+
+fn check_execution_recovery(failure: fn() -> Error) {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -129,7 +169,7 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
             |request| {
                 if request.is_mutation() {
                     writes += 1;
-                    return Err(uncertain());
+                    return Err(failure());
                 }
                 assert!(request.path().ends_with(ID));
                 response(request, reads.next().unwrap())
