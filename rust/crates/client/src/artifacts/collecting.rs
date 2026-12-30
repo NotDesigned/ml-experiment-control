@@ -132,7 +132,17 @@ pub fn collect_files(
             return Ok(Collection::Published(list));
         }
     }
-    let response = observe(client, action, true, health)?;
+    let response = match observe(client, action, true, health) {
+        Ok(response) => response,
+        Err(error) => {
+            return recover_busy_collection(
+                error,
+                wait,
+                || published_files(client, action, health),
+                std::thread::sleep,
+            );
+        }
+    };
     if response["status"] != "COLLECTING" {
         return files(client, action, health).map(Collection::Published);
     }
@@ -154,6 +164,42 @@ pub fn collect_files(
         || published_files(client, action, health),
         || observe(client, action, true, health),
     )
+}
+
+// A background collector can publish while the collect POST waits for the lock.
+// Busy does not prove a job exists. Probe only the same archive, never repeat the POST.
+fn recover_busy_collection(
+    error: Error,
+    wait: Option<u64>,
+    mut read_archive: impl FnMut() -> Result<Option<Value>, Error>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Collection, Error> {
+    if !matches!(&error, Error::Http(failure)
+        if failure.status == 503 && failure.error_code == "SUBMISSION_BUSY")
+    {
+        return Err(error);
+    }
+    let Some(seconds) = wait else {
+        return Err(error);
+    };
+    let start = Instant::now();
+    let budget = Duration::from_secs(seconds);
+    // Limit speculative polling to two extra publication intervals.
+    for probe in 0..=2 {
+        if probe > 0 {
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep(remaining.min(Duration::from_secs(5)));
+        }
+        match read_archive() {
+            Ok(Some(list)) => return Ok(Collection::Published(list)),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    Err(error)
 }
 
 /// The job behind `reply` is asked again now and then. The server never starts a second one.
@@ -196,6 +242,70 @@ fn wait_for_publication(
         Ok(reply) => collector(action, &reply),
         Err(_) => json!({"request_id":request_id,"state":"UNKNOWN","status_read_failed":true}),
     }))
+}
+
+#[test]
+fn busy_collection_recovers_only_a_published_archive() {
+    let failure = |status, code| {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                status,
+                Some(code),
+                None,
+                b"",
+                "",
+                0,
+            ),
+        ))
+    };
+    let busy = || failure(503, "SUBMISSION_BUSY");
+    let archive = json!({"source":"verified_result_archive","files":[{"path":"sample.json"}]});
+    let mut reads = [None, Some(archive.clone())].into_iter();
+    let mut delays = Vec::new();
+    let recovered = recover_busy_collection(
+        busy(),
+        Some(u64::MAX),
+        || Ok(reads.next().unwrap()),
+        |delay| delays.push(delay),
+    );
+    assert_eq!(recovered.unwrap().require_archive().unwrap(), archive);
+    assert_eq!(delays, [Duration::from_secs(5)]);
+
+    for (wait, expected) in [(Some(u64::MAX), 3), (Some(0), 1), (None, 0)] {
+        let mut probes = 0;
+        let result = recover_busy_collection(
+            busy(),
+            wait,
+            || {
+                probes += 1;
+                Ok(None)
+            },
+            |_| {},
+        );
+        assert_eq!(probes, expected);
+        assert!(matches!(result, Err(Error::Http(f))
+            if f.status == 503 && f.error_code == "SUBMISSION_BUSY"));
+    }
+
+    let failed_read = recover_busy_collection(
+        busy(),
+        Some(60),
+        || Err(Error::Response),
+        |_| panic!("unexpected wait after invalid evidence"),
+    );
+    assert!(matches!(failed_read, Err(Error::Http(f)) if f.error_code == "SUBMISSION_BUSY"));
+    for error in [
+        failure(409, "SUBMISSION_BUSY"),
+        failure(503, "OPERATION_UNCERTAIN"),
+    ] {
+        let result = recover_busy_collection(
+            error,
+            Some(60),
+            || panic!("unexpected archive read"),
+            |_| panic!("unexpected wait"),
+        );
+        assert!(result.is_err());
+    }
 }
 
 #[test]
