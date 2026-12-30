@@ -48,6 +48,14 @@ pub enum Error {
     DerivedRunNotEnded,
     #[error("backend results cannot be verified, collected or streamed")]
     ArtifactsUnavailable,
+    #[error("archive collection timed out")]
+    CollectionTimeout,
+    #[error("archive collection SSH invocation failed")]
+    CollectionSsh,
+    #[error("archive collection exchange was incomplete")]
+    CollectionIncomplete,
+    #[error("archive helper could not verify or store the result")]
+    CollectionUnavailable,
     #[error("archive not yet published")]
     ArtifactsPending,
     #[error("scheduler confirmation pending")]
