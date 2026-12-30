@@ -45,6 +45,11 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+On Slurm, background collection and `results` serialize collection and acknowledgement
+for the same Attempt. A slow transfer leaves the submission lock free for Run creation
+and lets other Attempts collect results independently. If the server still reports
+`RUN_CREATION_BUSY` or `SUBMISSION_BUSY`, check the same Project and Run before retrying.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a
