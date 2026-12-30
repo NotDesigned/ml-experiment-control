@@ -53,7 +53,7 @@ part = (top / "part_000").read_bytes()
 print(sys.executable)
 "#;
 
-/// Serves the files of `top`. The first answer for a part breaks off in the middle.
+/// Cut the first manifest and the first full part response in half.
 fn serve(top: std::path::PathBuf, requests: usize) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -82,7 +82,8 @@ fn serve(top: std::path::PathBuf, requests: usize) -> (u16, std::thread::JoinHan
                 body.len()
             )
             .unwrap();
-            let broken = name.starts_with("part") && from.is_none();
+            let broken = (name == "manifest.json" && seen.is_empty())
+                || (name.starts_with("part") && from.is_none());
             let sent = if broken { body.len() / 2 } else { body.len() };
             socket.write_all(&body[..sent]).unwrap();
             seen.push(format!("{name} {}", from.is_some()));
@@ -101,7 +102,7 @@ fn a_download_needs_only_python_resumes_a_broken_part_and_keeps_links() {
         .unwrap();
     assert!(packed.status.success());
     let python = String::from_utf8(packed.stdout).unwrap();
-    let (port, server) = serve(temp.path().to_owned(), 3);
+    let (port, server) = serve(temp.path().to_owned(), 4);
     let url = |name: &str| format!("http://127.0.0.1:{port}/{name}");
     let dst = temp.path().join("out/set");
     let config = json!({"dst_path": dst, "replace": false, "sync_id": "0123456789abcdef",
@@ -115,7 +116,9 @@ fn a_download_needs_only_python_resumes_a_broken_part_and_keeps_links() {
         .unwrap();
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
-    let requests = server.join().unwrap();
+    let seen = server.join().unwrap();
+    let (first, requests) = seen.split_first().unwrap();
+    assert_eq!(first, "manifest.json false");
     assert_eq!(
         requests,
         ["manifest.json false", "part_000 false", "part_000 true"]

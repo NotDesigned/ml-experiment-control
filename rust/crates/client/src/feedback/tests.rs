@@ -1,6 +1,62 @@
 //! Categories of automatic feedback.
 use super::*;
 #[test]
+fn sync_reports_only_known_phases_and_causes_and_keeps_prior_events() {
+    use crate::datasets::SyncFailure;
+    for (phase, detail, label) in [
+        (
+            "DOWNLOAD_FAILED",
+            "Slurm download exited 1: cannot download part_001: the bytes do not match their SHA-256",
+            "DATA_SYNC_FAILED DOWNLOAD_FAILED CHECKSUM_MISMATCH",
+        ),
+        (
+            "DESTINATION_REFUSED",
+            "hidden already holds files, and data sync replaces only its own copy of this dataset; choose an empty or new path",
+            "DATA_SYNC_FAILED DESTINATION_REFUSED DESTINATION_OCCUPIED",
+        ),
+        (
+            "STAGING_FAILED",
+            "PAI upload job hidden is QUEUED 120 minutes after it was submitted, so it was stopped",
+            "DATA_SYNC_FAILED STAGING_FAILED PAI_WAIT_TIMEOUT",
+        ),
+        (
+            "STAGING_FAILED",
+            "ssh execute error: hidden",
+            "DATA_SYNC_FAILED STAGING_FAILED SSH_ERROR",
+        ),
+        (
+            "INTERRUPTED",
+            "",
+            "DATA_SYNC_FAILED INTERRUPTED SERVER_RESTART",
+        ),
+        (
+            "DOWNLOAD_FAILED",
+            "hidden",
+            "DATA_SYNC_FAILED DOWNLOAD_FAILED",
+        ),
+        ("PRIVATE_PHASE", "PRIVATE_DETAIL", "DATA_SYNC_FAILED"),
+        ("", "no space", "DATA_SYNC_FAILED NO_SPACE"),
+    ] {
+        let status = serde_json::json!({
+            "sync_id": "hidden", "state": "FAILED", "phase": phase, "detail": detail
+        });
+        let failed = SyncFailure::from_status(&status).unwrap();
+        assert_eq!(
+            failed.to_string(),
+            format!("data sync hidden failed ({detail})")
+        );
+        assert_eq!(
+            classify("data", Some("HTTP 503 API_ERROR".into()), Some(&failed)),
+            Some(("friction", format!("{label} after HTTP 503 API_ERROR")))
+        );
+    }
+    for state in ["RUNNING", "SUCCEEDED"] {
+        let status = serde_json::json!({"state": state, "phase": "STAGING_FAILED"});
+        assert!(SyncFailure::from_status(&status).is_none());
+    }
+}
+
+#[test]
 fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
     let generic = Error::Submit("sample".into());
     assert_eq!(
@@ -336,6 +392,17 @@ fn a_failure_after_its_output_keeps_the_category_of_its_cause() {
     assert_eq!(
         category("cancel", "secret".into()),
         ("bug", "COMMAND_FAILED".into())
+    );
+    let sync = crate::datasets::SyncFailure::from_status(&serde_json::json!({
+        "state": "FAILED", "sync_id": "hidden", "phase": "STAGING_FAILED",
+        "detail": "PAI upload job hidden is FAILED: AssertionError: source path does not exist: hidden"
+    })).unwrap();
+    assert_eq!(
+        category("data", sync.into()),
+        (
+            "friction",
+            "DATA_SYNC_FAILED STAGING_FAILED SOURCE_MISSING".into()
+        )
     );
     let collector = Error::Submit("the collector job ended FAILED (secret)".into());
     assert_eq!(

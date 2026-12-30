@@ -327,7 +327,7 @@ def sha256_file(p):
             h.update(b)
     return h.hexdigest()
 
-def fetch(name, exp_bytes=None, exp_sha=None):
+def fetch(name, exp_bytes=None, exp_sha=None, *, manifest=False):
     out = staging / name
     url = resolve(get_urls[name])
     for attempt in range(1, 7):
@@ -338,8 +338,12 @@ def fetch(name, exp_bytes=None, exp_sha=None):
                 with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as resp:
                     with open(out, "ab" if resp.status == 206 else "wb") as f:
                         shutil.copyfileobj(resp, f, 8 * 1024 * 1024)
+            # A streaming read can end early without raising an exception.
+            # Parse inside the retry loop so a partial manifest gets a fresh GET.
+            if manifest:
+                return json.loads(out.read_text(encoding="utf-8"))
             size = out.stat().st_size
-            if exp_bytes is not None and size < exp_bytes:
+            if size < exp_bytes:
                 raise RuntimeError(f"{size} of {exp_bytes} bytes arrived")
             if exp_sha is not None and sha256_file(out) != exp_sha:
                 out.unlink()
@@ -350,8 +354,7 @@ def fetch(name, exp_bytes=None, exp_sha=None):
                 sys.exit(f"cannot download {name}: {error}")
             time.sleep(3 * attempt)
 
-m_path = fetch("manifest.json")
-manifest = json.loads(m_path.read_text())
+manifest = fetch("manifest.json", manifest=True)
 parts = manifest["parts"]
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
     futs = [ex.submit(fetch, p["name"], p["bytes"], p["sha256"]) for p in parts]
