@@ -13,7 +13,20 @@ struct Saved {
     request_sha256: String,
     state: State,
 }
-// A background collection can hold the shared submission namespace across SSH.
+// Collect and ACK write the same Attempt record, even across action renewal.
+// Keep the lock separate from both the replaceable JSON and the submission lock.
+fn lock_artifact_slot<T>(
+    project: &str,
+    run: &str,
+    attempt: &str,
+    cancelled: &AtomicBool,
+    mut acquire: impl FnMut(&str) -> Result<T>,
+) -> Result<T> {
+    let slot = native::attempt_slot(project, run, attempt)?;
+    let name = format!(".{slot}.artifacts.lock");
+    artifact_lock(cancelled, || acquire(&name))
+}
+
 // Allow one more 25s lock window within the 120s HTTP budget. Never repeat
 // an ACK intent, helper call or publication after acquiring the lock.
 fn artifact_lock<T>(cancelled: &AtomicBool, mut acquire: impl FnMut() -> Result<T>) -> Result<T> {
@@ -22,13 +35,53 @@ fn artifact_lock<T>(cancelled: &AtomicBool, mut acquire: impl FnMut() -> Result<
         return Err(Error::Busy);
     }
     let lock = match acquire() {
-        Err(Error::Busy) if !cancelled.load(Ordering::Relaxed) => acquire(),
+        Err(Error::Busy) if !cancelled.load(Ordering::Relaxed) => {
+            #[cfg(test)]
+            if let Some(after_wait) = AFTER_ARTIFACT_WAIT.take() {
+                after_wait();
+            }
+            acquire()
+        }
         outcome => outcome,
     }?;
     if cancelled.load(Ordering::Relaxed) {
         return Err(Error::Busy);
     }
     Ok(lock)
+}
+
+#[test]
+fn background_collection_blocks_only_writers_of_the_same_attempt() {
+    let stop = AtomicBool::new(false);
+    let held = lock_artifact_slot("alpha", "train", "attempt-001", &stop, |name| {
+        Ok(name.to_owned())
+    })
+    .unwrap();
+    assert_ne!(held, LOCK);
+    let acquire = |name: &str| {
+        if name == held || name == LOCK {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        }
+    };
+    for (project, run, attempt) in [
+        ("alpha", "train", "attempt-002"),
+        ("alpha", "eval", "attempt-001"),
+        ("beta", "train", "attempt-001"),
+    ] {
+        lock_artifact_slot(project, run, attempt, &stop, acquire).unwrap();
+    }
+    assert!(matches!(
+        lock_artifact_slot("alpha", "train", "attempt-001", &stop, acquire),
+        Err(Error::Busy)
+    ));
+    assert!(
+        lock_artifact_slot::<()>("alpha", "train", "invalid", &stop, |_| {
+            panic!("invalid Attempt reached lock acquisition")
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -67,7 +120,21 @@ fn result_lock_retries_only_pre_effect_contention() {
     }
 }
 
+// Interleave a fixture change between two real lock attempts without sleeps.
+#[cfg(test)]
+type WaitCallback = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    static AFTER_ARTIFACT_WAIT: std::cell::Cell<Option<WaitCallback>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Service {
+    #[cfg(test)]
+    pub(crate) fn after_artifact_wait(callback: impl FnOnce() + 'static) {
+        AFTER_ARTIFACT_WAIT.set(Some(Box::new(callback)));
+    }
+
     fn artifact_name(prepared: &Prepared) -> Result<String> {
         Ok(format!(
             "{}.artifacts.json",
@@ -202,8 +269,19 @@ impl Service {
         command: Command,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
-        let _lock = artifact_lock(cancelled, || self.lock_cancellable(Some(cancelled)))?;
+        let original = self.load(action)?;
+        let binding = &original.binding;
+        let _lock = lock_artifact_slot(
+            &binding.project,
+            &binding.run_id,
+            &binding.attempt_id,
+            cancelled,
+            |name| self.lock_cancellable(name, true, Some(cancelled)),
+        )?;
         let prepared = self.load(action)?;
+        if prepared.binding != original.binding || prepared.request != original.request {
+            return Err(Error::Authority);
+        }
         let guard = self
             .fence
             .existing_observation_guard(&prepared.binding.project, &prepared.binding.run_id)
