@@ -263,11 +263,7 @@ pub(crate) fn expand(
             } else {
                 stream
             };
-            let (effective_lines, is_head) = match head {
-                Some(h) if h > 0 => (h, true),
-                Some(_) => (lines, true),
-                None => (lines, false),
-            };
+            let effective_lines = head.flatten().unwrap_or(lines);
             Command::Run {
                 command: Run::Logs(RunLogsArgs {
                     submission,
@@ -275,7 +271,7 @@ pub(crate) fn expand(
                     target,
                     stream: effective_stream,
                     lines: effective_lines,
-                    head: is_head,
+                    head: head.is_some(),
                     summary,
                     raw,
                     grep,

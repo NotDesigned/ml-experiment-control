@@ -25,12 +25,12 @@ fn high_frequency_aliases_and_new_commands_parse_cleanly() {
                 let c1 =
                     Args::try_parse_from(["ml-exp", "logs", "my-run", "--head", "-n", "15"])
                         .unwrap();
-                assert!(matches!(c1.command, Command::Logs(LogsArgs { head: Some(0), lines: 15, .. })));
+                assert!(matches!(c1.command, Command::Logs(LogsArgs { head: Some(None), lines: 15, .. })));
                 let c2 =
                     Args::try_parse_from(["ml-exp", "logs", "my-run", "--head", "15"]).unwrap();
-                assert!(matches!(c2.command, Command::Logs(LogsArgs { head: Some(15), .. })));
+                assert!(matches!(c2.command, Command::Logs(LogsArgs { head: Some(Some(15)), .. })));
                 let c3 = Args::try_parse_from(["ml-exp", "logs", "my-run", "--head"]).unwrap();
-                assert!(matches!(c3.command, Command::Logs(LogsArgs { head: Some(0), lines: 80, .. })));
+                assert!(matches!(c3.command, Command::Logs(LogsArgs { head: Some(None), lines: 80, .. })));
 
                 // exec --mount-run
                 let d = Args::try_parse_from([

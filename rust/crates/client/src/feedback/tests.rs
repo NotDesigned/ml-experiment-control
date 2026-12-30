@@ -22,6 +22,34 @@ fn exec_errors_preserve_specialized_causes_and_hide_command_text() {
 }
 
 #[test]
+fn log_line_range_feedback_preserves_the_cause_without_guessing_the_option() {
+    for count in [1, 10_000] {
+        crate::read::validate_log_lines(count).unwrap();
+    }
+    for count in [0, 10_001] {
+        let err = crate::read::validate_log_lines(count).unwrap_err();
+        assert_eq!(
+            classify("logs", None, Some(&err)),
+            Some(("friction", "LOGS_LINE_COUNT_OUT_OF_RANGE".into()))
+        );
+        for command in ["logs", "run"] {
+            assert_eq!(
+                classify(command, Some("HTTP 503 API_ERROR".into()), Some(&err)),
+                Some((
+                    "friction",
+                    "LOGS_LINE_COUNT_OUT_OF_RANGE after HTTP 503 API_ERROR".into()
+                ))
+            );
+        }
+    }
+    let other = Error::Submit("--lines has a different cause".into());
+    assert_eq!(
+        classify("logs", None, Some(&other)),
+        Some(("friction", "LOGS_ERROR: --lines".into()))
+    );
+}
+
+#[test]
 fn cat_errors_hide_paths_and_preserve_prior_events() {
     let invalid = Error::Submit("invalid relative path for cat: ../sample".into());
     assert_eq!(
