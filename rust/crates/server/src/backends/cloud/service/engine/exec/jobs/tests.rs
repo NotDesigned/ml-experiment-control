@@ -55,6 +55,11 @@ fn an_upload_that_takes_too_long_is_stopped_and_a_download_is_left_to_end() {
             )
             .unwrap();
         assert_eq!(job, "dlc-1");
+        if stage == "dl" {
+            let mounts = service.data_sync_mounts("pai").unwrap().unwrap();
+            assert!(!mounts.is_empty());
+            assert_eq!(json!(mounts), dlc.row.lock().unwrap()["DataSources"]);
+        }
         assert_eq!(dlc.stops.load(std::sync::atomic::Ordering::SeqCst), stops);
         assert_eq!(said.contains("so it was stopped"), stage == "up", "{said}");
     }
