@@ -25,7 +25,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp cat` | Print a single file |
 | `ml-exp cancel` | Cancel one or more explicitly named Runs |
 | `ml-exp purge` | Remove `state/` of ended Runs, or show usage |
-| `ml-exp exec` | Run a zero-GPU diagnostic command on an executor without creating a Run |
+| `ml-exp exec` | Run a zero-GPU diagnostic command on an executor without creating a Run. On Slurm, including with `--mount-run`, a single SSH handshake can use up to 10 seconds of the existing overhead, capped by the backend SSH process timeout. Longer configured connection timeouts are preserved. The server does not replay the command. |
 | `ml-exp attach-eval` | Evaluate an ended Run's latest checkpoint and write `eval/*` metrics back to it |
 | `ml-exp storage` | List retained `state/` across Projects and Attempts |
 | `ml-exp reconcile` | Check an uncertain Run against its scheduler |
