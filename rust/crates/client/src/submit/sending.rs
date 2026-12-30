@@ -358,7 +358,20 @@ pub(super) fn watch(
             _ => failures += 1,
         }
     }
-    if !hooks.follow || current["status"] != "VERIFIED" {
+    if current["status"] != "VERIFIED" {
+        return current;
+    }
+    // Immediate replies and completed background dispatches meet here, before job monitoring.
+    if current["submission_id"] == id
+        && current["project"] == project
+        && current["run_id"] == run
+        && current["attempt_id"] == "attempt-001"
+    {
+        (hooks.progress)(&format!(
+            "Submission confirmed: {project}/{run} attempt-001 (submission {id}, VERIFIED)"
+        ));
+    }
+    if !hooks.follow {
         return current;
     }
     let latest = follow(client, id, current, health, hooks);
