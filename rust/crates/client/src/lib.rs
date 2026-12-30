@@ -97,6 +97,15 @@ pub enum Error {
     )]
     SubmissionOutcomeUnknown(Box<Error>),
     #[error(
+        "the prepared Submission {submission} expired or was blocked, and nothing was submitted; \
+         check `ml-exp run submission {submission}` before resubmitting and see `ml-exp run renew --help`. \
+         Original delivery error: {source}"
+    )]
+    SubmissionReprepare {
+        submission: String,
+        source: Box<Error>,
+    },
+    #[error(
         "Submission {submission} is unconfirmed: {detail}. Wait for scheduler access and check this same submission before any new action. Do not resubmit."
     )]
     SubmissionUnconfirmed {
@@ -134,7 +143,9 @@ impl Error {
             Self::CredentialScope => "CREDENTIAL_SCOPE_MISMATCH",
             Self::Path => "INVALID_API_PATH",
             Self::Transport | Self::ExecConnectExhausted => "HTTP_TRANSPORT_FAILED",
-            Self::ExecOutcomeUnknown(inner) => return inner.code(),
+            Self::ExecOutcomeUnknown(inner) | Self::SubmissionReprepare { source: inner, .. } => {
+                return inner.code();
+            }
             Self::Http(failure) => return failure.error_code.clone(),
             Self::Response => "INVALID_API_RESPONSE",
             Self::Protocol => "INVALID_HEALTH_DOCUMENT",
@@ -160,6 +171,7 @@ impl Error {
         match self {
             Self::Http(failure) => Some(failure),
             Self::DatasetOutcomeUnknown { source, .. }
+            | Self::SubmissionReprepare { source, .. }
             | Self::SubmissionUnconfirmed {
                 source: Some(source),
                 ..
@@ -184,6 +196,11 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         document["code"] = error.code().into();
         if matches!(error, Error::ExecOutcomeUnknown(_)) {
             document["status"] = "UNCONFIRMED".into();
+        }
+        if let Error::SubmissionReprepare { submission, .. } = error {
+            document["submission_id"] = submission.clone().into();
+            document["status"] = "PREPARED".into();
+            document["next_action"] = "REPREPARE".into();
         }
         if let Error::SubmissionUnconfirmed { submission, .. } = error {
             document["submission_id"] = submission.clone().into();

@@ -28,12 +28,67 @@ fn declining_a_retry_creates_nothing() {
 }
 
 #[test]
+fn cloud_submit_prints_the_exact_lookup_before_execute_even_if_the_reply_is_lost() {
+    let files = Files::new();
+    let states = files.root.path().join("states");
+    let mut world = World::new();
+    world.action = SECOND;
+    world.lose_execute_reply = true;
+    let fake = Fake::start(world);
+    let mut notices = 0;
+    let mut last = String::new();
+    let result = submit::run(
+        &fake.client(),
+        &files.spec(),
+        &states,
+        Hooks {
+            progress: &mut |line| {
+                line.clone_into(&mut last);
+                if line.starts_with("Requesting submission.") {
+                    notices += 1;
+                    assert_eq!(fake.count("POST", "/execute"), 0);
+                    let pending = submit::latest(&states).unwrap();
+                    assert!(pending.unsettled);
+                    assert_eq!(pending.submission_id.as_deref(), Some(SECOND));
+                    assert!(line.contains("before resubmitting"));
+                    assert!(line.contains(&format!("`ml-exp run submission {SECOND}`")));
+                }
+            },
+            ..quiet(&mut |_| Ok(true))
+        },
+    )
+    .unwrap();
+    assert_eq!(notices, 1);
+    assert_eq!(last, format!("Submission {SECOND} confirmed (VERIFIED)."));
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 1);
+    assert_eq!(result["submission_id"], SECOND);
+    assert_eq!(result["status"], "VERIFIED");
+}
+
+#[test]
 fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let files = Files::new();
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut shown = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap_err();
+    let (outcome, earlier) = shown.split_last().unwrap();
+    assert!(outcome.starts_with("Submission outcome unknown."));
+    assert!(outcome.contains(&format!("`ml-exp run submission {ID}`")));
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.contains("confirmed (VERIFIED)"))
+    );
+    let notice = earlier.last().unwrap();
+    assert!(notice.starts_with("Requesting submission."));
+    assert!(notice.contains("before resubmitting"));
+    assert!(notice.contains(&format!("`ml-exp run submission {ID}`")));
+    assert_eq!(fake.count("POST", "/execute"), 1);
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"

@@ -146,6 +146,11 @@ impl World {
                 (200, self.view(r))
             }
             ("GET", r) if r.starts_with("/api/submissions/") && r.matches('/').count() == 3 => {
+                if self.next_action == "REPREPARE" {
+                    if let Some(snapshot) = &self.expiry_snapshot {
+                        return Some((200, snapshot.clone()));
+                    }
+                }
                 let mut value = self.submission();
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);
@@ -195,6 +200,12 @@ impl World {
                 (200, self.submission())
             }
             ("POST", r) if r.ends_with("/execute") => {
+                if self.expire_on_execute {
+                    self.next_action = "REPREPARE";
+                    return self
+                        .expiry_error
+                        .map(|(status, code)| (status, json!({"code":code})));
+                }
                 if self.execute_never_arrives {
                     return None;
                 }
@@ -216,7 +227,14 @@ impl World {
             }
             ("POST", r) if r.ends_with("/reconcile") => {
                 self.status = "VERIFIED";
-                self.next_action = "NONE";
+                if self.reprepare_on_reconcile {
+                    self.next_action = "REPREPARE";
+                    if let Some((status, code)) = self.expiry_error {
+                        return Some((status, json!({"code":code})));
+                    }
+                } else {
+                    self.next_action = "NONE";
+                }
                 (200, self.submission())
             }
             ("POST", r) if r.ends_with("/refresh") => {

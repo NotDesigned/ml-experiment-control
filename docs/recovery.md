@@ -85,6 +85,9 @@ See [builds](builds.md) for independent builder/registry budgets.
 
 ## Uncertain build, submit or data delivery
 
+On stderr, `confirmed (VERIFIED)` confirms submission only. Before execution, the CLI accepts `REPREPARE` only for `PREPARED` or `BLOCKED`. With any other status it reports `UNCONFIRMED` and stops the batch without executing or reconciling. After a lost execute reply, the CLI reads the original submission once. As with `SUBMISSION_OPERATION_UNCERTAIN` (HTTP 500) and `SLURM_DELIVERY_UNCONFIRMED` (HTTP 503), it reports `Nothing was submitted.` only for `PREPARED` with `REPREPARE`. The submission, project, run and attempt must match the pre-execute record. A revision rollback or conflicting status leaves the outcome unknown. In these expired or inconsistent cases the CLI stops without replay or reconciliation. See `ml-exp run renew --help`.
+During reconciliation, a reply or recovery read pairing `REPREPARE` with `EXECUTING`, `RECONCILE_REQUIRED` or `VERIFIED` is inconsistent. The CLI reports `UNCONFIRMED` and stops the batch without confirming submission. If the outcome is unknown or output stops at `Requesting submission.`, check `ml-exp run submission ACTION` before resubmitting.
+
 ```bash
 ml-exp env show RUNTIME --project PROJECT
 ml-exp env progress RUNTIME --project PROJECT

@@ -156,13 +156,39 @@ fn a_failed_build_stops_rather_than_building_again() {
 
 #[test]
 fn an_expired_submission_says_what_to_do_and_sends_no_job() {
-    let files = Files::new();
+    for status in ["PREPARED", "BLOCKED"] {
+        let mut world = World::new();
+        world.status = status;
+        world.next_action = "REPREPARE";
+        assert_expired(world, 0);
+    }
+}
+
+#[test]
+fn a_lost_execute_reply_followed_by_reprepare_stops_without_replay() {
     let mut world = World::new();
-    world.next_action = "REPREPARE";
+    world.expire_on_execute = true;
+    assert_expired(world, 1);
+}
+
+fn assert_expired(world: World, executions: usize) {
+    let files = Files::new();
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
-    assert!(error.to_string().contains("run renew"), "{error}");
-    assert_eq!(fake.count("POST", "/execute"), 0);
+    let mut shown = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap_err();
+    let (outcome, earlier) = shown.split_last().unwrap();
+    let notice = earlier.last().unwrap();
+    assert!(notice.starts_with("Requesting submission."));
+    assert!(outcome.contains("Nothing was submitted."));
+    assert!(outcome.contains(&format!("`ml-exp run submission {ID}`")));
+    assert!(!shown.iter().any(|line| line.contains("outcome unknown")));
+    let message = error.to_string();
+    assert!(message.contains("nothing was submitted"), "{error}");
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+    assert!(message.contains("run renew"), "{error}");
+    assert_eq!(fake.count("POST", "/execute"), executions);
 }
 
 #[test]

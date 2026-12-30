@@ -1,17 +1,53 @@
 //! Send once, follow the job and describe its outcome.
 use super::*;
 
+/// Keep a definitive refusal distinct from a delivery that may still be in progress.
+pub(super) enum SendError {
+    Reprepare(Error),
+    Other(Error),
+}
+
+impl From<Error> for SendError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::SubmissionReprepare { .. } => Self::Reprepare(error),
+            _ => Self::Other(error),
+        }
+    }
+}
+
+impl From<SendError> for Error {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Reprepare(source) | SendError::Other(source) => source,
+        }
+    }
+}
+
+fn show_for_dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, SendError> {
+    let current = show(client, id, health)?;
+    if current["next_action"] == "REPREPARE" {
+        if may_exist(&current["status"]) {
+            return Err(Error::SubmissionUnconfirmed {
+                submission: id.to_owned(),
+                detail: "ledger status conflicts with REPREPARE".into(),
+                source: None,
+            }
+            .into());
+        }
+        return Err(SendError::Reprepare(Error::Submit(format!(
+            "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
+             see `ml-exp run renew --help`"
+        ))));
+    }
+    Ok(current)
+}
+
 /// The one request that can start a job. Repeating it is safe: the server claims an
 /// Action once, and refuses or answers from the record after that.
-pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
+pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, SendError> {
     for attempt in 0..4u64 {
-        let current = show(client, id, health)?;
-        if current["next_action"] == "REPREPARE" {
-            return Err(Error::Submit(format!(
-                "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
-                 see `ml-exp run renew --help`"
-            )));
-        }
+        let current = show_for_dispatch(client, id, health)?;
         if !unsent(&current["status"]) || submissions::dispatch_phase(&current).is_some() {
             return Ok(current);
         }
@@ -38,10 +74,10 @@ pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Valu
                 std::thread::sleep(std::time::Duration::from_secs((attempt + 1) * 3));
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
-    show(client, id, health)
+    show_for_dispatch(client, id, health)
 }
 
 /// A reply was lost after the claim: find out what happened to the original job.
@@ -79,7 +115,11 @@ pub fn batch_outcomes<T>(
             return None;
         }
         let outcome = dispatch(item);
-        *stopped = matches!(outcome, Err(Error::SubmissionUnconfirmed { .. }));
+        // A delivery error still stops the batch even if the gate has since expired.
+        *stopped = matches!(
+            outcome,
+            Err(Error::SubmissionUnconfirmed { .. } | Error::SubmissionReprepare { .. })
+        );
         Some((item, outcome))
     })
 }
@@ -87,20 +127,17 @@ pub fn batch_outcomes<T>(
 /// Send once and say truthfully what is known afterwards. A lost reply says nothing about
 /// whether the claim happened, so the server's record decides: EXECUTING or later goes on
 /// to reconcile. PREPARED may still be delivering files before the claim.
-pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
-    let current = match dispatch(client, id, health) {
-        Ok(current) => current,
-        Err(Error::SubmissionOutcomeUnknown(_)) => show(client, id, health)?,
-        Err(error) => return Err(error),
-    };
+pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, SendError> {
+    let current = dispatch(client, id, health)?;
     if unsent(&current["status"]) && submissions::dispatch_phase(&current).is_none() {
         return Err(Error::Submit(format!(
             "The server record shows no job has been sent yet. {id} is still {}. \
              Delivery may still be in progress. Recheck this run before resubmitting.",
             current["status"].as_str().unwrap_or("unsent")
-        )));
+        ))
+        .into());
     }
-    observe(client, id, current, health)
+    observe(client, id, current, health).map_err(Into::into)
 }
 
 /// Whether the outcome of a send is still open. The server finishes a dispatch that it

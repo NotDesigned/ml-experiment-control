@@ -356,12 +356,35 @@ pub(super) fn run_with_archive(
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
+    ml_exp_core::operations::validate_action_id(&id).map_err(|_| Error::Response)?;
     remember(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
+    (hooks.progress)(&format!(
+        "Requesting submission. If interrupted, check this run before resubmitting. \
+         Run `ml-exp run submission {id}`."
+    ));
+    // Progress goes to stderr. The stdout report may be piped away or delayed by --wait.
+    let response = send(client, &id, health);
+    match &response {
+        Ok(view) if view["status"] == "VERIFIED" => {
+            (hooks.progress)(&format!("Submission {id} confirmed (VERIFIED)."));
+        }
+        Ok(view) if submissions::dispatch_phase(view).is_some() => {
+            (hooks.progress)(&format!(
+                "Submission {id} accepted for background delivery."
+            ));
+        }
+        Err(sending::SendError::Reprepare(_)) => (hooks.progress)(&format!(
+            "Submission {id} expired or was blocked. Nothing was submitted. \
+             Check `ml-exp run submission {id}` before resubmitting. See `ml-exp run renew --help`."
+        )),
+        _ => (hooks.progress)(&format!(
+            "Submission outcome unknown. Check `ml-exp run submission {id}` before resubmitting."
+        )),
+    }
+    let current = response?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
     remember(

@@ -77,7 +77,9 @@ pub(super) fn handle(
                     "error": err.to_string(),
                 });
                 let status =
-                    if let ml_exp_client::Error::SubmissionUnconfirmed { submission, .. } = &err {
+                    if let ml_exp_client::Error::SubmissionUnconfirmed { submission, .. }
+                    | ml_exp_client::Error::SubmissionReprepare { submission, .. } = &err
+                    {
                         row["submission_id"] = submission.clone().into();
                         let diagnostic = ml_exp_client::error_document(&err);
                         for key in ["code", "http_code", "http_status", "retry_after_seconds"] {
@@ -85,7 +87,12 @@ pub(super) fn handle(
                                 row[key] = value.clone();
                             }
                         }
-                        "UNCONFIRMED"
+                        if let Some(action) = diagnostic["error"].get("next_action") {
+                            row["next_action"] = action.clone();
+                            "PREPARED"
+                        } else {
+                            "UNCONFIRMED"
+                        }
                     } else {
                         "ERROR"
                     };

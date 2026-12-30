@@ -20,6 +20,10 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // A lost execute reply gets one read bound to the pre-execute snapshot.
+        Err(Error::SubmissionOutcomeUnknown(source)) if executing => {
+            (None, Some(*source), Recovery::Once)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -91,7 +95,10 @@ pub(super) fn observe_ledger(
             .iter()
             .any(|key| snapshot[*key] != current[*key])
         {
-            return Err(unconfirmed("ledger identity mismatch".into()));
+            return Err(with_source(
+                "ledger identity mismatch".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
@@ -100,10 +107,29 @@ pub(super) fn observe_ledger(
             || (prior_status == "EXECUTING" && status == "PREPARED")
             || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
         {
-            return Err(unconfirmed("ledger revision conflict".into()));
+            return Err(with_source(
+                "ledger revision conflict".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         if executing && dispatch_phase(&snapshot).is_some() {
             return Ok(snapshot);
+        }
+        let reprepare = snapshot["next_action"] == "REPREPARE";
+        // Only PREPARED can establish expiry after an execute attempt.
+        if reprepare && status != "PREPARED" && (executing || status != "BLOCKED") {
+            return Err(with_source(
+                "ledger status conflicts with REPREPARE".into(),
+                recovery_error.map(Box::new),
+            ));
+        }
+        if executing && reprepare {
+            if let Some(source) = recovery_error {
+                return Err(Error::SubmissionReprepare {
+                    submission: submission.to_owned(),
+                    source: Box::new(source),
+                });
+            }
         }
         let pending = matches!(status, "EXECUTING" | "RECONCILE_REQUIRED");
         let awaiting_commit = match recovery {
@@ -127,10 +153,12 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if executing && status == "PREPARED" && recovery == Recovery::Once {
+                "The server record shows no job has been sent yet. Delivery may still be in progress".into()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }

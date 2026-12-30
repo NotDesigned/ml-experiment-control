@@ -99,6 +99,120 @@ fn a_client_newer_than_the_server_still_submits() {
 }
 
 #[test]
+fn lost_execute_reply_requires_a_consistent_ledger_before_reporting_expiry() {
+    for (field, replacement) in [
+        ("submission_id", json!(SECOND)),
+        ("project", json!("other")),
+        ("run_id", json!("other")),
+        ("attempt_id", json!("attempt-002")),
+        ("revision", json!(0)),
+        ("status", json!("EXECUTING")),
+        ("status", json!("VERIFIED")),
+    ] {
+        let files = Files::new();
+        let mut world = World::new();
+        world.cloud = true;
+        world.expire_on_execute = true;
+        let mut snapshot = world.submission();
+        snapshot["next_action"] = json!("REPREPARE");
+        match field {
+            "submission_id" => {
+                snapshot["confirmation"] = json!(format!("EXECUTE {SECOND}"));
+                snapshot[field] = replacement;
+            }
+            "revision" => snapshot["execution"]["revision"] = replacement,
+            "status" => {
+                snapshot["execution"]["status"] = replacement.clone();
+                snapshot["status"] = replacement;
+                snapshot["execution"]["revision"] = json!(4);
+            }
+            _ => snapshot[field] = replacement,
+        }
+        world.expiry_snapshot = Some(snapshot);
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(&[1, 2], |_| {
+            files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        })
+        .collect();
+        assert_eq!(outcomes.len(), 1);
+        let error = outcomes[0].1.as_ref().unwrap_err();
+        let report = &ml_exp_client::error_document(error)["error"];
+        assert_eq!(report["status"], "UNCONFIRMED", "{field}");
+        assert_eq!(report["submission_id"], ID);
+        assert!(report.get("next_action").is_none());
+        assert!(shown.last().unwrap().contains("outcome unknown"));
+        assert!(!shown.iter().any(|s| s.contains("Nothing was submitted")));
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+    }
+}
+
+#[test]
+fn expired_gate_after_uncertain_slurm_delivery_keeps_the_original_failure() {
+    assert_expired_after_error(false, 503, "SLURM_DELIVERY_UNCONFIRMED");
+}
+
+#[test]
+fn expired_gate_after_cloud_execute_timeout_stops_the_batch_without_replay() {
+    assert_expired_after_error(true, 500, "SUBMISSION_OPERATION_UNCERTAIN");
+}
+
+fn assert_expired_after_error(cloud: bool, status: u16, code: &'static str) {
+    let files = Files::new();
+    let mut world = World::new();
+    world.cloud = cloud;
+    world.expire_on_execute = true;
+    world.expiry_error = Some((status, code));
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let error = {
+        let mut outcomes = submit::batch_outcomes(&[1, 2], |_| {
+            files.drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        });
+        let error = outcomes.next().unwrap().1.unwrap_err();
+        assert!(outcomes.next().is_none());
+        error
+    };
+    let outcome = shown.last().unwrap();
+    assert!(outcome.contains("Nothing was submitted."));
+    assert!(outcome.contains(&format!("ml-exp run submission {ID}")));
+    assert!(outcome.contains("run renew"));
+    assert!(!shown.iter().any(|line| line.contains("outcome unknown")));
+    assert!(error.to_string().contains("run renew"));
+    let report = &ml_exp_client::error_document(&error)["error"];
+    assert_eq!(report["submission_id"], ID);
+    assert_eq!(report["status"], "PREPARED");
+    assert_eq!(report["next_action"], "REPREPARE");
+    assert_eq!(report["code"], code);
+    assert_eq!(report["http_code"], code);
+    assert_eq!(report["http_status"], status);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+}
+
+#[test]
+fn cloud_progress_alone_reports_confirmation_after_the_request() {
+    let files = Files::new();
+    files.dependencies_only();
+    let fake = delivering();
+    let mut shown = Vec::new();
+    files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap();
+    let (last, earlier) = shown.split_last().unwrap();
+    assert!(
+        earlier
+            .last()
+            .unwrap()
+            .starts_with("Requesting submission.")
+    );
+    assert_eq!(last, &format!("Submission {ID} confirmed (VERIFIED)."));
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+}
+
+#[test]
 fn one_command_confirms_once_and_sends_one_job() {
     let files = Files::new();
     let fake = Fake::start(World::new());
