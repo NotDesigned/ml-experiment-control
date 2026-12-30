@@ -253,7 +253,7 @@ pub(super) fn prepared(
     health: &Value,
     auto_submit_armed: bool,
     hooks: &mut Hooks<'_>,
-) -> Result<String, Error> {
+) -> Result<(String, Option<String>), Error> {
     let id = &plan.preparation_id;
     let confirmation = format!("PREPARE {id}");
     let started = Instant::now();
@@ -319,7 +319,8 @@ pub(super) fn prepared(
                                 std::thread::sleep(hooks.poll.max(Duration::from_secs(3)));
                             }
                         }
-                        return Ok(submission.to_owned());
+                        let attempt = view["submission"]["attempt_id"].as_str().map(str::to_owned);
+                        return Ok((submission.to_owned(), attempt));
                     }
                     if std::mem::take(&mut first_view) && may_build_again(&view) {
                         (hooks.progress)("the last build left nothing behind; building again");

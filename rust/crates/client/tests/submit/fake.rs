@@ -138,6 +138,7 @@ impl World {
                     }
                     _ => self.prepared_request = Some(request.clone()),
                 }
+                self.run_id = request["run"]["run_id"].as_str()?.to_owned();
                 let id = ml_exp_core::preparation::id(&project, request["request_id"].as_str()?);
                 (200, json!({"project":project,"preparation_id":id.unwrap()}))
             }
@@ -206,6 +207,9 @@ impl World {
                     return Some((200, self.submission()));
                 }
                 self.status = "EXECUTING";
+                if let Some(release) = self.release_execute.take() {
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 self.next_action = "RECONCILE";
                 if self.lose_execute_reply {
                     return None;
@@ -301,6 +305,50 @@ impl Fake {
             .filter(|(m, path, _)| m == method && path.split('?').next().unwrap().ends_with(suffix))
             .count()
     }
+    pub(super) fn watch_conflict(
+        world: World,
+        trigger: &str,
+        alter: impl Fn(&mut Value),
+    ) -> (Value, Vec<String>) {
+        let files = Files::new();
+        let mut spec = files.spec();
+        spec.run_id = Some(world.run_id.clone());
+        let fake = Fake::start(world);
+        let route = format!("/api/submissions/{ID}");
+        let mut before = None;
+        let mut progress = Vec::new();
+        let report = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                confirm: &mut |_| Ok(true),
+                progress: &mut |line| {
+                    progress.push(line.to_owned());
+                    if line.starts_with(trigger) && before.is_none() {
+                        before = Some(fake.count("GET", &route));
+                        let mut world = fake.world.lock().unwrap();
+                        world.status = "VERIFIED";
+                        world.next_action = "NONE";
+                        world.job_states = vec![("SUCCEEDED", "Succeeded")];
+                        let mut reply = world.submission();
+                        alter(&mut reply);
+                        world.pages.insert(route.clone(), (200, reply));
+                    }
+                },
+                follow: true,
+                poll: Duration::from_millis(1),
+                deadline: Duration::from_secs(5),
+                silence: Duration::from_secs(1),
+                follow_poll: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(fake.count("GET", &route) - before.unwrap(), 10);
+        assert_eq!(fake.count("POST", "/execute"), 1);
+        (report, progress)
+    }
+
     pub(super) fn mutations(&self) -> usize {
         let requests = self.requests.lock().unwrap();
         requests.iter().filter(|(m, ..)| m == "POST").count()

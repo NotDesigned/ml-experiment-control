@@ -4,8 +4,17 @@ use super::*;
 /// The one request that can start a job. Repeating it is safe: the server claims an
 /// Action once, and refuses or answers from the record after that.
 pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
+    dispatch_with(client, id, health, || show(client, id, health))
+}
+
+fn dispatch_with(
+    client: &Client,
+    id: &str,
+    health: &Value,
+    read: impl Fn() -> Result<Value, Error>,
+) -> Result<Value, Error> {
     for attempt in 0..4u64 {
-        let current = show(client, id, health)?;
+        let current = read()?;
         if current["next_action"] == "REPREPARE" {
             return Err(Error::Submit(format!(
                 "the prepared Submission {id} expired or was blocked, and nothing was submitted; \
@@ -41,7 +50,7 @@ pub(super) fn dispatch(client: &Client, id: &str, health: &Value) -> Result<Valu
             Err(error) => return Err(error),
         }
     }
-    show(client, id, health)
+    read()
 }
 
 /// A reply was lost after the claim: find out what happened to the original job.
@@ -88,9 +97,18 @@ pub fn batch_outcomes<T>(
 /// whether the claim happened, so the server's record decides: EXECUTING or later goes on
 /// to reconcile. PREPARED may still be delivering files before the claim.
 pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
-    let current = match dispatch(client, id, health) {
+    send_with(client, id, health, || show(client, id, health))
+}
+
+pub(super) fn send_with(
+    client: &Client,
+    id: &str,
+    health: &Value,
+    read: impl Fn() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let current = match dispatch_with(client, id, health, &read) {
         Ok(current) => current,
-        Err(Error::SubmissionOutcomeUnknown(_)) => show(client, id, health)?,
+        Err(Error::SubmissionOutcomeUnknown(_)) => read()?,
         Err(error) => return Err(error),
     };
     if unsent(&current["status"]) && submissions::dispatch_phase(&current).is_none() {
@@ -193,10 +211,18 @@ pub(super) fn reporting(submission: &Value) -> bool {
         || submission.get("native_scheduler_observation").is_some()
 }
 
+fn consistent_update(current: &Value, next: &Value, project: &str, run: &str, id: &str) -> bool {
+    matches_target(next, project, run, id)
+        && next["attempt_id"] == current["attempt_id"]
+        && submissions::consistent_revision(current, next)
+}
+
 /// Read-only. Stopping here, for any reason, leaves the job running. A long job is only
 /// ever watched longer: time alone is not a reason to stop, only having nothing to read.
-pub(super) fn follow(
+fn follow(
     client: &Client,
+    project: &str,
+    run: &str,
     id: &str,
     current: Value,
     health: &Value,
@@ -211,6 +237,11 @@ pub(super) fn follow(
     loop {
         // A cloud read that failed keeps the old state beside a diagnostic.
         let read = refreshed(client, id, latest.clone(), health).and_then(|value| {
+            if value["status"] != "VERIFIED"
+                || !consistent_update(&latest, &value, project, run, id)
+            {
+                return Err(Error::Response);
+            }
             if value["cloud_observation"]["diagnostic"].is_null() {
                 Ok(value)
             } else {
@@ -245,13 +276,15 @@ pub(super) fn follow(
                     }
                 }
             }
-            Err(_) if failures < READ_FAILURES => failures += 1,
             Err(_) => {
-                (hooks.progress)(
-                    "stopped watching: the status cannot be read. The job keeps running",
-                );
-                latest["watching_stopped"] = json!(true);
-                return latest;
+                failures += 1;
+                if failures >= READ_FAILURES {
+                    (hooks.progress)(
+                        "stopped watching: the status cannot be read. The job keeps running",
+                    );
+                    latest["watching_stopped"] = json!(true);
+                    return latest;
+                }
             }
         }
         let is_agent = latest
@@ -318,6 +351,37 @@ pub(super) fn explain_failure(
     }
 }
 
+fn matches_target(value: &Value, project: &str, run: &str, id: &str) -> bool {
+    value["project"] == project && value["run_id"] == run && value["submission_id"] == id
+}
+
+pub(super) fn checked_reply(
+    pending: &Latest,
+    attempt: Option<&str>,
+    value: Value,
+) -> Result<Value, Error> {
+    let id = sent(pending)?;
+    if !matches_target(&value, &pending.project, &pending.run_id, id)
+        || value["attempt_id"].as_str().is_none()
+        || attempt.is_some_and(|expected| value["attempt_id"] != expected)
+        || value["status"].as_str().is_none()
+    {
+        return Err(Error::SubmissionUnconfirmed {
+            submission: id.to_owned(),
+            detail: "ledger identity or status mismatch".into(),
+            source: None,
+        });
+    }
+    Ok(value)
+}
+
+// The response parser validates the Attempt syntax and execution status.
+pub(super) fn confirmation(current: &Value, project: &str, run: &str, id: &str) -> Option<String> {
+    let attempt = current["attempt_id"].as_str()?;
+    (current["status"] == "VERIFIED" && matches_target(current, project, run, id))
+        .then(|| format!("Submission confirmed for {project}/{run} ({attempt})."))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watch(
     client: &Client,
@@ -347,21 +411,24 @@ pub(super) fn watch(
         }
         std::thread::sleep(hooks.poll);
         match show(client, id, health) {
-            Ok(next)
-                if next["project"] == project
-                    && next["run_id"] == run
-                    && next["attempt_id"] == current["attempt_id"] =>
-            {
+            Ok(next) if consistent_update(&current, &next, project, run, id) => {
                 current = next;
                 failures = 0;
             }
             _ => failures += 1,
         }
     }
+    // Immediate replies were reported at send time. Only a transition out of
+    // delivery can add a confirmation here, before following a long-running job.
+    if previous.is_some() {
+        if let Some(line) = confirmation(&current, project, run, id) {
+            (hooks.progress)(&line);
+        }
+    }
     if !hooks.follow || current["status"] != "VERIFIED" {
         return current;
     }
-    let latest = follow(client, id, current, health, hooks);
+    let latest = follow(client, project, run, id, current, health, hooks);
     if over(&latest) && job_state(&latest) != Some("SUCCEEDED") {
         explain_failure(client, project, run, allocation, hooks);
     }
