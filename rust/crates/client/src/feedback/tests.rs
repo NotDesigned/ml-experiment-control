@@ -299,6 +299,58 @@ fn classify_reported_submit_and_cancel_outcomes() {
 }
 
 #[test]
+fn submission_uncertainty_has_a_fixed_safe_category_and_keeps_the_http_cause() {
+    let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+        500,
+        Some("SUBMISSION_OPERATION_UNCERTAIN"),
+        None,
+        b"{}",
+        "",
+        0,
+    );
+    let error = Error::SubmissionUnconfirmed {
+        submission: "submission-user-value".into(),
+        detail: "query the original Submission before retrying: user detail".into(),
+        source: Some(Box::new(Error::Http(Box::new(failure)))),
+    };
+    let (kind, message) = classify("submit", None, Some(&error)).unwrap();
+    assert_eq!(kind, "friction");
+    assert_eq!(
+        message,
+        "SUBMIT_NO_CONFIRMATION after HTTP 500 SUBMISSION_OPERATION_UNCERTAIN"
+    );
+    let classify_event = |event: &str| {
+        classify("submit", Some(event.into()), Some(&error))
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        classify_event("HTTP 500 SUBMISSION_OPERATION_UNCERTAIN"),
+        message
+    );
+    assert_eq!(
+        classify_event("HTTP 503 LEDGER_BUSY"),
+        format!("{message} after HTTP 503 LEDGER_BUSY")
+    );
+    assert!(!message.contains("submission-user-value"));
+    assert!(!message.contains("user detail"));
+    assert!(!message.contains("query the original Submission"));
+}
+
+#[test]
+fn submission_uncertainty_without_a_source_stays_fixed() {
+    let error = Error::SubmissionUnconfirmed {
+        submission: "submission-user-value".into(),
+        detail: "private detail".into(),
+        source: None,
+    };
+    assert_eq!(
+        classify("submit", None, Some(&error)),
+        Some(("friction", "SUBMIT_NO_CONFIRMATION".into()))
+    );
+}
+
+#[test]
 fn a_name_that_looks_like_an_option_never_reaches_a_category() {
     for detail in [
         "--secret is not a valid Run name",
