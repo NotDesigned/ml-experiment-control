@@ -69,7 +69,14 @@ fn submit_rejects_an_older_client_before_any_write() {
     let fake = Fake::start(world);
     let mut asked = Vec::new();
     for attempt in 1..=2 {
-        let error = files.run(&fake, true, &mut asked).unwrap_err();
+        let mut shown = Vec::new();
+        let error = files
+            .drive(&fake, true, &mut asked, false, &mut shown)
+            .unwrap_err();
+        assert!(
+            shown.is_empty(),
+            "an early failure must not imply submission"
+        );
         let message = error.to_string();
         assert!(message.starts_with("Client "));
         assert!(message.contains("outside server range 999.0.0..=999.0.0"));
@@ -181,6 +188,85 @@ fn code_travels_apart_from_what_the_dockerfile_uses() {
     assert_eq!(again["run_id"], value["run_id"]);
     assert_eq!(fake.mutations(), mutations);
     assert_eq!(asked.len(), 1);
+}
+
+#[test]
+fn cached_archives_and_request_progress_are_followed_by_confirmation() {
+    let files = Files::new();
+    files.dependencies_only();
+    let fake = delivering();
+    fake.world.lock().unwrap().archives_cached = true;
+    let mut shown = Vec::new();
+    let value = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap();
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    let position = |prefix: &str| {
+        shown
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap()
+    };
+    let code = position("Code: reused existing");
+    let context = position("Dockerfile context: reused existing");
+    let request = position("Requesting submission.");
+    assert!(code < context && context < request);
+    assert_eq!(&shown[request + 1..], ["Submission confirmed (VERIFIED)."]);
+    assert_eq!(value["status"], "VERIFIED");
+    let run = value["run_id"].as_str().unwrap();
+    assert!(submit::report_any(&value).starts_with(&format!("Submitted {run}:")));
+}
+
+#[test]
+fn background_delivery_and_recovery_confirm_once_before_following() {
+    let files = Files::new();
+    let mut spec = files.spec();
+    let mut world = World::new();
+    spec.run_id = Some(world.run_id.clone());
+    world.cloud = false;
+    world.delivers_first = true;
+    let fake = Fake::start(world);
+    for recovered in [false, true] {
+        let mut events = Vec::new();
+        let value = submit::run(
+            &fake.client(),
+            &spec,
+            &files.root.path().join("states"),
+            Hooks {
+                confirm: &mut |_| Ok(true),
+                progress: &mut |line| {
+                    if line == "Checking or uploading source" {
+                        events.push("delivery");
+                        // Only the next read can observe the scheduler receipt.
+                        let mut world = fake.world.lock().unwrap();
+                        assert_eq!(world.next_action, "WAIT");
+                        world.status = "VERIFIED";
+                        world.next_action = "NONE";
+                    } else if line == "Submission confirmed (VERIFIED)." {
+                        events.push("confirmed");
+                    } else if line.starts_with("Ctrl-C stops watching") {
+                        events.push("follow");
+                    }
+                },
+                poll: Duration::from_millis(1),
+                deadline: Duration::from_secs(5),
+                follow: true,
+                silence: Duration::from_millis(30),
+                follow_poll: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        if recovered {
+            assert_eq!(events, ["confirmed", "follow"]);
+        } else {
+            assert_eq!(events, ["delivery", "confirmed", "follow"]);
+        }
+        assert_eq!(value["already_submitted"], recovered);
+        assert_eq!(value["status"], "VERIFIED");
+        assert_eq!(value["job_state"], "SUCCEEDED");
+        assert_eq!(fake.count("POST", "/execute"), 1);
+    }
 }
 
 #[test]
