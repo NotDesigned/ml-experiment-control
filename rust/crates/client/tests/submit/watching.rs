@@ -33,7 +33,20 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut shown = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap_err();
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.starts_with("Requesting submission."))
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.contains("Submission confirmed"))
+    );
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"

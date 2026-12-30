@@ -114,6 +114,43 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
 }
 
 #[test]
+fn lost_execute_reply_waits_for_the_original_attempt_without_replay() {
+    for changed in [false, true] {
+        let mut calls = Vec::new();
+        let mut delays = Vec::new();
+        let mut verified = snapshot("VERIFIED", 4);
+        if changed {
+            verified["attempt_id"] = json!("attempt-002");
+        }
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.is_mutation());
+                match calls.len() {
+                    1 => Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport))),
+                    2 => response(request, snapshot("PREPARED", 1)),
+                    3 => response(request, verified.clone()),
+                    _ => panic!("unexpected request"),
+                }
+            },
+            |delay| delays.push(delay.as_secs()),
+        );
+        assert_eq!(calls, [true, false, false]);
+        assert_eq!(delays, [3]);
+        if changed {
+            assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+        } else {
+            assert_eq!(result.unwrap(), verified);
+        }
+    }
+}
+
+#[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();

@@ -4,6 +4,9 @@ Preserve project, Run, Attempt and any preparation, Runtime, Submission, upload
 or delivery ID. Keep timestamps/timezones and sanitized HTTP error bodies.
 Recovery observes original identities before making another request with effects.
 Never infer permission to resubmit from a timeout or an empty log.
+Submit reports VERIFIED once on stderr before job tracking, including after background delivery or recovery. The final report stays on stdout. Archive reuse, request progress and dispatch acceptance alone do not confirm submission.
+After a lost execute reply, submit checks the same Submission up to four times by project, Run, Attempt and revision without replaying execute.
+If only PREPARED is observed without an accepted dispatch, the batch stops. Check the original Run before resubmitting.
 
 ## Identify the failed stage
 

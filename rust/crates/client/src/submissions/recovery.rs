@@ -14,12 +14,15 @@ pub(super) fn observe_ledger(
         detail,
         source,
     };
-    let unconfirmed = |detail| with_source(detail, None);
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // A lost execute reply can race the claim just like a server timeout.
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => {
+            (None, Some(error), Recovery::Execution)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -54,6 +57,7 @@ pub(super) fn observe_ledger(
         }
         Err(error) => return Err(error),
     };
+    let unconfirmed = |detail| with_source(detail, None);
     let revision = |value: &Value| {
         value["execution"]["revision"]
             .as_u64()
@@ -76,10 +80,13 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
                 Err(error) => {
+                    if let Some(original @ Error::SubmissionOutcomeUnknown(_)) = &recovery_error {
+                        return Err(failed(&format!("{original}. Ledger read failed"), error));
+                    }
+                    if error.http().is_some() {
+                        return Err(failed("ledger read failed", error));
+                    }
                     return Err(failed(
                         "ledger read failed",
                         recovery_error.unwrap_or(error),
@@ -91,7 +98,10 @@ pub(super) fn observe_ledger(
             .iter()
             .any(|key| snapshot[*key] != current[*key])
         {
-            return Err(unconfirmed("ledger identity mismatch".into()));
+            return Err(with_source(
+                "ledger identity mismatch".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
@@ -100,7 +110,10 @@ pub(super) fn observe_ledger(
             || (prior_status == "EXECUTING" && status == "PREPARED")
             || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
         {
-            return Err(unconfirmed("ledger revision conflict".into()));
+            return Err(with_source(
+                "ledger revision conflict".into(),
+                recovery_error.map(Box::new),
+            ));
         }
         if executing && dispatch_phase(&snapshot).is_some() {
             return Ok(snapshot);
@@ -127,13 +140,60 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if status == "PREPARED"
+                && matches!(recovery_error, Some(Error::SubmissionOutcomeUnknown(_)))
+            {
+                "The server record shows no job has been sent yet. Delivery may still be in progress".to_owned()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }
+}
+
+#[test]
+fn lost_reply_with_only_prepared_reads_stops_before_the_next_run() {
+    let id = "action-0123456789abcdef";
+    let prepared = serde_json::json!({
+        "project":"demo", "run_id":"train", "attempt_id":"attempt-001",
+        "submission_id":id, "status":"PREPARED",
+        "execution":{"status":"PREPARED","revision":1}
+    });
+    let mut reads = 0;
+    let mut delays = Vec::new();
+    let outcomes: Vec<_> = crate::submit::batch_outcomes(&[1, 2], |item| {
+        assert_eq!(*item, 1);
+        observe_ledger(
+            id,
+            true,
+            &prepared,
+            Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport))),
+            || {
+                reads += 1;
+                Ok(prepared.clone())
+            },
+            |delay| delays.push(delay.as_secs()),
+        )
+    })
+    .collect();
+    assert_eq!(reads, 4);
+    assert_eq!(delays, [3, 6, 9]);
+    assert_eq!(outcomes.len(), 1);
+    let error = outcomes[0].1.as_ref().unwrap_err();
+    let Error::SubmissionUnconfirmed {
+        submission, source, ..
+    } = error
+    else {
+        panic!("expected an unconfirmed submission")
+    };
+    assert_eq!(submission, id);
+    assert!(matches!(
+        source.as_deref(),
+        Some(Error::SubmissionOutcomeUnknown(_))
+    ));
+    assert!(error.to_string().contains("Do not resubmit"));
 }
 
 pub fn reconcile_run(
