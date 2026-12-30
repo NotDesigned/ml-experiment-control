@@ -294,6 +294,13 @@ pub fn quota_capacity_summary_with_quota(
         self_subquota_signal && (!personal_gpu_quota_blocked || pool_short_for_queued);
     let self_quota_blocked = personal_gpu_quota_blocked || subquota_guaranteed_blocked;
 
+    // Keep the scheduler signal for allocation decisions. Only attribute a shortage
+    // to the shared pool when the quota itself (not node capacity) supports it.
+    let shared_pool_shortfall = self_subquota_signal
+        && quota_total_gpus.is_some_and(|total| total > 0)
+        && workspace_guaranteed_free_gpus
+            .is_some_and(|free| min_self_blocked_gpus.is_some_and(|req| req > free));
+
     let self_quota = if inferred_user_id.is_some()
         || effective_self_cap.is_some()
         || effective_self_cpu_cap.is_some()
@@ -314,13 +321,14 @@ pub fn quota_capacity_summary_with_quota(
             "self_quota_blocked": self_quota_blocked,
             "personal_gpu_quota_blocked": personal_gpu_quota_blocked,
             "subquota_guaranteed_blocked": subquota_guaranteed_blocked,
+            "shared_pool_shortfall": shared_pool_shortfall,
             "min_blocked_request_gpus": min_self_blocked_gpus,
         })
     } else {
         Value::Null
     };
 
-    let pool_desc = match pool_total_gpus {
+    let pool_desc = match quota_total_gpus.filter(|&total| total > 0) {
         Some(total) => format!("{workspace_guaranteed_gpus}/{total}g guaranteed"),
         None => format!("{workspace_guaranteed_gpus}g guaranteed"),
     };
@@ -344,23 +352,24 @@ pub fn quota_capacity_summary_with_quota(
         let req_note = min_self_blocked_gpus
             .map(|req| format!(" for queued {req}g job"))
             .unwrap_or_default();
-        if personal_gpu_quota_blocked && subquota_guaranteed_blocked {
+        let reason = if personal_gpu_quota_blocked && shared_pool_shortfall {
             format!(
-                "personal guaranteed cap & shared sub-quota pool blocked{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "personal guaranteed cap & shared sub-quota pool blocked{req_note} ({you_desc}; shared pool: {pool_desc})"
             )
         } else if personal_gpu_quota_blocked {
             format!(
-                "personal guaranteed cap reached{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "personal guaranteed cap reached{req_note} ({you_desc}; shared pool: {pool_desc})"
             )
-        } else if effective_self_cap.is_some() {
+        } else if shared_pool_shortfall && effective_self_cap.is_some() {
             format!(
-                "shared sub-quota guaranteed pool full{req_note} (shared pool: {pool_desc}; {you_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
+                "shared sub-quota guaranteed pool full{req_note} (shared pool: {pool_desc}; {you_desc})"
             )
         } else {
-            format!(
-                "guaranteed quota blocked{req_note} ({you_desc}; shared pool: {pool_desc}); use --allocation allow_idle or --allocation auto ({queued} total queued)"
-            )
-        }
+            format!("guaranteed quota blocked{req_note} ({you_desc}; shared pool: {pool_desc})")
+        };
+        format!(
+            "{reason}; free GPUs do not guarantee placement. --allocation allow_idle permits preemptible use but can still queue on quota checks ({queued} total queued)"
+        )
     } else if has_nodes
         && effective_free >= 4
         && max_node_free < effective_free
@@ -371,13 +380,9 @@ pub fn quota_capacity_summary_with_quota(
             "{queued} queued; {effective_free} GPUs free across nodes but fragmented (max {max_node_free}/node)"
         )
     } else if queued == 0 {
-        if effective_free >= 8 && (!has_nodes || slots_8 > 0) {
-            "0 queued; up to 8-GPU likely dispatchable immediately".to_owned()
-        } else if effective_free > 0 {
-            format!("0 queued; {effective_free} guaranteed GPU(s) free (plus allow_idle pool)")
-        } else {
-            "0 queued in quota; guaranteed pool full (allow_idle may still schedule)".to_owned()
-        }
+        format!(
+            "0 queued; {effective_free} GPU(s) free in snapshot. Placement depends on quota and node availability"
+        )
     } else if let Some(fg) = min_fragment_gpus {
         let safe = (fg / 2).max(1);
         format!(
