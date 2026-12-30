@@ -85,6 +85,19 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
+            ("GET", r) if r.contains("/source-imports/") && self.archives_available => {
+                let digest = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({
+                        "source_id": format!("source.{digest}"),
+                        "project": self.project,
+                        "tree_digest": format!("sha256:{digest}"),
+                        "observation": {"kind": "archive", "sha256": digest},
+                        "registration": {"existing": true}
+                    }),
+                )
+            }
             ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
@@ -146,6 +159,10 @@ impl World {
                 (200, self.view(r))
             }
             ("GET", r) if r.starts_with("/api/submissions/") && r.matches('/').count() == 3 => {
+                if self.delivers_first && self.next_action == "WAIT" && self.polling {
+                    self.status = "VERIFIED";
+                    self.next_action = "NONE";
+                }
                 let mut value = self.submission();
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);

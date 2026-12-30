@@ -33,7 +33,26 @@ fn a_lost_request_that_sent_nothing_is_not_reported_as_submitted() {
     let mut world = World::new();
     world.execute_never_arrives = true;
     let fake = Fake::start(world);
-    let error = files.run(&fake, true, &mut Vec::new()).unwrap_err();
+    let mut shown = Vec::new();
+    let error = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+        .unwrap_err();
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    let expected = format!(
+        "Requesting submission for demo/{} (submission {ID})",
+        latest.run_id
+    );
+    assert!(
+        shown.iter().any(|line| line.starts_with(&expected)
+            && line.contains("check this run before resubmitting")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submission confirmed")),
+        "{shown:?}"
+    );
     assert!(
         error.to_string().contains("no job has been sent"),
         "{error}"
@@ -179,7 +198,24 @@ fn a_prepare_that_never_arrived_does_not_stop_the_next_one() {
     let mut world = World::new();
     world.prepare_never_arrives = true;
     let fake = Fake::start(world);
-    assert!(files.run(&fake, true, &mut Vec::new()).is_err());
+    let mut shown = Vec::new();
+    assert!(
+        files
+            .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+            .is_err()
+    );
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    let expected = format!("Preparing demo/{} (preparation ", latest.run_id);
+    assert!(
+        shown.iter().any(|line| line.starts_with(&expected)
+            && line.contains("check this run before resubmitting")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Requesting submission"))
+    );
     // The local record holds the old request; the server has none, so it cannot matter.
     {
         let mut world = fake.world.lock().unwrap();

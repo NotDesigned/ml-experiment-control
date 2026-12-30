@@ -4,6 +4,9 @@ Preserve project, Run, Attempt and any preparation, Runtime, Submission, upload
 or delivery ID. Keep timestamps/timezones and sanitized HTTP error bodies.
 Recovery observes original identities before making another request with effects.
 Never infer permission to resubmit from a timeout or an empty log.
+If output stops at `Preparing` or `Requesting submission`, check the named Run before resubmitting.
+On first seeing a matching `VERIFIED` initial submission, the client prints `Submission confirmed` once on stderr with the Run, Attempt and Submission ID. This confirms submission only.
+With `--wait`, this includes verification after background dispatch, before job monitoring. Without it, pending dispatch may return as accepted. The final result stays on stdout.
 
 ## Identify the failed stage
 

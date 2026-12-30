@@ -347,6 +347,10 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
+        (hooks.progress)(&format!(
+            "Preparing {}/{} (preparation {}). If interrupted, check this run before resubmitting.",
+            spec.project, plan.run_id, plan.preparation_id
+        ));
         preparations::prepare(client, &spec.project, &request, &state, health)?;
     } else {
         remember(
@@ -360,7 +364,10 @@ pub(super) fn run_with_archive(
         state_directory,
         &latest_for(spec, &plan.run_id, Some(&id), true),
     );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
+    (hooks.progress)(&format!(
+        "Requesting submission for {}/{} (submission {id}). If interrupted, check this run before resubmitting.",
+        spec.project, plan.run_id
+    ));
     let current = send(client, &id, health)?;
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
