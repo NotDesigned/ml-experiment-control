@@ -99,6 +99,9 @@ It does not rebuild or resubmit. Follow `safe_to_retry`, `resolution` and
 `next_action`. A not-yet-published Runtime with an obsolete recipe may need fresh
 preparation after effects are reconciled; an existing READY image remains usable.
 
+On HTTP 500 `SUBMISSION_OPERATION_UNCERTAIN` during submit reconciliation, the client reads the original
+Submission up to four times while pending. Check that Submission before taking further action. Do not resubmit.
+
 A `429` with `READ_BUSY` or `LOCAL_OPERATION_BUSY` means that this request did nothing.
 It does not settle an earlier uncertain request. Keep the state and
 original ID. [Client errors](http_contract.md#structured-errors-and-execution-capacity)
