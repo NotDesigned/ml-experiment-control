@@ -105,6 +105,8 @@ impl Service {
             settled_runs: Default::default(),
             exec_readers: Default::default(),
             delivery_locks: Default::default(),
+            #[cfg(test)]
+            before_fallback_claim: None,
             dispatchers: Default::default(),
             gateway_health: Default::default(),
         })
@@ -171,6 +173,19 @@ impl Service {
         context: Context<'_>,
         cancelled: &AtomicBool,
     ) -> Result<Value> {
+        self.execute_with_fallback(action, confirmation, reason, context, cancelled, None)?
+            .ok_or(Error::Conflict)
+    }
+
+    pub(super) fn execute_with_fallback(
+        &self,
+        action: &str,
+        confirmation: &str,
+        reason: &str,
+        context: Context<'_>,
+        cancelled: &AtomicBool,
+        fallback: Option<(&Prepared, &Value)>,
+    ) -> Result<Option<Value>> {
         if !self.enabled {
             return Err(Error::Disabled);
         }
@@ -268,6 +283,13 @@ impl Service {
         // Held through the provider call and durable finish. A later explicit
         // reconcile can distinguish a dead claimant from an executor in flight.
         let execution_lock = self.lock()?;
+        #[cfg(test)]
+        if let (Some(hook), Some((parent, _))) = (self.before_fallback_claim, fallback) {
+            hook(
+                self,
+                parent.plan["action_id"].as_str().ok_or(Error::Authority)?,
+            );
+        }
         let prepared = self.load(action)?;
         let guard = self
             .fence
@@ -281,6 +303,20 @@ impl Service {
             {
                 return Err(Error::Authority);
             }
+            if let Some((parent, marker)) = fallback {
+                let receipt =
+                    native::retry::validate_attempt(&facts.run, &facts.attempt, &facts.binding)?;
+                if receipt.parent_binding != parent.binding
+                    || parent.plan["action_id"] != receipt.parent_action
+                    || receipt
+                        .fallback_resources
+                        .is_none_or(|r| marker["next_gpus"] != r.gpus)
+                {
+                    return Err(Error::Authority);
+                }
+            }
+        } else if fallback.is_some() {
+            return Ok(None);
         }
         let backend = self
             .backends
@@ -304,6 +340,17 @@ impl Service {
         let check = || {
             self.still_live(&guard, &prepared.binding.project, &prepared.binding.run_id)
                 .map_err(why!(crate::backends::slurm::action::Error::Guard))
+        };
+        // Delivery and the global lock wait must leave cancellation free to win.
+        // Keep the parent's slot locked from the final marker read through the claim.
+        let _parent_job = if let Some((parent, marker)) = fallback {
+            let lock = self.lock_job(parent, cancelled)?;
+            if self.step_down_marker(parent)?.as_ref() != Some(marker) {
+                return Ok(None);
+            }
+            Some(lock)
+        } else {
+            None
         };
         // A queued transfer may have crossed the approval deadline. Claim using
         // the actual clock, never the time at which delivery was accepted.
@@ -338,7 +385,7 @@ impl Service {
             &check,
             cancelled,
         )?;
-        self.public(snapshot, context.now)
+        self.public(snapshot, context.now).map(Some)
     }
 
     /// Read original ledger/owned scheduler evidence only. This never submits.

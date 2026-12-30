@@ -33,7 +33,10 @@ impl Service {
         ))
     }
 
-    fn step_down_marker(&self, prepared: &Prepared) -> Result<Option<Value>> {
+    pub(in crate::backends::slurm) fn step_down_marker(
+        &self,
+        prepared: &Prepared,
+    ) -> Result<Option<Value>> {
         let name = Self::step_down_name(prepared)?;
         let name = OsStr::new(&name);
         if !self
@@ -85,6 +88,16 @@ impl Service {
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<bool> {
+        self.observe_gpu_fallback(action, now, cancelled, || {})
+    }
+
+    pub(in crate::backends::slurm) fn observe_gpu_fallback(
+        &self,
+        action: &str,
+        now: &str,
+        cancelled: &AtomicBool,
+        after_cancellation_read: impl FnOnce(),
+    ) -> Result<bool> {
         if !self.enabled || !self.can_create_runs() {
             return Ok(false);
         }
@@ -102,10 +115,12 @@ impl Service {
         };
         let action_doc = self.actions.observe(action)?;
         let cancellation = self.cancellation_state(&prepared)?;
-        let Some(status) = self.last_status(&prepared, cancellation.as_ref(), &action_doc)? else {
-            return Ok(false);
-        };
+        after_cancellation_read();
         let Some(marker) = self.step_down_marker(&prepared)? else {
+            let Some(status) = self.last_status(&prepared, cancellation.as_ref(), &action_doc)?
+            else {
+                return Ok(false);
+            };
             // A cancellation without a marker is somebody's own.
             if status.state == RunState::Queued
                 && cur_gpus > min_gpus
@@ -130,14 +145,29 @@ impl Service {
             }
             return Ok(false);
         };
-        if !recent(&marker, now)? || cancellation.is_none() {
+        // Another observer can publish the marker and cancellation between our reads.
+        // Only clean up the same marker, using the records protected by the writer's lock.
+        let job = self.lock_job(&prepared, cancelled)?;
+        let saved = self.cancellation_state(&prepared)?;
+        if self.step_down_marker(&prepared)?.as_ref() != Some(&marker) {
+            return Ok(false);
+        }
+        if !recent(&marker, now)? || saved.is_none() {
             self.forget_step_down(&prepared)?;
             return Ok(false);
         }
+        // Leave a cancellation first seen under the lock for the next scheduler poll.
+        if cancellation.is_none() {
+            return Ok(false);
+        }
+        let Some(status) = self.last_status(&prepared, saved.as_ref(), &action_doc)? else {
+            return Ok(false);
+        };
         match status.state {
             RunState::Cancelled => {}
             // The cancellation may not have reached the scheduler.
             RunState::Queued => {
+                drop(job);
                 let _ = self.cancel_job(action, Asked::Again, now, cancelled);
                 return Ok(false);
             }
@@ -150,8 +180,25 @@ impl Service {
                 return Ok(false);
             }
         }
-        let next_gpus = gpus(marker.get("next_gpus")).unwrap_or(min_gpus).max(1);
-        self.send_smaller(action, &prepared, (cur_gpus, next_gpus), now, cancelled)
+        drop(job);
+        let next_gpus = (cur_gpus / 2).max(min_gpus);
+        if marker["project"] != b.project
+            || marker["run_id"] != b.run_id
+            || marker["attempt_id"] != b.attempt_id
+            || marker["from_gpus"] != cur_gpus
+            || marker["next_gpus"] != next_gpus
+            || next_gpus == 0
+            || next_gpus >= cur_gpus
+        {
+            return Err(Error::Authority);
+        }
+        self.send_smaller(
+            action,
+            &prepared,
+            (cur_gpus, next_gpus, &marker),
+            now,
+            cancelled,
+        )
     }
 
     /// The manifest of a Run in a directory where this service creates Runs.
@@ -247,11 +294,11 @@ impl Service {
 
     /// Author the next Attempt with fewer GPUs, and CPUs and memory in proportion, then
     /// prepare and send it once.
-    fn send_smaller(
+    pub(in crate::backends::slurm) fn send_smaller(
         &self,
         action: &str,
         prepared: &Prepared,
-        (cur_gpus, next_gpus): (u32, u32),
+        (cur_gpus, next_gpus, marker): (u32, u32, &Value),
         now: &str,
         cancelled: &AtomicBool,
     ) -> Result<bool> {
@@ -280,7 +327,12 @@ impl Service {
                 memory_gb: Some(scaled("memory_gb")),
                 nodes: 1,
             };
-            self.retry_with_resources(action, request, Some(resources), now, cancelled)?;
+            if self
+                .retry_with_resources(action, request, Some((resources, marker)), now, cancelled)?
+                .is_none()
+            {
+                return Ok(false);
+            }
         }
         if self.facts(&b.project, &b.run_id)?.binding.attempt_id != next {
             return Ok(false);
@@ -300,12 +352,13 @@ impl Service {
             },
         )?;
         // A person may have cancelled the Run since.
-        if view["status"] != "PREPARED" || self.step_down_marker(prepared)?.is_none() {
+        if view["status"] != "PREPARED" || self.step_down_marker(prepared)?.as_ref() != Some(marker)
+        {
             return Ok(false);
         }
         let next_action = view["submission_id"].as_str().ok_or(Error::Authority)?;
         let (_, transition) = projects::transition_context().map_err(why!(Error::Configuration))?;
-        self.execute(
+        let result = self.execute_with_fallback(
             next_action,
             &format!("EXECUTE {next_action}"),
             "auto-fallback on queued GPUs",
@@ -315,7 +368,8 @@ impl Service {
                 transition_id: &transition,
             },
             cancelled,
+            Some((prepared, marker)),
         )?;
-        Ok(true)
+        Ok(result.is_some())
     }
 }

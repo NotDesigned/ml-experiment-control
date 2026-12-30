@@ -52,6 +52,16 @@ nonzero status when the job failed, was not confirmed, or still runs when the co
 stops waiting. `--json` changes only the output, which stays one document. `cancel A B C`
 tries every Run and names each one that failed.
 
+Once Slurm has confirmed a job ID, even a job still in `QUEUED` can be cancelled
+without waiting for the server's global submission lock. If submission is still
+in flight and cancel returns `SUBMISSION_BUSY`, query the same Run before retrying.
+Cancelling before automatic GPU fallback creates a smaller Attempt prevents
+its creation. If the smaller Attempt is already prepared, cancelling the parent
+before the server claims the new job for execution stops automatic submission,
+even during file transfer or while waiting for the submission lock.
+If two scheduler polls overlap during automatic cancellation, the next poll
+can still continue with fewer GPUs once cancellation is confirmed.
+
 `--time` of `exec` and `attach-eval` counts from the moment the job runs. Before that the
 job may wait for a machine for about as long, and is stopped when none came. A job that
 outlasts its time is not stopped: the command names it, and `ml-exp get /api/exec/ID`
