@@ -166,6 +166,9 @@ seconds, and sends the job once. `ml-exp status` shows the reason when it gives 
 
 `ml-exp cancel RUN` ends this as long as no job was sent. A Submission that is prepared but
 not sent answers `SUBMISSION_NOT_SENT`: nothing runs, and the server no longer sends it.
+For a prepared first Attempt, `ml-exp cancel` treats this HTTP 409 as a completed withdrawal.
+Its JSON result keeps `http_status` and `code`, with `status: "NOT_SENT"` and
+`scheduler_submitted: false`. This does not mean a running job was terminated.
 This includes a Slurm submission whose worker or code is still on its way to the gateway.
 One that is being handed to the scheduler at that moment answers `SUBMISSION_BUSY`. Repeat
 the cancel then.
