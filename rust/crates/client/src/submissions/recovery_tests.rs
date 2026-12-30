@@ -169,6 +169,46 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
 }
 
 #[test]
+fn lost_execute_reply_waits_for_the_original_attempt_without_replaying() {
+    let poll = |last: Result<Value, Error>| {
+        let mut reads = [Ok(snapshot("PREPARED", 1)), last].into_iter();
+        let mut writes = 0;
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                if request.is_mutation() {
+                    writes += 1;
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert_eq!(
+                    request.path(),
+                    plan(Command::Show { submission: ID }).unwrap().path()
+                );
+                response(request, reads.next().unwrap()?)
+            },
+            |delay| assert_eq!(delay.as_secs(), 3),
+        );
+        assert_eq!(writes, 1);
+        assert!(reads.next().is_none());
+        result
+    };
+    let verified = snapshot("VERIFIED", 4);
+    assert_eq!(poll(Ok(verified.clone())).unwrap(), verified);
+    let mut other = verified;
+    other["attempt_id"] = json!("attempt-002");
+    for read in [Ok(other), Ok(snapshot("VERIFIED", 1)), Err(Error::Response)] {
+        let error = poll(read).unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        assert!(error.to_string().contains(&Error::Transport.to_string()));
+    }
+}
+
+#[test]
 fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
     let poll = |reads: Vec<Value>, seconds: u64| {
         let mut reads = reads.into_iter();

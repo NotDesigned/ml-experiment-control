@@ -349,6 +349,7 @@ pub(super) fn observe_polling(
 pub(super) enum Recovery {
     Once,
     Execution,
+    LostReply,
     Delivery,
     Claim,
 }

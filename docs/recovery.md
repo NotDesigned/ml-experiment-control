@@ -210,6 +210,9 @@ An operator may change the SSH settings of a Slurm cluster at any time. An Attem
 ended stays open to retry, resume and `attach-eval`, as long as its storage is the same.
 Only a Submission that was prepared before the change and not yet sent is refused.
 
+If `submit` loses the execute reply, it reads the original Submission and checks
+the Project, Run, Attempt and revision. While still PREPARED and eligible, it
+checks again after 3, 6 and 9 seconds without repeating execute.
 A timeout does not establish that submission failed. Read/reconcile the same
 Action before another request. Repeating the same retry request reuses the
 already-created Attempt; it never allocates another Attempt or submits a job.

@@ -14,12 +14,14 @@ pub(super) fn observe_ledger(
         detail,
         source,
     };
-    let unconfirmed = |detail| with_source(detail, None);
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => {
+            (None, Some(error), Recovery::LostReply)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -54,15 +56,20 @@ pub(super) fn observe_ledger(
         }
         Err(error) => return Err(error),
     };
+    let context = |detail: &str| match &recovery_error {
+        Some(error @ Error::SubmissionOutcomeUnknown(_)) => format!("{detail} ({error})"),
+        _ => detail.to_owned(),
+    };
+    let unconfirmed = |detail: &str| with_source(context(detail), None);
     let revision = |value: &Value| {
         value["execution"]["revision"]
             .as_u64()
-            .ok_or_else(|| unconfirmed("invalid ledger revision".into()))
+            .ok_or_else(|| unconfirmed("invalid ledger revision"))
     };
     let schedule: &[u64] = match recovery {
         // Allow four ten-second auto-submit cycles for overlapping Slurm file delivery.
         Recovery::Delivery => &[3, 7, 10, 10, 10],
-        Recovery::Execution | Recovery::Claim => &[3, 6, 9],
+        Recovery::LostReply | Recovery::Execution | Recovery::Claim => &[3, 6, 9],
         Recovery::Once => &[],
     };
     let mut delays = schedule.iter().copied();
@@ -76,8 +83,8 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
+                Err(error) if recovery == Recovery::LostReply || error.http().is_some() => {
+                    return Err(failed(&context("ledger read failed"), error));
                 }
                 Err(error) => {
                     return Err(failed(
@@ -91,7 +98,7 @@ pub(super) fn observe_ledger(
             .iter()
             .any(|key| snapshot[*key] != current[*key])
         {
-            return Err(unconfirmed("ledger identity mismatch".into()));
+            return Err(unconfirmed("ledger identity mismatch"));
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
@@ -100,7 +107,7 @@ pub(super) fn observe_ledger(
             || (prior_status == "EXECUTING" && status == "PREPARED")
             || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
         {
-            return Err(unconfirmed("ledger revision conflict".into()));
+            return Err(unconfirmed("ledger revision conflict"));
         }
         if executing && dispatch_phase(&snapshot).is_some() {
             return Ok(snapshot);
@@ -111,6 +118,8 @@ pub(super) fn observe_ledger(
                 matches!(status, "PREPARED" | "EXECUTING") && snapshot["next_action"] != "REPREPARE"
             }
             Recovery::Execution => matches!(status, "PREPARED" | "EXECUTING"),
+            // Once claimed, let the existing reconciliation path observe the job.
+            Recovery::LostReply => status == "PREPARED" && snapshot["next_action"] != "REPREPARE",
             Recovery::Claim => pending,
             Recovery::Once => false,
         };
@@ -127,10 +136,16 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if recovery == Recovery::LostReply && status == "PREPARED" {
+                context(
+                    "The server record shows no job has been sent yet. Delivery may still be in progress",
+                )
+            } else {
+                context(&format!(
+                    "ledger status {status}, scheduler outcome unavailable"
+                ))
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }
