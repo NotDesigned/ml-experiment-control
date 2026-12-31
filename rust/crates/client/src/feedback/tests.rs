@@ -207,6 +207,32 @@ fn classify_final_outcome_without_forwarding_details() {
 }
 
 #[test]
+fn state_destination_conflict_keeps_the_cause_and_prior_event() {
+    let conflict = Error::Observation("destination changed; no file was overwritten");
+    let message = "OBSERVATION_ERROR: destination changed; no file was overwritten";
+    assert_eq!(
+        classify("state", None, Some(&conflict)),
+        Some(("friction", message.into()))
+    );
+    assert_eq!(
+        classify("state", Some("HTTP 503 API_ERROR".into()), Some(&conflict)),
+        Some(("friction", format!("{message} after HTTP 503 API_ERROR")))
+    );
+    assert_eq!(
+        classify("results", None, Some(&conflict)),
+        Some(("bug", message.into()))
+    );
+    let denied = Error::Observation("permission denied while saving the verified file");
+    assert_eq!(
+        classify("state", None, Some(&denied)),
+        Some((
+            "bug",
+            "OBSERVATION_ERROR: permission denied while saving the verified file".into()
+        ))
+    );
+}
+
+#[test]
 fn an_observation_keeps_its_fixed_cause_and_a_missing_result_is_no_bug() {
     let error = Error::Observation("this Run has no results yet");
     assert_eq!(

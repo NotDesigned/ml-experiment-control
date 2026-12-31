@@ -81,6 +81,42 @@ pub(super) fn download_replacing(
 ) -> Result<Value, Error> {
     save(client, action, path, output, true, health)
 }
+fn save_error(replace: bool, kind: io::ErrorKind) -> Error {
+    Error::Observation(match kind {
+        io::ErrorKind::AlreadyExists if !replace => "destination changed; no file was overwritten",
+        io::ErrorKind::PermissionDenied => "permission denied while saving the verified file",
+        _ => "could not persist the verified file at the destination",
+    })
+}
+
+fn matches_receipt(output: &Path, record: &artifacts::FileReceipt) -> Result<bool, Error> {
+    let name = output.file_name().ok_or_else(invalid)?;
+    let file = Directory::open(output.parent().ok_or_else(invalid)?, false)
+        .and_then(|parent| parent.open_regular_read(name))
+        .map_err(|_| invalid())?;
+    let before = file.metadata().map_err(|_| invalid())?;
+    if before.len() != record.bytes {
+        return Ok(false);
+    }
+    let (sha, size) = ml_exp_io::artifacts::hash(&mut (&file).take(record.bytes.saturating_add(1)))
+        .map_err(|_| invalid())?;
+    let current = std::fs::symlink_metadata(output).map_err(|_| invalid())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != current.dev() || before.ino() != current.ino() {
+            return Err(invalid());
+        }
+    }
+    if !current.is_file()
+        || current.len() != before.len()
+        || current.modified().map_err(|_| invalid())? != before.modified().map_err(|_| invalid())?
+    {
+        return Err(invalid());
+    }
+    Ok(sha == record.sha256 && size == record.bytes)
+}
+
 fn save(
     client: &Client,
     action: &str,
@@ -104,17 +140,14 @@ fn save(
         .ok_or(Error::Observation(
             "requested file is absent from the verified archive inventory",
         ))?;
-    let reused = match std::fs::symlink_metadata(&output) {
+    let mut reused = match std::fs::symlink_metadata(&output) {
         // The link is replaced, not the file behind it.
         Ok(meta) if replace && meta.file_type().is_symlink() && output.is_file() => false,
         Ok(meta) => {
             if !meta.is_file() || meta.file_type().is_symlink() {
                 return Err(invalid());
             }
-            let (sha, size) =
-                ml_exp_io::artifacts::hash(&mut File::open(&output).map_err(|_| invalid())?)
-                    .map_err(|_| invalid())?;
-            let same = sha == record.sha256 && size == record.bytes;
+            let same = matches_receipt(&output, record)?;
             if !same && !replace {
                 return Err(Error::Observation(
                     "existing local file differs; it was not overwritten",
@@ -142,8 +175,20 @@ fn save(
         } else {
             temporary.persist_noclobber(&output)
         };
-        saved.map_err(|_| Error::Observation("destination changed; no file was overwritten"))?;
-        ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        match saved {
+            Ok(_) => ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+            Err(e) => {
+                let kind = e.error.kind();
+                if replace
+                    || kind != io::ErrorKind::AlreadyExists
+                    || !matches_receipt(&output, record).unwrap_or(false)
+                {
+                    return Err(save_error(replace, kind));
+                }
+                reused = true;
+            }
+        }
     }
     Ok(
         json!({"submission_id":action,"source":"verified_result_archive","file":record,"local_file":output,
@@ -319,4 +364,41 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_no_clobber_collision_reports_a_changed_destination() {
+        use io::ErrorKind;
+        for (replace, kind, expected) in [
+            (
+                false,
+                ErrorKind::AlreadyExists,
+                "destination changed; no file was overwritten",
+            ),
+            (
+                false,
+                ErrorKind::PermissionDenied,
+                "permission denied while saving the verified file",
+            ),
+            (
+                true,
+                ErrorKind::AlreadyExists,
+                "could not persist the verified file at the destination",
+            ),
+            (
+                false,
+                ErrorKind::Other,
+                "could not persist the verified file at the destination",
+            ),
+        ] {
+            let Error::Observation(cause) = save_error(replace, kind) else {
+                panic!("expected a fixed observation");
+            };
+            assert_eq!(cause, expected);
+        }
+    }
 }

@@ -144,7 +144,27 @@ fn the_file_listing_shows_what_the_archive_left_out() {
 }
 #[test]
 fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks() {
-    for corrupt in [false, true] {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Case {
+        Fresh,
+        Corrupt,
+        Matching,
+        Different,
+        #[cfg(unix)]
+        Symlink,
+    }
+    for case in [
+        Case::Fresh,
+        Case::Corrupt,
+        Case::Matching,
+        Case::Different,
+        #[cfg(unix)]
+        Case::Symlink,
+    ] {
+        let corrupt = case == Case::Corrupt;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("model.bin");
+        let arriving = target.clone();
         let (mut body, state) = fixture();
         if corrupt {
             *body.last_mut().unwrap() = 42;
@@ -165,10 +185,22 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
                 "get /api/submissions/{ACTION}/artifacts/{} ",
                 expected.bundle.archive.sha256
             )));
+            // The archive GET starts after the initial destination check.
+            match case {
+                Case::Fresh | Case::Corrupt => {}
+                Case::Matching => std::fs::write(&arriving, b"weights").unwrap(),
+                Case::Different => std::fs::write(&arriving, b"changed").unwrap(),
+                #[cfg(unix)]
+                Case::Symlink => {
+                    let other = arriving.with_file_name("other.bin");
+                    std::fs::write(&other, b"weights").unwrap();
+                    std::os::unix::fs::symlink(other, &arriving).unwrap();
+                }
+            }
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
             socket.write_all(&body).unwrap();
             drop(socket);
-            if !corrupt {
+            if case == Case::Fresh {
                 let (mut socket, _) = listener.accept().unwrap();
                 assert!(read(&mut socket).0.starts_with("get "));
                 reply(&mut socket, &expected);
@@ -180,23 +212,46 @@ fn selected_file_is_durable_only_after_whole_archive_verification_and_never_acks
             );
         });
         let client = Client::new(&format!("http://{addr}"), "synthetic-token".into()).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("model.bin");
         let result = artifacts::download_file(&client, ACTION, "weights.bin", &target, &health());
         if corrupt {
             assert!(result.is_err());
             assert!(!target.exists());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-        } else {
+        } else if case == Case::Fresh || case == Case::Matching {
             let result = result.unwrap();
+            assert_eq!(result["local_file_verified"], true);
+            assert_eq!(result["reused_existing_file"], case == Case::Matching);
             assert_eq!(result["acknowledgement_sent"], false);
             assert_skip_list(&result["archive_skipped"]);
             assert_eq!(std::fs::read(&target).unwrap(), b"weights");
-            assert_eq!(
-                artifacts::download_file(&client, ACTION, "weights.bin", &target, &health())
-                    .unwrap()["reused_existing_file"],
-                true
-            );
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            if case == Case::Fresh {
+                assert_eq!(
+                    artifacts::download_file(&client, ACTION, "weights.bin", &target, &health())
+                        .unwrap()["reused_existing_file"],
+                    true
+                );
+            }
+        } else {
+            assert!(matches!(
+                result,
+                Err(ml_exp_client::Error::Observation(
+                    "destination changed; no file was overwritten"
+                ))
+            ));
+            if case == Case::Different {
+                assert_eq!(std::fs::read(&target).unwrap(), b"changed");
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            }
+            #[cfg(unix)]
+            if case == Case::Symlink {
+                assert_eq!(
+                    std::fs::read_link(&target).unwrap(),
+                    root.path().join("other.bin")
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"weights");
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+            }
         }
         worker.join().unwrap();
     }
