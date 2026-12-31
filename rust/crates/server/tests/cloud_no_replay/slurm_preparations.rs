@@ -243,6 +243,80 @@ pub(super) async fn prepared_over_http(
 }
 
 #[tokio::test]
+async fn slurm_status_finds_the_exact_preparation_in_shared_slots_before_run_creation() {
+    use ml_exp_client::{
+        observation::Selection,
+        status::{Step, begin},
+    };
+    use ml_exp_core::diagnostic::HttpFailure;
+
+    let f = Fixture::new(Kind::Pai);
+    let side = slurm_preparation_side(&f, true);
+    let app = routing_app(&f, routing_api(&f, Some(side.slurm.clone()), None));
+    let run = "pending";
+    let request = preparation_request(slurm_preparation(&side.runtime_id, REQUEST_A, run));
+    let foreign = request.id("other").unwrap();
+    let slot = f
+        .settings
+        .registry_root
+        .join("submissions/slots")
+        .join(format!("{foreign}.setup.json"));
+    let stored = json!({"project":"other","request":request,"started":true,"submission":null});
+    ml_exp_io::write_atomic(&slot, &serde_json::to_vec(&stored).unwrap(), true).unwrap();
+    assert!(side.slurm.experiment_status("demo", &foreign).is_err());
+    assert!(
+        side.slurm
+            .experiment_for_run("demo", run)
+            .unwrap()
+            .is_none()
+    );
+    let expected = side.slurm.experiment_prepare("demo", request).unwrap();
+
+    let selection = Selection {
+        project: Some("demo"),
+        run: Some(run),
+        attempt: None,
+    };
+    let health = json!({"capabilities":["native-experiment-preparations.v1"]});
+    let Step::Read(first) = begin("", &health, None, selection, true).unwrap() else {
+        panic!("expected a Run lookup");
+    };
+    let (status, body) = routed(&app, "GET", first.path(), "").await;
+    assert_eq!(status, 404);
+    assert_eq!(body["code"], "EXPERIMENT_NOT_FOUND");
+    let failure = HttpFailure::from_response(
+        status,
+        body["code"].as_str(),
+        None,
+        body.to_string().as_bytes(),
+        "",
+        0,
+    );
+    let Step::Read(discover) = first
+        .accept(Err(ml_exp_client::Error::Http(Box::new(failure))))
+        .unwrap()
+    else {
+        panic!("expected preparation discovery");
+    };
+    let (status, prep) = routed(&app, "GET", discover.path(), "").await;
+    assert_eq!(status, 200, "{prep}");
+    let Step::Complete(result) = discover.accept(Ok(prep)).unwrap() else {
+        panic!("unexpected additional read");
+    };
+    assert_eq!(result["project"], "demo");
+    assert_eq!(result["run_id"], run);
+    assert!(result["attempt_id"].is_null());
+    assert_eq!(result["preparation"]["status"], "PREPARED");
+    assert_eq!(
+        result["evidence"]["preparation"]["preparation_id"],
+        expected["preparation_id"]
+    );
+    assert!(!f.run_directory(run).exists());
+    assert!(f.provider.calls().is_empty());
+    assert!(!side.ssh_calls.exists());
+}
+
+#[tokio::test]
 async fn cancellation_disarms_exact_preparation_without_creating_a_run() {
     let f = Fixture::new(Kind::Pai);
     let side = slurm_preparation_side(&f, true);

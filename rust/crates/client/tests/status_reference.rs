@@ -100,6 +100,40 @@ fn a_failed_read_during_an_image_build_does_not_say_that_the_run_is_absent() {
     }
 }
 
+#[test]
+fn missing_run_surfaces_only_a_specific_preparation_conflict() {
+    let advice = "query the exact saved preparation identity";
+    for (second, expected) in [
+        (
+            "PREPARATION_ID_REQUIRED",
+            (409, "PREPARATION_ID_REQUIRED", advice),
+        ),
+        (
+            "CLOUD_EVIDENCE_UNAVAILABLE",
+            (404, "EXPERIMENT_NOT_FOUND", "missing Run"),
+        ),
+    ] {
+        let case = json!({
+            "health":{"capabilities":["native-experiment-preparations.v1"]},
+            "details":false,
+            "responses":{
+                "/api/runs/p/r":{"$error":{"status":404,
+                    "error_code":"EXPERIMENT_NOT_FOUND","details":"missing Run"}},
+                "/api/runs/p/r/preparation":{"$error":{"status":409,
+                    "error_code":second,"details":advice}}
+            }
+        });
+        let (result, requests) = drive(&case);
+        assert_eq!(requests, ["/api/runs/p/r", "/api/runs/p/r/preparation"]);
+        let Err(Error::Http(error)) = result else {
+            panic!("expected a lookup failure for {second}");
+        };
+        assert_eq!(error.status, expected.0);
+        assert_eq!(error.error_code, expected.1);
+        assert_eq!(error.details, Some(json!(expected.2)));
+    }
+}
+
 /// The server lists the submission of the current Attempt unless it is asked for another.
 #[test]
 fn an_earlier_attempt_shows_why_it_failed() {
