@@ -32,61 +32,121 @@ fn refresh_with_retry<T>(
     unreachable!("refresh retry loop returns on every attempt")
 }
 
+use ml_exp_client::repo_config::RepoConfig;
+
+fn refresh_targets(
+    repo: &RepoConfig,
+    default_executor: Option<&str>,
+    all: bool,
+    catalogue: impl FnOnce() -> Result<serde_json::Value, ml_exp_client::Error>,
+) -> Result<Vec<String>, ml_exp_client::Error> {
+    let allowed = |id: &str| all || repo.allows_executor_in_listing(id);
+    if repo.active_executors.is_empty() {
+        return Ok(default_executor
+            .filter(|id| allowed(id))
+            .map(str::to_owned)
+            .into_iter()
+            .collect());
+    }
+
+    let use_catalogue = repo.active_executors.iter().any(|p| p.contains(['*', '?']));
+    let mut candidates = Vec::new();
+    if use_catalogue {
+        let mut value = catalogue()?;
+        ml_exp_client::agent::filter_listing(&mut value, "executors", all, allowed);
+        let rows = value["executors"]
+            .as_array()
+            .ok_or(ml_exp_client::Error::Response)?;
+        for row in rows {
+            let id = row["executor_id"]
+                .as_str()
+                .ok_or(ml_exp_client::Error::Response)?;
+            candidates.push(id.to_owned());
+        }
+    }
+
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |id: &str| {
+        if seen.insert(id.to_owned()) {
+            targets.push(id.to_owned());
+        }
+    };
+    for pattern in &repo.active_executors {
+        // In mixed lists, literals must pass the same catalogue checks as globs.
+        if use_catalogue {
+            for id in &candidates {
+                if presentation::glob_match(pattern, id) {
+                    add(id);
+                }
+            }
+        } else if allowed(pattern) {
+            add(pattern);
+        }
+    }
+    Ok(targets)
+}
+
 pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
-    let Context {
-        client, settings, ..
-    } = *ctx;
+    let seconds = command
+        .timeout
+        .or(ctx.repo.backend_timeout_seconds)
+        .unwrap_or(if command.refresh { 30 } else { 5 });
+    let timeout = std::time::Duration::from_secs(seconds);
+    let client = ctx.client;
+    client.health()?;
+    query_backends(
+        ctx.repo,
+        ctx.default_executor,
+        ctx.json,
+        command,
+        |path| client.get_timeout(path, timeout),
+        |path, body| client.post_timeout(path, body, timeout),
+    )
+}
+
+fn query_backends(
+    repo: &RepoConfig,
+    default_executor: Option<&str>,
+    json: bool,
+    command: BackendArgs,
+    get: impl Fn(&str) -> Result<serde_json::Value, ml_exp_client::Error> + Sync,
+    post: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, ml_exp_client::Error> + Sync,
+) -> CommandResult {
     let BackendArgs {
         executors,
         refresh,
-        timeout,
         all,
+        ..
     } = command;
-
-    let effective_timeout_secs = timeout
-        .or(ctx.repo.backend_timeout_seconds)
-        .unwrap_or(if refresh { 30 } else { 5 });
-    let req_timeout = std::time::Duration::from_secs(effective_timeout_secs);
-    let get_path = |cli: &Client, p: &str| cli.get_timeout(p, req_timeout);
-    let post_path =
-        |cli: &Client, p: &str, b: &serde_json::Value| cli.post_timeout(p, b, req_timeout);
-    client.health()?;
     let mut targets = executors;
     if targets.is_empty() && refresh {
-        let explicit_active: Vec<String> = ctx
-            .repo
-            .active_executors
-            .iter()
-            .filter(|s| !s.contains('*') && !s.contains('?'))
-            .filter(|s| all || ctx.repo.allows_executor_in_listing(s))
-            .cloned()
-            .collect();
-        if !explicit_active.is_empty() {
-            targets = explicit_active;
-        } else if let Some(ex) = ctx
-            .repo
-            .executor
-            .clone()
-            .or_else(|| settings.executor.clone())
-        {
-            targets.push(ex);
-        } else {
-            return Err(
-                                "specify `<EXECUTOR>...` to refresh, or set `executor` / `active_executors` in ml-exp.toml"
-                                    .into(),
-                            );
+        targets = refresh_targets(repo, default_executor, all, || get("/api/executors"))?;
+        if targets.is_empty() {
+            return Err("no executor selected for refresh; specify an executor or check executor, active_executors and ignore_executors".into());
         }
     }
     for ex in &targets {
         ml_exp_core::identity::validate_id(ex)?;
     }
+    let capacity = |executor: &str| {
+        let path = format!("/api/backends/{executor}/capacity");
+        if refresh {
+            refresh_with_retry(
+                || post(&format!("{path}/refresh"), &serde_json::json!({})),
+                std::thread::sleep,
+            )
+        } else {
+            get(&path)
+        }
+    };
     Ok(if targets.is_empty() {
-        let mut value = get_path(client, "/api/executors")?;
+        let mut value = get("/api/executors")?;
         let hidden_count =
             ml_exp_client::agent::filter_listing(&mut value, "executors", all, |id| {
-                ctx.repo.allows_executor_in_listing(id)
+                repo.allows_executor_in_listing(id)
             });
-        if ctx.json {
+        if json {
             Output::Json(value)
         } else {
             let mut rendered = presentation::backend_summary(&value);
@@ -98,62 +158,42 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
             Output::Text(rendered)
         }
     } else if targets.len() == 1 {
-        let executor = &targets[0];
-        let path = format!("/api/backends/{executor}/capacity");
-        let value = if refresh {
-            refresh_with_retry(
-                || post_path(client, &format!("{path}/refresh"), &serde_json::json!({})),
-                std::thread::sleep,
-            )?
+        let value = capacity(&targets[0])?;
+        if json {
+            Output::Json(value)
         } else {
-            get_path(client, &path)?
-        };
-        ctx.show(value, presentation::backend_summary)
+            Output::Text(presentation::backend_summary(&value))
+        }
     } else {
-        let multi_timeout = req_timeout;
-        let results: Vec<serde_json::Value> = std::thread::scope(|scope| {
-            let handles: Vec<_> = targets
-                .iter()
-                .map(|ex| {
-                    let ex_name = ex.clone();
-                    let cli = client;
-                    scope.spawn(move || {
-                        let path = format!("/api/backends/{ex_name}/capacity");
-                        let res = if refresh {
-                            refresh_with_retry(
-                                || {
-                                    cli.post_timeout(
-                                        &format!("{path}/refresh"),
-                                        &serde_json::json!({}),
-                                        multi_timeout,
-                                    )
-                                },
-                                std::thread::sleep,
-                            )
-                        } else {
-                            cli.get_timeout(&path, multi_timeout)
-                        };
-                        match res {
-                            Ok(v) => v,
+        // A wildcard can select an entire catalogue. Bound concurrent probes.
+        let query_batch = |batch: &[String]| {
+            std::thread::scope(|scope| {
+                let capacity = &capacity;
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|ex| {
+                        scope.spawn(move || match capacity(ex) {
+                            Ok(value) => value,
                             Err(err) => serde_json::json!({
-                                "executor_id": ex_name,
+                                "executor_id": ex,
                                 "status": "OFFLINE",
                                 "diagnostic": format!("TIMEOUT_OR_UNREACHABLE ({err})"),
                             }),
-                        }
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(
-                        |_| serde_json::json!({"status": "ERROR", "diagnostic": "worker panicked"}),
-                    )
-                })
-                .collect()
-        });
-        if ctx.json {
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            serde_json::json!({"status": "ERROR", "diagnostic": "worker panicked"})
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let results: Vec<_> = targets.chunks(8).flat_map(query_batch).collect();
+        if json {
             Output::Json(serde_json::json!({"backends": results}))
         } else {
             Output::Text(presentation::backend_multi_table(&results))
@@ -164,6 +204,178 @@ pub(crate) fn handle(ctx: &Context<'_>, command: BackendArgs) -> CommandResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildcard_refresh_selects_registered_ids_instead_of_a_stale_default() {
+        let repo = RepoConfig {
+            active_executors: vec!["pool-*".into()],
+            ignore_executors: vec!["pool-b".into()],
+            ..Default::default()
+        };
+        let catalogue = || {
+            Ok(serde_json::json!({"executors": [
+                {"executor_id":"pool-a"},
+                {"executor_id":"pool-b"},
+                {"executor_id":"pool-c","hidden_by_default":true},
+                {"executor_id":"other"}
+            ]}))
+        };
+        let targets = refresh_targets(&repo, Some("retired"), false, catalogue).unwrap();
+        assert_eq!(targets, ["pool-a"]);
+        let all = refresh_targets(&repo, Some("retired"), true, catalogue).unwrap();
+        assert_eq!(all, ["pool-a", "pool-b", "pool-c"]);
+        assert!(
+            refresh_targets(&repo, Some("retired"), false, || {
+                Ok(serde_json::json!({"executors":[{"executor_id":"other"}]}))
+            })
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            refresh_targets(&repo, Some("retired"), false, || {
+                Err(ml_exp_client::Error::Response)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mixed_refresh_keeps_literal_order_and_probes_each_match_once() {
+        let repo = RepoConfig {
+            active_executors: vec!["pool-b".into(), "pool-?".into(), "pool-*".into()],
+            ..Default::default()
+        };
+        let targets = refresh_targets(&repo, None, false, || {
+            Ok(serde_json::json!({"executors":[
+                {"executor_id":"pool-a"}, {"executor_id":"pool-b"}
+            ]}))
+        })
+        .unwrap();
+        assert_eq!(targets, ["pool-b", "pool-a"]);
+    }
+
+    #[test]
+    fn default_refresh_respects_ignore_without_fetching_a_catalogue() {
+        let repo = RepoConfig {
+            ignore_executors: vec!["retired".into()],
+            ..Default::default()
+        };
+        let select =
+            |id| refresh_targets(&repo, Some(id), false, || panic!("unexpected lookup")).unwrap();
+        assert!(select("retired").is_empty());
+        assert_eq!(select("current"), ["current"]);
+    }
+
+    fn missing_backend() -> ml_exp_client::Error {
+        ml_exp_client::Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                404,
+                Some("BACKEND_NOT_FOUND"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    }
+
+    #[test]
+    fn mixed_refresh_posts_only_to_registered_matches() {
+        use serde_json::json;
+        let repo = RepoConfig {
+            active_executors: vec!["retired".into(), "pool-b".into(), "pool-*".into()],
+            ..Default::default()
+        };
+        for all in [false, true] {
+            let requests = std::sync::Mutex::new(Vec::new());
+            let result = query_backends(
+                &repo,
+                Some("retired"),
+                true,
+                BackendArgs {
+                    executors: vec![],
+                    refresh: true,
+                    all,
+                    timeout: None,
+                },
+                |path| {
+                    requests.lock().unwrap().push(format!("GET {path}"));
+                    Ok(json!({"executors": [
+                        {"executor_id":"pool-a"}, {"executor_id":"pool-b"},
+                        {"executor_id":"retired-next"}
+                    ]}))
+                },
+                |path, body| {
+                    requests.lock().unwrap().push(format!("POST {path} {body}"));
+                    match path {
+                        "/api/backends/pool-a/capacity/refresh" => {
+                            Ok(json!({"executor_id":"pool-a"}))
+                        }
+                        "/api/backends/pool-b/capacity/refresh" => {
+                            Ok(json!({"executor_id":"pool-b"}))
+                        }
+                        _ => Err(missing_backend()),
+                    }
+                },
+            )
+            .unwrap();
+            let mut requests = requests.into_inner().unwrap();
+            assert_eq!(
+                requests.first().map(String::as_str),
+                Some("GET /api/executors")
+            );
+            requests[1..].sort();
+            assert_eq!(
+                requests,
+                [
+                    "GET /api/executors",
+                    "POST /api/backends/pool-a/capacity/refresh {}",
+                    "POST /api/backends/pool-b/capacity/refresh {}",
+                ]
+            );
+            let Output::Json(value) = result else {
+                panic!("expected JSON")
+            };
+            assert_eq!(
+                value["backends"],
+                json!([
+                    {"executor_id":"pool-b"}, {"executor_id":"pool-a"}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_unknown_refresh_preserves_server_error() {
+        let repo = RepoConfig {
+            active_executors: vec!["pool-*".into()],
+            ..Default::default()
+        };
+        let result = query_backends(
+            &repo,
+            None,
+            true,
+            BackendArgs {
+                executors: vec!["retired".into()],
+                refresh: true,
+                timeout: None,
+                all: false,
+            },
+            |_| panic!("unexpected catalogue request"),
+            |path, _| {
+                assert_eq!(path, "/api/backends/retired/capacity/refresh");
+                Err(missing_backend())
+            },
+        );
+        let Err(err) = result else {
+            panic!("expected HTTP failure")
+        };
+        assert!(matches!(
+            err.downcast_ref::<ml_exp_client::Error>(),
+            Some(ml_exp_client::Error::Http(failure))
+                if failure.status == 404 && failure.error_code == "BACKEND_NOT_FOUND"
+        ));
+    }
 
     fn unavailable() -> ml_exp_client::Error {
         ml_exp_client::Error::Http(Box::new(
