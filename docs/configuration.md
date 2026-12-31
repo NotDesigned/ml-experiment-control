@@ -108,6 +108,12 @@ an authenticated response and offline failures may go unreported. Set
 `ML_EXPD_FEEDBACK=0` to disable automatic reports. Manual feedback still works.
 Never include credentials or private data in free text.
 
+If a file appears at the destination during a `state pull -o` download, the command
+reuses it only if it is a regular file whose size and SHA-256 match the verified
+archive entry. Otherwise it stops without overwriting the destination or following
+a symbolic link. Automatic feedback records this conflict as `friction`. Other
+failures to persist the download remain `bug` reports.
+
 ## Repository configuration (`ml-exp.toml` / `pyproject.toml`)
 
 Place an `ml-exp.toml` file (or `[tool.ml-exp]` section in `pyproject.toml`) at the repository root to share project, executor, image, tracking, scheduling, and dataset defaults across all commands (`submit`, `list`, `status`, `logs`, `metrics`, `results`, `data`, `env`, `backend`). `ml-exp` searches upward from the working directory (or `--dir` target) and resolves values in order: **CLI flags > `--file` > `ml-exp.toml` / `pyproject.toml` > `~/.config/ml-exp/client.json`**.
