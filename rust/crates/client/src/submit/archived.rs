@@ -292,7 +292,7 @@ pub(super) fn run_with_archive(
     }
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
-    if saved.is_none() {
+    let preparation = if saved.is_none() {
         let _ = std::fs::remove_file(&state);
         let (source_id, code_source_id) = if plan.prebuilt_runtime_id.is_some() {
             let code = publish(
@@ -347,21 +347,42 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
-        preparations::prepare(client, &spec.project, &request, &state, health)?;
+        (hooks.progress)(&delivery::preparation_progress(&spec.project, &plan.run_id));
+        preparations::prepare(client, &spec.project, &request, &state, health).map(|_| ())
     } else {
         remember(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
-    }
-    let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
-    let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;
-    remember(
-        state_directory,
-        &latest_for(spec, &plan.run_id, Some(&id), true),
-    );
-    (hooks.progress)("Requesting submission. If interrupted, check this run before resubmitting.");
-    let current = send(client, &id, health)?;
+        Ok(())
+    };
+    let result = match preparation {
+        Ok(()) => {
+            let armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
+            prepared(client, spec, &plan, health, armed, &mut hooks)?
+        }
+        Err(error @ (Error::Transport | Error::Response)) => {
+            delivery::recover_preparation(client, spec, &plan, health, error)?
+        }
+        Err(error) => return Err(error),
+    };
+    let (id, current) = match result {
+        delivery::PreparationResult::Confirmed(current) => {
+            let id = current["submission_id"].as_str().ok_or(Error::Response)?;
+            (id.to_owned(), current)
+        }
+        delivery::PreparationResult::Ready(id) => {
+            remember(
+                state_directory,
+                &latest_for(spec, &plan.run_id, Some(&id), true),
+            );
+            (hooks.progress)(
+                "Requesting submission. If interrupted, check this run before resubmitting.",
+            );
+            let current = send(client, &id, health)?;
+            (id, current)
+        }
+    };
     let was_already_submitted = current.get("scheduler_mutation_performed") == Some(&json!(false))
         || (saved.is_some() && over(&current));
     remember(

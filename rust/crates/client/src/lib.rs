@@ -97,6 +97,14 @@ pub enum Error {
     )]
     SubmissionOutcomeUnknown(Box<Error>),
     #[error(
+        "{source}. Preparation lookup failed ({lookup}). Check ml-exp status {run} before resubmitting"
+    )]
+    PreparationLookupFailed {
+        source: Box<Error>,
+        lookup: Box<Error>,
+        run: String,
+    },
+    #[error(
         "Submission {submission} is unconfirmed: {detail}. Wait for scheduler access and check this same submission before any new action. Do not resubmit."
     )]
     SubmissionUnconfirmed {
@@ -141,7 +149,9 @@ impl Error {
             Self::IncompatibleClient(_) => "INCOMPATIBLE_CLIENT_VERSION",
             Self::ProjectOutcomeUnknown(_) => "PROJECT_OUTCOME_UNKNOWN",
             Self::SourceOutcomeUnknown(_) => "SOURCE_OUTCOME_UNKNOWN",
-            Self::SubmissionOutcomeUnknown(_) => "SUBMISSION_OUTCOME_UNKNOWN",
+            Self::SubmissionOutcomeUnknown(_) | Self::PreparationLookupFailed { .. } => {
+                "SUBMISSION_OUTCOME_UNKNOWN"
+            }
             Self::SubmissionUnconfirmed { .. } => {
                 if let Some(failure) = self.http() {
                     return failure.error_code.clone();
@@ -159,6 +169,9 @@ impl Error {
     pub fn http(&self) -> Option<&ml_exp_core::diagnostic::HttpFailure> {
         match self {
             Self::Http(failure) => Some(failure),
+            Self::PreparationLookupFailed { source, lookup, .. } => {
+                source.http().or_else(|| lookup.http())
+            }
             Self::DatasetOutcomeUnknown { source, .. }
             | Self::SubmissionUnconfirmed {
                 source: Some(source),
@@ -182,7 +195,10 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         serde_json::json!({"code":"CLIENT_ERROR","http_status":null,"message":error.to_string()});
     if let Some(error) = error.downcast_ref::<Error>() {
         document["code"] = error.code().into();
-        if matches!(error, Error::ExecOutcomeUnknown(_)) {
+        if matches!(
+            error,
+            Error::ExecOutcomeUnknown(_) | Error::SubmissionOutcomeUnknown(_)
+        ) {
             document["status"] = "UNCONFIRMED".into();
         }
         if let Error::SubmissionUnconfirmed { submission, .. } = error {

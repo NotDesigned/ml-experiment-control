@@ -17,6 +17,18 @@ pub(crate) use replies::{dispatch_phase, observe_operation};
 #[cfg(test)]
 use replies::{observe_polling, observe_with};
 
+pub(crate) fn ledger_conflict(
+    previous: u64,
+    prior_status: &str,
+    observed: u64,
+    status: &str,
+) -> bool {
+    observed < previous
+        || (observed == previous && status != prior_status)
+        || (prior_status == "EXECUTING" && status == "PREPARED")
+        || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
+}
+
 /// The server fills in an Attempt a request leaves out; the same name as the server's.
 pub const RUN_CENTRIC: &str = "run-centric-attempts.v1";
 

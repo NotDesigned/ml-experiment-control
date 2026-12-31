@@ -64,6 +64,18 @@ struct World {
     prepared_request: Option<Value>,
     /// A server and executor that can deliver code to a job.
     code_delivery: bool,
+    reuse_archives: bool,
+    lose_arm_reply: bool,
+    checkpoint_restore: bool,
+    checkpoint_reads: std::collections::VecDeque<(&'static str, u64)>,
+    /// Delivery diagnostic and ledger revision on the first failed poll.
+    poll_failure: Option<(ml_exp_core::slurm::delivery::DeliveryFailure, u64)>,
+    /// Let the worker reach this state after the first failed checkpoint poll.
+    after_failed_poll: Option<(&'static str, &'static str)>,
+    /// Fail each continue with this HTTP response, or drop the reply.
+    continue_http: Option<(u16, &'static str)>,
+    /// Save this ledger state before failing the first continue.
+    lost_continue_status: Option<(&'static str, &'static str, u64)>,
     /// The Runtime the client asks about has been built already.
     runtime_ready: bool,
     /// A failed provider read keeps the old state beside this.
@@ -87,6 +99,144 @@ struct World {
     /// Answers to further reads, by path.
     pages: BTreeMap<String, (u16, Value)>,
 }
+#[test]
+fn automatic_checkpoint_poll_recovers_only_the_original_verified_submission() {
+    use ml_exp_core::slurm::delivery::DeliveryFailure::ConnectionFailed;
+
+    let executing = Some(("EXECUTING", "attempt-001"));
+    let verified = Some(("VERIFIED", "attempt-001"));
+    for (poll_failure, after_failed_poll, confirmed) in [
+        (None, None, false),
+        (None, executing, false),
+        (None, Some(("VERIFIED", "attempt-002")), false),
+        (None, verified, true),
+        (Some((ConnectionFailed, 1)), executing, false),
+        (Some((ConnectionFailed, 1)), verified, true),
+        // The frozen action is PREPARED at 1 and the recovery GET returns VERIFIED at 4.
+        (Some((ConnectionFailed, 3)), verified, true),
+        (Some((ConnectionFailed, 4)), verified, false),
+        (Some((ConnectionFailed, 5)), verified, false),
+    ] {
+        let files = Files::new();
+        files.dependencies_only();
+        let mut world = World::new();
+        world.code_delivery = true;
+        world.reuse_archives = true;
+        world.cloud = false;
+        world.checkpoint_restore = true;
+        world.continues_until_ready = 0;
+        world.poll_failure = poll_failure;
+        world.after_failed_poll = after_failed_poll;
+        let fake = Fake::start(world);
+        let items = if confirmed { &[1][..] } else { &[1, 2][..] };
+        let mut dispatched = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(items, |item| {
+            dispatched.push(*item);
+            submit::run(
+                &fake.client(),
+                &files.spec(),
+                &files.root.path().join("states"),
+                Hooks {
+                    confirm: &mut |_| Ok(true),
+                    progress: &mut |_| {},
+                    poll: Duration::ZERO,
+                    deadline: Duration::ZERO,
+                    follow: false,
+                    silence: Duration::ZERO,
+                    follow_poll: Duration::ZERO,
+                },
+            )
+        })
+        .collect();
+        assert_eq!(dispatched, [1]);
+        assert_eq!(outcomes.len(), 1);
+        if confirmed {
+            let value = outcomes[0].1.as_ref().unwrap();
+            assert_eq!(value["submission_id"], ID);
+            assert_eq!(value["status"], "VERIFIED");
+        } else {
+            let error = outcomes[0].1.as_ref().unwrap_err();
+            let doc = ml_exp_client::error_document(error);
+            assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+            assert_eq!(doc["error"]["submission_id"], ID);
+            if let Some((reason, revision)) = poll_failure {
+                let message = error.to_string();
+                if revision >= 4 {
+                    assert!(message.contains("ledger revision conflict"));
+                }
+                assert!(message.contains(reason.code()));
+                assert!(message.contains(reason.detail()));
+                assert!(message.contains("Check ml-exp status before retrying"));
+            } else if after_failed_poll.is_some() {
+                assert_eq!(doc["error"]["http_status"], 409);
+                assert_eq!(doc["error"]["http_code"], "LEDGER_UNAVAILABLE");
+            } else {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Slurm checkpoint delivery still pending")
+                );
+            }
+        }
+        assert_eq!(fake.count("GET", ID), 2);
+        assert_eq!(fake.mutations(), 3);
+        assert_eq!(fake.count("POST", "/auto-submit"), 1);
+        assert_eq!(fake.count("POST", "/continue"), 1);
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+    }
+}
+
+#[test]
+fn automatic_checkpoint_never_redispatches_after_a_claim() {
+    for (first, next, confirmed) in [
+        ("VERIFIED", ("PREPARED", 4), true),
+        ("EXECUTING", ("PREPARED", 4), false),
+        ("EXECUTING", ("VERIFIED", 4), false),
+        ("EXECUTING", ("VERIFIED", 5), false),
+        ("EXECUTING", ("VERIFIED", 6), true),
+        ("RECONCILE_REQUIRED", ("EXECUTING", 6), false),
+    ] {
+        let files = Files::new();
+        files.dependencies_only();
+        let mut world = World::new();
+        world.code_delivery = true;
+        world.reuse_archives = true;
+        world.cloud = false;
+        world.checkpoint_restore = true;
+        world.continues_until_ready = 0;
+        world.checkpoint_reads = [(first, 5), next].into();
+        let fake = Fake::start(world);
+        let items = if confirmed { &[1][..] } else { &[1, 2][..] };
+        let mut dispatched = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(items, |item| {
+            dispatched.push(*item);
+            files.run(&fake, true, &mut Vec::new())
+        })
+        .collect();
+        assert_eq!(dispatched, [1]);
+        assert_eq!(outcomes.len(), 1);
+        if confirmed {
+            let value = outcomes[0].1.as_ref().unwrap();
+            assert_eq!(value["submission_id"], ID);
+            assert_eq!(value["status"], "VERIFIED");
+        } else {
+            let error = outcomes[0].1.as_ref().unwrap_err();
+            let doc = ml_exp_client::error_document(error);
+            assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+            assert_eq!(doc["error"]["submission_id"], ID);
+            assert!(error.to_string().contains("ledger revision conflict"));
+        }
+        assert_eq!(
+            fake.count("GET", ID),
+            if first == "VERIFIED" { 1 } else { 2 }
+        );
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+        assert_eq!(fake.mutations(), 3);
+    }
+}
+
 impl World {
     fn new() -> Self {
         Self {
@@ -111,6 +261,14 @@ impl World {
             cpu_limit: 8,
             prepared_request: None,
             code_delivery: false,
+            reuse_archives: false,
+            lost_continue_status: None,
+            lose_arm_reply: false,
+            checkpoint_restore: false,
+            checkpoint_reads: Default::default(),
+            poll_failure: None,
+            after_failed_poll: None,
+            continue_http: None,
             runtime_ready: false,
             provider_read_failing: false,
             prepare_never_arrives: false,
