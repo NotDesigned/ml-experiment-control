@@ -76,19 +76,25 @@ pub(super) fn handle(
                     "gpus": spec.gpus,
                     "error": err.to_string(),
                 });
-                let status =
-                    if let ml_exp_client::Error::SubmissionUnconfirmed { submission, .. } = &err {
-                        row["submission_id"] = submission.clone().into();
+                let status = match &err {
+                    ml_exp_client::Error::SubmissionUnconfirmed { .. }
+                    | ml_exp_client::Error::SubmissionOutcomeUnknown(_) => {
                         let diagnostic = ml_exp_client::error_document(&err);
-                        for key in ["code", "http_code", "http_status", "retry_after_seconds"] {
+                        for key in [
+                            "submission_id",
+                            "code",
+                            "http_code",
+                            "http_status",
+                            "retry_after_seconds",
+                        ] {
                             if let Some(value) = diagnostic["error"].get(key) {
                                 row[key] = value.clone();
                             }
                         }
                         "UNCONFIRMED"
-                    } else {
-                        "ERROR"
-                    };
+                    }
+                    _ => "ERROR",
+                };
                 row["status"] = status.into();
                 rows_text.push((
                     rname.to_owned(),

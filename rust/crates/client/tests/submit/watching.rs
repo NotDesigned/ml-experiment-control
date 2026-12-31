@@ -177,9 +177,31 @@ fn a_changed_limit_shows_and_runs_what_was_already_prepared() {
 fn a_prepare_that_never_arrived_does_not_stop_the_next_one() {
     let files = Files::new();
     let mut world = World::new();
+    files.dependencies_only();
+    world.code_delivery = true;
+    world.reuse_archives = true;
     world.prepare_never_arrives = true;
     let fake = Fake::start(world);
-    assert!(files.run(&fake, true, &mut Vec::new()).is_err());
+    let mut shown = Vec::new();
+    assert!(
+        files
+            .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+            .is_err()
+    );
+    let request = fake.prepared_request();
+    let run = request["run"]["run_id"].as_str().unwrap();
+    let lookup = format!("ml-exp status demo/{run}");
+    assert!(
+        shown.windows(3).any(|lines| {
+            lines[0].starts_with("Code: reused existing source.")
+                && lines[1].starts_with("Dockerfile context: reused existing source.")
+                && lines[2].contains(&lookup)
+                && lines[2].contains("not yet confirmed")
+        }),
+        "{shown:?}"
+    );
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
     // The local record holds the old request; the server has none, so it cannot matter.
     {
         let mut world = fake.world.lock().unwrap();

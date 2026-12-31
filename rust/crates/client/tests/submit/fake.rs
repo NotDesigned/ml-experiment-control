@@ -19,6 +19,9 @@ impl World {
                     "native-cancellation.v1",
                     "native-datasets.v1",
                 ];
+                if self.lost_continue_status.is_some() || self.checkpoint_restore {
+                    caps.push("native-preparation-auto-submit.v1");
+                }
                 if self.project_creation {
                     caps.push("project-lifecycle.v1");
                     caps.push("project-creation.v1");
@@ -85,7 +88,22 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
-            ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
+            ("GET", r) if r.contains("/source-imports/") => {
+                if !self.reuse_archives {
+                    return Some((404, json!({"code":"NOT_FOUND"})));
+                }
+                let digest = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({
+                        "project":self.project,
+                        "source_id":format!("source.{digest}"),
+                        "tree_digest":format!("sha256:{digest}"),
+                        "observation":{"kind":"archive","sha256":digest},
+                        "registration":{"existing":true}
+                    }),
+                )
+            }
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
                 let project = path
@@ -141,11 +159,88 @@ impl World {
                 let id = ml_exp_core::preparation::id(&project, request["request_id"].as_str()?);
                 (200, json!({"project":project,"preparation_id":id.unwrap()}))
             }
+            ("POST", r) if r.ends_with("/auto-submit") => {
+                let path = r.strip_suffix("/auto-submit")?;
+                self.run_id = self.prepared_request.as_ref()?["run"]["run_id"]
+                    .as_str()?
+                    .to_owned();
+                let mut saved = self.view(r);
+                saved["auto_submit"] = json!(true);
+                self.pages.insert(path.to_owned(), (200, saved.clone()));
+                if self.lose_arm_reply {
+                    return None;
+                }
+                (200, saved)
+            }
             ("POST", r) if r.ends_with("/continue") => {
+                if self.lose_arm_reply {
+                    // Reject before advancing. Only the worker can progress this preparation.
+                    let (status, code) = self.continue_http?;
+                    return Some((status, json!({"code":code})));
+                }
                 self.continues += 1;
+                if self.checkpoint_restore {
+                    let mut view = self.view(r);
+                    view["status"] = json!("READY");
+                    view["attempt_id"] = json!("attempt-001");
+                    view["auto_submit"] = json!(true);
+                    view["submission"]["oss_checkpoint_restore"] = json!(true);
+                    self.pages
+                        .insert(r.strip_suffix("/continue")?.to_owned(), (200, view.clone()));
+                    return Some((200, view));
+                }
+                if let Some((status, attempt, saved_revision)) = self.lost_continue_status.take() {
+                    let mut saved = self.view(r);
+                    if !saved["submission"].is_null() {
+                        saved["status"] = json!("READY");
+                        saved["attempt_id"] = json!("attempt-001");
+                        saved["submission"]["execution"]["revision"] = json!(saved_revision);
+                    }
+                    saved["auto_submit"] = json!(true);
+                    self.pages
+                        .insert(r.strip_suffix("/continue")?.to_owned(), (200, saved));
+                    self.attempt = attempt;
+                    self.status = status;
+                    self.next_action = if status == "VERIFIED" {
+                        "NONE"
+                    } else {
+                        "RECONCILE"
+                    };
+                    self.continue_http?;
+                }
+                if let Some((status, code)) = self.continue_http {
+                    return Some((status, json!({"code":code})));
+                }
                 (200, self.view(r))
             }
             ("GET", r) if r.starts_with("/api/submissions/") && r.matches('/').count() == 3 => {
+                if let Some((status, revision)) = self.checkpoint_reads.pop_front() {
+                    self.status = status;
+                    self.next_action = match status {
+                        "VERIFIED" => "NONE",
+                        "PREPARED" => "EXECUTE",
+                        _ => "RECONCILE",
+                    };
+                    let mut record = self.submission();
+                    record["execution"]["revision"] = json!(revision);
+                    return Some((200, record));
+                }
+                if let Some((status, attempt)) = self.after_failed_poll.take() {
+                    let mut first = self.submission();
+                    self.status = status;
+                    self.attempt = attempt;
+                    self.next_action = if status == "VERIFIED" {
+                        "NONE"
+                    } else {
+                        "RECONCILE"
+                    };
+                    if let Some((reason, revision)) = self.poll_failure {
+                        first["execution"]["revision"] = json!(revision);
+                        first["delivery_failure"] = json!(reason);
+                        return Some((200, first));
+                    }
+                    return Some((409, json!({"code":"LEDGER_UNAVAILABLE"})));
+                }
                 let mut value = self.submission();
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);

@@ -158,6 +158,122 @@ pub(super) fn delivering() -> Fake {
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
 #[test]
+fn reused_archives_and_lost_continue_reply_require_exact_ledger_confirmation() {
+    // The fake ledger returns VERIFIED at revision 4. The saved action is PREPARED.
+    for (status, attempt, saved_revision, confirmed) in [
+        ("VERIFIED", "attempt-001", 1, true),
+        ("EXECUTING", "attempt-001", 1, false),
+        ("VERIFIED", "attempt-002", 1, false),
+        ("VERIFIED", "attempt-001", 4, false),
+        ("VERIFIED", "attempt-001", 5, false),
+    ] {
+        let files = Files::new();
+        files.dependencies_only();
+        let mut world = World::new();
+        world.code_delivery = true;
+        world.reuse_archives = true;
+        world.continues_until_ready = 0;
+        world.lost_continue_status = Some((status, attempt, saved_revision));
+        let fake = Fake::start(world);
+        let mut shown = Vec::new();
+        let result = files.drive(&fake, true, &mut Vec::new(), false, &mut shown);
+        let request = fake.prepared_request();
+        let run = request["run"]["run_id"].as_str().unwrap();
+        let prep =
+            ml_exp_core::preparation::id("demo", request["request_id"].as_str().unwrap()).unwrap();
+        assert!(
+            shown.windows(2).any(|lines| {
+                lines[0].starts_with("Code: reused existing source.")
+                    && lines[1].starts_with("Dockerfile context: reused existing source.")
+            }),
+            "{shown:?}"
+        );
+        assert_eq!(fake.count("POST", ARCHIVE), 0);
+        assert_eq!(fake.count("POST", "/experiment-preparations"), 1);
+        assert_eq!(fake.count("POST", "/auto-submit"), 1);
+        assert_eq!(fake.count("POST", "/continue"), 1);
+        assert_eq!(fake.count("GET", &prep), 2);
+        assert_eq!(fake.count("GET", ID), 1);
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+        assert_eq!(fake.mutations(), 3);
+        if confirmed {
+            let value = result.unwrap();
+            assert_eq!(value["project"], "demo");
+            assert_eq!(value["run_id"], run);
+            assert_eq!(value["submission_id"], ID);
+            assert_eq!(value["status"], "VERIFIED");
+            assert!(submit::failure(&value).is_none());
+            assert!(submit::report(&value).starts_with(&format!("Submitted {run}: RUNNING")));
+        } else {
+            let error = result.unwrap_err();
+            let document = ml_exp_client::error_document(&error);
+            assert_eq!(document["error"]["status"], "UNCONFIRMED");
+            assert_eq!(document["error"]["submission_id"], ID);
+            assert!(error.to_string().contains("Do not resubmit"));
+            if saved_revision >= 4 {
+                assert!(error.to_string().contains("ledger revision conflict"));
+            }
+        }
+    }
+}
+
+#[test]
+fn armed_preparation_stops_the_batch_when_confirmation_is_missing() {
+    for (http, posts, ready, lose_arm_reply) in [
+        (None, 1, false, false),
+        (Some((503, "CLOUD_RUN_BUSY")), 5, false, false),
+        (Some((429, "RATE_LIMITED")), 1, true, false),
+        (Some((429, "RATE_LIMITED")), 1, false, true),
+        (Some((500, "RUN_CREATION_UNCERTAIN")), 1, true, false),
+        (Some((500, "RUN_CREATION_UNCERTAIN")), 1, false, true),
+        (Some((500, "CLOUD_OPERATION_UNCERTAIN")), 1, true, false),
+        (Some((500, "CLOUD_OPERATION_UNCERTAIN")), 1, false, true),
+    ] {
+        let files = Files::new();
+        files.dependencies_only();
+        let mut world = World::new();
+        world.code_delivery = true;
+        world.reuse_archives = true;
+        world.lose_arm_reply = lose_arm_reply;
+        world.continue_http = http;
+        world.continues_until_ready = if ready { 0 } else { 1 };
+        world.lost_continue_status = Some(("EXECUTING", "attempt-001", 1));
+        let fake = Fake::start(world);
+        let mut dispatched = Vec::new();
+        let outcomes: Vec<_> = submit::batch_outcomes(&[1, 2], |item| {
+            dispatched.push(*item);
+            files.drive(&fake, true, &mut Vec::new(), false, &mut Vec::new())
+        })
+        .collect();
+        assert_eq!(dispatched, [1]);
+        assert_eq!(outcomes.len(), 1);
+        let error = outcomes[0].1.as_ref().unwrap_err();
+        let doc = ml_exp_client::error_document(error);
+        assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+        if let Some((status, code)) = http {
+            assert_eq!(doc["error"]["http_status"], status);
+            assert_eq!(doc["error"]["http_code"], code);
+        }
+        if ready {
+            assert_eq!(doc["error"]["submission_id"], ID);
+        } else {
+            assert!(matches!(error, Error::SubmissionOutcomeUnknown(_)));
+        }
+        let request = fake.prepared_request();
+        let prep =
+            ml_exp_core::preparation::id("demo", request["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(fake.count("GET", &prep), 2);
+        assert_eq!(fake.mutations(), posts + 2);
+        assert_eq!(fake.count("POST", "/auto-submit"), 1);
+        assert_eq!(fake.count("POST", "/continue"), posts);
+        assert_eq!(fake.count("GET", ID), usize::from(ready));
+        assert_eq!(fake.count("POST", "/execute"), 0);
+        assert_eq!(fake.count("POST", "/reconcile"), 0);
+    }
+}
+
+#[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();
     files.dependencies_only();

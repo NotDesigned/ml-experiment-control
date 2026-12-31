@@ -69,6 +69,86 @@ pub(super) fn observe(
     }
 }
 
+pub(super) fn ledger_consistent(action: &Value, current: &Value) -> bool {
+    let (Some(previous), Some(prior_status), Some(observed), Some(status)) = (
+        action["execution"]["revision"].as_u64(),
+        action["status"].as_str(),
+        current["execution"]["revision"].as_u64(),
+        current["status"].as_str(),
+    ) else {
+        return false;
+    };
+    action["execution"]["status"] == prior_status
+        && !submissions::ledger_conflict(previous, prior_status, observed, status)
+}
+
+pub(super) fn original_action<'a>(spec: &Spec, plan: &Plan, view: &'a Value) -> Option<&'a str> {
+    let belongs = |row: &Value| {
+        row["project"] == spec.project
+            && row["run_id"] == plan.run_id
+            && row["attempt_id"] == "attempt-001"
+    };
+    let action = &view["submission"];
+    action["submission_id"].as_str().filter(|id| {
+        ml_exp_core::operations::validate_action_id(id).is_ok()
+            && view["preparation_id"] == plan.preparation_id
+            && view["status"] == "READY"
+            && view["abandoned"] != true
+            && view["cancelled"] != true
+            && belongs(view)
+            && belongs(action)
+    })
+}
+
+/// Use the original preparation's action for a read-only ledger check.
+pub(super) fn recover_action(
+    client: &Client,
+    spec: &Spec,
+    plan: &Plan,
+    health: &Value,
+    view: &Value,
+    latest: Option<&Value>,
+    cause: Error,
+) -> Result<delivery::PreparationResult, Error> {
+    let action = &view["submission"];
+    let Some(id) = original_action(spec, plan, view) else {
+        return Err(Error::SubmissionOutcomeUnknown(Box::new(cause)));
+    };
+    let (detail, source) = match show(client, id, health) {
+        Ok(current)
+            if !ledger_consistent(action, &current)
+                || latest.is_some_and(|poll| !ledger_consistent(poll, &current)) =>
+        {
+            (
+                format!("{cause}. Invalid ledger revision or ledger revision conflict"),
+                cause,
+            )
+        }
+        Ok(current)
+            if current["project"] == spec.project
+                && current["run_id"] == plan.run_id
+                && current["attempt_id"] == "attempt-001"
+                && current["status"] == "VERIFIED"
+                && submissions::dispatch_phase(&current).is_none() =>
+        {
+            return Ok(delivery::PreparationResult::Confirmed(current));
+        }
+        Ok(_) => (
+            format!("{cause}. No matching verified ledger record"),
+            cause,
+        ),
+        Err(error) => (
+            format!("{cause}. Ledger lookup failed ({error})"),
+            if cause.http().is_some() { cause } else { error },
+        ),
+    };
+    Err(Error::SubmissionUnconfirmed {
+        submission: id.to_owned(),
+        detail,
+        source: Some(Box::new(source)),
+    })
+}
+
 /// Stop before dispatching another Run when the previous submission cannot be confirmed.
 pub fn batch_outcomes<T>(
     items: &[T],
@@ -79,7 +159,10 @@ pub fn batch_outcomes<T>(
             return None;
         }
         let outcome = dispatch(item);
-        *stopped = matches!(outcome, Err(Error::SubmissionUnconfirmed { .. }));
+        *stopped = matches!(
+            outcome,
+            Err(Error::SubmissionUnconfirmed { .. } | Error::SubmissionOutcomeUnknown(_))
+        );
         Some((item, outcome))
     })
 }

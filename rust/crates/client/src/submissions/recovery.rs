@@ -95,11 +95,7 @@ pub(super) fn observe_ledger(
         }
         let observed = revision(&snapshot)?;
         let status = snapshot["status"].as_str().ok_or(Error::Response)?;
-        if observed < previous
-            || (observed == previous && status != prior_status)
-            || (prior_status == "EXECUTING" && status == "PREPARED")
-            || (prior_status == "RECONCILE_REQUIRED" && matches!(status, "PREPARED" | "EXECUTING"))
-        {
+        if ledger_conflict(previous, &prior_status, observed, status) {
             return Err(unconfirmed("ledger revision conflict".into()));
         }
         if executing && dispatch_phase(&snapshot).is_some() {

@@ -226,24 +226,74 @@ pub(super) fn publish(
         .ok_or(Error::Response)
 }
 
-/// Repeat the same safe continue until a Submission exists. A failure that happens
-/// here stops here rather than being retried: continue would start it again. Only what
-/// an earlier command left is started over, once, by the next continue.
+pub(super) fn preparation_progress(project: &str, run: &str) -> String {
+    format!(
+        "Preparing {project}/{run}. Submission not yet confirmed. If interrupted, check `ml-exp status {project}/{run}` before resubmitting."
+    )
+}
+
+pub(super) fn preparation_timeout(project: &str, run: &str) -> Error {
+    Error::Submit(format!(
+        "Timed out waiting for preparation. Submission is unconfirmed. The server may still submit the job. Check `ml-exp status {project}/{run}` before resubmitting."
+    ))
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum AutoSubmit {
+    Disabled,
+    Armed,
+    Unknown,
+}
+
 pub(super) fn arm_auto_submit(
     client: &Client,
     project: &str,
     preparation_id: &str,
     health: &Value,
-) -> bool {
+) -> AutoSubmit {
     if !crate::session::offers(health, "native-preparation-auto-submit.v1") {
-        return false;
+        return AutoSubmit::Disabled;
     }
     let path =
         format!("/api/projects/{project}/experiment-preparations/{preparation_id}/auto-submit");
     let body = json!({"confirmation": format!("AUTO_SUBMIT {preparation_id}")});
-    client
-        .post(&path, &body)
-        .is_ok_and(|view| view["auto_submit"] == true && view["abandoned"] != true)
+    // The server persists the flag before it sends the reply.
+    match client.post(&path, &body) {
+        Ok(v) if v["abandoned"] == true || v["auto_submit"] == false => AutoSubmit::Disabled,
+        Ok(v) if v["auto_submit"] == true => AutoSubmit::Armed,
+        _ => AutoSubmit::Unknown,
+    }
+}
+
+pub(super) enum PreparationResult {
+    Ready(String),
+    Confirmed(Value),
+}
+
+/// A preparation stores the original action, even if the Run has since been retried.
+/// Only the current ledger can confirm that action. Never execute it from recovery.
+pub(super) fn recover_preparation(
+    client: &Client,
+    spec: &Spec,
+    plan: &Plan,
+    health: &Value,
+    cause: Error,
+) -> Result<PreparationResult, Error> {
+    let view = match client.get(&format!(
+        "/api/projects/{}/experiment-preparations/{}",
+        spec.project, plan.preparation_id
+    )) {
+        Ok(view) => view,
+        Err(error) => {
+            let failure = Error::PreparationLookupFailed {
+                source: Box::new(cause),
+                lookup: Box::new(error),
+                run: format!("{}/{}", spec.project, plan.run_id),
+            };
+            return Err(Error::SubmissionOutcomeUnknown(Box::new(failure)));
+        }
+    };
+    sending::recover_action(client, spec, plan, health, &view, None, cause)
 }
 
 pub(super) fn prepared(
@@ -251,9 +301,10 @@ pub(super) fn prepared(
     spec: &Spec,
     plan: &Plan,
     health: &Value,
-    auto_submit_armed: bool,
+    mut auto_submit: AutoSubmit,
     hooks: &mut Hooks<'_>,
-) -> Result<String, Error> {
+) -> Result<PreparationResult, Error> {
+    let recover = |error| recover_preparation(client, spec, plan, health, error);
     let id = &plan.preparation_id;
     let confirmation = format!("PREPARE {id}");
     let started = Instant::now();
@@ -267,9 +318,13 @@ pub(super) fn prepared(
     let mut announced_auto_submit = false;
     loop {
         if tick % ADVANCE_EVERY == 0 {
+            let disabled = auto_submit == AutoSubmit::Disabled;
             match preparations::advance(client, &spec.project, id, &confirmation) {
                 Ok(view) => {
                     lost_replies = 0;
+                    if view["auto_submit"] == true && view["abandoned"] != true {
+                        auto_submit = AutoSubmit::Armed;
+                    }
                     if first_view && view["runtime"]["image_reused"] == true {
                         (hooks.progress)(
                             "Reused a verified PAI image from an identical build in this workspace.",
@@ -278,7 +333,7 @@ pub(super) fn prepared(
                     if let Some(submission) = view["submission"]["submission_id"].as_str() {
                         // The automatic worker already owns delivery. Poll its ledger
                         // instead of starting a competing long-running execute request.
-                        if auto_submit_armed
+                        if auto_submit == AutoSubmit::Armed
                             && view["auto_submit"] == true
                             && view["auto_submitted"] != true
                             && view["submission"]["oss_checkpoint_restore"] == true
@@ -286,40 +341,85 @@ pub(super) fn prepared(
                             (hooks.progress)(
                                 "Restoring the verified OSS checkpoint on the Slurm gateway before scheduling",
                             );
+                            let recover_checkpoint = |latest: Option<&Value>, cause| {
+                                sending::recover_action(
+                                    client, spec, plan, health, &view, latest, cause,
+                                )
+                            };
+                            if sending::original_action(spec, plan, &view).is_none() {
+                                return Err(Error::SubmissionOutcomeUnknown(Box::new(
+                                    Error::Response,
+                                )));
+                            }
+                            let mut latest = None;
                             loop {
-                                let current = show(client, submission, health)?;
+                                let current = match show(client, submission, health) {
+                                    Ok(current) => current,
+                                    Err(error) => {
+                                        return recover_checkpoint(latest.as_ref(), error);
+                                    }
+                                };
                                 if current["project"] != spec.project
                                     || current["run_id"] != plan.run_id
+                                    || current["attempt_id"] != "attempt-001"
                                 {
-                                    return Err(Error::Response);
+                                    return recover_checkpoint(latest.as_ref(), Error::Response);
+                                }
+                                let previous = latest.as_ref().unwrap_or(&view["submission"]);
+                                if !sending::ledger_consistent(previous, &current) {
+                                    return Err(Error::SubmissionUnconfirmed {
+                                        submission: submission.to_owned(),
+                                        detail:
+                                            "Invalid ledger revision or ledger revision conflict"
+                                                .into(),
+                                        source: None,
+                                    });
+                                }
+                                if current["status"] == "VERIFIED" {
+                                    return Ok(PreparationResult::Confirmed(current));
                                 }
                                 if !unsent(&current["status"])
                                     || submissions::dispatch_phase(&current).is_some()
                                     || current["next_action"] == "REPREPARE"
                                 {
-                                    break;
+                                    return recover_checkpoint(
+                                        Some(&current),
+                                        Error::Submit(format!(
+                                            "Automatic checkpoint submission has ledger status {}. Check ml-exp status before retrying",
+                                            current["status"]
+                                        )),
+                                    );
                                 }
                                 if let Ok(reason) = serde_json::from_value::<
                                     ml_exp_core::slurm::delivery::DeliveryFailure,
                                 >(
                                     current["delivery_failure"].clone()
                                 ) {
-                                    return Err(Error::Submit(format!(
+                                    let cause = Error::Submit(format!(
                                         "{}: {}. Check ml-exp status before retrying",
                                         reason.code(),
                                         reason.detail()
-                                    )));
+                                    ));
+                                    // The automatic worker can still deliver a transient failure.
+                                    if reason.may_pass() {
+                                        return recover_checkpoint(Some(&current), cause);
+                                    }
+                                    return Err(cause);
                                 }
                                 if started.elapsed() >= hooks.deadline {
-                                    return Err(Error::Submit(format!(
-                                        "Slurm checkpoint delivery still pending for {}/{}. Check ml-exp status before retrying",
-                                        spec.project, plan.run_id
-                                    )));
+                                    return recover_checkpoint(
+                                        Some(&current),
+                                        Error::Submit(format!(
+                                            "Slurm checkpoint delivery still pending for {}/{}. Check ml-exp status before retrying",
+                                            spec.project, plan.run_id
+                                        )),
+                                    );
                                 }
+                                latest = Some(current);
                                 std::thread::sleep(hooks.poll.max(Duration::from_secs(3)));
                             }
                         }
-                        return Ok(submission.to_owned());
+                        return Ok(PreparationResult::Ready(submission.to_owned()));
                     }
                     if std::mem::take(&mut first_view) && may_build_again(&view) {
                         (hooks.progress)("the last build left nothing behind; building again");
@@ -334,14 +434,29 @@ pub(super) fn prepared(
                         last = now;
                     }
                     runtime = building(&view).map(str::to_owned);
-                    if auto_submit_armed && !announced_auto_submit && runtime.is_some() {
+                    if !announced_auto_submit
+                        && runtime.is_some()
+                        && auto_submit == AutoSubmit::Armed
+                    {
                         announced_auto_submit = true;
                         (hooks.progress)(
                             "server auto-submit armed: job will enter scheduler automatically when image is READY (safe to detach)",
                         );
                     }
                 }
-                Err(Error::Transport) if lost_replies < 3 => lost_replies += 1,
+                Err(Error::Transport) if disabled && lost_replies < 3 => lost_replies += 1,
+                Err(error @ (Error::Transport | Error::Response)) => return recover(error),
+                Err(Error::Http(failure))
+                    if !disabled
+                        && (matches!(failure.status, 429 | 503)
+                            || (failure.status == 500
+                                && matches!(
+                                    failure.error_code.as_str(),
+                                    "RUN_CREATION_UNCERTAIN" | "CLOUD_OPERATION_UNCERTAIN"
+                                ))) =>
+                {
+                    return recover(Error::Http(failure));
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -354,12 +469,23 @@ pub(super) fn prepared(
             }
         }
         if started.elapsed() >= hooks.deadline {
-            return Err(Error::Submit(
-                "still preparing, and no training job was submitted. \
-                 Run this command again to keep waiting"
-                    .into(),
-            ));
+            return recover(preparation_timeout(&spec.project, &plan.run_id));
         }
         std::thread::sleep(hooks.poll);
     }
+}
+
+#[test]
+fn preparation_progress_and_timeout_keep_the_same_status_lookup() {
+    let progress = preparation_progress("demo", "trial-2");
+    let Error::Submit(timeout) = preparation_timeout("demo", "trial-2") else {
+        panic!("expected a preparation timeout");
+    };
+    for message in [&progress, &timeout] {
+        assert!(message.contains("`ml-exp status demo/trial-2` before resubmitting"));
+        assert!(!message.contains("no training job was submitted"));
+        assert!(!message.contains("Run this command again"));
+    }
+    assert!(progress.contains("Submission not yet confirmed"));
+    assert!(timeout.contains("server may still submit"));
 }
