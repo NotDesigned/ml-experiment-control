@@ -18,7 +18,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp status` | Show the status of one Run or a table of several |
 | `ml-exp show` | Show the frozen submission and a command that repeats it |
 | `ml-exp logs` | Stream logs of a Run |
-| `ml-exp compare` | Compare and align structured metric curves across one or more Runs by step |
+| `ml-exp compare` | Compare and align structured metric curves across one or more Runs by step. Each journal observation is validated once per metrics read, before filtering and sampling. |
 | `ml-exp results` | Verify and unpack results of Runs |
 | `ml-exp checkpoints` | List registered checkpoints of `<RUN>` |
 | `ml-exp wait` | Wait until one or more Runs reach a condition |

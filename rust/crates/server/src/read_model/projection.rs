@@ -1,4 +1,4 @@
-use super::{Error, MetricQuery, Result, bounded, merge_metrics, metric_payload};
+use super::{Error, Result, bounded, metrics::attempt_metric_payload};
 use crate::experiments::{AttemptSnapshot, EvidenceDocument, EvidenceProblem, LogTail, Snapshot};
 use ml_exp_core::{
     failures::{self, AssessmentContext},
@@ -16,6 +16,44 @@ pub use detail::{attempt_show, run_detail};
 use detail::{layers, loaded};
 pub use project::project_summary;
 pub use streams::{attempt_collection, attempt_logs, attempt_metrics, run_summary};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricQuery {
+    #[serde(default = "default_points")]
+    pub max_points: usize,
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+const fn default_points() -> usize {
+    2000
+}
+impl Default for MetricQuery {
+    fn default() -> Self {
+        Self {
+            max_points: default_points(),
+            names: None,
+        }
+    }
+}
+impl MetricQuery {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_points == 0 {
+            return Err(Error::Query("INVALID_MAX_POINTS"));
+        }
+        if self.names.as_ref().is_some_and(|names| {
+            names.len() > 256
+                || names.iter().any(|name| {
+                    name.trim().is_empty()
+                        || name.chars().count() > 128
+                        || name.chars().any(|c| c < ' ')
+                })
+        }) {
+            return Err(Error::Query("INVALID_METRIC_NAMES"));
+        }
+        Ok(())
+    }
+}
 
 /// Already-acquired journal observations from an explicitly guarded Attempt.
 /// Receive order is retained; no maximum-step/scientific selection is made.
