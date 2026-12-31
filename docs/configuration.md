@@ -106,6 +106,9 @@ run context. A rejected command is reported by its cause or by the name of the o
 never by a value. Raw arguments, logs and error bodies are excluded. Failures before
 an authenticated response and offline failures may go unreported. Set
 `ML_EXPD_FEEDBACK=0` to disable automatic reports. Manual feedback still works.
+If another file appears at the destination while `state pull -o` downloads a file,
+the command stops without overwriting it. Automatic feedback records this conflict
+as `friction`. Other failures to persist the download remain `bug` reports.
 Never include credentials or private data in free text.
 
 ## Repository configuration (`ml-exp.toml` / `pyproject.toml`)

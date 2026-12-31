@@ -235,7 +235,13 @@ fn classify(
             }
             Error::Submit(s) => ("friction", validation_label(command, s)),
             // The text is fixed in the program, so it holds nothing a user typed.
-            Error::Observation(cause) => ("bug", format!("OBSERVATION_ERROR: {cause}")),
+            Error::Observation(cause) => {
+                let kind = match (command, *cause) {
+                    ("state", "destination changed; no file was overwritten") => "friction",
+                    _ => "bug",
+                };
+                (kind, format!("OBSERVATION_ERROR: {cause}"))
+            }
             _ => ("bug", code(&error.code()).to_owned()),
         }
     } else if let Some(source) = err.source() {

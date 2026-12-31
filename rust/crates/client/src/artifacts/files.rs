@@ -81,6 +81,14 @@ pub(super) fn download_replacing(
 ) -> Result<Value, Error> {
     save(client, action, path, output, true, health)
 }
+fn save_error(replace: bool, kind: io::ErrorKind) -> Error {
+    Error::Observation(match kind {
+        io::ErrorKind::AlreadyExists if !replace => "destination changed; no file was overwritten",
+        io::ErrorKind::PermissionDenied => "permission denied while saving the verified file",
+        _ => "could not persist the verified file at the destination",
+    })
+}
+
 fn save(
     client: &Client,
     action: &str,
@@ -142,7 +150,7 @@ fn save(
         } else {
             temporary.persist_noclobber(&output)
         };
-        saved.map_err(|_| Error::Observation("destination changed; no file was overwritten"))?;
+        saved.map_err(|e| save_error(replace, e.error.kind()))?;
         ml_exp_io::sync_directory(output.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
     Ok(
@@ -319,4 +327,41 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_no_clobber_collision_reports_a_changed_destination() {
+        use io::ErrorKind;
+        for (replace, kind, expected) in [
+            (
+                false,
+                ErrorKind::AlreadyExists,
+                "destination changed; no file was overwritten",
+            ),
+            (
+                false,
+                ErrorKind::PermissionDenied,
+                "permission denied while saving the verified file",
+            ),
+            (
+                true,
+                ErrorKind::AlreadyExists,
+                "could not persist the verified file at the destination",
+            ),
+            (
+                false,
+                ErrorKind::Other,
+                "could not persist the verified file at the destination",
+            ),
+        ] {
+            let Error::Observation(cause) = save_error(replace, kind) else {
+                panic!("expected a fixed observation");
+            };
+            assert_eq!(cause, expected);
+        }
+    }
 }
