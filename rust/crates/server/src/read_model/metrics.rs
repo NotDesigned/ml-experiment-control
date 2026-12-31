@@ -1,50 +1,12 @@
-use super::{Error, MAX_METRIC_OBSERVATIONS, Result, bounded};
+use super::{Error, MAX_METRIC_OBSERVATIONS, MetricQuery, Result, bounded};
 use ml_exp_core::{
     canonical,
     metrics::{MetricRecord, MetricStatus, finite, json_text, metric_result, observations},
     observation::numeric_tolerant_equal,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MetricQuery {
-    #[serde(default = "default_points")]
-    pub max_points: usize,
-    #[serde(default)]
-    pub names: Option<Vec<String>>,
-}
-const fn default_points() -> usize {
-    2000
-}
-impl Default for MetricQuery {
-    fn default() -> Self {
-        Self {
-            max_points: default_points(),
-            names: None,
-        }
-    }
-}
-impl MetricQuery {
-    pub fn validate(&self) -> Result<()> {
-        if self.max_points == 0 {
-            return Err(Error::Query("INVALID_MAX_POINTS"));
-        }
-        if self.names.as_ref().is_some_and(|names| {
-            names.len() > 256
-                || names.iter().any(|name| {
-                    name.trim().is_empty()
-                        || name.chars().count() > 128
-                        || name.chars().any(|c| c < ' ')
-                })
-        }) {
-            return Err(Error::Query("INVALID_METRIC_NAMES"));
-        }
-        Ok(())
-    }
-}
 fn schema(contract: &Value) -> Value {
     contract
         .get("metrics_schema")
@@ -155,6 +117,8 @@ fn expansion(records: &[Value], normalized: bool) -> Result<usize> {
 /// into VALID records while reading.
 pub fn validate_journal_observations(records: &[Value], contract: &Value) -> Result<()> {
     expansion(records, true)?;
+    #[cfg(test)]
+    downsample_tests::VALIDATED.with(|count| count.set(count.get() + records.len()));
     let schema = schema(contract);
     for record in records {
         let fields = record.as_object().ok_or(Error::Evidence)?;
@@ -365,9 +329,18 @@ pub fn merge_metrics(
     contract: &Value,
     source: Option<&str>,
 ) -> Result<Vec<Value>> {
+    Ok(merge_history(records, live, contract, source)?.0)
+}
+
+fn merge_history(
+    records: &[Value],
+    live: &[Value],
+    contract: &Value,
+    source: Option<&str>,
+) -> Result<(Vec<Value>, usize)> {
     validate_journal_observations(live, contract)?;
     expansion(records, false)?
-        .checked_add(expansion(live, true)?)
+        .checked_add(live.len())
         .filter(|count| *count <= MAX_METRIC_OBSERVATIONS)
         .ok_or(Error::OutputLimit)?;
     let schema = schema(contract);
@@ -377,14 +350,42 @@ pub fn merge_metrics(
     }
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
-    for record in all {
+    let mut journal_len = 0;
+    for (index, record) in all.into_iter().enumerate() {
         let mut identity = record.as_object().cloned().ok_or(Error::Evidence)?;
         identity.shift_remove("source");
         if seen.insert(canonical::bytes(&Value::Object(identity))?) {
+            journal_len += usize::from(index < live.len());
             merged.push(record);
         }
     }
-    Ok(merged)
+    Ok((merged, journal_len))
+}
+
+pub(super) fn attempt_metric_payload(
+    records: &[Value],
+    live: &[Value],
+    query: &MetricQuery,
+    contract: &Value,
+    source: Option<&str>,
+    attempt: &str,
+) -> Result<Value> {
+    if live.is_empty() {
+        return metric_payload(records, query, contract, source, Some(attempt), false);
+    }
+    query.validate()?;
+    let (merged, journal_len) = merge_history(records, live, contract, source)?;
+    // Every journal row was checked before deduplication. Only file rows
+    // retained after that prefix still need canonical validation.
+    validate_journal_observations(&merged[journal_len..], contract)?;
+    project_payload(
+        &merged,
+        query,
+        contract,
+        Some("canonical_record_journal"),
+        Some(attempt),
+        true,
+    )
 }
 
 /// The metric payload, including complete-history validation before
@@ -401,6 +402,24 @@ pub fn metric_payload(
     if normalized {
         validate_journal_observations(records, contract)?;
     }
+    project_payload(
+        records,
+        query,
+        contract,
+        source,
+        source_attempt_id,
+        normalized,
+    )
+}
+
+fn project_payload(
+    records: &[Value],
+    query: &MetricQuery,
+    contract: &Value,
+    source: Option<&str>,
+    source_attempt_id: Option<&str>,
+    normalized: bool,
+) -> Result<Value> {
     expansion(records, normalized)?;
     let schema = schema(contract);
     let complete = metric_result(

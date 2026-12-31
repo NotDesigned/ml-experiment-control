@@ -183,32 +183,13 @@ pub fn attempt_metrics(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let live = live.map(|v| v.records).unwrap_or_default();
-    let merged = if !live.is_empty() {
-        merge_metrics(
-            &attempt.metrics.records,
-            live,
-            &contract,
-            attempt.metrics.source.as_deref(),
-        )?
-    } else {
-        Vec::new()
-    };
-    let records = if live.is_empty() {
-        attempt.metrics.records.as_slice()
-    } else {
-        merged.as_slice()
-    };
-    let mut value = metric_payload(
-        records,
+    let mut value = attempt_metric_payload(
+        &attempt.metrics.records,
+        live,
         query,
         &contract,
-        if live.is_empty() {
-            attempt.metrics.source.as_deref()
-        } else {
-            Some("canonical_record_journal")
-        },
-        Some(attempt_id),
-        !live.is_empty(),
+        attempt.metrics.source.as_deref(),
+        attempt_id,
     )?;
     value["project"] = json!(snapshot.project);
     value["run_id"] = json!(snapshot.run_id);
