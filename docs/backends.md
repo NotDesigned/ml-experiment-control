@@ -74,6 +74,11 @@ not an admission guarantee. Queue ETA remains null without reliable backend data
 
 `GET /api/backends/{executor}/capacity` reports a cached partition snapshot for Slurm;
 `POST .../capacity/refresh` updates it.
+For Slurm and bare-metal executors, a successful SSH query that exceeds the
+1 MiB output limit keeps the gateway online. The server discards the partial
+response and reports `SCHEDULER_OUTPUT_UNREADABLE` with the previous snapshot
+marked `STALE`, or `UNKNOWN` if no snapshot exists. This alone does not block submission.
+
 `resources` contains `gpus`, `cpus`, and `memory_bytes`, each with `total`,
 `allocated`, and `unallocated`. Memory uses Slurm MiB converted to bytes.
 `nodes` includes each unique node's state and allocation; normal/debug partitions
