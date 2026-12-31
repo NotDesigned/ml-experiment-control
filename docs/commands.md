@@ -33,7 +33,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp rescale` | Stop an active Run and continue it as a new Run with another shape |
 | `ml-exp pause` | Stop an active Run and keep its `state/` |
 | `ml-exp resume` | Continue an ended or paused Run, or rescale an active one |
-| `ml-exp backend` | Show executors and their capacity |
+| `ml-exp backend` | Show executors and their capacity. With `--refresh` and no names, if any `active_executors` entry contains `*` or `?`, match every entry (including literal names) against the server catalogue. Deduplicate targets before concurrent refresh and display results in configuration order. `--all` includes hidden and ignored matches but never adds missing names to a wildcard selection. Only an empty active list uses the repository or client default. Explicit names are queried directly. |
 | `ml-exp update` | Check or install a checksum-verified standalone native release |
 | `ml-exp changelog` | Show the release notes built into the client |
 | `ml-exp check` | Validate the authenticated connection |
