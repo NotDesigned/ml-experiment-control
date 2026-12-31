@@ -27,8 +27,16 @@ impl Flow {
                     self.record_preparation(value);
                     (*self).after_attempts()
                 }
-                // This failure can pass, and a caller that polls can try again. Any other one
-                // adds nothing to the first answer, which names a wrong Project or Run.
+                // Multiple live preparations can exist before the Run is materialized.
+                // Keep the server's advice to query the exact saved preparation.
+                Err(Error::Http(error))
+                    if original_error.error_code == "EXPERIMENT_NOT_FOUND"
+                        && error.status == 409
+                        && error.error_code == "PREPARATION_ID_REQUIRED" =>
+                {
+                    Err(Error::Http(error))
+                }
+                // Let polling callers recover from transient discovery failures.
                 Err(error) if crate::transport::is_transient_poll_error(&error) => Err(error),
                 _ => Err(Error::Http(original_error)),
             },

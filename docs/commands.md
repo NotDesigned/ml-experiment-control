@@ -15,7 +15,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp submit` | Submit an experiment asynchronously |
 | `ml-exp ps` | Show active Runs of all Projects |
 | `ml-exp list` | List recent Runs of the Project |
-| `ml-exp status` | Show the status of one Run or a table of several |
+| `ml-exp status` | Show the status of one Run or a table of several. Before a Run exists, status can show its preparation even when another Slurm project uses the same Run name. If multiple active preparations match a missing Run, `PREPARATION_ID_REQUIRED` means you need to query the exact saved preparation. |
 | `ml-exp show` | Show the frozen submission and a command that repeats it |
 | `ml-exp logs` | Stream logs of a Run |
 | `ml-exp compare` | Compare and align structured metric curves across one or more Runs by step |

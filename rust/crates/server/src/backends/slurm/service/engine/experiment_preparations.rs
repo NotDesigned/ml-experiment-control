@@ -45,6 +45,16 @@ impl Service {
     }
 
     fn setup_read(&self, project: &str, id: &str) -> Result<Saved> {
+        let saved = self.setup_slot(id)?;
+        if saved.project != project {
+            return Err(Error::Authority);
+        }
+        Ok(saved)
+    }
+
+    // Slots are shared across projects. Verify the stored owner against the
+    // filename before discovery decides whether this slot belongs to the query.
+    fn setup_slot(&self, id: &str) -> Result<Saved> {
         let filename = slot_file(id)?;
         if !self
             .slots
@@ -58,8 +68,11 @@ impl Service {
             .read_regular(OsStr::new(&filename), MAX_SETUP_BYTES)
             .map_err(why!(Error::Authority))?;
         let saved: Saved = serde_json::from_slice(&bytes).map_err(why!(Error::Authority))?;
-        if saved.project != project
-            || saved.request.id(project).map_err(why!(Error::Authority))? != id
+        if saved
+            .request
+            .id(&saved.project)
+            .map_err(why!(Error::Authority))?
+            != id
         {
             return Err(Error::Authority);
         }
@@ -185,7 +198,7 @@ impl Service {
             let Some(id) = entry.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
             };
-            let saved = self.setup_read(project, id)?;
+            let saved = self.setup_slot(id)?;
             if saved.project != project
                 || saved.request.run.get("run_id").and_then(Value::as_str) != Some(run)
             {
