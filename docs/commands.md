@@ -45,6 +45,12 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.
 
+When printing `stderr.log` or `stdout.log` with `ml-exp results --cat`, the CLI can
+recover from Slurm archive reads that exhaust retries with `ARTIFACT_CONTROL_INCOMPLETE`.
+It uses a complete log snapshot from the same Attempt only if its size and SHA-256
+match the archived file. JSON reports `verified_log_snapshot` as the source.
+If verification fails, the original archive error stands.
+
 ### Jobs that a command waits for
 
 `exec`, `attach-eval`, `data sync`, `wait`, `cancel` and `results --collect` exit with a

@@ -237,9 +237,21 @@ pub fn cat(
             ))
         })?;
     let mut temp = tempfile::tempfile().map_err(|_| invalid())?;
-    let mut reader = archive_reader(client, action, &value, receipt)?;
-    ml_exp_io::artifacts::copy_result_file(&mut reader, receipt, &record.path, &mut temp)
-        .map_err(|_| invalid())?;
+    let source = match archive_reader(client, action, &value, receipt) {
+        Ok(mut reader) => {
+            ml_exp_io::artifacts::copy_result_file(&mut reader, receipt, &record.path, &mut temp)
+                .map_err(|_| invalid())?;
+            "verified_result_archive"
+        }
+        Err(error) => {
+            let bytes = recover_log(&error, receipt, record, |selection, view| {
+                crate::read::observe(client, None, selection, view).ok()
+            })
+            .ok_or(error)?;
+            std::io::Write::write_all(&mut temp, &bytes).map_err(|_| invalid())?;
+            "verified_log_snapshot"
+        }
+    };
     temp.seek(SeekFrom::Start(0)).map_err(|_| invalid())?;
     let buf = if max_bytes == 0 {
         let mut all = Vec::with_capacity(record.bytes as usize);
@@ -257,13 +269,79 @@ pub fn cat(
     let content = String::from_utf8_lossy(&buf).into_owned();
     Ok(json!({
         "submission_id": action,
-        "source": "verified_result_archive",
+        "source": source,
         "path": record.path,
         "bytes": record.bytes,
         "returned_bytes": returned_bytes,
         "truncated": truncated,
         "content": content,
     }))
+}
+
+// Only recover a failed open. A stream that fails verification stays failed.
+fn recover_log(
+    error: &Error,
+    receipt: &artifacts::ArchiveReceipt,
+    record: &artifacts::FileReceipt,
+    observe_log: impl FnOnce(crate::observation::Selection<'_>, crate::read::View) -> Option<Value>,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    if !matches!(error, Error::Http(failure)
+        if failure.status == 503 && failure.error_code == "ARTIFACT_CONTROL_INCOMPLETE")
+        || record.bytes > ml_exp_core::managed::remote::WINDOW_BYTES as u64
+    {
+        return None;
+    }
+    let name = match record.path.as_str() {
+        "stderr.log" => "stderr",
+        "stdout.log" => "stdout",
+        _ => return None,
+    };
+    let value = observe_log(
+        crate::observation::Selection {
+            project: Some(&receipt.project),
+            run: Some(&receipt.run_id),
+            attempt: Some(&receipt.attempt_id),
+        },
+        crate::read::View::Logs {
+            stream: name.into(),
+            lines: 10_000,
+            head: false,
+        },
+    )?;
+    let stream = &value["streams"][name];
+    let lines = stream["lines"].as_array()?;
+    if value["project"] != receipt.project
+        || value["run_id"] != receipt.run_id
+        || value["attempt_id"] != receipt.attempt_id
+        || value["archive_ready"] != true
+        || stream["mode"] != "local_file"
+        || stream["truncated"] != false
+        || stream["offset_bytes"] != 0
+        || stream["available_lines"] != lines.len()
+        || stream["sampled_bytes"] != record.bytes
+        || stream["archive_bytes"] != record.bytes
+    {
+        return None;
+    }
+    // The log view strips line endings and redacts text. Never return a
+    // reconstruction unless the entire file matches the archived digest.
+    let mut bytes = Vec::with_capacity(record.bytes as usize);
+    for (index, line) in lines.iter().enumerate() {
+        let line = line.as_str()?;
+        if bytes.len() + usize::from(index != 0) + line.len() > record.bytes as usize {
+            return None;
+        }
+        if index != 0 {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(line.as_bytes());
+    }
+    if !lines.is_empty() && bytes.len() < record.bytes as usize {
+        bytes.push(b'\n');
+    }
+    (bytes.len() as u64 == record.bytes && format!("{:x}", Sha256::digest(&bytes)) == record.sha256)
+        .then_some(bytes)
 }
 
 fn archive_reader<'a>(
@@ -319,4 +397,65 @@ pub fn logs(
     }
     let mut reader = archive_reader(client, action, &value, receipt)?;
     ml_exp_io::artifacts::verified_logs(&mut reader, receipt, names).map_err(|_| invalid())
+}
+
+#[test]
+fn incomplete_control_recovers_only_exact_verified_stderr() {
+    use sha2::{Digest, Sha256};
+    let error = |status| {
+        Error::Http(Box::new(
+            ml_exp_core::diagnostic::HttpFailure::from_response(
+                status,
+                Some("ARTIFACT_CONTROL_INCOMPLETE"),
+                None,
+                b"{}",
+                "",
+                0,
+            ),
+        ))
+    };
+    let expected = b"first\nlast\n";
+    let mut record = artifacts::FileReceipt {
+        path: "stderr.log".into(),
+        bytes: expected.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(expected)),
+    };
+    let receipt = artifacts::ArchiveReceipt {
+        project: "sample".into(),
+        run_id: "trial".into(),
+        attempt_id: "attempt-002".into(),
+        sha256: "a".repeat(64),
+        bytes: 2048,
+        files: vec![record.clone()],
+        object_key: format!("sample/trial/attempt-002/{}.tar", "a".repeat(64)),
+    };
+    let snapshot = json!({
+        "project":"sample","run_id":"trial","attempt_id":"attempt-002","archive_ready":true,
+        "streams":{"stderr":{
+            "mode":"local_file","truncated":false,"offset_bytes":0,"available_lines":2,
+            "sampled_bytes":record.bytes,"archive_bytes":record.bytes,"lines":["first","last"]
+        }}
+    });
+    let recovered = recover_log(&error(503), &receipt, &record, |selection, view| {
+        assert_eq!(selection.project, Some("sample"));
+        assert_eq!(selection.run, Some("trial"));
+        assert_eq!(selection.attempt, Some("attempt-002"));
+        assert!(matches!(view, crate::read::View::Logs { stream, .. } if stream == "stderr"));
+        Some(snapshot.clone())
+    });
+    assert_eq!(recovered.as_deref(), Some(expected.as_slice()));
+    for (pointer, replacement) in [
+        ("/attempt_id", json!("attempt-001")),
+        ("/archive_ready", json!(false)),
+        ("/streams/stderr/truncated", json!(true)),
+        ("/streams/stderr/offset_bytes", json!(1)),
+        ("/streams/stderr/lines/1", json!("lost")),
+    ] {
+        let mut changed = snapshot.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        assert!(recover_log(&error(503), &receipt, &record, |_, _| Some(changed)).is_none());
+    }
+    assert!(recover_log(&error(409), &receipt, &record, |_, _| panic!()).is_none());
+    record.path = "nested/stderr.log".into();
+    assert!(recover_log(&error(503), &receipt, &record, |_, _| panic!()).is_none());
 }
