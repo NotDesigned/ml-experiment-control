@@ -184,6 +184,10 @@ fn a_rejected_submit_without_an_option_still_has_a_cause() {
 
 #[test]
 fn classify_final_outcome_without_forwarding_details() {
+    assert_eq!(
+        classify("submit", Some("HTTP 503 RUN_CREATION_BUSY".into()), None),
+        Some(("friction", "recovered: HTTP 503 RUN_CREATION_BUSY".into()))
+    );
     let event = Some("HTTP 503 API_ERROR".to_owned());
     assert_eq!(
         classify("wait", event.clone(), None).unwrap().1,

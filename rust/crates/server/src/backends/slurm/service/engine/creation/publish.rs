@@ -9,7 +9,13 @@ impl Service {
         now: &str,
         parent: Option<&Binding>,
     ) -> Result<Value> {
-        let _admission = self.authorship()?;
+        // A short dependency scan can finish before the client's first one-second
+        // backoff. Wait only for admission, before taking any Run or service lock.
+        let _admission = self.authorship_wait(ml_exp_io::directory::Wait::Until {
+            deadline: std::time::Instant::now()
+                + self.lock_wait.min(std::time::Duration::from_millis(500)),
+            cancelled: None,
+        })?;
         request.validate(project)?;
         // The Run freezes the reference with its Attempt, whether or not it was given.
         self.resolve_checkpoint_owner(project, &mut request)?;

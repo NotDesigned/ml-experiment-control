@@ -41,6 +41,14 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp sdk` | Print the standalone Python training module for local use |
 | `ml-exp version` | Print the installed `ml-exp` version |
 
+During `ml-exp submit`, Slurm Run creation waits up to 500 ms for an
+administrative dependency check to release the admission lock. If the lock
+becomes available, preparation continues in the same request. A
+`503 RUN_CREATION_BUSY` notice can indicate lock contention or unverified
+data. The client keeps the same preparation identity. If the command completes,
+use its final result. If interrupted, check the same Project and Run with
+`ml-exp status` before resubmitting.
+
 `ml-exp ps` and `ml-exp list -A` give the total of all matching Runs, not only of the rows
 shown. `list -A` also shows ended Runs, but the use of each executor, `summary.by_executor`
 in `--json`, covers only the active ones and does not add up to `summary.total_runs`.

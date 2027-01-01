@@ -151,6 +151,71 @@ pub(super) fn creation_request(f: &Fixture) -> native::creation::Request {
 }
 
 #[test]
+fn run_creation_waits_for_admission_before_returning_busy() {
+    use ml_exp_io::directory::{Directory, LockOptions};
+    use std::{
+        ffi::OsStr,
+        time::{Duration, Instant},
+    };
+
+    let f = Fixture::new();
+    crate::administration::Service::initialize(&f.settings).unwrap();
+    let service = f.service("ledger", true).with_run_creation(true).unwrap();
+    let request = creation_request(&f);
+    let admin = Directory::open(&f.settings.registry_root, false)
+        .unwrap()
+        .child(OsStr::new("administration"), false)
+        .unwrap();
+    let scan = admin
+        .lock(OsStr::new(".admission.lock"), LockOptions::default())
+        .unwrap();
+    let budget = Duration::from_millis(20);
+    let impatient = f
+        .service("ledger", true)
+        .with_run_creation(true)
+        .unwrap()
+        .with_lock_wait(budget);
+    let start = Instant::now();
+    let blocked = impatient
+        .create_run("demo", request.clone(), NOW)
+        .unwrap_err();
+    assert!(start.elapsed() >= budget);
+    let error = crate::submission_http::creation_failure(blocked);
+    assert_eq!((error.status, error.code), (503, "RUN_CREATION_BUSY"));
+    assert!(!f.root.path().join("project/runs/created").exists());
+
+    // Release the same exclusive lock during one creation request. No HTTP
+    // retry is needed to obtain the first immutable receipt.
+    let first = std::thread::scope(|scope| {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let ready = barrier.clone();
+        scope.spawn(move || {
+            ready.wait();
+            std::thread::sleep(budget);
+            drop(scan);
+        });
+        barrier.wait();
+        service
+            .create_run("demo", request.clone(), NOW)
+            .map_err(crate::submission_http::creation_failure)
+            .unwrap()
+    });
+    assert_eq!(first["creation_state"], "CREATED");
+    assert_eq!(first["reused"], false);
+    assert_eq!(first["scheduler_mutation_performed"], false);
+    let repeated = service.create_run("demo", request.clone(), NOW).unwrap();
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["run_sha256"], first["run_sha256"]);
+    let mut changed = request;
+    changed.seed += 1;
+    assert!(matches!(
+        service.create_run("demo", changed, NOW),
+        Err(ServiceError::Conflict)
+    ));
+    assert!(!f.root.path().join("sbatch-calls").exists());
+}
+
+#[test]
 fn immutable_run_creation_reuses_exact_metadata_and_admits_first_submission_after_restart() {
     let f = Fixture::new();
     let request = creation_request(&f);

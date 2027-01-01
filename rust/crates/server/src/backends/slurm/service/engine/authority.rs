@@ -71,13 +71,22 @@ impl Service {
     /// Held while a Run or an Attempt is written, so that no administrative deletion removes a
     /// checkpoint that it names.
     pub(super) fn authorship(&self) -> Result<Option<FileLock>> {
-        crate::administration::authorship_guard(&self.settings.registry_root).map_err(|error| {
-            if error.status == 503 {
-                Error::Busy
-            } else {
-                Error::Authority
-            }
-        })
+        self.authorship_wait(ml_exp_io::directory::Wait::Try)
+    }
+
+    pub(super) fn authorship_wait(
+        &self,
+        wait: ml_exp_io::directory::Wait<'_>,
+    ) -> Result<Option<FileLock>> {
+        crate::administration::authorship_wait(&self.settings.registry_root, wait).map_err(
+            |error| {
+                if error.status == 503 {
+                    Error::Busy
+                } else {
+                    Error::Authority
+                }
+            },
+        )
     }
 
     pub(super) fn resolve(&self, project: &str, run: &str) -> Result<RunRef> {

@@ -13,7 +13,7 @@ use ml_exp_core::{
     maintenance::{Plan, Selection},
     records::RunKind,
 };
-use ml_exp_io::directory::{Directory, FileLock, LockOptions};
+use ml_exp_io::directory::{Directory, FileLock, LockOptions, Wait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{ffi::OsStr, path::Path, sync::Arc};
@@ -24,18 +24,14 @@ fn invalid() -> Error {
         detail: "administrative identity, terminal evidence, checkpoint dependencies or original plan cannot be verified",
     }
 }
-fn busy() -> Error {
-    Error {
-        status: 503,
-        code: "ADMINISTRATION_BUSY",
-        detail: "a Run is being written or an administrative deletion is starting; nothing was changed, try again",
-    }
-}
+const BUSY: Error = Error {
+    status: 503,
+    code: "ADMINISTRATION_BUSY",
+    detail: "a Run is being written or an administrative deletion is starting; nothing was changed, try again",
+};
 type Result<T> = std::result::Result<T, Error>;
-/// Run authorship and retirement share this admission lock. This is separate
-/// from the read-only Run fence so dependency scans can retain normal guards.
-pub(crate) type Admission = FileLock;
-fn admission(root: &Path, exclusive: bool) -> Result<Option<Admission>> {
+/// Separate from the Run fence so dependency scans can retain normal guards.
+fn admission(root: &Path, options: LockOptions<'_>) -> Result<Option<FileLock>> {
     let root = Directory::open(root, false).map_err(why!(invalid()))?;
     let directory = match root.child(OsStr::new("administration"), false) {
         Ok(d) => d,
@@ -43,19 +39,24 @@ fn admission(root: &Path, exclusive: bool) -> Result<Option<Admission>> {
         Err(_) => return Err(invalid()),
     };
     directory
-        .lock(
-            OsStr::new(".admission.lock"),
-            LockOptions {
-                shared: !exclusive,
-                ..Default::default()
-            },
-        )
+        .lock(OsStr::new(".admission.lock"), options)
         .map(Some)
-        .map_err(why_lock!(busy(), invalid()))
+        .map_err(why_lock!(BUSY, invalid()))
+}
+fn exclusive_admission(root: &Path) -> Result<FileLock> {
+    admission(root, LockOptions::default())?.ok_or_else(invalid)
 }
 /// Busy (503) while a deletion looks for the Runs that still need its checkpoints.
-pub(crate) fn authorship_guard(root: &Path) -> Result<Option<Admission>> {
-    admission(root, false)
+pub(crate) fn authorship_guard(root: &Path) -> Result<Option<FileLock>> {
+    authorship_wait(root, Wait::Try)
+}
+pub(crate) fn authorship_wait(root: &Path, wait: Wait<'_>) -> Result<Option<FileLock>> {
+    let options = LockOptions {
+        shared: true,
+        wait,
+        ..Default::default()
+    };
+    admission(root, options)
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -329,7 +330,7 @@ impl Service {
         if confirmation != format!("DELETE {id}") {
             return Err(invalid());
         }
-        let admission = admission(&self.settings.registry_root, true)?.ok_or_else(invalid)?;
+        let admission = exclusive_admission(&self.settings.registry_root)?;
         let lock = self.lock()?;
         let mut saved = self.read(id)?;
         if !saved.started {
@@ -425,7 +426,7 @@ impl Service {
         if confirmation != format!("DELETE {project}/{run}") {
             return Err(invalid());
         }
-        let _admission = admission(&self.settings.registry_root, true)?.ok_or_else(invalid)?;
+        let _admission = exclusive_admission(&self.settings.registry_root)?;
         let fence = RunFence::new(&self.settings.registry_root);
         let store = self
             .settings

@@ -41,7 +41,26 @@ fn is_transient_busy(err: &Error) -> bool {
     )
 }
 
-/// The server answers busy before it acts, so the same request may be sent again.
+fn busy_notice(err: &Error, attempt: u32, seconds: u64) -> String {
+    use ml_exp_core::diagnostic::{RUN_CREATION_DATA, RUN_CREATION_LOCK};
+
+    let wait = format!("retry {attempt}/4 in {seconds}s");
+    match err {
+        Error::Http(f) if f.status == 503 && f.error_code == "RUN_CREATION_BUSY" => {
+            let advice = match f.details.as_ref().and_then(Value::as_str) {
+                Some(RUN_CREATION_LOCK) => RUN_CREATION_LOCK,
+                Some(RUN_CREATION_DATA) => RUN_CREATION_DATA,
+                _ => "Query the same Project/Run before retrying",
+            };
+            format!(
+                "note: HTTP 503 RUN_CREATION_BUSY (automatic {wait}). Wait for the final result. {advice}"
+            )
+        }
+        _ => format!("note: server busy ({wait})"),
+    }
+}
+
+/// Only the existing allowlist of busy responses permits repeating this request.
 pub(crate) fn post_with_busy_retry(
     client: &Client,
     path: &str,
@@ -54,7 +73,7 @@ pub(crate) fn post_with_busy_retry(
             Err(err) if is_transient_busy(&err) && attempt < 4 => {
                 let backoff_secs = 1u64 << attempt;
                 attempt += 1;
-                eprintln!("note: server busy on {path} (retry {attempt}/4 in {backoff_secs}s)");
+                eprintln!("{}", busy_notice(&err, attempt, backoff_secs));
                 std::thread::sleep(std::time::Duration::from_secs(backoff_secs));
             }
             Err(err) => return Err(err),
@@ -147,6 +166,35 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn run_creation_busy_explains_the_wait_without_echoing_unknown_details() {
+        use ml_exp_core::diagnostic::{HttpFailure, RUN_CREATION_DATA, RUN_CREATION_LOCK};
+
+        for (detail, hint) in [
+            (RUN_CREATION_LOCK, "lock"),
+            (RUN_CREATION_DATA, "dataset"),
+            ("synthetic-private-input", "Query"),
+        ] {
+            let body = json!({"detail": detail}).to_string();
+            let failure = HttpFailure::from_response(
+                503,
+                Some("RUN_CREATION_BUSY"),
+                None,
+                body.as_bytes(),
+                "",
+                0,
+            );
+            let err = Error::Http(Box::new(failure));
+            assert!(is_transient_busy(&err));
+            let notice = busy_notice(&err, 2, 2);
+            assert!(notice.contains("HTTP 503 RUN_CREATION_BUSY"));
+            assert!(notice.contains("automatic retry 2/4 in 2s"));
+            assert!(notice.contains(hint));
+            assert!(notice.contains("same Project/Run before retrying"));
+            assert!(!notice.contains("synthetic-private-input"));
+        }
+    }
 
     fn accepted(listener: &TcpListener) -> Option<std::net::TcpStream> {
         listener.set_nonblocking(true).unwrap();

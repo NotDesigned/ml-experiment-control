@@ -117,6 +117,10 @@ pub fn retry_after(value: Option<&str>, now_unix: i64) -> Option<u32> {
     )
 }
 
+/// Fixed Run creation details that a client can recognize without echoing server text.
+pub const RUN_CREATION_LOCK: &str = "Run metadata creation could not acquire a lock. Please query the same Project/Run before retrying";
+pub const RUN_CREATION_DATA: &str = "Run creation could not verify a dataset or shared data source. Check data availability and query the same Project/Run before retrying";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HttpFailure {
     pub status: u16,
