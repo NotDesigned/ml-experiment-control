@@ -73,6 +73,19 @@ fn run_creation_conflicts_explain_immutable_evidence_vs_authority_changes() {
 }
 
 #[test]
+fn run_creation_busy_keeps_the_cause_and_query_guidance() {
+    for (cause, hint) in [
+        (slurm::Error::Busy, "lock"),
+        (slurm::Error::DatasetUnavailable, "dataset"),
+    ] {
+        let error = creation_failure(cause);
+        assert_eq!((error.status, error.code), (503, "RUN_CREATION_BUSY"));
+        assert!(error.detail.contains(hint));
+        assert!(error.detail.contains("same Project/Run before retrying"));
+    }
+}
+
+#[test]
 fn dataset_manifests_over_their_budget_keep_their_code_through_run_creation() {
     let too_large = || {
         slurm::Error::Admission(native::Error(

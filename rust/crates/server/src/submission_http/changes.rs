@@ -11,6 +11,11 @@ pub(crate) fn creation_failure(cause: slurm::Error) -> Error {
         ),
         _ => None,
     };
+    let busy_detail = match &cause {
+        slurm::Error::Busy => ml_exp_core::diagnostic::RUN_CREATION_LOCK,
+        slurm::Error::DatasetUnavailable => ml_exp_core::diagnostic::RUN_CREATION_DATA,
+        _ => "Run metadata creation is busy; query the same Project/Run before retrying",
+    };
     let mut error = Error::from(cause);
     match error.status {
         // The caller can act on this one, so it keeps its own code.
@@ -34,8 +39,7 @@ pub(crate) fn creation_failure(cause: slurm::Error) -> Error {
         }
         503 => {
             error.code = "RUN_CREATION_BUSY";
-            error.detail =
-                "Run metadata creation is busy; query the same Project/Run before retrying";
+            error.detail = busy_detail;
         }
         _ => {}
     }
