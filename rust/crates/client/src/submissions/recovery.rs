@@ -9,9 +9,16 @@ pub(super) fn observe_ledger(
     mut read: impl FnMut() -> Result<Value, Error>,
     mut wait: impl FnMut(std::time::Duration),
 ) -> Result<Value, Error> {
-    let with_source = |detail, source| Error::SubmissionUnconfirmed {
+    let lost_reply = match &response {
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => Some(error.to_string()),
+        _ => None,
+    };
+    let with_source = |detail: String, source| Error::SubmissionUnconfirmed {
         submission: submission.to_owned(),
-        detail,
+        detail: match &lost_reply {
+            Some(cause) => format!("{cause}. {detail}"),
+            None => detail,
+        },
         source,
     };
     let unconfirmed = |detail| with_source(detail, None);
@@ -20,6 +27,7 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        Err(error) if lost_reply.is_some() => (None, Some(error), Recovery::Execution),
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -76,7 +84,7 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
+                Err(error) if lost_reply.is_some() || error.http().is_some() => {
                     return Err(failed("ledger read failed", error));
                 }
                 Err(error) => {
@@ -110,6 +118,10 @@ pub(super) fn observe_ledger(
             Recovery::Delivery => {
                 matches!(status, "PREPARED" | "EXECUTING") && snapshot["next_action"] != "REPREPARE"
             }
+            Recovery::Execution if lost_reply.is_some() => {
+                // Once claimed, let the existing reconciliation path take over.
+                status == "PREPARED" && snapshot["next_action"] != "REPREPARE"
+            }
             Recovery::Execution => matches!(status, "PREPARED" | "EXECUTING"),
             Recovery::Claim => pending,
             Recovery::Once => false,
@@ -127,10 +139,12 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if lost_reply.is_some() && status == "PREPARED" {
+                "The server record shows no job has been sent yet. Delivery may still be in progress".into()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }

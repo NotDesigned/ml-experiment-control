@@ -289,6 +289,46 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
 }
 
 #[test]
+fn lost_execute_reply_waits_for_the_original_attempt_without_replay() {
+    let recover = |last: Value| {
+        let mut reads = [snapshot("PREPARED", 1), last].into_iter();
+        let mut calls = Vec::new();
+        let mut delays = Vec::new();
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert!(request.path().ends_with(ID));
+                response(request, reads.next().unwrap())
+            },
+            |delay| delays.push(delay.as_secs()),
+        );
+        assert_eq!(calls, [true, false, false]);
+        assert_eq!(delays, [3]);
+        result
+    };
+    let mut verified = snapshot("VERIFIED", 3);
+    assert_eq!(recover(verified.clone()).unwrap(), verified);
+    verified["attempt_id"] = json!("attempt-002");
+    for invalid in [verified, snapshot("VERIFIED", 1)] {
+        let error = recover(invalid).unwrap_err();
+        assert_eq!(
+            crate::error_document(&error)["error"]["status"],
+            "UNCONFIRMED"
+        );
+        assert!(error.to_string().contains("submission outcome is unknown"));
+    }
+}
+
+#[test]
 fn other_execute_failures_do_not_trigger_recovery() {
     for (status, code) in [
         (409, "SUBMISSION_STATE_CONFLICT"),

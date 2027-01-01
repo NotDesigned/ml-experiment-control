@@ -94,6 +94,9 @@ ml-exp run submission ACTION
 ml-exp run reconcile ACTION
 ```
 
+If submit loses the execute reply, it reads the same Submission and checks the
+project, Run, Attempt and revision. While still PREPARED and awaiting a claim,
+it can check again after 3, 6 and 9 seconds without resending execute.
 Reconcile checks the frozen image receipt, exact job or exact data-copy identity.
 It does not rebuild or resubmit. Follow `safe_to_retry`, `resolution` and
 `next_action`. A not-yet-published Runtime with an obsolete recipe may need fresh
