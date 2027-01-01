@@ -265,34 +265,62 @@ fn transient_poll_backoff(consecutive_errors: u32) -> Duration {
     }
 }
 
+fn refresh_target_for_status(target: &WaitTarget, status: &Value) -> Option<WaitTarget> {
+    let attempt = status["attempt_id"].as_str()?;
+    if status["project"] != target.project
+        || status["run_id"] != target.run_id
+        || ml_exp_core::identity::validate_attempt(attempt).is_err()
+        || target.attempt.as_deref().is_some_and(|id| id != attempt)
+    {
+        return None;
+    }
+    Some(WaitTarget {
+        attempt: Some(attempt.to_owned()),
+        ..target.clone()
+    })
+}
+
+struct RefreshLookup {
+    attempt: Option<String>,
+    submission: Option<String>,
+}
+
 fn refresh_submission(
-    cache: &mut Option<Option<String>>,
+    cache: &mut Option<RefreshLookup>,
     target: &WaitTarget,
     get: impl FnOnce(&str) -> Result<Value, Error>,
 ) -> Option<String> {
-    if let Some(cached) = cache {
-        return cached.clone();
+    // Each poll slot belongs to one project and Run, but its Attempt can change.
+    if let Some(hit) = cache.as_ref().filter(|hit| hit.attempt == target.attempt) {
+        return hit.submission.clone();
     }
+    *cache = None;
     let path = format!("/api/runs/{}/{}/submission", target.project, target.run_id);
     let found = match get(&path) {
-        // Leave the lookup pending for the next normal poll. Never replay a submission.
+        // A retry can publish the current Attempt before its submission exists.
+        // Look again on the next normal poll without replaying the submission.
+        Err(Error::Http(failure)) if failure.status == 404 => return None,
         Err(err) if crate::transport::is_transient_poll_error(&err) => return None,
-        Ok(value)
-            if value["project"] == target.project
-                && value["run_id"] == target.run_id
-                && target
-                    .attempt
-                    .as_deref()
-                    .is_none_or(|id| value["attempt_id"] == id) =>
-        {
+        Ok(value) => {
+            let attempt = value["attempt_id"].as_str()?;
+            if value["project"] != target.project
+                || value["run_id"] != target.run_id
+                || ml_exp_core::identity::validate_attempt(attempt).is_err()
+                || target.attempt.as_deref().is_some_and(|id| id != attempt)
+            {
+                return None;
+            }
             value["submission_id"]
                 .as_str()
                 .filter(|id| ml_exp_core::operations::validate_action_id(id).is_ok())
                 .map(str::to_owned)
         }
-        _ => None,
+        Err(_) => None,
     };
-    *cache = Some(found.clone());
+    *cache = Some(RefreshLookup {
+        attempt: target.attempt.clone(),
+        submission: found.clone(),
+    });
     found
 }
 

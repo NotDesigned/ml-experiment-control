@@ -47,6 +47,41 @@ fn busy_lookup_allows_scheduler_refresh_on_next_poll() {
 }
 
 #[test]
+fn wait_summary_distinguishes_the_deadline_from_a_run_timeout() {
+    let mut report = json!({
+        "status":"TIMEOUT", "until":"terminal", "elapsed_seconds":30,
+        "runs":[
+            {"run_id":"first", "state":"TIMEOUT", "outcome":"FAILED"},
+            {"run_id":"second", "state":"RUNNING", "outcome":"TIMEOUT"}
+        ]
+    });
+    let summary = presentation::wait_summary(&report);
+    assert!(summary.contains("first: FAILED (TIMEOUT)"));
+    assert!(summary.contains("second: TIMEOUT (RUNNING)"));
+    assert!(summary.contains("wait deadline expired"));
+    assert!(summary.contains("--timeout 0"));
+
+    report["runs"].as_array_mut().unwrap().truncate(1);
+    report["status"] = json!("FAILED");
+    let failed = presentation::wait_summary(&report);
+    assert!(!failed.contains("wait deadline"));
+    assert!(!failed.contains("--timeout"));
+}
+
+#[test]
+fn results_ready_deadline_shows_why_success_is_insufficient() {
+    let report = json!({
+        "status":"TIMEOUT", "until":"results-ready", "elapsed_seconds":30,
+        "runs":[{"run_id":"sample", "attempt_id":"attempt-001",
+            "state":"SUCCEEDED", "outcome":"TIMEOUT",
+            "publication":{"download_available":false}}]
+    });
+    let summary = presentation::wait_summary(&report);
+    assert!(summary.contains("SUCCEEDED · download unavailable"));
+    assert!(summary.contains("wait deadline expired"));
+}
+
+#[test]
 fn parses_until_conditions() {
     assert_eq!(WaitUntil::parse("running").unwrap(), WaitUntil::Running);
     assert_eq!(WaitUntil::parse("terminal").unwrap(), WaitUntil::Terminal);

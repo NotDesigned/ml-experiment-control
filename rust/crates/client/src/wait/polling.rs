@@ -1,6 +1,44 @@
 //! Poll the targets until the condition holds.
 use super::*;
 
+fn needs_refresh(target: &WaitTarget, previous: &Value, current: &Value, until: WaitUntil) -> bool {
+    if previous.is_null() {
+        return scheduler_state(current) == "UNKNOWN";
+    }
+    // The pre-poll refresh used the previous Attempt. Observe the new one
+    // before testing the deadline, even if its cached state is still queued.
+    target.attempt.is_none()
+        && current["attempt_id"].is_string()
+        && current["attempt_id"] != previous["attempt_id"]
+        && evaluate_target(target, current, until) == RunOutcome::Pending
+}
+
+fn poll_target(
+    target: &mut WaitTarget,
+    previous: &Value,
+    until: WaitUntil,
+    poll_round: u64,
+    mut refresh: impl FnMut(&WaitTarget, &Value) -> bool,
+    mut observe: impl FnMut(&WaitTarget) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let waiting_for_publication =
+        until == WaitUntil::ResultsReady && scheduler_state(previous) == "SUCCEEDED";
+    if poll_round > 0 && !waiting_for_publication {
+        refresh(target, previous);
+    }
+    let mut val = observe(target)?;
+    // Keep subsequent polls and failure logs on the first observed Attempt.
+    if until == WaitUntil::ResultsReady && target.attempt.is_none() {
+        target.attempt = val["attempt_id"].as_str().map(str::to_owned);
+    }
+    if needs_refresh(target, previous, &val, until) && refresh(target, &val) {
+        if let Ok(refreshed) = observe(target) {
+            val = refreshed;
+        }
+    }
+    Ok(val)
+}
+
 pub fn run(
     client: &Client,
     health: &Value,
@@ -21,17 +59,20 @@ pub fn run(
     let mut outcomes: Vec<RunOutcome> = vec![RunOutcome::Pending; targets.len()];
 
     let can_refresh = crate::session::offers(health, "native-scheduler-observation.v1");
-    let mut submission_ids: Vec<Option<Option<String>>> = vec![None; targets.len()];
+    let mut submission_ids: Vec<Option<RefreshLookup>> = (0..targets.len()).map(|_| None).collect();
     let mut poll_round: u64 = 0;
     // Per Run, so a healthy sibling cannot hide one that never recovers.
     let mut transient_errors: Vec<u32> = vec![0; targets.len()];
 
-    let mut refresh_target = |idx: usize, target: &WaitTarget| -> bool {
-        if !can_refresh || (options.until == WaitUntil::ResultsReady && target.attempt.is_none()) {
+    let mut refresh_target = |idx: usize, target: &WaitTarget, status: &Value| -> bool {
+        if !can_refresh {
             return false;
         }
+        let Some(bound) = refresh_target_for_status(target, status) else {
+            return false;
+        };
         let Some(id) =
-            refresh_submission(&mut submission_ids[idx], target, |path| client.get(path))
+            refresh_submission(&mut submission_ids[idx], &bound, |path| client.get(path))
         else {
             return false;
         };
@@ -47,17 +88,21 @@ pub fn run(
             if outcomes[idx] != RunOutcome::Pending {
                 continue;
             }
-            let waiting_for_publication = options.until == WaitUntil::ResultsReady
-                && scheduler_state(&latest_status[idx]) == "SUCCEEDED";
-            if poll_round > 0 && !waiting_for_publication {
-                let _ = refresh_target(idx, target);
-            }
-            let sel = Selection {
-                project: Some(target.project.as_str()),
-                run: Some(target.run_id.as_str()),
-                attempt: target.attempt.as_deref(),
-            };
-            let mut val = match status::observe(client, health, None, sel, false) {
+            let val = match poll_target(
+                target,
+                &latest_status[idx],
+                options.until,
+                poll_round,
+                |target, status| refresh_target(idx, target, status),
+                |target| {
+                    let sel = Selection {
+                        project: Some(target.project.as_str()),
+                        run: Some(target.run_id.as_str()),
+                        attempt: target.attempt.as_deref(),
+                    };
+                    status::observe(client, health, None, sel, false)
+                },
+            ) {
                 Ok(val) => {
                     if transient_errors[idx] > 0 {
                         on_event(&format!(
@@ -99,24 +144,6 @@ pub fn run(
                     return Err(err);
                 }
             };
-            // Keep subsequent polls and failure logs on the first observed Attempt.
-            if options.until == WaitUntil::ResultsReady && target.attempt.is_none() {
-                target.attempt = val["attempt_id"].as_str().map(str::to_owned);
-            }
-            // If cached status is UNKNOWN on the first poll (e.g. immediately
-            // after cancel while the backend was still Stopping), trigger one
-            // read-only scheduler refresh and re-read before printing/waiting.
-            if poll_round == 0 && scheduler_state(&val) == "UNKNOWN" && refresh_target(idx, target)
-            {
-                let sel_again = Selection {
-                    project: Some(target.project.as_str()),
-                    run: Some(target.run_id.as_str()),
-                    attempt: target.attempt.as_deref(),
-                };
-                if let Ok(refreshed) = status::observe(client, health, None, sel_again, false) {
-                    val = refreshed;
-                }
-            }
             let state = scheduler_state(&val);
             let step_str = current_step(&val)
                 .map(|s| format!(" step={s}"))
@@ -236,5 +263,118 @@ pub fn run(
             interval
         };
         std::thread::sleep(sleep_for);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_submission_missing_on_switch_is_refreshed_on_next_poll() {
+        use std::cell::Cell;
+
+        let mut target = WaitTarget {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt: None,
+        };
+        let until = WaitUntil::Terminal;
+        let first = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+            "scheduler":{"state":"PREEMPTED"},"continuation_pending":true});
+        let next = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-002",
+            "scheduler":{"state":"NOT_SUBMITTED"}});
+        let new_id = "action-fedcba9876543210";
+        let mut cache = None;
+        let lookups = Cell::new(0);
+        let refreshed = Cell::new(false);
+        let mut refresh = |target: &WaitTarget, status: &Value| {
+            let bound = refresh_target_for_status(target, status).unwrap();
+            let id = refresh_submission(&mut cache, &bound, |_| {
+                if status["attempt_id"] == "attempt-001" {
+                    let mut old = status.clone();
+                    old["submission_id"] = json!("action-0123456789abcdef");
+                    return Ok(old);
+                }
+                lookups.set(lookups.get() + 1);
+                if lookups.get() == 1 {
+                    let missing = ml_exp_core::diagnostic::HttpFailure::from_response(
+                        404,
+                        Some("CLOUD_SUBMISSION_NOT_FOUND"),
+                        None,
+                        b"",
+                        "",
+                        0,
+                    );
+                    return Err(Error::Http(Box::new(missing)));
+                }
+                let mut saved = next.clone();
+                saved["submission_id"] = json!(new_id);
+                Ok(saved)
+            });
+            if id.as_deref() == Some(new_id) {
+                refreshed.set(true);
+            }
+            id.is_some()
+        };
+        let observe = |_: &WaitTarget| {
+            let mut status = next.clone();
+            if refreshed.get() {
+                status["scheduler"]["state"] = json!("SUCCEEDED");
+            }
+            Ok(status)
+        };
+
+        let pending = poll_target(&mut target, &first, until, 1, &mut refresh, observe).unwrap();
+        assert_eq!(lookups.get(), 1);
+        assert!(!refreshed.get());
+        assert_eq!(
+            evaluate_target(&target, &pending, until),
+            RunOutcome::Pending
+        );
+
+        let terminal = poll_target(&mut target, &pending, until, 2, refresh, observe).unwrap();
+        assert_eq!(lookups.get(), 2);
+        assert!(refreshed.get());
+        assert_eq!(scheduler_state(&terminal), "SUCCEEDED");
+        let outcome = evaluate_target(&target, &terminal, until);
+        assert_eq!(decide_batch(until, false, &[outcome]), (true, false));
+    }
+
+    #[test]
+    fn continued_run_refreshes_the_new_attempt_before_the_deadline() {
+        let target = WaitTarget {
+            project: "sample".into(),
+            run_id: "trial".into(),
+            attempt: None,
+        };
+        let until = WaitUntil::Terminal;
+        let first = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-001",
+            "scheduler":{"state":"PREEMPTED"},"continuation_pending":true});
+        let mut next = json!({"project":"sample","run_id":"trial","attempt_id":"attempt-002",
+            "scheduler":{"state":"QUEUED"}});
+        let old = refresh_target_for_status(&target, &first).unwrap();
+        let mut cache = None;
+        let mut lookup = first.clone();
+        lookup["submission_id"] = json!("action-0123456789abcdef");
+        assert!(refresh_submission(&mut cache, &old, |_| Ok(lookup.clone())).is_some());
+        assert_eq!(evaluate_target(&target, &first, until), RunOutcome::Pending);
+        assert!(refresh_target_for_status(&old, &next).is_none());
+        assert!(!needs_refresh(&target, &next, &next, until));
+
+        assert!(needs_refresh(&target, &first, &next, until));
+        let bound = refresh_target_for_status(&target, &next).unwrap();
+        // A stale lookup must neither reuse the old action nor cache a miss.
+        assert!(refresh_submission(&mut cache, &bound, |_| Ok(lookup.clone())).is_none());
+        let new_id = "action-fedcba9876543210";
+        lookup["attempt_id"] = next["attempt_id"].clone();
+        lookup["submission_id"] = json!(new_id);
+        let id = refresh_submission(&mut cache, &bound, |_| Ok(lookup)).unwrap();
+        assert_eq!(id, new_id);
+
+        // The scheduler now reports that the new job itself timed out.
+        next["scheduler"]["state"] = json!("TIMEOUT");
+        let outcome = evaluate_target(&target, &next, until);
+        assert_eq!(decide_batch(until, false, &[outcome]), (false, true));
     }
 }

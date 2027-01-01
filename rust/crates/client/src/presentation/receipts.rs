@@ -381,8 +381,23 @@ pub fn wait_summary(value: &Value) -> String {
                 .as_i64()
                 .map(|s| format!(" · step {s}"))
                 .unwrap_or_default();
-            lines.push(format!("  {run_id}: {outcome} ({state}{step})"));
+            let download = if until == "results-ready" && outcome == "TIMEOUT" {
+                match r["publication"]["download_available"].as_bool() {
+                    Some(false) => " · download unavailable",
+                    Some(true) => " · download available",
+                    None => " · download status unknown",
+                }
+            } else {
+                ""
+            };
+            lines.push(format!("  {run_id}: {outcome} ({state}{step}{download})"));
         }
+    }
+    if status == "TIMEOUT" {
+        lines.push(
+            "The wait deadline expired. This does not cancel Runs or imply training failed.".into(),
+        );
+        lines.push("To keep waiting, increase --timeout. Use --timeout 0 for no deadline.".into());
     }
     lines.join("\n")
 }
