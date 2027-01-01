@@ -31,6 +31,20 @@ fn encode(saved: &Saved) -> Result<Vec<u8>> {
     serde_json::to_vec(saved).map_err(why!(Error::Configuration))
 }
 
+// Slots are shared across Projects. Check the stored binding before filtering.
+fn decode_setup(bytes: &[u8], project: &str, id: &str) -> Result<Option<Saved>> {
+    let saved: Saved = serde_json::from_slice(bytes).map_err(why!(Error::Authority))?;
+    if saved
+        .request
+        .id(&saved.project)
+        .map_err(why!(Error::Authority))?
+        != id
+    {
+        return Err(Error::Authority);
+    }
+    Ok((saved.project == project).then_some(saved))
+}
+
 impl Service {
     fn require_project(&self, project: &str) -> Result<()> {
         let (_, workspace) =
@@ -45,6 +59,10 @@ impl Service {
     }
 
     fn setup_read(&self, project: &str, id: &str) -> Result<Saved> {
+        self.setup_for_project(project, id)?.ok_or(Error::Authority)
+    }
+
+    fn setup_for_project(&self, project: &str, id: &str) -> Result<Option<Saved>> {
         let filename = slot_file(id)?;
         if !self
             .slots
@@ -57,13 +75,7 @@ impl Service {
             .slots
             .read_regular(OsStr::new(&filename), MAX_SETUP_BYTES)
             .map_err(why!(Error::Authority))?;
-        let saved: Saved = serde_json::from_slice(&bytes).map_err(why!(Error::Authority))?;
-        if saved.project != project
-            || saved.request.id(project).map_err(why!(Error::Authority))? != id
-        {
-            return Err(Error::Authority);
-        }
-        Ok(saved)
+        decode_setup(&bytes, project, id)
     }
 
     fn setup_view(&self, saved: &Saved) -> Result<Value> {
@@ -185,10 +197,10 @@ impl Service {
             let Some(id) = entry.to_str().and_then(|s| s.strip_suffix(".setup.json")) else {
                 continue;
             };
-            let saved = self.setup_read(project, id)?;
-            if saved.project != project
-                || saved.request.run.get("run_id").and_then(Value::as_str) != Some(run)
-            {
+            let Some(saved) = self.setup_for_project(project, id)? else {
+                continue;
+            };
+            if saved.request.run.get("run_id").and_then(Value::as_str) != Some(run) {
                 continue;
             }
             if found.is_some() {
@@ -243,5 +255,48 @@ impl Service {
             .replace_regular(OsStr::new(&filename), &encode(&current)?)
             .map_err(why!(Error::Uncertain))?;
         self.setup_view(&current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_discovers_only_its_project_before_the_run_exists() {
+        let request: Request = serde_json::from_value(json!({
+            "request_id": "a".repeat(32),
+            "run": {
+                "run_id": "trial", "runtime_id": format!("runtime.{}", "1".repeat(64)),
+                "executor": "slurm-test", "command": ["fixture"],
+                "resources": {"gpus": 1, "cpus": 2, "memory_gb": 4},
+                "walltime_seconds": 300, "seed": 42
+            }
+        }))
+        .unwrap();
+        let slot = |project: &str| {
+            let id = request.id(project).unwrap();
+            let bytes = encode(&Saved {
+                project: project.into(),
+                request: request.clone(),
+                started: false,
+                submission: None,
+            })
+            .unwrap();
+            (id, bytes)
+        };
+        let foreign = slot("alpha");
+        let local = slot("beta");
+        assert!(matches!(
+            decode_setup(&foreign.1, "beta", &local.0),
+            Err(Error::Authority)
+        ));
+        let mut matches = Vec::new();
+        for (id, bytes) in [foreign, local] {
+            if let Some(saved) = decode_setup(&bytes, "beta", &id).unwrap() {
+                matches.push(saved.project);
+            }
+        }
+        assert_eq!(matches, ["beta"]);
     }
 }
