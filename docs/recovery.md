@@ -258,10 +258,13 @@ ml-exp results PROJECT/RUN --attempt ATTEMPT
 `results-ready` waits for a verified download without starting collection.
 With several Runs, `wait` watches all of them through failures unless you use
 `--any` or the timeout expires.
+A top-level `TIMEOUT` means the wait deadline expired. It does not cancel Runs.
+Check each Run's state and download availability. Use `--timeout 0` to wait indefinitely.
 
-After some ends the server sends the next Attempt of a PAI Run by itself, for example
-after a preemption with `--retry-on-preempt`. `wait` then says so and follows the next
-Attempt. Only `results-ready` keeps to the first one and ends as failed.
+When the server starts another PAI Attempt, for example after preemption with
+`--retry-on-preempt`, `wait` follows it and refreshes the new submission's state.
+If the submission is missing, `wait` checks again on the next poll without resubmitting.
+Only `results-ready` stays with the first Attempt and reports its failure.
 
 Read the saved native Submission before collecting its existing outputs:
 
