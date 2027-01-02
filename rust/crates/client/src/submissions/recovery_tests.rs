@@ -113,33 +113,42 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
     }
 }
 
+fn poll_execute(
+    failure: fn() -> Error,
+    mut reads: impl Iterator<Item = Result<Value, Error>>,
+    expected: &[u64],
+) -> Result<Value, Error> {
+    let lookup = plan(Command::Show { submission: ID }).unwrap();
+    let mut delays = Vec::new();
+    let mut writes = 0;
+    let outcome = observe_polling(
+        Command::Execute {
+            submission: ID,
+            confirmation: &format!("EXECUTE {ID}"),
+            reason: "test",
+        },
+        &snapshot("PREPARED", 1),
+        |request| {
+            if request.is_mutation() {
+                writes += 1;
+                return Err(failure());
+            }
+            assert!(request.path().ends_with(ID));
+            assert_eq!(request.path(), lookup.path());
+            response(request, reads.next().unwrap()?)
+        },
+        |delay| delays.push(delay.as_secs()),
+    );
+    assert_eq!(writes, 1);
+    assert_eq!(delays, expected);
+    assert!(reads.next().is_none());
+    outcome
+}
+
 #[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
     let poll = |reads: Vec<Value>, expected: &[u64]| {
-        let mut reads = reads.into_iter();
-        let mut delays = Vec::new();
-        let mut writes = 0;
-        let outcome = observe_polling(
-            Command::Execute {
-                submission: ID,
-                confirmation: &format!("EXECUTE {ID}"),
-                reason: "test",
-            },
-            &snapshot("PREPARED", 1),
-            |request| {
-                if request.is_mutation() {
-                    writes += 1;
-                    return Err(uncertain());
-                }
-                assert!(request.path().ends_with(ID));
-                response(request, reads.next().unwrap())
-            },
-            |delay| delays.push(delay.as_secs()),
-        );
-        assert_eq!(writes, 1);
-        assert_eq!(delays, expected);
-        assert!(reads.next().is_none());
-        outcome
+        poll_execute(uncertain, reads.into_iter().map(Ok), expected)
     };
     let verified = snapshot("VERIFIED", 4);
     assert_eq!(
@@ -165,6 +174,32 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
             poll(vec![pending.clone(), stale], &[3]),
             Err(Error::SubmissionUnconfirmed { .. })
         ));
+    }
+}
+
+#[test]
+fn lost_execute_reply_checks_the_original_attempt_without_resubmitting() {
+    fn lost() -> Error {
+        Error::SubmissionOutcomeUnknown(Box::new(Error::Transport))
+    }
+    let prepared = snapshot("PREPARED", 1);
+    let reads = vec![prepared.clone(); 4].into_iter().map(Ok);
+    let error = poll_execute(lost, reads, &[3, 6, 9]).unwrap_err();
+    assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+    let message = error.to_string();
+    assert!(message.contains("no job has been sent yet"));
+    assert!(message.contains("submission outcome is unknown"));
+    assert!(message.contains("Do not resubmit"));
+
+    let poll = |last| poll_execute(lost, [Ok(prepared.clone()), last].into_iter(), &[3]);
+    let verified = snapshot("VERIFIED", 3);
+    assert_eq!(poll(Ok(verified.clone())).unwrap(), verified);
+    let mut other = verified;
+    other["attempt_id"] = json!("attempt-002");
+    for read in [Ok(other), Ok(snapshot("VERIFIED", 1)), Err(Error::Response)] {
+        let error = poll(read).unwrap_err();
+        assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
+        assert!(error.to_string().contains("submission outcome is unknown"));
     }
 }
 
