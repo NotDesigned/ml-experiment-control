@@ -178,8 +178,34 @@ fn a_prepare_that_never_arrived_does_not_stop_the_next_one() {
     let files = Files::new();
     let mut world = World::new();
     world.prepare_never_arrives = true;
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    files.dependencies_only();
     let fake = Fake::start(world);
-    assert!(files.run(&fake, true, &mut Vec::new()).is_err());
+    let mut shown = Vec::new();
+    assert!(
+        files
+            .drive(&fake, true, &mut Vec::new(), false, &mut shown)
+            .is_err()
+    );
+    let latest = submit::latest(&files.root.path().join("states")).unwrap();
+    assert!(latest.submission_id.is_none());
+    let mut lines = shown.iter();
+    for prefix in [
+        "Code: reused existing",
+        "Dockerfile context: reused existing",
+    ] {
+        assert!(lines.any(|line| line.starts_with(prefix)), "{shown:?}");
+    }
+    let pending = lines.next().unwrap();
+    assert!(pending.contains("Submission unconfirmed"));
+    assert!(pending.contains(&format!(
+        "ml-exp status {}/{}",
+        latest.project, latest.run_id
+    )));
+    assert!(pending.contains("before resubmitting"));
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
     // The local record holds the old request; the server has none, so it cannot matter.
     {
         let mut world = fake.world.lock().unwrap();

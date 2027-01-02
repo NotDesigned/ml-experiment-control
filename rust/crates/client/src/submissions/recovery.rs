@@ -20,6 +20,15 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) => {
+            // The server can still be committing the original operation.
+            let recovery = if executing {
+                Recovery::Execution
+            } else {
+                Recovery::Claim
+            };
+            (None, Some(error), recovery)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -127,10 +136,16 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = if status == "PREPARED"
+                && matches!(&recovery_error, Some(Error::SubmissionOutcomeUnknown(_)))
+            {
+                "The server record shows no job has been sent yet (PREPARED). \
+                 Delivery may still be in progress"
+                    .into()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
+            return Err(with_source(detail, recovery_error.map(Box::new)));
         }
         return Ok(snapshot);
     }

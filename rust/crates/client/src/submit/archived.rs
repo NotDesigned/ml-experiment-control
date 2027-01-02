@@ -292,7 +292,7 @@ pub(super) fn run_with_archive(
     }
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
-    if saved.is_none() {
+    let pending_request = if saved.is_none() {
         let _ = std::fs::remove_file(&state);
         let (source_id, code_source_id) = if plan.prebuilt_runtime_id.is_some() {
             let code = publish(
@@ -342,17 +342,20 @@ pub(super) fn run_with_archive(
                 }
             }
         };
-        let request = request(spec, &plan, &source_id, code_source_id.as_deref())?;
-        remember(
-            state_directory,
-            &latest_for(spec, &plan.run_id, None, false),
-        );
-        preparations::prepare(client, &spec.project, &request, &state, health)?;
+        Some(request(spec, &plan, &source_id, code_source_id.as_deref())?)
     } else {
-        remember(
-            state_directory,
-            &latest_for(spec, &plan.run_id, None, false),
-        );
+        None
+    };
+    remember(
+        state_directory,
+        &latest_for(spec, &plan.run_id, None, false),
+    );
+    (hooks.progress)(&format!(
+        "Preparing run. Submission unconfirmed. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+        spec.project, plan.run_id
+    ));
+    if let Some(request) = pending_request {
+        preparations::prepare(client, &spec.project, &request, &state, health)?;
     }
     let auto_submit_armed = arm_auto_submit(client, &spec.project, &plan.preparation_id, health);
     let id = prepared(client, spec, &plan, health, auto_submit_armed, &mut hooks)?;

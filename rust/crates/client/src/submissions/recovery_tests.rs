@@ -115,6 +115,17 @@ fn uncertain_execute_accepts_only_the_original_verified_attempt() {
 
 #[test]
 fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
+    check_execute_recovery(uncertain);
+}
+
+#[test]
+fn lost_execute_reply_recovers_only_from_the_original_ledger() {
+    check_execute_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+    check_execute_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Response)));
+}
+
+fn check_execute_recovery(failure: fn() -> Error) {
+    let lookup = plan(Command::Show { submission: ID }).unwrap();
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -129,9 +140,9 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
             |request| {
                 if request.is_mutation() {
                     writes += 1;
-                    return Err(uncertain());
+                    return Err(failure());
                 }
-                assert!(request.path().ends_with(ID));
+                assert_eq!(request.path(), lookup.path());
                 response(request, reads.next().unwrap())
             },
             |delay| delays.push(delay.as_secs()),
@@ -157,6 +168,7 @@ fn uncertain_execution_polls_only_the_original_ledger_with_bounded_delays() {
     let pending = snapshot("EXECUTING", 3);
     assert_eq!(poll(vec![pending.clone(); 4], &[3, 6, 9]).unwrap(), pending);
     let error = poll(vec![snapshot("PREPARED", 1); 4], &[3, 6, 9]).unwrap_err();
+    assert!(matches!(error, Error::SubmissionUnconfirmed { .. }));
     assert_eq!(error.code(), "SUBMISSION_OPERATION_UNCERTAIN");
     let mut other = verified;
     other["attempt_id"] = json!("attempt-002");
@@ -241,6 +253,17 @@ fn slurm_delivery_waits_for_the_same_submission_without_replaying_execute() {
 
 #[test]
 fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
+    check_reconcile_recovery(uncertain);
+}
+
+#[test]
+fn lost_reconcile_reply_recovers_only_from_the_original_ledger() {
+    check_reconcile_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+    check_reconcile_recovery(|| Error::SubmissionOutcomeUnknown(Box::new(Error::Response)));
+}
+
+fn check_reconcile_recovery(failure: fn() -> Error) {
+    let lookup = plan(Command::Show { submission: ID }).unwrap();
     let poll = |reads: Vec<Value>, expected: &[u64]| {
         let mut reads = reads.into_iter();
         let mut delays = Vec::new();
@@ -252,9 +275,9 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
                 if request.is_mutation() {
                     assert!(request.path().ends_with("/reconcile"));
                     writes += 1;
-                    return Err(uncertain());
+                    return Err(failure());
                 }
-                assert!(request.path().ends_with(ID));
+                assert_eq!(request.path(), lookup.path());
                 response(request, reads.next().unwrap())
             },
             |delay| delays.push(delay.as_secs()),
