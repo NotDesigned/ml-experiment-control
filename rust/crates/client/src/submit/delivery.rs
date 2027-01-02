@@ -353,13 +353,36 @@ pub(super) fn prepared(
                 builder_idle = idle;
             }
         }
-        if started.elapsed() >= hooks.deadline {
-            return Err(Error::Submit(
-                "still preparing, and no training job was submitted. \
-                 Run this command again to keep waiting"
-                    .into(),
-            ));
-        }
+        check_preparation_deadline(started.elapsed(), hooks.deadline)?;
         std::thread::sleep(hooks.poll);
+    }
+}
+
+// Even a lost auto-submit acknowledgement can leave the server worker armed.
+fn check_preparation_deadline(elapsed: Duration, deadline: Duration) -> Result<(), Error> {
+    if elapsed >= deadline {
+        return Err(Error::Submit(
+            "Timed out waiting for preparation. Submission is unconfirmed. \
+             The server may still submit this run. Check ml-exp status before resubmitting."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_timeout_does_not_rule_out_server_submission() {
+        let deadline = Duration::from_secs(5);
+        check_preparation_deadline(Duration::from_secs(4), deadline).unwrap();
+        let error = check_preparation_deadline(deadline, deadline).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("Submission is unconfirmed"));
+        assert!(message.contains("Check ml-exp status before resubmitting"));
+        assert!(!message.contains("no training job was submitted"));
+        assert!(!message.contains("Run this command again"));
     }
 }

@@ -88,11 +88,7 @@ pub fn batch_outcomes<T>(
 /// whether the claim happened, so the server's record decides: EXECUTING or later goes on
 /// to reconcile. PREPARED may still be delivering files before the claim.
 pub(super) fn send(client: &Client, id: &str, health: &Value) -> Result<Value, Error> {
-    let current = match dispatch(client, id, health) {
-        Ok(current) => current,
-        Err(Error::SubmissionOutcomeUnknown(_)) => show(client, id, health)?,
-        Err(error) => return Err(error),
-    };
+    let current = dispatch(client, id, health)?;
     if unsent(&current["status"]) && submissions::dispatch_phase(&current).is_none() {
         return Err(Error::Submit(format!(
             "The server record shows no job has been sent yet. {id} is still {}. \

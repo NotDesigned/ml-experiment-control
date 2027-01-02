@@ -347,6 +347,9 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
+        (hooks.progress)(
+            "Preparing run. Submission is not yet confirmed. If interrupted, check ml-exp status before resubmitting.",
+        );
         preparations::prepare(client, &spec.project, &request, &state, health)?;
     } else {
         remember(

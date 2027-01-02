@@ -20,6 +20,10 @@ pub(super) fn observe_ledger(
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        // A dropped execute reply can precede both the claim and the final commit.
+        Err(error @ Error::SubmissionOutcomeUnknown(_)) if executing => {
+            (None, Some(error), Recovery::Execution)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -128,7 +132,13 @@ pub(super) fn observe_ledger(
             || (!executing && pending)
         {
             return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
+                if status == "PREPARED"
+                    && matches!(recovery_error, Some(Error::SubmissionOutcomeUnknown(_)))
+                {
+                    "The last PREPARED record shows no job has been sent yet. Delivery may still be in progress".into()
+                } else {
+                    format!("ledger status {status}, scheduler outcome unavailable")
+                },
                 recovery_error.map(Box::new),
             ));
         }

@@ -289,6 +289,38 @@ fn uncertain_reconciliation_of_an_executing_claim_waits_for_commit() {
 }
 
 #[test]
+fn lost_execute_reply_rejects_stale_or_unrelated_confirmation() {
+    let mut other = snapshot("VERIFIED", 4);
+    other["attempt_id"] = json!("attempt-002");
+    for last in [other, snapshot("VERIFIED", 1), snapshot("EXECUTING", 1)] {
+        let mut calls = Vec::new();
+        let result = observe_polling(
+            Command::Execute {
+                submission: ID,
+                confirmation: &format!("EXECUTE {ID}"),
+                reason: "test",
+            },
+            &snapshot("PREPARED", 1),
+            |request| {
+                calls.push(request.is_mutation());
+                if request.is_mutation() {
+                    return Err(Error::SubmissionOutcomeUnknown(Box::new(Error::Transport)));
+                }
+                assert!(request.path().ends_with(ID));
+                if calls.len() == 2 {
+                    Ok(snapshot("EXECUTING", 2))
+                } else {
+                    Ok(last.clone())
+                }
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(Error::SubmissionUnconfirmed { .. })));
+        assert_eq!(calls, [true, false, false]);
+    }
+}
+
+#[test]
 fn other_execute_failures_do_not_trigger_recovery() {
     for (status, code) in [
         (409, "SUBMISSION_STATE_CONFLICT"),
