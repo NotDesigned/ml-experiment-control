@@ -14,12 +14,16 @@ pub(super) fn observe_ledger(
         detail,
         source,
     };
-    let unconfirmed = |detail| with_source(detail, None);
     let failed = |context: &str, error: Error| {
         with_source(format!("{context} ({error})"), Some(Box::new(error)))
     };
     let (mut initial, recovery_error, recovery) = match response {
         Ok(value) => (Some(value), None, Recovery::Once),
+        Err(error @ Error::SubmissionOutcomeUnknown(_))
+            if executing && current["status"] == "PREPARED" =>
+        {
+            (None, Some(error), Recovery::Execution)
+        }
         Err(Error::Http(failure))
             if executing
                 && current["status"] == "PREPARED"
@@ -54,6 +58,10 @@ pub(super) fn observe_ledger(
         }
         Err(error) => return Err(error),
     };
+    let unconfirmed = |detail: String| match &recovery_error {
+        Some(cause) => with_source(format!("{detail} ({cause})"), None),
+        None => with_source(detail, None),
+    };
     let revision = |value: &Value| {
         value["execution"]["revision"]
             .as_u64()
@@ -76,14 +84,15 @@ pub(super) fn observe_ledger(
             Some(value) => value,
             None => match read() {
                 Ok(value) => value,
-                Err(error) if error.http().is_some() => {
-                    return Err(failed("ledger read failed", error));
-                }
                 Err(error) => {
-                    return Err(failed(
-                        "ledger read failed",
-                        recovery_error.unwrap_or(error),
-                    ));
+                    let Some(cause) = recovery_error else {
+                        return Err(failed("ledger read failed", error));
+                    };
+                    return Err(if error.http().is_some() {
+                        failed(&format!("ledger read failed after {cause}"), error)
+                    } else {
+                        failed(&format!("ledger read failed ({error})"), cause)
+                    });
                 }
             },
         };
@@ -127,10 +136,11 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            return Err(with_source(
-                format!("ledger status {status}, scheduler outcome unavailable"),
-                recovery_error.map(Box::new),
-            ));
+            let detail = format!("ledger status {status}, scheduler outcome unavailable");
+            return Err(match recovery_error {
+                Some(cause) => failed(&detail, cause),
+                None => with_source(detail, None),
+            });
         }
         return Ok(snapshot);
     }
