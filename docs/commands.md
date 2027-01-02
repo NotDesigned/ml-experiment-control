@@ -137,7 +137,7 @@ that is NaN or infinite is named and left out.
 |---|---|
 | `ml-exp data diagnose` | Inspect an existing PAI data copy with one read-only, zero-GPU diagnostic |
 | `ml-exp data import-oss` | Import a complete plain tar already in an approved OSS dataset prefix |
-| `ml-exp data list` | List dataset identities and delivery readiness, shared datasets (`--shared`) or a directory of the OSS bucket (`--oss`) |
+| `ml-exp data list` | List full asset IDs and aliases for `--data NAME=asset.HASH` or `--data NAME=@ALIAS` and check readiness on the selected executor. Use `--shared` for shared datasets or `--oss` for an OSS directory |
 | `ml-exp data alias` | Bind or delete a project-scoped dataset short alias |
 | `ml-exp data aliases` | List project-scoped dataset aliases |
 | `ml-exp data sync` | Copy or link a shared dataset to another executor. A server restart ends a running sync as FAILED; repeat the command |

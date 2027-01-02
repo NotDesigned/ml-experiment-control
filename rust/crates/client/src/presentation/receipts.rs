@@ -59,8 +59,9 @@ pub fn dataset_list(value: &Value) -> String {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "-".into());
         rows.push(vec![
-            truncate_cell(&alias_str, 24),
-            truncate_cell(&asset, 26),
+            // Keep both forms of --data copyable while sanitizing terminal text.
+            truncate_cell(&alias_str, 0),
+            truncate_cell(&asset, 0),
             status,
             size,
             files,
@@ -385,4 +386,29 @@ pub fn wait_summary(value: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod dataset_list_tests {
+    #[test]
+    fn listed_dataset_can_be_copied_into_submit() {
+        let asset = format!("asset.{}", "a".repeat(64));
+        let alias = "training-snapshot-version-42";
+        let value = serde_json::json!({
+            "project": "demo", "executor": "compute",
+            "aliases": {(alias): asset},
+            "datasets": [{"asset_id": asset, "status": "READY", "archive_bytes": 512, "file_count": 1}]
+        });
+        let output = super::dataset_list(&value);
+        let mut cells = output.lines().next_back().unwrap().split_whitespace();
+        let displayed_alias = cells.next().unwrap();
+        let displayed_asset = cells.next().unwrap();
+        let binding = crate::submit::parse_data(&format!("train={displayed_asset}")).unwrap();
+        crate::datasets::validate_submit_dataset_rows(
+            &[binding],
+            value["datasets"].as_array().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(displayed_alias, format!("@{alias}"));
+    }
 }
