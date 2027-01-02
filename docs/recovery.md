@@ -85,6 +85,9 @@ See [builds](builds.md) for independent builder/registry budgets.
 
 ## Uncertain build, submit or data delivery
 
+Archive reuse confirms files only. JSON `error.status` of `NOT_REQUESTED` means this invocation did not request a job. The preparation may still be saved.
+A worker can continue after a lost auto-submit reply. For `UNCONFIRMED` or missing output, check the original project and Run before resubmitting. `Submission verified` confirms submission only. `submit --batch` stops at an `UNCONFIRMED` submission even without a submission ID. JSON lists only attempted Runs and preserves available HTTP diagnostics.
+
 ```bash
 ml-exp env show RUNTIME --project PROJECT
 ml-exp env progress RUNTIME --project PROJECT

@@ -16,6 +16,51 @@ fn repeating_submit_after_a_retry_keeps_the_newer_attempt_as_the_latest() {
     );
 }
 
+#[test]
+fn lost_auto_submit_reply_stops_before_the_second_run() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.lose_arm_reply = true;
+    let fake = Fake::start(world);
+    let client = fake.client();
+    let states = files.root.path().join("states");
+    let mut attempted = Vec::new();
+    let outcomes: Vec<_> = submit::batch_outcomes(&["train", "second"], |&run| {
+        attempted.push(run);
+        let mut spec = files.spec();
+        spec.run_id = Some(run.into());
+        submit::run(
+            &client,
+            &spec,
+            &states,
+            Hooks {
+                deadline: Duration::ZERO,
+                ..quiet(&mut |_| Ok(true))
+            },
+        )
+    })
+    .collect();
+
+    assert_eq!(attempted, ["train"]);
+    assert_eq!(outcomes.len(), 1);
+    let error = outcomes[0].1.as_ref().unwrap_err();
+    let doc = ml_exp_client::error_document(error);
+    assert_eq!(doc["error"]["status"], "UNCONFIRMED");
+    assert_eq!(doc["error"]["code"], "SUBMISSION_OUTCOME_UNKNOWN");
+    assert!(
+        error
+            .to_string()
+            .contains("timed out waiting for preparation")
+    );
+    assert_eq!(fake.count("POST", "/experiment-preparations"), 1);
+    assert_eq!(fake.count("POST", "/auto-submit"), 1);
+    assert_eq!(fake.count("POST", "/continue"), 1);
+    assert_eq!(fake.count("POST", "/execute"), 0);
+}
+
 /// One saved batch with one child, and the fake answering for that child.
 pub(super) struct SavedBatch {
     pub(super) root: tempfile::TempDir,

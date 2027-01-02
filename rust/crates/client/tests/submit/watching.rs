@@ -174,6 +174,59 @@ fn a_changed_limit_shows_and_runs_what_was_already_prepared() {
 }
 
 #[test]
+fn lost_auto_submit_reply_leaves_the_result_open_until_the_worker_finishes() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let states = files.root.path().join("states");
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.lose_arm_reply = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let err = submit::run(
+        &fake.client(),
+        &spec,
+        &states,
+        Hooks {
+            deadline: Duration::ZERO,
+            progress: &mut |line| shown.push(line.to_owned()),
+            ..quiet(&mut |_| Ok(true))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/auto-submit"), 1);
+    assert_eq!(fake.count("POST", "/continue"), 1);
+    assert_eq!(
+        ml_exp_client::error_document(&err)["error"]["status"],
+        "UNCONFIRMED"
+    );
+    assert!(err.to_string().contains("submission outcome is unknown"));
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submission verified"))
+    );
+
+    // The worker completes the same preparation after the client stops waiting.
+    {
+        let mut world = fake.world.lock().unwrap();
+        world.continues += 1;
+        world.status = "VERIFIED";
+        world.next_action = "NONE";
+    }
+    let value = submit::run(&fake.client(), &spec, &states, quiet(&mut |_| Ok(true))).unwrap();
+    assert_eq!(value["submission_id"], ID);
+    assert_eq!(value["already_submitted"], true);
+    assert!(submit::report_any(&value).contains("Already submitted train"));
+    assert_eq!(fake.count("POST", "/execute"), 0);
+    assert_eq!(fake.count("POST", "/auto-submit"), 1);
+}
+
+#[test]
 fn a_prepare_that_never_arrived_does_not_stop_the_next_one() {
     let files = Files::new();
     let mut world = World::new();

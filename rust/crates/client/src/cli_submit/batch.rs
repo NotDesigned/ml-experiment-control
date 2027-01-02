@@ -70,28 +70,14 @@ pub(super) fn handle(
             }
             Err(err) => {
                 had_error = true;
-                let mut row = serde_json::json!({
-                    "run_id": rname,
-                    "executor": spec.executor,
-                    "gpus": spec.gpus,
-                    "error": err.to_string(),
-                });
-                let status =
-                    if let ml_exp_client::Error::SubmissionUnconfirmed { submission, .. } = &err {
-                        row["submission_id"] = submission.clone().into();
-                        let diagnostic = ml_exp_client::error_document(&err);
-                        for key in ["code", "http_code", "http_status", "retry_after_seconds"] {
-                            if let Some(value) = diagnostic["error"].get(key) {
-                                row[key] = value.clone();
-                            }
-                        }
-                        "UNCONFIRMED"
-                    } else {
-                        "ERROR"
-                    };
-                row["status"] = status.into();
+                let mut row = error_row(&err);
+                let rname = row["run_id"].as_str().unwrap_or(rname).to_owned();
+                row["run_id"] = rname.clone().into();
+                row["executor"] = spec.executor.clone().into();
+                row["gpus"] = spec.gpus.into();
+                let status = row["status"].as_str().unwrap_or("ERROR");
                 rows_text.push((
-                    rname.to_owned(),
+                    rname,
                     status.into(),
                     spec.executor.clone(),
                     format!("{}g", spec.gpus),
@@ -154,5 +140,55 @@ pub(super) fn handle(
             )));
         }
         Ok(Output::Text(rendered))
+    }
+}
+
+fn error_row(err: &ml_exp_client::Error) -> serde_json::Value {
+    let document = ml_exp_client::error_document(err);
+    let diagnostic = &document["error"];
+    let mut row = serde_json::json!({"error": diagnostic["message"], "status": "ERROR"});
+    if diagnostic.get("status").is_some() {
+        for key in [
+            "status",
+            "submission_id",
+            "project",
+            "run_id",
+            "code",
+            "http_code",
+            "http_status",
+            "retry_after_seconds",
+        ] {
+            if let Some(value) = diagnostic.get(key) {
+                row[key] = value.clone();
+            }
+        }
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_row;
+    use ml_exp_client::Error;
+
+    #[test]
+    fn unknown_submission_keeps_http_diagnostics_without_inventing_an_id() {
+        let failure = ml_exp_core::diagnostic::HttpFailure::from_response(
+            503,
+            Some("SERVICE_BUSY"),
+            Some("17"),
+            b"{}",
+            "",
+            0,
+        );
+        let err = Error::SubmissionOutcomeUnknown(Box::new(Error::Http(Box::new(failure))));
+        let row = error_row(&err);
+        assert_eq!(row["status"], "UNCONFIRMED");
+        assert_eq!(row["error"], err.to_string());
+        assert_eq!(row["code"], "SUBMISSION_OUTCOME_UNKNOWN");
+        assert_eq!(row["http_code"], "SERVICE_BUSY");
+        assert_eq!(row["http_status"], 503);
+        assert_eq!(row["retry_after_seconds"], 17);
+        assert!(row.get("submission_id").is_none());
     }
 }

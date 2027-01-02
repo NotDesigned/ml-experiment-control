@@ -158,6 +158,114 @@ pub(super) fn delivering() -> Fake {
 pub(super) const ARCHIVE: &str = "/api/source-imports/archive";
 
 #[test]
+fn reused_archives_and_lost_preparation_report_no_submission_request() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.prepare_never_arrives = true;
+    let fake = Fake::start(world);
+    let mut shown = Vec::new();
+    let result = submit::run(
+        &fake.client(),
+        &spec,
+        &files.root.path().join("states"),
+        Hooks {
+            progress: &mut |line| shown.push(line.to_owned()),
+            ..quiet(&mut |_| Ok(true))
+        },
+    );
+    assert!(result.is_err());
+    let error = result.unwrap_err();
+    let doc = ml_exp_client::error_document(&error);
+    assert_eq!(doc["error"]["status"], "NOT_REQUESTED");
+    assert_eq!(doc["error"]["code"], "HTTP_TRANSPORT_FAILED");
+    assert_eq!(doc["error"]["project"], "demo");
+    assert_eq!(doc["error"]["run_id"], "train");
+    assert!(error.to_string().contains("did not request job submission"));
+    assert!(error.to_string().contains(&Error::Transport.to_string()));
+    assert_eq!(fake.count("POST", "/experiment-preparations"), 1);
+    assert!(!fake.world.lock().unwrap().prepared);
+    assert_eq!(fake.count("POST", "/auto-submit"), 0);
+    assert_eq!(fake.count("POST", "/continue"), 0);
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    assert_eq!(fake.count("POST", "/execute"), 0);
+    let hint = shown
+        .iter()
+        .position(|line| line.contains("ml-exp status demo/train"))
+        .unwrap();
+    for label in [
+        "Code: reused existing",
+        "Dockerfile context: reused existing",
+    ] {
+        assert!(
+            shown
+                .iter()
+                .skip(hint + 1)
+                .any(|line| line.starts_with(label))
+        );
+    }
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Submission verified"))
+    );
+}
+
+#[test]
+fn verification_progress_precedes_job_watching_and_survives_recovery() {
+    let files = Files::new();
+    let mut spec = files.spec();
+    spec.run_id = Some("train".into());
+    let states = files.root.path().join("states");
+    let delivery = ml_exp_core::slurm::delivery::DispatchPhase::DeliveringCode.label();
+    let receipt = format!("Submission verified for demo/train ({ID}).");
+    for background in [false, true] {
+        let mut world = World::new();
+        world.cloud = !background;
+        world.delivers_first = background;
+        let fake = Fake::start(world);
+        for existing in [false, true] {
+            let mut shown = Vec::new();
+            let value = submit::run(
+                &fake.client(),
+                &spec,
+                &states,
+                Hooks {
+                    follow: background && !existing,
+                    progress: &mut |line| {
+                        shown.push(line.to_owned());
+                        if line == delivery {
+                            let mut world = fake.world.lock().unwrap();
+                            world.status = "VERIFIED";
+                            world.next_action = "NONE";
+                        }
+                    },
+                    ..quiet(&mut |_| Ok(true))
+                },
+            )
+            .unwrap();
+            assert_eq!(value["status"], "VERIFIED");
+            assert_eq!(value["already_submitted"], existing);
+            assert_eq!(fake.count("POST", "/execute"), 1);
+            assert_eq!(shown.iter().filter(|line| *line == &receipt).count(), 1);
+            if background && !existing {
+                let verified = shown.iter().position(|line| line == &receipt).unwrap();
+                assert!(shown[..verified].iter().any(|line| line == delivery));
+                assert!(
+                    shown[verified + 1..]
+                        .iter()
+                        .any(|line| line.starts_with("Ctrl-C"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn code_travels_apart_from_what_the_dockerfile_uses() {
     let files = Files::new();
     files.dependencies_only();

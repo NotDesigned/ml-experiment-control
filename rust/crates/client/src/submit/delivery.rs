@@ -342,7 +342,7 @@ pub(super) fn prepared(
                     }
                 }
                 Err(Error::Transport) if lost_replies < 3 => lost_replies += 1,
-                Err(error) => return Err(error),
+                Err(error) => return Err(preparation_failure(spec, plan, health, error)),
             }
         }
         tick += 1;
@@ -354,12 +354,26 @@ pub(super) fn prepared(
             }
         }
         if started.elapsed() >= hooks.deadline {
-            return Err(Error::Submit(
-                "still preparing, and no training job was submitted. \
-                 Run this command again to keep waiting"
-                    .into(),
+            return Err(preparation_failure(
+                spec,
+                plan,
+                health,
+                Error::Observation("timed out waiting for preparation"),
             ));
         }
         std::thread::sleep(hooks.poll);
+    }
+}
+
+fn preparation_failure(spec: &Spec, plan: &Plan, health: &Value, source: Error) -> Error {
+    // The arm request can reach the worker even if its reply never reaches us.
+    if crate::session::offers(health, "native-preparation-auto-submit.v1") {
+        Error::SubmissionOutcomeUnknown(Box::new(source))
+    } else {
+        Error::SubmissionNotRequested {
+            project: spec.project.clone(),
+            run_id: plan.run_id.clone(),
+            source: Box::new(source),
+        }
     }
 }
