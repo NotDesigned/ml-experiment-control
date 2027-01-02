@@ -163,7 +163,21 @@ fn code_travels_apart_from_what_the_dockerfile_uses() {
     files.dependencies_only();
     let fake = delivering();
     let mut asked = Vec::new();
-    let value = files.run(&fake, true, &mut asked).unwrap();
+    let mut progress = Vec::new();
+    let value = files
+        .drive(&fake, true, &mut asked, false, &mut progress)
+        .unwrap();
+    let position = |prefix: &str| {
+        progress
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap()
+    };
+    let preparing = position("Preparing run.");
+    assert!(position("Code:") < preparing);
+    assert!(position("Dockerfile context:") < preparing);
+    assert!(preparing < position("Requesting submission."));
+    assert!(progress[preparing].contains("check ml-exp status before resubmitting"));
     assert_eq!(value["status"], "VERIFIED");
     assert!(
         asked[0].contains("will be built if needed from 2 files; 3 code files go with the job"),
@@ -181,6 +195,50 @@ fn code_travels_apart_from_what_the_dockerfile_uses() {
     assert_eq!(again["run_id"], value["run_id"]);
     assert_eq!(fake.mutations(), mutations);
     assert_eq!(asked.len(), 1);
+}
+
+#[test]
+fn two_reused_archives_and_a_lost_reply_recover_the_committed_job_once() {
+    let files = Files::new();
+    files.dependencies_only();
+    let mut world = World::new();
+    world.code_delivery = true;
+    world.reuse_archives = true;
+    world.delay_execute_commit = true;
+    let fake = Fake::start(world);
+    let mut progress = Vec::new();
+    let value = files
+        .drive(&fake, true, &mut Vec::new(), false, &mut progress)
+        .unwrap();
+    for label in ["Code", "Dockerfile context"] {
+        assert!(progress.iter().any(|line| {
+            line.starts_with(&format!("{label}: reused existing")) && line.contains("0 B uploaded")
+        }));
+    }
+    assert_eq!(fake.count("POST", ARCHIVE), 0);
+    let request = fake.prepared_request();
+    assert_ne!(
+        request["run"]["code_source_id"],
+        request["runtime"]["source_id"]
+    );
+    assert_eq!(value["submission_id"], ID);
+    assert_eq!(value["status"], "VERIFIED");
+    assert_eq!(value["job_state"], "RUNNING");
+    assert_eq!(fake.count("POST", "/experiment-preparations"), 1);
+    assert_eq!(fake.count("POST", "/execute"), 1);
+    assert_eq!(fake.count("POST", "/reconcile"), 0);
+    let requests = fake.requests.lock().unwrap();
+    let sent = requests
+        .iter()
+        .position(|(_, path, _)| path.ends_with("/execute"))
+        .unwrap();
+    let reads = &requests[sent + 1..];
+    assert_eq!(reads.len(), 2);
+    assert!(
+        reads
+            .iter()
+            .all(|(method, path, _)| method == "GET" && path.ends_with(ID))
+    );
 }
 
 #[test]

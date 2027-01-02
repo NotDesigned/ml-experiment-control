@@ -85,6 +85,16 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
+            ("GET", r) if r.contains("/source-imports/") && self.reuse_archives => {
+                let digest = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({"source_id":format!("source.{digest}"),"project":self.project,
+                    "tree_digest":format!("sha256:{digest}"),
+                    "observation":{"kind":"archive","sha256":digest},
+                    "registration":{"existing":true}}),
+                )
+            }
             ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
@@ -147,6 +157,12 @@ impl World {
             }
             ("GET", r) if r.starts_with("/api/submissions/") && r.matches('/').count() == 3 => {
                 let mut value = self.submission();
+                // The first read raced the claim. Publish the result for the next read.
+                if self.commit_pending {
+                    self.commit_pending = false;
+                    self.status = "VERIFIED";
+                    self.next_action = "NONE";
+                }
                 let id = r.rsplit('/').next().unwrap_or_default();
                 value["submission_id"] = json!(id);
                 value["confirmation"] = json!(format!("EXECUTE {id}"));
@@ -204,6 +220,10 @@ impl World {
                 if self.delivers_first {
                     self.next_action = "WAIT";
                     return Some((200, self.submission()));
+                }
+                if self.delay_execute_commit {
+                    self.commit_pending = true;
+                    return None;
                 }
                 self.status = "EXECUTING";
                 self.next_action = "RECONCILE";
