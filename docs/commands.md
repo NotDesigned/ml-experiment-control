@@ -12,7 +12,7 @@ Every command of `ml-exp`. Use `ml-exp COMMAND --help` for its options. A Rust t
 | `ml-exp tracking` | Inspect existing metrics and propose a project configuration |
 | `ml-exp workspace` | Queue W&B workspace creation or refresh from a Run group |
 | `ml-exp feedback` | Send sanitized feedback to the configured server or list grouped reports |
-| `ml-exp submit` | Submit an experiment asynchronously |
+| `ml-exp submit` | Submit an experiment asynchronously. Archive reuse and preparation messages do not confirm submission. After a lost execute or reconciliation reply, the client reads the same submission up to four times without replaying the request. A pending claim may still require reconciliation. If interrupted or timed out, check `ml-exp status PROJECT/RUN` before resubmitting. The server may still submit the job. |
 | `ml-exp ps` | Show active Runs of all Projects |
 | `ml-exp list` | List recent Runs of the Project |
 | `ml-exp status` | Show the status of one Run or a table of several |

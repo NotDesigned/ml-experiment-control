@@ -246,6 +246,19 @@ pub(super) fn arm_auto_submit(
         .is_ok_and(|view| view["auto_submit"] == true && view["abandoned"] != true)
 }
 
+pub(super) fn preparation_timeout(project: &str, run: &str, armed: bool) -> Error {
+    // A lost auto-submit reply can leave the server armed without local confirmation.
+    let detail = if armed {
+        "Auto-submit was armed and the server may still submit the job."
+    } else {
+        "The server may still be processing the request."
+    };
+    Error::Submit(format!(
+        "Timed out waiting for preparation. Submission unconfirmed. {detail} \
+         Check `ml-exp status {project}/{run}` before resubmitting."
+    ))
+}
+
 pub(super) fn prepared(
     client: &Client,
     spec: &Spec,
@@ -354,10 +367,10 @@ pub(super) fn prepared(
             }
         }
         if started.elapsed() >= hooks.deadline {
-            return Err(Error::Submit(
-                "still preparing, and no training job was submitted. \
-                 Run this command again to keep waiting"
-                    .into(),
+            return Err(preparation_timeout(
+                &spec.project,
+                &plan.run_id,
+                auto_submit_armed,
             ));
         }
         std::thread::sleep(hooks.poll);

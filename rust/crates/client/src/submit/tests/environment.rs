@@ -59,6 +59,22 @@ fn upload_progress_separates_code_archive_from_dockerfile_context_and_agent_disk
 }
 
 #[test]
+fn preparation_timeout_never_rules_out_a_server_submission() {
+    for armed in [false, true] {
+        let error = delivery::preparation_timeout("sample", "trial", armed);
+        let Error::Submit(message) = error else {
+            panic!("expected a preparation timeout");
+        };
+        assert!(message.contains("Submission unconfirmed"));
+        assert!(message.contains("ml-exp status sample/trial"));
+        assert!(message.contains("before resubmitting"));
+        assert_eq!(message.contains("Auto-submit was armed"), armed);
+        assert!(!message.contains("no training job was submitted"));
+        assert!(!message.contains("Run this command again"));
+    }
+}
+
+#[test]
 fn apply_path_prepend_preserves_host_path_for_prebuilt_agent_runtimes() {
     let mut s = spec();
     s.path_prepend = vec!["/opt/venv/bin".into()];
