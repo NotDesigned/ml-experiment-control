@@ -94,8 +94,8 @@ ml-exp run submission ACTION
 ml-exp run reconcile ACTION
 ```
 
-After a lost execute reply, submit reads the same Submission immediately, then
-as needed after 3, 6 and 9 seconds. It never replays the lost request.
+After a lost execute reply, submit only rechecks the same Submission immediately and
+as needed after 3, 6 and 9 seconds. PREPARED can still mean delivery is in progress.
 
 Reconcile checks the frozen image receipt, exact job or exact data-copy identity.
 It does not rebuild or resubmit. Follow `safe_to_retry`, `resolution` and

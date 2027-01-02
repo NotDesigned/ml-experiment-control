@@ -136,7 +136,13 @@ pub(super) fn observe_ledger(
             && (!pending || recovery == Recovery::Delivery))
             || (!executing && pending)
         {
-            let detail = format!("ledger status {status}, scheduler outcome unavailable");
+            let detail = if status == "PREPARED"
+                && matches!(&recovery_error, Some(Error::SubmissionOutcomeUnknown(_)))
+            {
+                "ledger status PREPARED, the server record shows no job has been sent yet. Delivery may still be in progress".to_owned()
+            } else {
+                format!("ledger status {status}, scheduler outcome unavailable")
+            };
             return Err(match recovery_error {
                 Some(cause) => failed(&detail, cause),
                 None => with_source(detail, None),
