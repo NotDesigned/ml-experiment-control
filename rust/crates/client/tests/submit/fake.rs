@@ -19,6 +19,9 @@ impl World {
                     "native-cancellation.v1",
                     "native-datasets.v1",
                 ];
+                if self.lose_arm_reply {
+                    caps.push("native-preparation-auto-submit.v1");
+                }
                 if self.project_creation {
                     caps.push("project-lifecycle.v1");
                     caps.push("project-creation.v1");
@@ -85,7 +88,19 @@ impl World {
                     (404, json!({"code":"NOT_FOUND"}))
                 }
             }
-            ("GET", r) if r.contains("/source-imports/") => (404, json!({"code":"NOT_FOUND"})),
+            ("GET", r) if r.contains("/source-imports/") => {
+                if !self.reuse_archives {
+                    return Some((404, json!({"code":"NOT_FOUND"})));
+                }
+                let sha = r.rsplit('/').next()?;
+                (
+                    200,
+                    json!({"source_id":format!("source.{sha}"),"project":self.project,
+                    "tree_digest":format!("sha256:{sha}"),
+                    "observation":{"kind":"archive","sha256":sha},
+                    "registration":{"existing":true}}),
+                )
+            }
             ("POST", "/api/source-imports/archive") => {
                 let sha = path.rsplit("sha256=").next().unwrap_or_default();
                 let project = path
@@ -141,6 +156,7 @@ impl World {
                 let id = ml_exp_core::preparation::id(&project, request["request_id"].as_str()?);
                 (200, json!({"project":project,"preparation_id":id.unwrap()}))
             }
+            ("POST", r) if self.lose_arm_reply && r.ends_with("/auto-submit") => return None,
             ("POST", r) if r.ends_with("/continue") => {
                 self.continues += 1;
                 (200, self.view(r))

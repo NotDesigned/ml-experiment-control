@@ -79,7 +79,7 @@ pub fn batch_outcomes<T>(
             return None;
         }
         let outcome = dispatch(item);
-        *stopped = matches!(outcome, Err(Error::SubmissionUnconfirmed { .. }));
+        *stopped = outcome.as_ref().is_err_and(Error::submission_unconfirmed);
         Some((item, outcome))
     })
 }
@@ -358,7 +358,13 @@ pub(super) fn watch(
             _ => failures += 1,
         }
     }
-    if !hooks.follow || current["status"] != "VERIFIED" {
+    if current["status"] != "VERIFIED" {
+        return current;
+    }
+    if current["project"] == project && current["run_id"] == run && current["submission_id"] == id {
+        (hooks.progress)(&format!("Submission verified for {project}/{run} ({id})."));
+    }
+    if !hooks.follow {
         return current;
     }
     let latest = follow(client, id, current, health, hooks);

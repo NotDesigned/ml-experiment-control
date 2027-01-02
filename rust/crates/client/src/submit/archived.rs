@@ -290,6 +290,10 @@ pub(super) fn run_with_archive(
         })?;
         crate::projects::execute(client, &create, health)?;
     }
+    (hooks.progress)(&format!(
+        "Preparing submission. If interrupted, check `ml-exp status {}/{}` before resubmitting.",
+        spec.project, plan.run_id
+    ));
     // Already prepared means already frozen. Otherwise the server has none, so a local
     // record from a request that never arrived must not stop this one.
     if saved.is_none() {
@@ -347,7 +351,13 @@ pub(super) fn run_with_archive(
             state_directory,
             &latest_for(spec, &plan.run_id, None, false),
         );
-        preparations::prepare(client, &spec.project, &request, &state, health)?;
+        preparations::prepare(client, &spec.project, &request, &state, health).map_err(
+            |source| Error::SubmissionNotRequested {
+                project: spec.project.clone(),
+                run_id: plan.run_id.clone(),
+                source: Box::new(source),
+            },
+        )?;
     } else {
         remember(
             state_directory,

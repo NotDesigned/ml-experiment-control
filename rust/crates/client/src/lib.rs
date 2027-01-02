@@ -93,6 +93,15 @@ pub enum Error {
     )]
     SourceOutcomeUnknown(Box<Error>),
     #[error(
+        "This invocation did not request job submission for {project}/{run_id}. Check `ml-exp status {project}/{run_id}` before resubmitting. Preparation failed: {source}"
+    )]
+    SubmissionNotRequested {
+        project: String,
+        run_id: String,
+        #[source]
+        source: Box<Error>,
+    },
+    #[error(
         "submission outcome is unknown; query the original Run preparation or Submission, then reconcile; no automatic replay was attempted: {0}"
     )]
     SubmissionOutcomeUnknown(Box<Error>),
@@ -123,6 +132,13 @@ pub enum Error {
     Submit(String),
 }
 impl Error {
+    pub(crate) fn submission_unconfirmed(&self) -> bool {
+        matches!(
+            self,
+            Self::SubmissionOutcomeUnknown(_) | Self::SubmissionUnconfirmed { .. }
+        )
+    }
+
     /// A stable machine code: the server's own code for an HTTP failure.
     pub fn code(&self) -> String {
         match self {
@@ -141,6 +157,7 @@ impl Error {
             Self::IncompatibleClient(_) => "INCOMPATIBLE_CLIENT_VERSION",
             Self::ProjectOutcomeUnknown(_) => "PROJECT_OUTCOME_UNKNOWN",
             Self::SourceOutcomeUnknown(_) => "SOURCE_OUTCOME_UNKNOWN",
+            Self::SubmissionNotRequested { source, .. } => return source.code(),
             Self::SubmissionOutcomeUnknown(_) => "SUBMISSION_OUTCOME_UNKNOWN",
             Self::SubmissionUnconfirmed { .. } => {
                 if let Some(failure) = self.http() {
@@ -159,7 +176,8 @@ impl Error {
     pub fn http(&self) -> Option<&ml_exp_core::diagnostic::HttpFailure> {
         match self {
             Self::Http(failure) => Some(failure),
-            Self::DatasetOutcomeUnknown { source, .. }
+            Self::SubmissionNotRequested { source, .. }
+            | Self::DatasetOutcomeUnknown { source, .. }
             | Self::SubmissionUnconfirmed {
                 source: Some(source),
                 ..
@@ -182,12 +200,19 @@ pub fn error_document(error: &(dyn std::error::Error + 'static)) -> serde_json::
         serde_json::json!({"code":"CLIENT_ERROR","http_status":null,"message":error.to_string()});
     if let Some(error) = error.downcast_ref::<Error>() {
         document["code"] = error.code().into();
-        if matches!(error, Error::ExecOutcomeUnknown(_)) {
+        if let Error::SubmissionNotRequested {
+            project, run_id, ..
+        } = error
+        {
+            document["status"] = "NOT_REQUESTED".into();
+            document["project"] = project.clone().into();
+            document["run_id"] = run_id.clone().into();
+        }
+        if error.submission_unconfirmed() || matches!(error, Error::ExecOutcomeUnknown(_)) {
             document["status"] = "UNCONFIRMED".into();
         }
         if let Error::SubmissionUnconfirmed { submission, .. } = error {
             document["submission_id"] = submission.clone().into();
-            document["status"] = "UNCONFIRMED".into();
         }
         if let Some(failure) = error.http() {
             document["http_status"] = failure.status.into();

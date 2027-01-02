@@ -64,6 +64,8 @@ struct World {
     prepared_request: Option<Value>,
     /// A server and executor that can deliver code to a job.
     code_delivery: bool,
+    reuse_archives: bool,
+    lose_arm_reply: bool,
     /// The Runtime the client asks about has been built already.
     runtime_ready: bool,
     /// A failed provider read keeps the old state beside this.
@@ -111,6 +113,8 @@ impl World {
             cpu_limit: 8,
             prepared_request: None,
             code_delivery: false,
+            reuse_archives: false,
+            lose_arm_reply: false,
             runtime_ready: false,
             provider_read_failing: false,
             prepare_never_arrives: false,
